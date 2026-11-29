@@ -305,7 +305,7 @@ jobs:
           # Canary is mechanical (one tool call, echo DENIED) — smallest tier.
           # Permission enforcement is CLI-layer, so the model choice does not
           # weaken the proof. Override via repo variable.
-          COG_CANARY_MODEL: ${{ vars.COG_CANARY_MODEL || 'claude-haiku-4-5-20251001' }}
+          COG_CANARY_MODEL: ${{ vars.COG_CANARY_MODEL || 'claude-haiku-5-5' }}
         run: |
           set -uo pipefail
           # DENY-LIST GENERATED FROM (paths x tools), NOT hand-written
@@ -403,7 +403,7 @@ jobs:
           # bounded-judgment work). Swappable via repo variable; the model is
           # a parameter, not an identity.
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          COG_REVIEW_MODEL: ${{ vars.COG_REVIEW_MODEL || 'claude-sonnet-5' }}
+          COG_REVIEW_MODEL: ${{ vars.COG_REVIEW_MODEL || 'claude-sonnet-5-5' }}
         run: |
           set -uo pipefail
           # Actions invokes run scripts with bash -e; `set -uo pipefail` ADDS
