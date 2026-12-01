@@ -83,7 +83,17 @@ var maxReadCacheBuses = 256
 // is what actually bounds retained memory; this one bounds entry count in
 // the dedup map. Nothing on the write path bounds a single event's payload
 // size — that's myrgic/cogos#565, not this cache.
-var maxReadCacheEventsPerBus = 50_000
+//
+// Sizing (measured 2026-11-30 on the live buses, sizes/counts only): average
+// line sizes run ~490-690 bytes on the hot buses (bus_peer_awareness 494,
+// presence 621, bus_traces 614, bus_sessions 607), and they carried 59k-99k
+// events while still under the 64 MB rotation threshold. The old 50_000 cap
+// therefore tripped on every read and forced a full re-parse from offset 0.
+// The cap must sit above the most events a rotation-sized file can hold:
+// 64 MiB / ~200 B (a near-minimal event line) is ~335k, so 400_000 leaves
+// headroom. The byte cap, not this count, is the memory bound.
+// Enforced by TestReadCacheCapsExceedRotationThreshold.
+var maxReadCacheEventsPerBus = 400_000
 
 // maxReadCacheBytesPerBus bounds the approximate retained size, in bytes, of
 // a single bus's busReadCache.events. maxReadCacheEventsPerBus above counts
@@ -96,13 +106,14 @@ var maxReadCacheEventsPerBus = 50_000
 // into the cache, and resetting the entry — same as the count cap — once the
 // running total would exceed this bound.
 //
-// Default matches eventsFileMaxBytes (64 MB): a bus's cache is normally kept
-// bounded by rotation at that same threshold (rotation clears the cache — see
-// the file-identity check in ReadEventsSince), so capping the cache at the
-// same size means it can never retain meaningfully more parsed data than an
-// un-rotated live file already would, whether that data arrived as many
-// small events or one event that alone crosses the line. Exposed as a var
-// for the same reason as maxReadCacheBuses.
+// Default is 1.5x eventsFileMaxBytes (96 MiB). The cache counts raw line
+// bytes, and rotation fires only after an append pushes the file to
+// eventsFileMaxBytes, so a bus can briefly hold eventsFileMaxBytes plus one
+// event. With the cap equal to the rotation threshold (the previous setting)
+// a bus at ~64 MB tripped the cap on every read; the cap must be strictly
+// above the threshold so a bus rotates before it can outgrow its cache. It
+// still bounds a single pathological oversized event. Exposed as a var for
+// the same reason as maxReadCacheBuses.
 //
 // Ingress-side bounding of a single event's payload size is deliberately out
 // of scope here — that is myrgic/cogos#565. This cap only bounds what the
@@ -114,7 +125,7 @@ var maxReadCacheEventsPerBus = 50_000
 // budget and starve every other bus's cache via LRU eviction. This cap
 // keeps that failure localized to one bus no matter how the global budget
 // is sized.
-var maxReadCacheBytesPerBus int64 = 64 * 1024 * 1024
+var maxReadCacheBytesPerBus int64 = 96 * 1024 * 1024
 
 // maxReadCacheTotalBytes bounds the sum of busReadCache.bytes across EVERY
 // cached bus combined, and is enforced by evicting least-recently-used
@@ -131,7 +142,16 @@ var maxReadCacheBytesPerBus int64 = 64 * 1024 * 1024
 // this number, full stop, regardless of how many buses are involved or how
 // the per-bus caps are configured.
 //
-// Default: 512 MiB. Chosen against the kernel's actual working set, not as
+// Default: 768 MiB (raised from 512 MiB with the per-bus caps). The live
+// working set of hot buses, just under rotation, is ~63 MB (bus_traces),
+// ~58 MB (bus_sessions), ~40 MB (bus_chat_system_capabilities), ~37 MB
+// (presence), ~63 MB (bus_chat_http), plus ~30 MB of smaller buses: about
+// 290 MB raw at steady state and ~350 MB when all five are near rotation.
+// At 512 MiB that is under budget but with little margin, and a single
+// extra hot bus would make the global LRU evict a hot bus on every read,
+// reproducing the same re-parse thrash one level up. 768 MiB keeps >2x
+// margin over the measured working set. The rest of this comment is the
+// original justification for the previous 512 MiB figure. Chosen against the kernel's actual working set, not as
 // a round theoretical number: the #561 issue's own pprof evidence describes
 // a 1.3 GB on-disk bus store under ~30 concurrent pollers, and a kernel RSS
 // in the low-single-digit GB range. 512 MiB is a small, real fraction of
@@ -145,7 +165,7 @@ var maxReadCacheBytesPerBus int64 = 64 * 1024 * 1024
 //
 // Exposed as a var (not const) so tests can shrink it without needing
 // hundreds of MB of fixture data to exercise eviction.
-var maxReadCacheTotalBytes int64 = 512 * 1024 * 1024
+var maxReadCacheTotalBytes int64 = 768 * 1024 * 1024
 
 // busArchiveRetention declares, per bus, how many rotated events.<ts>.jsonl
 // archives to keep.  Rotation without retention grows without bound: on one
@@ -536,6 +556,13 @@ type BusSessionManager struct {
 	// settleReadCacheBytes's doc comment for the fix and the full lock
 	// discipline.
 	readCacheTotalBytes atomic.Int64
+
+	// readCachePerBusResets counts per-bus cap trips (event count or bytes)
+	// that dropped a bus's read cache. Healthy steady state is 0; nonzero and
+	// growing means a bus is outgrowing its cache before rotation and every
+	// read re-parses it. readCacheResetWarnNanos rate-limits the WARN.
+	readCachePerBusResets   atomic.Int64
+	readCacheResetWarnNanos atomic.Int64
 }
 
 // busReadCache is one bus's incremental ReadEventsSince state: everything
@@ -1695,8 +1722,26 @@ func (m *BusSessionManager) settleReadCacheBytes(busID string, cache *busReadCac
 // state leakage. A caller that needs to mutate must copy Payload/Prev
 // itself first.
 func (m *BusSessionManager) ReadEventsSince(busID string, afterSeq int) ([]BusBlock, error) {
+	result, _, err := m.readEventsSince(busID, afterSeq, false)
+	return result, err
+}
+
+// LastSeq returns the Seq of the last event in the bus's events.jsonl (the
+// same value ReadEvents(busID)[len-1].Seq yields; 0 for an empty or missing
+// bus) without materialising a copy of the bus: it catches the read cache up
+// incrementally (parsing only bytes appended since the last read) and reads
+// the tail entry in place.
+func (m *BusSessionManager) LastSeq(busID string) (int, error) {
+	_, tip, err := m.readEventsSince(busID, 0, true)
+	return tip, err
+}
+
+// readEventsSince is the shared body of ReadEventsSince and LastSeq. With
+// tipOnly it skips building the result slice and returns the last cached
+// event's Seq as the second value.
+func (m *BusSessionManager) readEventsSince(busID string, afterSeq int, tipOnly bool) ([]BusBlock, int, error) {
 	if !validPathComponent(busID) {
-		return nil, fmt.Errorf("invalid bus_id %q", busID)
+		return nil, 0, fmt.Errorf("invalid bus_id %q", busID)
 	}
 	eventsFile := m.EventsPath(busID)
 
@@ -1712,15 +1757,15 @@ func (m *BusSessionManager) ReadEventsSince(busID string, afterSeq int) ([]BusBl
 			// rotation rename+recreate handled below).
 			m.settleReadCacheBytes(busID, cache, 0, true)
 			cache.fi = nil
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, fmt.Errorf("open events file: %w", err)
+		return nil, 0, fmt.Errorf("open events file: %w", err)
 	}
 	defer f.Close()
 
 	fi, statErr := f.Stat()
 	if statErr != nil {
-		return nil, fmt.Errorf("stat events file: %w", statErr)
+		return nil, 0, fmt.Errorf("stat events file: %w", statErr)
 	}
 
 	// File-identity check is primary: a rotation always swaps in a new
@@ -1748,7 +1793,7 @@ func (m *BusSessionManager) ReadEventsSince(busID string, afterSeq int) ([]BusBl
 	var newBytes int64
 	if fi.Size() > cache.offset {
 		if _, err := f.Seek(cache.offset, io.SeekStart); err != nil {
-			return nil, fmt.Errorf("seek events file: %w", err)
+			return nil, 0, fmt.Errorf("seek events file: %w", err)
 		}
 		reader := bufio.NewReaderSize(f, 256*1024)
 		var consumed int64
@@ -1791,7 +1836,12 @@ func (m *BusSessionManager) ReadEventsSince(busID string, afterSeq int) ([]BusBl
 	// read-only for every caller; see the aliasing paragraph in this
 	// method's doc comment.
 	var result []BusBlock
-	if afterSeq <= 0 {
+	tip := 0
+	if tipOnly {
+		if n := len(cache.events); n > 0 {
+			tip = cache.events[n-1].Seq
+		}
+	} else if afterSeq <= 0 {
 		result = make([]BusBlock, len(cache.events))
 		copy(result, cache.events)
 	} else {
@@ -1868,7 +1918,9 @@ func (m *BusSessionManager) ReadEventsSince(busID string, afterSeq int) ([]BusBl
 	// it's already unreachable from m.readCache and resetting it again would
 	// only spend cycles zeroing fields nothing will ever read.
 	if committedBytes >= 0 && (len(cache.events) > maxReadCacheEventsPerBus || committedBytes > maxReadCacheBytesPerBus) {
+		trippedEvents := len(cache.events)
 		m.settleReadCacheBytes(busID, cache, 0, true)
+		m.noteReadCachePerBusReset(busID, trippedEvents, committedBytes)
 	}
 
 	// Global byte budget (#561 follow-up: composition ceiling — see
@@ -1885,7 +1937,28 @@ func (m *BusSessionManager) ReadEventsSince(busID string, afterSeq int) ([]BusBl
 		m.readCacheMetaMu.Unlock()
 	}
 
-	return result, nil
+	return result, tip, nil
+}
+
+// ReadCachePerBusResets reports how many times a per-bus read-cache cap
+// dropped an entry since process start. Healthy steady state is 0.
+func (m *BusSessionManager) ReadCachePerBusResets() int64 {
+	return m.readCachePerBusResets.Load()
+}
+
+// noteReadCachePerBusReset records a per-bus cap reset and emits a WARN at
+// most once a minute. events/bytes are the values that tripped the cap.
+func (m *BusSessionManager) noteReadCachePerBusReset(busID string, events int, bytes int64) {
+	total := m.readCachePerBusResets.Add(1)
+	now := time.Now().UnixNano()
+	last := m.readCacheResetWarnNanos.Load()
+	if now-last < int64(time.Minute) || !m.readCacheResetWarnNanos.CompareAndSwap(last, now) {
+		return
+	}
+	slog.Warn("bus: read cache cap tripped, bus outgrew its cache before rotating; next read re-parses from offset 0",
+		"bus_id", busID, "events", events, "bytes", bytes,
+		"max_events", maxReadCacheEventsPerBus, "max_bytes", maxReadCacheBytesPerBus,
+		"resets_total", total)
 }
 
 // ReadEvents reads all events from a bus. De-dups by seq (file may have

@@ -483,7 +483,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 714,
+      "line": 741,
       "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BusSessionManager).EnsureBus",
@@ -495,7 +495,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 718,
+      "line": 745,
       "column": 13,
       "primitive": "os.Create",
       "func": "(*BusSessionManager).EnsureBus",
@@ -507,7 +507,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 787,
+      "line": 814,
       "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BusSessionManager).acquireRegistryLock",
@@ -519,7 +519,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 858,
+      "line": 885,
       "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BusSessionManager).saveRegistry",
@@ -531,7 +531,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 866,
+      "line": 893,
       "column": 12,
       "primitive": "os.WriteFile",
       "func": "(*BusSessionManager).saveRegistry",
@@ -543,7 +543,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 869,
+      "line": 896,
       "column": 12,
       "primitive": "os.Rename",
       "func": "(*BusSessionManager).saveRegistry",
@@ -555,7 +555,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 928,
+      "line": 955,
       "column": 12,
       "primitive": "os.OpenFile",
       "func": "(*BusSessionManager).AppendEvent",
@@ -567,7 +567,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 955,
+      "line": 982,
       "column": 19,
       "primitive": "os.Rename",
       "func": "(*BusSessionManager).AppendEvent",
@@ -579,7 +579,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 961,
+      "line": 988,
       "column": 24,
       "primitive": "os.Create",
       "func": "(*BusSessionManager).AppendEvent",
@@ -591,7 +591,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1178,
+      "line": 1205,
       "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BusSessionManager).updateRegistrySeqIfNewer",
@@ -603,7 +603,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1261,
+      "line": 1288,
       "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BusSessionManager).resetRegistrySeq",

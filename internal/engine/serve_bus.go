@@ -521,12 +521,8 @@ func (s *Server) handleBusStream(w http.ResponseWriter, r *http.Request, busID s
 	// Validate since range before upgrading to SSE — must not exceed current tip.
 	// An empty bus has tip=0, so any since>0 is out of range (RFC 7233 / 416).
 	if hasSince && s.busSessions != nil {
-		events, err := s.busSessions.ReadEvents(busID)
+		maxSeq, err := s.busSessions.LastSeq(busID) // tip=0 for an empty bus
 		if err == nil {
-			var maxSeq int // tip=0 for an empty bus
-			if len(events) > 0 {
-				maxSeq = events[len(events)-1].Seq
-			}
 			if sinceSeq > maxSeq {
 				http.Error(w, `{"error":"since exceeds current tip","code":"range_not_satisfiable"}`, http.StatusRequestedRangeNotSatisfiable)
 				return
@@ -562,18 +558,10 @@ func (s *Server) handleBusStream(w http.ResponseWriter, r *http.Request, busID s
 	//   no_replay=1   skip replay
 	//   since=N       replay only events with seq > N
 	if !noReplay && s.busSessions != nil {
-		events, err := s.busSessions.ReadEvents(busID)
+		// ReadEventsSince(busID, 0) is ReadEvents; with since=N it returns
+		// exactly the seq > N suffix from the cache without copying the rest.
+		replayEvents, err := s.busSessions.ReadEventsSince(busID, sinceSeq)
 		if err == nil {
-			var replayEvents []BusBlock
-			if hasSince {
-				for _, e := range events {
-					if e.Seq > sinceSeq {
-						replayEvents = append(replayEvents, e)
-					}
-				}
-			} else {
-				replayEvents = events
-			}
 			for i := range replayEvents {
 				evt := &replayEvents[i]
 				env := busSSEEnvelope{
