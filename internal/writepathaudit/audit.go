@@ -218,7 +218,7 @@ const maxChaseDepth = 16
 
 // Site is one filesystem-write call site found in the repo.
 type Site struct {
-	File      string `json:"file"` // repo-relative, forward-slash normalized
+	File      string `json:"file"`             // repo-relative, forward-slash normalized
 	Line      int    `json:"line,omitempty"`   // omitted (0) in the golden view; see GoldenView
 	Column    int    `json:"column,omitempty"` // omitted (0) in the golden view; see GoldenView
 	Primitive string `json:"primitive"`
