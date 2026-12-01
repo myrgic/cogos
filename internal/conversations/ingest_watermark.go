@@ -145,14 +145,24 @@ func saveWatermarks(root string, wms map[string]*sourceWatermark) error {
 
 // watermarkDrift reports whether src's files differ from what wm consumed:
 // a new file, a file whose size changed, or a consumed file that is gone.
+// It uses the sizes discovery recorded (src.Sizes) when present.
 func watermarkDrift(wm *sourceWatermark, src ingestSourceInfo) bool {
 	seen := 0
-	for _, path := range src.Files {
+	haveSizes := len(src.Sizes) == len(src.Files)
+	for i, path := range src.Files {
 		mark, ok := wm.Files[filepath.Base(path)]
 		if !ok {
 			return true
 		}
 		seen++
+		if haveSizes {
+			// Discovery already observed this size this tick (or holds it
+			// from a cold file's last stat; see ingest_discovery.go).
+			if src.Sizes[i] != mark.Size {
+				return true
+			}
+			continue
+		}
 		fi, err := os.Stat(path)
 		if err != nil || fi.Size() != mark.Size {
 			return true
