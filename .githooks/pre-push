@@ -46,6 +46,48 @@ if ! ./scripts/check-shell-hardening.sh; then
   rc=1
 fi
 
+# Privacy scrub: the .cogpublic content guards (operator machine names, the
+# operator LAN subnet, home paths, tokens). It runs exactly the command ci.yml's
+# lint job runs as "Public release gate — scan" (python3 ./scripts/cogpublic-guard.py,
+# default mode), from a clean checkout of each commit being pushed, which is
+# what CI scans. Before it was here, a leaked name was only learned about from
+# a red PR after a ~7 minute CI run.
+#
+# Each pushed tip (git's pre-push stdin) is checked out into a temporary
+# worktree and the guard runs there, so an uncommitted edit cannot refuse a
+# push and a committed leak cannot hide behind a reverted working copy. With
+# no refs on stdin (nothing to push), HEAD is scanned the same way, so the
+# step never reports a check it did not make. Branch deletions are skipped.
+# GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE are unset for the checkout and the
+# scan: git sets them for hooks, and they would point the guard back at the
+# pushing worktree.
+echo "pre-push: public release gate (.cogpublic content guards)"
+zero_sha="0000000000000000000000000000000000000000"
+gate_tips=""
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ -n "${local_sha:-}" ] || continue
+  [ "$local_sha" = "$zero_sha" ] && continue   # branch deletion: nothing to scan
+  gate_tips="$gate_tips $local_sha"
+done
+if [ -z "$gate_tips" ]; then
+  gate_tips="$(git rev-parse HEAD)"
+  echo "pre-push: no refs on stdin; scanning HEAD"
+fi
+for tip in $gate_tips; do
+  gate_dir="$(mktemp -d)"
+  if ! env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE git -C "$REPO_ROOT" worktree add --detach --quiet "$gate_dir" "$tip"; then
+    echo "pre-push: FAILED — could not check out $tip for the public release gate" >&2
+    rc=1
+    rm -rf "$gate_dir"
+    continue
+  fi
+  if ! (cd "$gate_dir" && env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE python3 ./scripts/cogpublic-guard.py); then
+    echo "pre-push: FAILED — public release gate on ${tip} (the same command ci.yml's lint job runs)" >&2
+    rc=1
+  fi
+  env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE git -C "$REPO_ROOT" worktree remove --force "$gate_dir" >/dev/null 2>&1 || rm -rf "$gate_dir"
+done
+
 # doctor-local builds the binary (~20s). Deliberately on pre-push, NOT
 # pre-commit: a 20s tax on every commit is how a guard earns a habit of
 # --no-verify, and a bypassed guard is worse than none because it still looks
