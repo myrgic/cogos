@@ -232,6 +232,11 @@ func TestAllMetricNames_MatchesExtractedKeys(t *testing.T) {
 		},
 		"anomalies":       float64(0),
 		"anomalies_total": float64(0),
+		"process_vitals": map[string]any{
+			"cpu_pct": float64(1), "cpu_seconds_total": float64(2), "rss_bytes": float64(3),
+			"go_heap_bytes": float64(4), "go_alloc_bytes_per_sec": float64(5), "go_gc_per_min": float64(6),
+			"goroutines": float64(7), "bus_read_cache_resets_total": float64(0),
+		},
 	}
 	metrics := extractMetrics(payload)
 	known := map[string]bool{}

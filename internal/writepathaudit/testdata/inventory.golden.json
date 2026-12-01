@@ -1635,7 +1635,7 @@
     },
     {
       "file": "internal/engine/serve.go",
-      "line": 1569,
+      "line": 1578,
       "column": 19,
       "primitive": "os.MkdirTemp",
       "func": "(*Server).handleChat",
@@ -2244,6 +2244,42 @@
       "resolved": true,
       "subsystem": "provider:site",
       "raw": "out"
+    },
+    {
+      "file": "internal/providers/vitalsretention/nodemarker.go",
+      "line": 46,
+      "column": 12,
+      "primitive": "os.MkdirAll",
+      "func": "ensureNodeMarkers",
+      "pattern": "{base}/\u003ccall:sanitizeNodeKey\u003e",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:vitalsretention",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/providers/vitalsretention/nodemarker.go",
+      "line": 50,
+      "column": 12,
+      "primitive": "os.WriteFile",
+      "func": "ensureNodeMarkers",
+      "pattern": "{base}/\u003ccall:sanitizeNodeKey\u003e/.node",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:vitalsretention",
+      "raw": "filepath.Join(dir, nodeMarkerFile)"
+    },
+    {
+      "file": "internal/providers/vitalsretention/nodemarker.go",
+      "line": 54,
+      "column": 12,
+      "primitive": "os.WriteFile",
+      "func": "ensureNodeMarkers",
+      "pattern": "{base}/.local-node",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:vitalsretention",
+      "raw": "filepath.Join(base, localMarkerFile)"
     },
     {
       "file": "internal/providers/vitalsretention/store.go",
@@ -3063,23 +3099,23 @@
     }
   ],
   "summary": {
-    "total": 255,
+    "total": 258,
     "cog": 108,
     "home": 2,
     "elsewhere": 13,
-    "unanchored": 91,
+    "unanchored": 94,
     "dynamic": 41,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 10,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 9,
-      "os.MkdirAll": 81,
+      "os.MkdirAll": 82,
       "os.MkdirTemp": 2,
       "os.OpenFile": 29,
       "os.Rename": 35,
       "os.Symlink": 1,
-      "os.WriteFile": 67,
+      "os.WriteFile": 69,
       "sql.Open(sqlite3)": 8
     }
   },

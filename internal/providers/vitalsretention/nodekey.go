@@ -53,6 +53,9 @@ func hostnameNodeKey() string {
 var (
 	nodeKeySourceMu sync.RWMutex
 	nodeKeySource   NodeKeySource = defaultNodeKeySource
+	// nodeKeySourceSet is true once a caller wired a real source. Tracked as
+	// a flag because comparing interface values that hold func types panics.
+	nodeKeySourceSet bool
 )
 
 // SetNodeKeySource overrides the node-identity source used to key newly
@@ -62,6 +65,7 @@ var (
 func SetNodeKeySource(src NodeKeySource) {
 	nodeKeySourceMu.Lock()
 	defer nodeKeySourceMu.Unlock()
+	nodeKeySourceSet = src != nil
 	if src == nil {
 		src = defaultNodeKeySource
 	}
@@ -71,12 +75,20 @@ func SetNodeKeySource(src NodeKeySource) {
 // currentNodeKey resolves and filesystem-sanitizes the active node key.
 func currentNodeKey() string {
 	nodeKeySourceMu.RLock()
-	src := nodeKeySource
+	src, set := nodeKeySource, nodeKeySourceSet
 	nodeKeySourceMu.RUnlock()
 
 	key := ""
-	if src != nil {
+	if set && src != nil {
 		key = src.NodeKey()
+	}
+	// Nothing wired (CLI read paths such as `cog health`): use the key the
+	// daemon last wrote under (<base>/.local-node, nodemarker.go) so both
+	// resolve the same node, then fall back to the hostname.
+	if strings.TrimSpace(key) == "" {
+		if root, err := resolveWorkspaceRoot(); err == nil {
+			key = localNodeKeyFromBase(globalRecorder.baseDirFor(root))
+		}
 	}
 	if strings.TrimSpace(key) == "" {
 		key = hostnameNodeKey()
