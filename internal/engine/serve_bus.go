@@ -358,7 +358,8 @@ func (s *Server) handleBusEvents(w http.ResponseWriter, r *http.Request, busID s
 		return
 	}
 
-	filtered := filterBusEvents(events, params)
+	// Rotation snapshots are infrastructure, not events (bus_snapshot.go).
+	filtered := filterBusEvents(dropBusSnapshots(events), params)
 	// Match root: return "[]" (not null) when empty.
 	if filtered == nil {
 		filtered = []BusBlock{}
@@ -421,6 +422,7 @@ func (s *Server) handleBusStats(w http.ResponseWriter, r *http.Request, busID st
 	}
 
 	events, _ := mgr.ReadEvents(busID)
+	events = dropBusSnapshots(events)
 	stats := busStatsResponse{
 		BusID:      busID,
 		EventCount: len(events),
@@ -562,6 +564,7 @@ func (s *Server) handleBusStream(w http.ResponseWriter, r *http.Request, busID s
 		// exactly the seq > N suffix from the cache without copying the rest.
 		replayEvents, err := s.busSessions.ReadEventsSince(busID, sinceSeq)
 		if err == nil {
+			replayEvents = dropBusSnapshots(replayEvents)
 			for i := range replayEvents {
 				evt := &replayEvents[i]
 				env := busSSEEnvelope{
@@ -649,6 +652,7 @@ func (s *Server) handleBusEventsGlobal(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
+		events = dropBusSnapshots(events)
 		filtered := filterBusEvents(events, busEventQueryParams{
 			Type:  params.Type,
 			From:  params.From,
