@@ -3,9 +3,9 @@ package conversations
 // Cached discovery of normalized ingest sources.
 //
 // LoadConfig runs on every reconcile tick. Before this cache it walked every
-// ingest root and lstat'ed every *.jsonl file on every tick: ~57k files on
-// Darkstar, and on cog-node (HDD-backed VHD) that walk was 90% of the
-// kernel's CPU with reconcile cycles of ~185 s against a 500 ms budget.
+// ingest root and lstat'ed every *.jsonl file on every tick: ~57k files on a
+// busy workstation, and on a node with an HDD-backed VM disk that walk was 90%
+// of the kernel's CPU, with reconcile cycles of ~185 s against a 500 ms budget.
 //
 // The cache keeps the layout (roots → source dirs → files with size and
 // mtime) between ticks and refreshes it from cheap signals:
