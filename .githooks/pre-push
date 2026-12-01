@@ -46,6 +46,17 @@ if ! ./scripts/check-shell-hardening.sh; then
   rc=1
 fi
 
+# Privacy scrub: the .cogpublic content guards (operator machine names, the
+# operator LAN subnet, home paths, tokens). This is the exact command ci.yml's
+# lint job runs as "Public release gate — scan"; before it was here, a leaked
+# name was only learned about from a red PR after a ~7 minute CI run.
+# Scope: tracked files at HEAD (what is being pushed), ~1s on this repo.
+echo "pre-push: public release gate (.cogpublic content guards)"
+if ! python3 ./scripts/cogpublic-guard.py; then
+  echo "pre-push: FAILED — public release gate (this is the same check ci.yml's lint job runs)" >&2
+  rc=1
+fi
+
 # doctor-local builds the binary (~20s). Deliberately on pre-push, NOT
 # pre-commit: a 20s tax on every commit is how a guard earns a habit of
 # --no-verify, and a bypassed guard is worse than none because it still looks

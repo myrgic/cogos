@@ -99,3 +99,28 @@ else
   echo "RESULT: AMBIGUOUS — push failed, but not via the pre-push guard"
   exit 1
 fi
+
+# --- second control: the privacy scrub ---------------------------------------
+# A hardened script that names an operator machine. Hardening passes, so a
+# refusal here can only come from the public release gate. The name is built
+# at runtime so this file does not itself trip the scrub.
+git rm -q -f --cached "$VIOLATION" && rm -f "$VIOLATION"
+LEAK="scripts/nc-leak-$$.sh"
+printf '#!/usr/bin/env bash\nset -euo pipefail\n# host: %s%s\n' dark star > "$LEAK"
+chmod +x "$LEAK"
+git add "$LEAK"
+git commit -q -m "nc: deliberate privacy-scrub violation (should never push)"
+out=$(git push nc-throwaway "$BRANCH:nc-scrub" 2>&1)
+rc=$?
+rm -f "$LEAK"
+echo "$out" | grep -E 'pre-push|BLOCKED|Operator' | head -6
+echo "push exit=$rc"
+if [ "$rc" -eq 0 ]; then
+  echo "RESULT: FAIL — the leak push LANDED; the scrub is not wired into pre-push"
+  exit 1
+elif echo "$out" | grep -q 'public release gate' && echo "$out" | grep -q 'pre-push: REFUSED'; then
+  echo "RESULT: PASS — refused by pre-push, naming the public release gate"
+else
+  echo "RESULT: AMBIGUOUS — leak push failed, but not via the scrub"
+  exit 1
+fi
