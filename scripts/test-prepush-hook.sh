@@ -127,7 +127,10 @@ echo "push exit=$rc"
 if [ "$rc" -eq 0 ]; then
   echo "RESULT: FAIL — the leak push LANDED; the scrub is not wired into pre-push"
   exit 1
-elif echo "$out" | grep -q 'public release gate' && echo "$out" | grep -q 'pre-push: REFUSED'; then
+elif echo "$out" | grep -qF 'FAILED — public release gate on' && echo "$out" | grep -qF 'PUBLIC RELEASE GATE — BLOCKED' && echo "$out" | grep -q 'pre-push: REFUSED'; then
+  # Only the gate's own failure line and the guard's BLOCKED verdict prove
+  # the scrub refused it: the gate header prints on every run and REFUSED
+  # prints on any failure (cog-review on #740).
   echo "RESULT: PASS — refused by pre-push, naming the public release gate"
 else
   echo "RESULT: AMBIGUOUS — leak push failed, but not via the scrub"
