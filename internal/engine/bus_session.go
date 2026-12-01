@@ -937,7 +937,7 @@ func (m *BusSessionManager) AppendEvent(busID, eventType, from string, payload m
 		V:        2,
 		BusID:    busID,
 		Seq:      newSeq,
-		Ts:       time.Now().UTC().Format(time.RFC3339Nano),
+		Ts:       busNow().UTC().Format(time.RFC3339Nano),
 		From:     from,
 		Type:     eventType,
 		Payload:  payload,
