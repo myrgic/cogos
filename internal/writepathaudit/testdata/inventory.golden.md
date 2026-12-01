@@ -28,8 +28,8 @@ Total sites: 260  (cog: 108, home: 2, elsewhere: 13, unanchored: 94, dynamic: 43
 | `dirname({p.root}/.cog/state/conversations-ingest-watermarks.json)` | saveWatermarks (`os.MkdirAll`) | internal/conversations/ingest_watermark.go:128 | internal:conversations |
 | `{p.root}/.cog/state/conversations-ingest-watermarks.json<call:fmt.Sprintf>` | saveWatermarks (`os.WriteFile`) | internal/conversations/ingest_watermark.go:136 | internal:conversations |
 | `{p.root}/.cog/state/conversations-ingest-watermarks.json` | saveWatermarks (`os.Rename`) | internal/conversations/ingest_watermark.go:139 | internal:conversations |
-| `{p.root}/.cog/observatory/quarantine/<call:sanitizeSourceName>` | (*QuarantineWriter).WriteRecord (`os.MkdirAll`) | internal/conversations/quarantine.go:154 | internal:conversations |
-| `{p.root}/.cog/observatory/quarantine/<call:sanitizeSourceName>/quarantine.jsonl` | (*QuarantineWriter).WriteRecord (`os.OpenFile`) | internal/conversations/quarantine.go:158 | internal:conversations |
+| `{p.root}/.cog/observatory/quarantine/<call:sanitizeSourceName>` | (*QuarantineWriter).WriteRecord (`os.MkdirAll`) | internal/conversations/quarantine.go:153 | internal:conversations |
+| `{p.root}/.cog/observatory/quarantine/<call:sanitizeSourceName>/quarantine.jsonl` | (*QuarantineWriter).WriteRecord (`os.OpenFile`) | internal/conversations/quarantine.go:157 | internal:conversations |
 | `<WorkspaceRoot>/.cog/mem/episodic/experiments` | SaveResults (`os.MkdirAll`) | internal/engine/benchmark.go:201 | internal:engine |
 | `<WorkspaceRoot>/.cog/mem/episodic/experiments/<call:fmt.Sprintf>` | SaveResults (`os.WriteFile`) | internal/engine/benchmark.go:249 | internal:engine |
 | `{root}/.cog/bin/agents/definitions` | (*BEPProvider).Start (`os.MkdirAll`) | internal/engine/bep_provider.go:118 | internal:engine |
