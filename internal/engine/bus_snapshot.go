@@ -30,6 +30,13 @@
 //	  "state":               { ...kind-specific, versioned by kind suffix... }
 //	}
 //
+// Retention: a snapshot carries LIVE state, not all-time history. When it is
+// built, rows no reader can still need are dropped (see busSnapshotRetention
+// and bus_snapshot_retention.go for the rules and the evidence behind them).
+// Pruning happens only here: the in-memory registries between rotations are
+// untouched, so the sole behavioural difference is that a restart after a
+// rotation no longer lists long-dead rows.
+//
 // A snapshot is infrastructure, not an event: it is never dispatched to
 // in-process handlers (so SSE/broker subscribers never see it live) and the
 // HTTP read surfaces (/events, /stream replay, /stats, cross-bus search) drop
@@ -40,6 +47,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"sort"
+	"time"
 )
 
 // EvtBusSnapshot is the event type of a rotation snapshot.
@@ -63,8 +71,11 @@ const (
 // busSnapshotBuilder materialises a bus's replay state from the events of the
 // file being retired (the first of which may itself be a snapshot).
 type busSnapshotBuilder struct {
-	kind  string
-	build func(events []BusBlock) (map[string]interface{}, error)
+	kind string
+	// build folds events into the kind's state, pruned per busSnapshotRetention
+	// relative to now (the rotating event's timestamp, so the result is a pure
+	// function of the file being retired).
+	build func(events []BusBlock, now time.Time) (map[string]interface{}, error)
 }
 
 // busSnapshotBuilders declares which buses are state-bearing. A bus absent
@@ -151,7 +162,11 @@ func (m *BusSessionManager) buildRotationSnapshotLocked(busID string, last *BusB
 		return nil
 	}
 	sort.SliceStable(events, func(i, j int) bool { return events[i].Seq < events[j].Seq })
-	state, err := b.build(events)
+	now, tsErr := parseBusTS(last.Ts)
+	if tsErr != nil {
+		now = busNow().UTC()
+	}
+	state, err := b.build(events, now)
 	if err != nil {
 		slog.Error("bus: rotation snapshot build failed; rotating without snapshot",
 			"bus_id", busID, "err", err)
@@ -185,13 +200,18 @@ type sessionsSnapshotState struct {
 	Forks    forkSnapshot   `json:"forks"`
 }
 
-func buildSessionsSnapshot(events []BusBlock) (map[string]interface{}, error) {
+func buildSessionsSnapshot(events []BusBlock, now time.Time) (map[string]interface{}, error) {
 	reg := NewSessionRegistry()
 	fr := NewForkRegistry()
 	applySessionEvents(reg, events)
 	applyForkEvents(fr, events)
-	st := sessionsSnapshotState{Sessions: reg.exportRows(), Forks: fr.export()}
-	return toStateMap(st)
+	all := reg.exportRows()
+	rows, keep := pruneSessionRows(all, now, busSnapshotRetention.Sessions)
+	forks := pruneForkSnapshot(fr.export(), keep, now)
+	slog.Info("bus: sessions snapshot pruned",
+		"sessions_in", len(all), "sessions_kept", len(rows),
+		"fork_children_kept", len(forks.ByChild))
+	return toStateMap(sessionsSnapshotState{Sessions: rows, Forks: forks})
 }
 
 // exportRows returns every row by value, ordered by session id.
@@ -270,10 +290,13 @@ type handoffsSnapshotState struct {
 	Handoffs []HandoffState `json:"handoffs"`
 }
 
-func buildHandoffsSnapshot(events []BusBlock) (map[string]interface{}, error) {
+func buildHandoffsSnapshot(events []BusBlock, now time.Time) (map[string]interface{}, error) {
 	reg := NewHandoffRegistry()
 	applyHandoffEvents(reg, events)
-	return toStateMap(handoffsSnapshotState{Handoffs: reg.exportRows()})
+	all := reg.exportRows()
+	rows := pruneHandoffRows(all, now, busSnapshotRetention.Handoffs)
+	slog.Info("bus: handoffs snapshot pruned", "handoffs_in", len(all), "handoffs_kept", len(rows))
+	return toStateMap(handoffsSnapshotState{Handoffs: rows})
 }
 
 func (r *HandoffRegistry) exportRows() []HandoffState {
@@ -301,15 +324,32 @@ func (r *HandoffRegistry) restoreRows(rows []HandoffState) {
 
 type peerRenderSnapshotState struct {
 	// Rendered maps a receiving sid to the sorted set of peer sids a packet
-	// rendered for it has ever mentioned.
+	// rendered for it has mentioned (within the retention window).
 	Rendered map[string][]string `json:"rendered"`
+	// LastRender maps a receiving sid to the timestamp of its latest render
+	// beacon (RFC3339Nano). Absent in snapshots written before pruning
+	// existed; such sids are treated as last rendered at the snapshot's own
+	// timestamp.
+	LastRender map[string]string `json:"last_render,omitempty"`
 }
 
-// peerRenderFold folds events (snapshots and peer.awareness.rendered beacons)
+// peerRenderFold folds events (snapshots and peer_awareness.rendered beacons)
 // into sid -> peer set. Set union is order-independent, so a snapshot and the
 // events after it combine the same way regardless of position.
 func peerRenderFold(events []BusBlock) map[string]map[string]bool {
+	out, _ := peerRenderFoldTimes(events)
+	return out
+}
+
+// peerRenderFoldTimes is peerRenderFold plus the latest render time per sid.
+func peerRenderFoldTimes(events []BusBlock) (map[string]map[string]bool, map[string]time.Time) {
 	out := map[string]map[string]bool{}
+	last := map[string]time.Time{}
+	touch := func(sid string, ts time.Time) {
+		if ts.After(last[sid]) {
+			last[sid] = ts
+		}
+	}
 	add := func(sid, peer string) {
 		if sid == "" || peer == "" {
 			return
@@ -323,10 +363,18 @@ func peerRenderFold(events []BusBlock) map[string]map[string]bool {
 		e := &events[i]
 		var st peerRenderSnapshotState
 		if snapshotState(e, snapshotKindPeerRenderV1, &st) {
+			snapTs, _ := parseBusTS(e.Ts)
 			for sid, peers := range st.Rendered {
 				for _, p := range peers {
 					add(sid, p)
 				}
+				ts := snapTs
+				if raw := st.LastRender[sid]; raw != "" {
+					if t, err := parseBusTS(raw); err == nil {
+						ts = t
+					}
+				}
+				touch(sid, ts)
 			}
 			continue
 		}
@@ -340,21 +388,37 @@ func peerRenderFold(events []BusBlock) map[string]map[string]bool {
 				add(sid, s)
 			}
 		}
+		if sid != "" {
+			ts, _ := parseBusTS(e.Ts)
+			touch(sid, ts)
+		}
 	}
-	return out
+	return out, last
 }
 
-func buildPeerRenderSnapshot(events []BusBlock) (map[string]interface{}, error) {
-	fold := peerRenderFold(events)
-	st := peerRenderSnapshotState{Rendered: make(map[string][]string, len(fold))}
+func buildPeerRenderSnapshot(events []BusBlock, now time.Time) (map[string]interface{}, error) {
+	fold, last := peerRenderFoldTimes(events)
+	cutoff := now.Add(-busSnapshotRetention.PeerRender)
+	st := peerRenderSnapshotState{
+		Rendered:   make(map[string][]string, len(fold)),
+		LastRender: make(map[string]string, len(fold)),
+	}
 	for sid, set := range fold {
+		// A sid with no usable render time is kept: unknown is not old.
+		if t := last[sid]; !t.IsZero() && t.Before(cutoff) {
+			continue
+		}
 		peers := make([]string, 0, len(set))
 		for p := range set {
 			peers = append(peers, p)
 		}
 		sort.Strings(peers)
 		st.Rendered[sid] = peers
+		if t := last[sid]; !t.IsZero() {
+			st.LastRender[sid] = t.UTC().Format(timeRFC3339Nano)
+		}
 	}
+	slog.Info("bus: peer render snapshot pruned", "sids_in", len(fold), "sids_kept", len(st.Rendered))
 	return toStateMap(st)
 }
 
