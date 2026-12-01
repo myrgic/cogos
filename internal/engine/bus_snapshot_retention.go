@@ -183,14 +183,11 @@ func pruneForkSnapshot(fs forkSnapshot, keepSessions map[string]bool, now time.T
 
 // handoffClock is the retention clock of a handoff: its latest recorded
 // activity or expiry.
-//
-// Expiry is CreatedAt+TTL when ExpiresAt is unset: offers rebuilt by replay
-// carry created_at in their payload and so come back with ExpiresAt zero.
 func handoffClock(h *HandoffState) time.Time {
 	t := h.CreatedAt
 	exp := h.ExpiresAt
-	if exp.IsZero() && h.TTLSeconds > 0 {
-		exp = h.CreatedAt.Add(time.Duration(h.TTLSeconds) * time.Second)
+	if exp.IsZero() {
+		exp = handoffExpiry(h.CreatedAt, h.TTLSeconds)
 	}
 	for _, c := range []time.Time{h.ClaimedAt, h.CompletedAt, exp} {
 		if c.After(t) {

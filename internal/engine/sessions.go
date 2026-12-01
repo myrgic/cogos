@@ -469,6 +469,24 @@ type HandoffState struct {
 	NextHandoffID     string    `json:"next_handoff_id,omitempty"`
 }
 
+// handoffExpiry is when an offer created at createdAt with a TTL of
+// ttlSeconds expires, or zero when it has no TTL. The live offer paths and
+// bus replay (plain events and rotation-snapshot rows) all derive ExpiresAt
+// here, so a restarted kernel sees the same expiry the live kernel did.
+func handoffExpiry(createdAt time.Time, ttlSeconds int) time.Time {
+	if ttlSeconds <= 0 || createdAt.IsZero() {
+		return time.Time{}
+	}
+	return createdAt.Add(time.Duration(ttlSeconds) * time.Second)
+}
+
+// fillExpiry sets ExpiresAt from CreatedAt+TTL when it is unset.
+func (h *HandoffState) fillExpiry() {
+	if h.ExpiresAt.IsZero() {
+		h.ExpiresAt = handoffExpiry(h.CreatedAt, h.TTLSeconds)
+	}
+}
+
 // IsExpired is true when TTL > 0 and now is past ExpiresAt.
 func (h *HandoffState) IsExpired(now time.Time) bool {
 	if h.TTLSeconds <= 0 || h.ExpiresAt.IsZero() {
@@ -542,9 +560,7 @@ func (r *HandoffRegistry) ApplyOffer(
 	if h.CreatedAt.IsZero() {
 		h.CreatedAt = now
 	}
-	if h.TTLSeconds > 0 && h.ExpiresAt.IsZero() {
-		h.ExpiresAt = h.CreatedAt.Add(time.Duration(h.TTLSeconds) * time.Second)
-	}
+	h.fillExpiry()
 	h.State = HandoffStateOpen
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -887,12 +903,12 @@ func applyHandoffEvents(reg *HandoffRegistry, events []BusBlock) {
 			if h == nil {
 				continue
 			}
-			if ts, err := parseBusTS(evt.Ts); err == nil && h.CreatedAt.IsZero() {
-				h.CreatedAt = ts
-				if h.TTLSeconds > 0 && h.ExpiresAt.IsZero() {
-					h.ExpiresAt = ts.Add(time.Duration(h.TTLSeconds) * time.Second)
+			if h.CreatedAt.IsZero() {
+				if ts, err := parseBusTS(evt.Ts); err == nil {
+					h.CreatedAt = ts
 				}
 			}
+			h.fillExpiry()
 			h.State = HandoffStateOpen
 			reg.mu.Lock()
 			row := *h

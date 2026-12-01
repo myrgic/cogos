@@ -316,6 +316,8 @@ func (r *HandoffRegistry) restoreRows(rows []HandoffState) {
 	r.rows = make(map[string]*HandoffState, len(rows))
 	for i := range rows {
 		row := rows[i]
+		// Snapshots written before replay derived ExpiresAt carry it zero.
+		row.fillExpiry()
 		r.rows[row.HandoffID] = &row
 	}
 }
