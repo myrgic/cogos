@@ -22,9 +22,17 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const snapshotStageSuffix = ".snapshot.tmp"
+
+// snapshotStageGrace is how old a stage must be before recovery touches it.
+// Staging lasts milliseconds, so a stage older than this is genuinely
+// orphaned. A younger one may belong to a rotation in another process on the
+// same workspace (the daemon, while a "cogos mcp serve" process starts up);
+// m.mu does not cross processes, so recovery must leave it alone.
+const snapshotStageGrace = 60 * time.Second
 
 // Seams so tests can observe ordering. Production values do the real fsync.
 var (
@@ -98,11 +106,16 @@ func validSnapshotLine(line string) bool {
 // level. When events.jsonl exists the stage is stale (crash while staging) and
 // is left alone unless removeStale is set, which only the single-threaded
 // constructor sweep uses (an in-process rotation may be mid-staging otherwise).
+// A stage younger than snapshotStageGrace is never touched (see its comment).
 // Caller must serialise against rotation (hold m.mu, or be the constructor).
 func recoverSnapshotStage(eventsFile, busID string, removeStale bool) bool {
 	stage := eventsFile + snapshotStageSuffix
-	if _, err := os.Stat(stage); err != nil {
+	st, err := os.Stat(stage)
+	if err != nil {
 		return false
+	}
+	if time.Since(st.ModTime()) < snapshotStageGrace {
+		return false // possibly mid-rotation in another process
 	}
 	if _, err := os.Stat(eventsFile); err == nil {
 		if removeStale {

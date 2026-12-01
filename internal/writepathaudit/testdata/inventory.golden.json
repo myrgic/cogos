@@ -627,7 +627,7 @@
     },
     {
       "file": "internal/engine/bus_snapshot_crash.go",
-      "line": 44,
+      "line": 52,
       "column": 12,
       "primitive": "os.OpenFile",
       "func": "writeFileSynced",
@@ -639,7 +639,7 @@
     },
     {
       "file": "internal/engine/bus_snapshot_crash.go",
-      "line": 117,
+      "line": 130,
       "column": 7,
       "primitive": "os.Rename",
       "func": "recoverSnapshotStage",
@@ -651,7 +651,7 @@
     },
     {
       "file": "internal/engine/bus_snapshot_crash.go",
-      "line": 120,
+      "line": 133,
       "column": 12,
       "primitive": "os.Rename",
       "func": "recoverSnapshotStage",

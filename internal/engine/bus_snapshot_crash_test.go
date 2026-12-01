@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // snapLogRecorder swaps the default slog logger for one that records every record.
@@ -82,6 +83,72 @@ func simulateCrashBetweenRenames(t *testing.T, root string) {
 	live := filepath.Join(root, ".cog", ".state", "buses", BusSessions, "events.jsonl")
 	if err := os.Rename(live, live+".snapshot.tmp"); err != nil {
 		t.Fatal(err)
+	}
+	ageStage(t, live+".snapshot.tmp")
+}
+
+// ageStage backdates a stage past the recovery grace window, as a crash
+// followed by a later restart would leave it.
+func ageStage(t *testing.T, stage string) {
+	t.Helper()
+	old := time.Now().Add(-2 * snapshotStageGrace)
+	if err := os.Chtimes(stage, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// busEventsPath returns the sessions bus events file under root.
+func busEventsPath(root string) string {
+	return filepath.Join(root, ".cog", ".state", "buses", BusSessions, "events.jsonl")
+}
+
+func TestSnapshotCrash_FreshStageNotInstalledBySecondManager(t *testing.T) {
+	root, _, _ := rotatedSessionsRoot(t, 1)
+	live := busEventsPath(root)
+	stage := live + snapshotStageSuffix
+	if err := os.Rename(live, stage); err != nil { // fresh mtime kept: a rotation in flight
+		t.Fatal(err)
+	}
+	_ = NewBusSessionManager(root)
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("fresh stage was consumed by a second manager's sweep: %v", err)
+	}
+	if _, err := os.Stat(live); !os.IsNotExist(err) {
+		t.Fatalf("fresh stage was installed: %v", err)
+	}
+}
+
+func TestSnapshotCrash_OldStageInstalledBySecondManager(t *testing.T) {
+	root, _, _ := rotatedSessionsRoot(t, 1)
+	live := busEventsPath(root)
+	stage := live + snapshotStageSuffix
+	if err := os.Rename(live, stage); err != nil {
+		t.Fatal(err)
+	}
+	ageStage(t, stage)
+	_ = NewBusSessionManager(root)
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("old stage not installed: %v", err)
+	}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("old stage still present: %v", err)
+	}
+}
+
+func TestSnapshotCrash_StaleStageBesideLiveFileGrace(t *testing.T) {
+	root, _, _ := rotatedSessionsRoot(t, 1)
+	stage := busEventsPath(root) + snapshotStageSuffix
+	if err := os.WriteFile(stage, []byte("partial"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = NewBusSessionManager(root)
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("fresh stage beside live file was removed: %v", err)
+	}
+	ageStage(t, stage)
+	_ = NewBusSessionManager(root)
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("old stage beside live file not removed: %v", err)
 	}
 }
 

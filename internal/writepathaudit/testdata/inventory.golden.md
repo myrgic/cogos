@@ -170,9 +170,9 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{path}` | func literal (line 432) (`os.WriteFile`) | internal/engine/blobs_cmd.go:436 | internal:engine |
 | `{path}` | (*BlobStore).WritePointer (`os.WriteFile`) | internal/engine/blobstore.go:273 | internal:engine |
 | `:memory:` | func literal (line 49) (`sql.Open(sqlite3)`) | internal/engine/build_tags.go:50 | internal:engine |
-| `{path}` | writeFileSynced (`os.OpenFile`) | internal/engine/bus_snapshot_crash.go:44 | internal:engine |
-| `{eventsFile}.snapshot.tmp.corrupt` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:117 | internal:engine |
-| `{eventsFile}` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:120 | internal:engine |
+| `{path}` | writeFileSynced (`os.OpenFile`) | internal/engine/bus_snapshot_crash.go:52 | internal:engine |
+| `{eventsFile}.snapshot.tmp.corrupt` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:130 | internal:engine |
+| `{eventsFile}` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:133 | internal:engine |
 | `{path}?mode=ro&_busy_timeout=3000` | doctorOneStore (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1420 | internal:engine |
 | `dirname({home}/.zshrc)` | addCogBinToPath (`os.MkdirAll`) | internal/engine/cli_install_unix.go:44 | internal:engine |
 | `{home}/.zshrc` | addCogBinToPath (`os.OpenFile`) | internal/engine/cli_install_unix.go:48 | internal:engine |
