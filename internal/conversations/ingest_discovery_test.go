@@ -3,6 +3,7 @@ package conversations
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -298,4 +299,76 @@ func BenchmarkIngestDiscovery_Tick(b *testing.B) {
 			}
 		}
 	})
+}
+
+// TestIngestDiscovery_SymlinkSizeMatchesStat: a symlinked *.jsonl must be
+// sized like os.Stat sizes it (the target), because ingest watermarks record
+// os.Stat sizes. With lstat sizes, watermarkDrift would see drift every tick.
+func TestIngestDiscovery_SymlinkSizeMatchesStat(t *testing.T) {
+	f := newDiscoveryFixture(t)
+	f.write("hermes", "plain", "a\n", f.old)
+	target := filepath.Join(t.TempDir(), "target.jsonl")
+	content := strings.Repeat("x", 4096) + "\n"
+	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(f.ingestRoot, "hermes", "linked.jsonl")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	f.touch(target, f.old)
+	f.touch(filepath.Join(f.ingestRoot, "hermes"), f.old)
+	f.touch(f.ingestRoot, f.old)
+
+	for tick := 0; tick < 2; tick++ {
+		src := findSource(f.tick(), "hermes")
+		if src == nil {
+			t.Fatal("hermes source not discovered")
+		}
+		want, err := os.Stat(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for i, file := range src.Files {
+			if filepath.Base(file) == "linked.jsonl" {
+				found = true
+				if src.Sizes[i] != want.Size() {
+					t.Fatalf("tick %d: linked.jsonl size = %d, want os.Stat size %d", tick, src.Sizes[i], want.Size())
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("tick %d: linked.jsonl not in %v", tick, src.Files)
+		}
+		f.clock = f.clock.Add(30 * time.Second)
+	}
+}
+
+// TestIngestDiscovery_AtomicReplaceOfColdFileSeen: replacing a cold file by
+// write-temp-then-rename moves the dir mtime but leaves an old file mtime.
+// The next tick must see the new size, not the cached one.
+func TestIngestDiscovery_AtomicReplaceOfColdFileSeen(t *testing.T) {
+	f := newDiscoveryFixture(t)
+	path := f.write("hermes", "run-1", "a\n", f.old)
+	first := findSource(f.tick(), "hermes")
+	if first == nil || first.TotalSize != 2 {
+		t.Fatalf("first tick source = %+v, want TotalSize 2", first)
+	}
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte("replaced content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.touch(tmp, f.old) // cold: file mtime stays old
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	f.clock = f.clock.Add(30 * time.Second)
+	f.touch(filepath.Join(f.ingestRoot, "hermes"), f.clock) // rename moved the dir
+
+	second := findSource(f.tick(), "hermes")
+	if second == nil || second.TotalSize != int64(len("replaced content\n")) {
+		t.Fatalf("after atomic replace source = %+v, want TotalSize %d", second, len("replaced content\n"))
+	}
 }

@@ -266,13 +266,19 @@ func (d *ingestDiscovery) listDir(dir *cachedIngestDir, now time.Time) error {
 		if !strings.HasSuffix(name, ".jsonl") {
 			continue
 		}
-		if cached, ok := dir.files[name]; ok && !d.isHot(cached, now) {
-			next[name] = cached
-			continue
-		}
+		// Re-stat every entry, cached or not. listDir only runs when the
+		// dir's mtime moved (or on a full walk), and a moved mtime also
+		// covers an atomic replace (write temp, rename over) of a cold file,
+		// whose new size and mtime a cached entry would hide until the next
+		// full walk. Cost is one stat per file in a changed dir, not per tick.
+		//
+		// os.Stat, not DirEntry.Info(): Info() is lstat, which reports a
+		// symlink's own size. Ingest watermarks record os.Stat sizes, so the
+		// two must agree or watermarkDrift reports drift on every tick for a
+		// symlinked *.jsonl and forces repeated full re-ingests.
 		d.stats.FileStats++
-		fi, err := e.Info()
-		if err != nil {
+		fi, err := os.Stat(filepath.Join(dir.path, name))
+		if err != nil || fi.IsDir() {
 			continue
 		}
 		next[name] = cachedIngestFile{size: fi.Size(), mtime: fi.ModTime()}
