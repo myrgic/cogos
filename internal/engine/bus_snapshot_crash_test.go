@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // snapLogRecorder swaps the default slog logger for one that records every record.
@@ -84,17 +83,6 @@ func simulateCrashBetweenRenames(t *testing.T, root string) {
 	if err := os.Rename(live, live+".snapshot.tmp"); err != nil {
 		t.Fatal(err)
 	}
-	ageStage(t, live+".snapshot.tmp")
-}
-
-// ageStage backdates a stage past the recovery grace window, as a crash
-// followed by a later restart would leave it.
-func ageStage(t *testing.T, stage string) {
-	t.Helper()
-	old := time.Now().Add(-2 * snapshotStageGrace)
-	if err := os.Chtimes(stage, old, old); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // busEventsPath returns the sessions bus events file under root.
@@ -102,53 +90,93 @@ func busEventsPath(root string) string {
 	return filepath.Join(root, ".cog", ".state", "buses", BusSessions, "events.jsonl")
 }
 
-func TestSnapshotCrash_FreshStageNotInstalledBySecondManager(t *testing.T) {
-	root, _, _ := rotatedSessionsRoot(t, 1)
-	live := busEventsPath(root)
-	stage := live + snapshotStageSuffix
-	if err := os.Rename(live, stage); err != nil { // fresh mtime kept: a rotation in flight
-		t.Fatal(err)
+// holdRotateLock simulates a live rotation in another process.
+func holdRotateLock(t *testing.T, root string) func() {
+	t.Helper()
+	release, ok := acquireRotateLock(filepath.Dir(busEventsPath(root)), BusSessions, false)
+	if !ok {
+		t.Fatal("rotation lock already held")
 	}
-	_ = NewBusSessionManager(root)
-	if _, err := os.Stat(stage); err != nil {
-		t.Fatalf("fresh stage was consumed by a second manager's sweep: %v", err)
-	}
-	if _, err := os.Stat(live); !os.IsNotExist(err) {
-		t.Fatalf("fresh stage was installed: %v", err)
-	}
+	return release
 }
 
-func TestSnapshotCrash_OldStageInstalledBySecondManager(t *testing.T) {
+// A stage beside a missing live file while a rotation holds the lock is a
+// rotation between its renames: a second manager must not install it.
+func TestSnapshotCrash_LiveRotationStageNotInstalledBySecondManager(t *testing.T) {
 	root, _, _ := rotatedSessionsRoot(t, 1)
 	live := busEventsPath(root)
 	stage := live + snapshotStageSuffix
 	if err := os.Rename(live, stage); err != nil {
 		t.Fatal(err)
 	}
-	ageStage(t, stage)
-	_ = NewBusSessionManager(root)
-	if _, err := os.Stat(live); err != nil {
-		t.Fatalf("old stage not installed: %v", err)
+	release := holdRotateLock(t, root)
+	defer release()
+	m := NewBusSessionManager(root)
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("stage of a live rotation was consumed by a second manager's sweep: %v", err)
 	}
-	if _, err := os.Stat(stage); !os.IsNotExist(err) {
-		t.Fatalf("old stage still present: %v", err)
+	if _, err := os.Stat(live); !os.IsNotExist(err) {
+		t.Fatalf("stage of a live rotation was installed: %v", err)
+	}
+	// EnsureBus must not install it either.
+	_ = m.EnsureBus(BusSessions)
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("EnsureBus consumed the stage of a live rotation: %v", err)
 	}
 }
 
-func TestSnapshotCrash_StaleStageBesideLiveFileGrace(t *testing.T) {
+// The common crash pattern: a stage written milliseconds ago, rotation dead
+// (lock released), prompt restart. Recovery must install it without waiting
+// for any age.
+func TestSnapshotCrash_FreshOrphanStageInstalledOnPromptRestart(t *testing.T) {
+	root, _, _ := rotatedSessionsRoot(t, 1)
+	live := busEventsPath(root)
+	stage := live + snapshotStageSuffix
+	if err := os.Rename(live, stage); err != nil { // fresh mtime
+		t.Fatal(err)
+	}
+	_ = NewBusSessionManager(root)
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("fresh orphaned stage not installed on prompt restart: %v", err)
+	}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("stage still present after install: %v", err)
+	}
+}
+
+// Same via EnsureBus cold path (no constructor sweep involved).
+func TestSnapshotCrash_FreshOrphanStageInstalledByEnsureBus(t *testing.T) {
+	root, _, _ := rotatedSessionsRoot(t, 1)
+	m := NewBusSessionManager(root)
+	live := busEventsPath(root)
+	stage := live + snapshotStageSuffix
+	if err := os.Rename(live, stage); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EnsureBus(BusSessions); err != nil {
+		t.Fatal(err)
+	}
+	line, _, err := readFirstLine(live)
+	if err != nil || !validSnapshotLine(line) {
+		t.Fatalf("live file is not the recovered snapshot (err=%v, line len %d)", err, len(line))
+	}
+}
+
+func TestSnapshotCrash_StaleStageBesideLiveFileLockAware(t *testing.T) {
 	root, _, _ := rotatedSessionsRoot(t, 1)
 	stage := busEventsPath(root) + snapshotStageSuffix
 	if err := os.WriteFile(stage, []byte("partial"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	release := holdRotateLock(t, root)
 	_ = NewBusSessionManager(root)
 	if _, err := os.Stat(stage); err != nil {
-		t.Fatalf("fresh stage beside live file was removed: %v", err)
+		t.Fatalf("stage of a live rotation was removed: %v", err)
 	}
-	ageStage(t, stage)
+	release()
 	_ = NewBusSessionManager(root)
 	if _, err := os.Stat(stage); !os.IsNotExist(err) {
-		t.Fatalf("old stage beside live file not removed: %v", err)
+		t.Fatalf("orphaned stage beside live file not removed: %v", err)
 	}
 }
 

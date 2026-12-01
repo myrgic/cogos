@@ -567,7 +567,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1022,
+      "line": 1026,
       "column": 19,
       "primitive": "os.Rename",
       "func": "(*BusSessionManager).AppendEvent",
@@ -579,7 +579,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1030,
+      "line": 1034,
       "column": 15,
       "primitive": "os.Rename",
       "func": "(*BusSessionManager).AppendEvent",
@@ -591,7 +591,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1042,
+      "line": 1046,
       "column": 24,
       "primitive": "os.Create",
       "func": "(*BusSessionManager).AppendEvent",
@@ -603,7 +603,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1268,
+      "line": 1273,
       "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BusSessionManager).updateRegistrySeqIfNewer",
@@ -615,7 +615,7 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1351,
+      "line": 1356,
       "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BusSessionManager).resetRegistrySeq",
@@ -627,7 +627,19 @@
     },
     {
       "file": "internal/engine/bus_snapshot_crash.go",
-      "line": 52,
+      "line": 44,
+      "column": 12,
+      "primitive": "os.OpenFile",
+      "func": "acquireRotateLock",
+      "pattern": "dirname({eventsFile})/events.rotate.lock",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Join(busDir, rotateLockName)"
+    },
+    {
+      "file": "internal/engine/bus_snapshot_crash.go",
+      "line": 77,
       "column": 12,
       "primitive": "os.OpenFile",
       "func": "writeFileSynced",
@@ -639,7 +651,7 @@
     },
     {
       "file": "internal/engine/bus_snapshot_crash.go",
-      "line": 130,
+      "line": 158,
       "column": 7,
       "primitive": "os.Rename",
       "func": "recoverSnapshotStage",
@@ -651,7 +663,7 @@
     },
     {
       "file": "internal/engine/bus_snapshot_crash.go",
-      "line": 133,
+      "line": 161,
       "column": 12,
       "primitive": "os.Rename",
       "func": "recoverSnapshotStage",
@@ -3147,11 +3159,11 @@
     }
   ],
   "summary": {
-    "total": 262,
+    "total": 263,
     "cog": 108,
     "home": 2,
     "elsewhere": 13,
-    "unanchored": 97,
+    "unanchored": 98,
     "dynamic": 42,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 10,
@@ -3160,7 +3172,7 @@
       "os.CreateTemp": 9,
       "os.MkdirAll": 82,
       "os.MkdirTemp": 2,
-      "os.OpenFile": 30,
+      "os.OpenFile": 31,
       "os.Rename": 38,
       "os.Symlink": 1,
       "os.WriteFile": 69,

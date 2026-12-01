@@ -22,17 +22,42 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 const snapshotStageSuffix = ".snapshot.tmp"
 
-// snapshotStageGrace is how old a stage must be before recovery touches it.
-// Staging lasts milliseconds, so a stage older than this is genuinely
-// orphaned. A younger one may belong to a rotation in another process on the
-// same workspace (the daemon, while a "cogos mcp serve" process starts up);
-// m.mu does not cross processes, so recovery must leave it alone.
-const snapshotStageGrace = 60 * time.Second
+// rotateLockName is the per-bus lock file that serialises rotation across
+// processes. m.mu only covers one process, but the serve daemon and a
+// "cogos mcp serve" process can run managers on the same workspace. Rotation
+// holds the lock from before it stages the snapshot until the stage is
+// installed or removed; recovery only acts while it holds the lock itself.
+// The kernel releases the lock if its holder dies, so a crashed rotation
+// leaves the stage recoverable at once, with no age heuristic.
+const rotateLockName = "events.rotate.lock"
+
+// acquireRotateLock takes the bus directory's rotation lock. block selects
+// waiting (rotation) or giving up at once (recovery, ok=false when a live
+// rotation holds it). A lock that cannot be created or taken is reported as
+// ok=true with a no-op release and logged: losing cross-process exclusion is
+// the pre-existing behaviour and must not stop rotation or recovery.
+func acquireRotateLock(busDir, busID string, block bool) (release func(), ok bool) {
+	f, err := os.OpenFile(filepath.Join(busDir, rotateLockName), os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		slog.Warn("bus: rotation lock unavailable; proceeding without cross-process exclusion", "bus_id", busID, "err", err)
+		return func() {}, true
+	}
+	got, err := lockFileExclusive(f, block)
+	if err != nil {
+		f.Close()
+		slog.Warn("bus: rotation lock failed; proceeding without cross-process exclusion", "bus_id", busID, "err", err)
+		return func() {}, true
+	}
+	if !got {
+		f.Close()
+		return nil, false
+	}
+	return func() { f.Close() }, true
+}
 
 // Seams so tests can observe ordering. Production values do the real fsync.
 var (
@@ -106,17 +131,20 @@ func validSnapshotLine(line string) bool {
 // level. When events.jsonl exists the stage is stale (crash while staging) and
 // is left alone unless removeStale is set, which only the single-threaded
 // constructor sweep uses (an in-process rotation may be mid-staging otherwise).
-// A stage younger than snapshotStageGrace is never touched (see its comment).
-// Caller must serialise against rotation (hold m.mu, or be the constructor).
+// Recovery runs only while holding the rotation lock (rotateLockName): if a
+// rotation in another process holds it, the stage is live and is left alone.
+// Caller must still serialise in-process against rotation (hold m.mu, or be
+// the constructor).
 func recoverSnapshotStage(eventsFile, busID string, removeStale bool) bool {
 	stage := eventsFile + snapshotStageSuffix
-	st, err := os.Stat(stage)
-	if err != nil {
+	if _, err := os.Stat(stage); err != nil {
 		return false
 	}
-	if time.Since(st.ModTime()) < snapshotStageGrace {
-		return false // possibly mid-rotation in another process
+	release, ok := acquireRotateLock(filepath.Dir(eventsFile), busID, false)
+	if !ok {
+		return false // a rotation in another process is mid-flight
 	}
+	defer release()
 	if _, err := os.Stat(eventsFile); err == nil {
 		if removeStale {
 			_ = os.Remove(stage)

@@ -1000,6 +1000,10 @@ func (m *BusSessionManager) AppendEvent(busID, eventType, from string, payload m
 		// this rotation does not start from an empty file. The snapshot is
 		// staged in a side file BEFORE the live file moves, so the only
 		// window with no live file is between the two renames below.
+		// The cross-process rotation lock is held until the block ends, so
+		// another process's recovery never mistakes this rotation's stage or
+		// its between-renames window for a crash.
+		releaseRotateLock, _ := acquireRotateLock(filepath.Dir(eventsFile), busID, true)
 		snap := m.buildRotationSnapshotLocked(busID, &evt)
 		stagePath := eventsFile + ".snapshot.tmp"
 		staged := false
@@ -1064,6 +1068,7 @@ func (m *BusSessionManager) AppendEvent(busID, eventType, from string, payload m
 			}
 			slog.Warn("bus: size-rotation rename failed", "err", renameErr, "bus_id", busID)
 		}
+		releaseRotateLock()
 	}
 
 	// Snapshot handlers while locked, then dispatch OUTSIDE the lock.
