@@ -21,7 +21,7 @@ func plantRow(t *testing.T, base, dir, owner, metric string, ts time.Time, v flo
 	}
 }
 
-// The 2026-11-30 Darkstar layout: one machine's history split across the
+// The 2026-11-30 laptop layout: one machine's history split across the
 // hostnames it had over time, plus a peer's marked directory. A query for this
 // node must return every legacy point and the new node_id point as one series,
 // and never the peer's.
@@ -31,7 +31,7 @@ func TestWindow_FoldsLegacyHostnameDirsIntoOneNode(t *testing.T) {
 	base := vitalsBaseDir(root)
 	now := time.Now().UTC().Truncate(time.Second)
 
-	plantRow(t, base, "Darkstar.local", "", metricLoad1, now.Add(-50*time.Minute), 1)
+	plantRow(t, base, "laptop.local", "", metricLoad1, now.Add(-50*time.Minute), 1)
 	plantRow(t, base, "Mac", "", metricLoad1, now.Add(-40*time.Minute), 2)
 	plantRow(t, base, "Mac.localdomain", "", metricLoad1, now.Add(-30*time.Minute), 3)
 	plantRow(t, base, "peer-node", "peer-node", metricLoad1, now.Add(-20*time.Minute), 99)
@@ -78,7 +78,7 @@ func TestWindow_LegacyDirsIgnoredWhenConfigured(t *testing.T) {
 	ReloadConfig(root)
 	base := vitalsBaseDir(root)
 	now := time.Now().UTC().Truncate(time.Second)
-	plantRow(t, base, "Darkstar.local", "", metricLoad1, now.Add(-30*time.Minute), 1)
+	plantRow(t, base, "laptop.local", "", metricLoad1, now.Add(-30*time.Minute), 1)
 	plantRow(t, base, "Mac", "", metricLoad1, now.Add(-20*time.Minute), 2)
 	plantRow(t, base, "node-a", "node-a", metricLoad1, now.Add(-10*time.Minute), 3)
 

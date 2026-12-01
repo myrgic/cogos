@@ -2,8 +2,8 @@
 //
 // Files are keyed by node directory (<base>/<nodeKey>/<tier>/<metric>/...).
 // Before the kernel wired SetNodeKeySource to its node_id, the key was
-// os.Hostname(), which on a laptop changes with the network (Darkstar was
-// split across Darkstar.local, Darkstar.localdomain, Mac, Mac.localdomain
+// os.Hostname(), which on a laptop changes with the network (one laptop was
+// split across laptop.local, laptop.localdomain, Mac, Mac.localdomain
 // and Mac.home.arpa). From now on every directory the recorder writes gets a
 // ".node" marker naming its key, and the base gets a ".local-node" file
 // naming the key this node writes under (so CLI read paths, which never wire
