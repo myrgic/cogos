@@ -489,3 +489,71 @@ func TestRotationSnapshot_HiddenFromEventBySeq(t *testing.T) {
 		t.Fatalf("GET events/2 (first real event) = %d, want 200", code)
 	}
 }
+
+// After a restart, the first append must continue the seq/hash chain even
+// when the live file's last line is far longer than any fixed scanner buffer
+// (a rotation snapshot is one line of MiBs). cog-review on #736: a 256 KiB
+// bufio.Scanner cap made getLastEvent re-prime seq 0, so the next event
+// reused seq 1 and was shadowed by the snapshot.
+func TestRotationSnapshot_RestartAppendContinuesPastHugeLine(t *testing.T) {
+	root := t.TempDir()
+	m1 := NewBusSessionManager(root)
+	if err := m1.EnsureBus(BusHandoffs); err != nil {
+		t.Fatal(err)
+	}
+	big := BusBlock{
+		V: 2, BusID: BusHandoffs, Seq: 1, Hash: "snapshot-hash",
+		Type: EvtBusSnapshot, From: "kernel", Ts: time.Now().UTC().Format(time.RFC3339Nano),
+		Payload: map[string]interface{}{"pad": strings.Repeat("x", 1<<20)},
+	}
+	line, err := json.Marshal(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m1.EventsPath(BusHandoffs), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh manager == restarted kernel: no in-memory seq cache.
+	m2 := NewBusSessionManager(root)
+	evt, err := m2.AppendEvent(BusHandoffs, "handoff.offer", "a", map[string]interface{}{"handoff_id": "h1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evt.Seq != 2 {
+		t.Fatalf("first append after restart got seq %d, want 2 (continuing past the 1 MiB snapshot line)", evt.Seq)
+	}
+	if len(evt.Prev) == 0 || evt.Prev[0] != "snapshot-hash" {
+		t.Fatalf("first append after restart prev = %v, want [snapshot-hash]", evt.Prev)
+	}
+	evs, err := m2.ReadEvents(BusHandoffs)
+	if err != nil || len(evs) != 2 || evs[1].Seq != 2 {
+		t.Fatalf("ReadEvents after append = %d events (err %v), want snapshot + seq 2", len(evs), err)
+	}
+}
+
+func TestReadLastNonEmptyLine(t *testing.T) {
+	cases := map[string]string{
+		"":           "",
+		"\n\n":       "",
+		"a":          "a",
+		"a\n":        "a",
+		"a\nb\n\n":   "b",
+		"a\r\nb\r\n": "b",
+		"x\n" + strings.Repeat("y", 200_000) + "\n": strings.Repeat("y", 200_000),
+	}
+	for in, want := range cases {
+		f, err := os.CreateTemp(t.TempDir(), "tail")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(in); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readLastNonEmptyLine(f)
+		f.Close()
+		if err != nil || got != want {
+			t.Errorf("readLastNonEmptyLine(%.20q...) = %.20q (err %v), want %.20q", in, got, err, want)
+		}
+	}
+}

@@ -19,6 +19,7 @@ package engine
 
 import (
 	"bufio"
+	"bytes"
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1127,15 +1128,12 @@ func (m *BusSessionManager) getLastEvent(busID string) (int, string) {
 	}
 	defer f.Close()
 
-	var lastLine string
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 256*1024), 256*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line != "" {
-			lastLine = line
-		}
-	}
+	// Read only the last non-empty line, backwards from EOF, with no line
+	// length cap. A bufio.Scanner with a fixed max line silently stopped at
+	// any line over its cap, and a rotation snapshot (seq 1 of a rotated
+	// state-bearing bus) is one line of MiBs, so the first append after a
+	// restart would re-prime seq 0 and reuse seq 1 (cog-review on #736).
+	lastLine, _ := readLastNonEmptyLine(f)
 
 	if lastLine == "" {
 		// Prime the cache so subsequent calls skip the file open entirely.
@@ -2020,4 +2018,41 @@ func (m *BusSessionManager) noteReadCachePerBusReset(busID string, events int, b
 // ReadEventsSince for the caching behaviour this now shares.
 func (m *BusSessionManager) ReadEvents(busID string) ([]BusBlock, error) {
 	return m.ReadEventsSince(busID, 0)
+}
+
+// readLastNonEmptyLine returns the last non-empty line of f (without its
+// trailing newline), reading backwards from EOF in fixed chunks so the cost
+// is proportional to the last line's length, not the file's, and no line is
+// too long to read.
+func readLastNonEmptyLine(f *os.File) (string, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	const chunk = 64 * 1024
+	end := fi.Size()
+	var tail []byte // bytes from the current scan position to end
+	for end > 0 || len(tail) > 0 {
+		// Trim trailing newlines / CRs: we want the last NON-EMPTY line.
+		for len(tail) > 0 && (tail[len(tail)-1] == '\n' || tail[len(tail)-1] == '\r') {
+			tail = tail[:len(tail)-1]
+		}
+		if i := bytes.LastIndexByte(tail, '\n'); i >= 0 {
+			return string(tail[i+1:]), nil
+		}
+		if end == 0 {
+			return string(tail), nil
+		}
+		n := int64(chunk)
+		if end < n {
+			n = end
+		}
+		end -= n
+		buf := make([]byte, n)
+		if _, err := f.ReadAt(buf, end); err != nil && err != io.EOF {
+			return "", err
+		}
+		tail = append(buf, tail...)
+	}
+	return "", nil
 }
