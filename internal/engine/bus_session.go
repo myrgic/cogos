@@ -628,7 +628,7 @@ type busReadCache struct {
 // NewBusSessionManager constructs a manager rooted at workspaceRoot.
 // Events and registry live under {workspaceRoot}/.cog/.state/buses/.
 func NewBusSessionManager(workspaceRoot string) *BusSessionManager {
-	return &BusSessionManager{
+	m := &BusSessionManager{
 		workspaceRoot:    workspaceRoot,
 		lastSeq:          make(map[string]int64),
 		lastHash:         make(map[string]string),
@@ -639,6 +639,11 @@ func NewBusSessionManager(workspaceRoot string) *BusSessionManager {
 		readCacheLRU:     list.New(),
 		readCacheLRUIdx:  make(map[string]*list.Element),
 	}
+	// Start-up: finish any rotation a crash interrupted, then make state loss
+	// visible (bus_snapshot_crash.go).
+	m.recoverOrphanedSnapshots()
+	m.auditAllSnapshotBuses()
+	return m
 }
 
 // RegistrySeqSkipCount reports how many best-effort registry seq updates have
@@ -743,11 +748,20 @@ func (m *BusSessionManager) EnsureBus(busID string) error {
 		return fmt.Errorf("create bus dir: %w", err)
 	}
 	if _, err := os.Stat(eventsFile); os.IsNotExist(err) {
-		f, err := os.Create(eventsFile)
-		if err != nil {
-			return fmt.Errorf("create events file: %w", err)
+		// Cold path. Take m.mu so a rotation between its two renames (no live
+		// file yet, stage waiting) is never mistaken for a missing bus.
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if _, err := os.Stat(eventsFile); os.IsNotExist(err) {
+			if recoverSnapshotStage(eventsFile, busID, false) {
+				return nil
+			}
+			f, err := os.Create(eventsFile)
+			if err != nil {
+				return fmt.Errorf("create events file: %w", err)
+			}
+			f.Close()
 		}
-		f.Close()
 	}
 	return nil
 }
@@ -986,6 +1000,10 @@ func (m *BusSessionManager) AppendEvent(busID, eventType, from string, payload m
 		// this rotation does not start from an empty file. The snapshot is
 		// staged in a side file BEFORE the live file moves, so the only
 		// window with no live file is between the two renames below.
+		// The cross-process rotation lock is held until the block ends, so
+		// another process's recovery never mistakes this rotation's stage or
+		// its between-renames window for a crash.
+		releaseRotateLock, _ := acquireRotateLock(filepath.Dir(eventsFile), busID, true)
 		snap := m.buildRotationSnapshotLocked(busID, &evt)
 		stagePath := eventsFile + ".snapshot.tmp"
 		staged := false
@@ -998,7 +1016,7 @@ func (m *BusSessionManager) AppendEvent(busID, eventType, from string, payload m
 				slog.Error("bus: rotation snapshot unusable; rotating without snapshot",
 					"bus_id", busID, "bytes", len(snapLine), "err", mErr)
 			} else {
-				if wErr := os.WriteFile(stagePath, append(snapLine, '\n'), 0644); wErr == nil {
+				if wErr := writeFileSynced(stagePath, append(snapLine, '\n')); wErr == nil {
 					staged = true
 				} else {
 					slog.Error("bus: rotation snapshot stage failed; rotating without snapshot", "err", wErr, "bus_id", busID)
@@ -1015,6 +1033,7 @@ func (m *BusSessionManager) AppendEvent(busID, eventType, from string, payload m
 			if staged {
 				if err := os.Rename(stagePath, eventsFile); err == nil {
 					installed = true
+					syncDirBestEffort(filepath.Dir(eventsFile), busID)
 				} else {
 					slog.Error("bus: rotation snapshot install failed; rotating without snapshot", "err", err, "bus_id", busID)
 					_ = os.Remove(stagePath)
@@ -1049,6 +1068,7 @@ func (m *BusSessionManager) AppendEvent(busID, eventType, from string, payload m
 			}
 			slog.Warn("bus: size-rotation rename failed", "err", renameErr, "bus_id", busID)
 		}
+		releaseRotateLock()
 	}
 
 	// Snapshot handlers while locked, then dispatch OUTSIDE the lock.

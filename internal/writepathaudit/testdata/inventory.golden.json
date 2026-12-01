@@ -443,16 +443,6 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "primitive": "os.WriteFile",
-      "func": "(*BusSessionManager).AppendEvent",
-      "pattern": "\u003ccall:m.EventsPath\u003e.snapshot.tmp",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "stagePath"
-    },
-    {
-      "file": "internal/engine/bus_session.go",
       "primitive": "os.Create",
       "func": "(*BusSessionManager).EnsureBus",
       "pattern": "\u003ccall:m.EventsPath\u003e",
@@ -530,6 +520,46 @@
       "resolved": false,
       "subsystem": "internal:engine",
       "raw": "m.BusesDir()"
+    },
+    {
+      "file": "internal/engine/bus_snapshot_crash.go",
+      "primitive": "os.OpenFile",
+      "func": "acquireRotateLock",
+      "pattern": "dirname({eventsFile})/events.rotate.lock",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Join(busDir, rotateLockName)"
+    },
+    {
+      "file": "internal/engine/bus_snapshot_crash.go",
+      "primitive": "os.Rename",
+      "func": "recoverSnapshotStage",
+      "pattern": "{eventsFile}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "eventsFile"
+    },
+    {
+      "file": "internal/engine/bus_snapshot_crash.go",
+      "primitive": "os.Rename",
+      "func": "recoverSnapshotStage",
+      "pattern": "{eventsFile}.snapshot.tmp.corrupt",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "stage + \".corrupt\""
+    },
+    {
+      "file": "internal/engine/bus_snapshot_crash.go",
+      "primitive": "os.OpenFile",
+      "func": "writeFileSynced",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
     },
     {
       "file": "internal/engine/cli_debug.go",
@@ -2603,12 +2633,12 @@
     }
   ],
   "summary": {
-    "total": 260,
+    "total": 263,
     "cog": 108,
     "home": 2,
     "elsewhere": 13,
-    "unanchored": 94,
-    "dynamic": 43,
+    "unanchored": 98,
+    "dynamic": 42,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 10,
       "io.Copy": 7,
@@ -2616,10 +2646,10 @@
       "os.CreateTemp": 9,
       "os.MkdirAll": 82,
       "os.MkdirTemp": 2,
-      "os.OpenFile": 29,
-      "os.Rename": 36,
+      "os.OpenFile": 31,
+      "os.Rename": 38,
       "os.Symlink": 1,
-      "os.WriteFile": 70,
+      "os.WriteFile": 69,
       "sql.Open(sqlite3)": 8
     }
   },
