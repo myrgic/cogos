@@ -100,3 +100,41 @@ func scanFixtureAllowEmpty(t *testing.T, dir string) *Report {
 	}
 	return r
 }
+
+// A write inside an anonymous function is labelled with the literal's source
+// line ("func literal (line N)"); a line shift above it must not change the
+// golden either (cog-review on #740).
+const fixtureLiteralWrite = `func run() error {
+	save := func() error {
+		return os.WriteFile(".cog/state/a.json", nil, 0o644)
+	}
+	return save()
+}
+`
+
+func TestGoldenView_IgnoresLineShiftsInFuncLiterals(t *testing.T) {
+	base := scanFixture(t, writeFixtureModule(t, "", fixtureLiteralWrite))
+	shifted := scanFixture(t, writeFixtureModule(t, "// c1\n// c2\n\n\nvar _ = 1\n\n", fixtureLiteralWrite))
+	if !strings.Contains(base.Sites[0].Func, "func literal (line") {
+		t.Fatalf("fixture site is not labelled as a func literal: %q", base.Sites[0].Func)
+	}
+	if base.Sites[0].Func == shifted.Sites[0].Func {
+		t.Fatalf("fixture did not shift the literal's line (both %q)", base.Sites[0].Func)
+	}
+	bj, bm := goldenOf(t, base)
+	sj, sm := goldenOf(t, shifted)
+	if bj != sj {
+		t.Errorf("JSON golden view changed on a pure line shift above a func literal:\n%s\n---\n%s", bj, sj)
+	}
+	if bm != sm {
+		t.Errorf("normalized markdown changed on a pure line shift above a func literal")
+	}
+	if strings.Contains(bj, "(line ") {
+		t.Errorf("golden JSON still carries a func-literal line number")
+	}
+	// A real change inside the literal still shows.
+	moved := scanFixture(t, writeFixtureModule(t, "", strings.Replace(fixtureLiteralWrite, "a.json", "b.json", 1)))
+	if mj, _ := goldenOf(t, moved); mj == bj {
+		t.Errorf("JSON golden view did not change when the literal's write path changed")
+	}
+}

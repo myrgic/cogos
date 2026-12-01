@@ -224,7 +224,7 @@
     {
       "file": "internal/engine/blobs_cmd.go",
       "primitive": "os.MkdirAll",
-      "func": "func literal (line 432)",
+      "func": "func literal",
       "pattern": "dirname({path})",
       "category": "unanchored",
       "resolved": true,
@@ -234,7 +234,7 @@
     {
       "file": "internal/engine/blobs_cmd.go",
       "primitive": "os.WriteFile",
-      "func": "func literal (line 432)",
+      "func": "func literal",
       "pattern": "{path}",
       "category": "unanchored",
       "resolved": true,
@@ -374,7 +374,7 @@
     {
       "file": "internal/engine/build_tags.go",
       "primitive": "sql.Open(sqlite3)",
-      "func": "func literal (line 49)",
+      "func": "func literal",
       "pattern": ":memory:",
       "category": "unanchored",
       "resolved": true,
@@ -1874,7 +1874,7 @@
     {
       "file": "internal/providers/site/site.go",
       "primitive": "os.MkdirAll",
-      "func": "func literal (line 939)",
+      "func": "func literal",
       "pattern": "{dst}/\u003ccall:filepath.Rel\u003e",
       "category": "dynamic",
       "resolved": false,
@@ -2850,7 +2850,7 @@
     },
     {
       "file": "internal/engine/managed_session_drain.go",
-      "func": "func literal (line 337)",
+      "func": "func literal",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"git\", append([]string{\"-C\", rec.Worktree}, args...)...)",
       "dir": "",
@@ -2946,7 +2946,7 @@
     },
     {
       "file": "internal/engine/podman_runtime.go",
-      "func": "func literal (line 70)",
+      "func": "func literal",
       "subsystem": "internal:engine",
       "raw": "exec.Command(p.bin, args...)",
       "dir": "",
@@ -2970,7 +2970,7 @@
     },
     {
       "file": "internal/engine/provider_claudecode.go",
-      "func": "func literal (line 68)",
+      "func": "func literal",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binary, \"auth\", \"status\", \"--json\")",
       "dir": "{home}",
@@ -3010,7 +3010,7 @@
     },
     {
       "file": "internal/engine/provider_codex.go",
-      "func": "func literal (line 131)",
+      "func": "func literal",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binary, \"login\", \"status\")",
       "dir": "{home}",
@@ -3290,7 +3290,7 @@
     },
     {
       "file": "internal/testkernel/experiment/injectors.go",
-      "func": "func literal (line 63)",
+      "func": "func literal",
       "subsystem": "internal:testkernel",
       "raw": "exec.Command(\"git\", args...)",
       "dir": "\u003cWorkspaceRoot\u003e",
