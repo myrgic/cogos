@@ -69,7 +69,8 @@ func goldenPaths(t *testing.T) (jsonPath, mdPath string) {
 
 func marshalReport(t *testing.T, r *Report) []byte {
 	t.Helper()
-	out, err := json.MarshalIndent(r, "", "  ")
+	// The JSON golden is the line-insensitive view (see golden.go).
+	out, err := json.MarshalIndent(GoldenView(r), "", "  ")
 	if err != nil {
 		t.Fatalf("marshal report: %v", err)
 	}
@@ -110,7 +111,8 @@ func diffAgainstGolden(t *testing.T, report *Report) (jsonDiffers, mdDiffers boo
 	}
 	gotJSON := marshalReport(t, report)
 	gotMD := RenderMarkdown(report)
-	return string(gotJSON) != string(wantJSON), gotMD != string(wantMD)
+	// Markdown keeps file:line for humans but is matched with lines stripped.
+	return string(gotJSON) != string(wantJSON), NormalizeMarkdown(gotMD) != NormalizeMarkdown(string(wantMD))
 }
 
 func TestInventory_MatchesGolden(t *testing.T) {

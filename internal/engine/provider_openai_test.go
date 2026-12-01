@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1281,6 +1282,12 @@ func TestOpenAICompleteDoesNotPropagateCancelToServer(t *testing.T) {
 func TestOpenAICompleteCancelSafePropagatesToServer(t *testing.T) {
 	t.Parallel()
 	closed := make(chan struct{})
+	// firstChunkSent is closed once the server has flushed the first chunk,
+	// i.e. the request is genuinely in flight. Cancelling on that signal (not
+	// after a fixed sleep) keeps the test from cancelling before the request
+	// ever reached the handler on a loaded runner.
+	firstChunkSent := make(chan struct{})
+	var firstOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
@@ -1291,10 +1298,11 @@ func TestOpenAICompleteCancelSafePropagatesToServer(t *testing.T) {
 		b, _ := json.Marshal(chunk)
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
+		firstOnce.Do(func() { close(firstChunkSent) })
 		select {
 		case <-r.Context().Done():
 			close(closed)
-		case <-time.After(3 * time.Second):
+		case <-time.After(15 * time.Second):
 		}
 	}))
 	defer srv.Close()
@@ -1302,7 +1310,10 @@ func TestOpenAICompleteCancelSafePropagatesToServer(t *testing.T) {
 	p := newTestOpenAIProvider(t, srv.URL, "m")
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-firstChunkSent:
+		case <-time.After(10 * time.Second):
+		}
 		cancel()
 	}()
 	_, err := p.CompleteCancelSafe(ctx, &CompletionRequest{Messages: []ProviderMessage{{Role: "user", Content: "hi"}}})
@@ -1313,8 +1324,8 @@ func TestOpenAICompleteCancelSafePropagatesToServer(t *testing.T) {
 	select {
 	case <-closed:
 		// Expected: the server observed the cancellation (connection closed).
-	case <-time.After(2 * time.Second):
-		t.Fatal("server never observed ctx cancellation within 2s — CompleteCancelSafe did not propagate cancellation")
+	case <-time.After(10 * time.Second):
+		t.Fatal("server never observed ctx cancellation within 10s — CompleteCancelSafe did not propagate cancellation")
 	}
 }
 
