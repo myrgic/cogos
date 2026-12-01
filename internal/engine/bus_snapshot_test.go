@@ -243,10 +243,14 @@ func TestRotationSnapshot_DisabledLosesState(t *testing.T) {
 	t.Logf("without snapshots: %d of %d sessions survive a restart after 2 rotations", gotReg.Len(), wantReg.Len())
 }
 
+// handoffsGen spends five events per handoff (offer, claim, complete, filler)
+// so that after three rotations the unpruned snapshot (every row is inside
+// the retention window) stays well under the half-file size guard even with
+// nanosecond timestamps in created_at and expires_at.
 func handoffsGen(i int) genEvent {
-	n := i / 4
+	n := i / 5
 	id := fmt.Sprintf("ho-%04d", n)
-	switch i % 4 {
+	switch i % 5 {
 	case 0:
 		return genEvent{EvtHandoffOffer, "a", map[string]interface{}{
 			"handoff_id": id, "from_session": "a", "to_session": "b", "reason": "r",
