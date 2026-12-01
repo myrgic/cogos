@@ -3,6 +3,8 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"sort"
@@ -446,5 +448,44 @@ func TestRotationSnapshot_RegistryEntryReflectsSnapshot(t *testing.T) {
 	}
 	if _, err := os.Stat(mgr.EventsPath(BusHandoffs) + ".snapshot.tmp"); !os.IsNotExist(err) {
 		t.Fatalf("staging file left behind: %v", err)
+	}
+}
+
+// GET /v1/bus/{bus}/events/{seq} must not serve the rotation snapshot that
+// occupies seq 1 of a rotated state-bearing bus (cog-review on #736).
+func TestRotationSnapshot_HiddenFromEventBySeq(t *testing.T) {
+	setRotationThreshold(t, 256*1024)
+	root := t.TempDir()
+	cfg := &Config{WorkspaceRoot: root, CogDir: root + "/.cog", Port: 0, WriteRouteGrantAuthDisabled: true}
+	nucleus := &Nucleus{Name: "test"}
+	proc := NewProcess(cfg, nucleus)
+	srv := NewServer(cfg, nucleus, proc)
+	t.Cleanup(func() { _ = proc.Broker().Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	mgr := srv.busSessions
+	if err := mgr.RegisterBus(BusHandoffs, "s", "test"); err != nil {
+		t.Fatal(err)
+	}
+	driveUntilRotations(t, mgr, BusHandoffs, 1, 3, handoffsGen)
+	evs, err := mgr.ReadEvents(BusHandoffs)
+	if err != nil || len(evs) < 2 || !IsBusSnapshot(&evs[0]) || evs[0].Seq != 1 {
+		t.Fatalf("precondition: fresh file should open with a seq-1 snapshot, got %d events (err %v)", len(evs), err)
+	}
+
+	get := func(seq int) int {
+		resp, err := http.Get(fmt.Sprintf("%s/v1/bus/%s/events/%d", ts.URL, BusHandoffs, seq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get(1); code != http.StatusNotFound {
+		t.Fatalf("GET events/1 (the snapshot) = %d, want 404", code)
+	}
+	if code := get(2); code != http.StatusOK {
+		t.Fatalf("GET events/2 (first real event) = %d, want 200", code)
 	}
 }

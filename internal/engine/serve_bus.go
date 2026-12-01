@@ -385,6 +385,11 @@ func (s *Server) handleBusEventBySeq(w http.ResponseWriter, r *http.Request, bus
 		http.Error(w, `{"error":"event not found"}`, http.StatusNotFound)
 		return
 	}
+	// A rotation snapshot occupies seq 1 of a state-bearing bus's fresh file.
+	// It is kernel bookkeeping (the whole materialised registry, MiBs at real
+	// size), hidden from every HTTP read surface, this one included: asking
+	// for its seq answers 404 like any other seq the bus does not expose.
+	events = dropBusSnapshots(events)
 
 	for _, e := range events {
 		if e.Seq == seq {
