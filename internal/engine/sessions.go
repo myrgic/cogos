@@ -690,13 +690,30 @@ func ReplaySessionRegistry(mgr *BusSessionManager, reg *SessionRegistry) error {
 	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].Seq < events[j].Seq
 	})
+	applySessionEvents(reg, events)
+	slog.Info("sessions: replay complete", "sessions", reg.Len(), "events", len(events))
+	return nil
+}
+
+// applySessionEvents folds bus_sessions events (already sorted ascending by
+// Seq) into reg. A rotation snapshot (EvtBusSnapshot) replaces the registry
+// with the state it carries; the events after it apply on top, exactly as
+// they would have on top of the history the snapshot folded in.
+func applySessionEvents(reg *SessionRegistry, events []BusBlock) {
 	// bridge-v0.1 payload shape: the entire session dict lives at the top
 	// level of the bus event's payload map. Some bridge code writes a
 	// nested "content" (the message text) plus flat fields; we tolerate
 	// both by preferring explicit top-level keys and falling back to
 	// reasonable defaults.
-	for _, evt := range events {
+	for i := range events {
+		evt := events[i]
 		switch evt.Type {
+		case EvtBusSnapshot:
+			var st sessionsSnapshotState
+			if snapshotState(&evt, snapshotKindSessionsV1, &st) {
+				reg.restoreRows(st.Sessions)
+			}
+
 		case EvtSessionRegister:
 			state := parseSessionPayload(evt.From, evt.Payload)
 			if state == nil {
@@ -825,8 +842,6 @@ func ReplaySessionRegistry(mgr *BusSessionManager, reg *SessionRegistry) error {
 			reg.mu.Unlock()
 		}
 	}
-	slog.Info("sessions: replay complete", "sessions", reg.Len(), "events", len(events))
-	return nil
 }
 
 // ReplayHandoffRegistry replays bus_handoffs into the handoff registry.
@@ -845,7 +860,23 @@ func ReplayHandoffRegistry(mgr *BusSessionManager, reg *HandoffRegistry) error {
 	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].Seq < events[j].Seq
 	})
-	for _, evt := range events {
+	applyHandoffEvents(reg, events)
+	slog.Info("handoffs: replay complete", "handoffs", reg.Len(), "events", len(events))
+	return nil
+}
+
+// applyHandoffEvents folds bus_handoffs events (sorted ascending by Seq) into
+// reg; a rotation snapshot replaces the registry with the state it carries.
+func applyHandoffEvents(reg *HandoffRegistry, events []BusBlock) {
+	for i := range events {
+		evt := events[i]
+		if evt.Type == EvtBusSnapshot {
+			var st handoffsSnapshotState
+			if snapshotState(&evt, snapshotKindHandoffsV1, &st) {
+				reg.restoreRows(st.Handoffs)
+			}
+			continue
+		}
 		payload := evt.Payload
 		if payload == nil {
 			continue
@@ -911,8 +942,6 @@ func ReplayHandoffRegistry(mgr *BusSessionManager, reg *HandoffRegistry) error {
 			reg.mu.Unlock()
 		}
 	}
-	slog.Info("handoffs: replay complete", "handoffs", reg.Len(), "events", len(events))
-	return nil
 }
 
 // ─── payload helpers ─────────────────────────────────────────────────────────

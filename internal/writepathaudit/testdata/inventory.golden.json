@@ -95,7 +95,7 @@
       "file": "internal/conversations/index.go",
       "primitive": "os.MkdirAll",
       "func": "NewIndex",
-      "pattern": "{root}/.cog/state/conversations",
+      "pattern": "{p.root}/.cog/state/conversations",
       "category": "cog",
       "resolved": true,
       "subsystem": "internal:conversations",
@@ -135,7 +135,7 @@
       "file": "internal/conversations/quarantine.go",
       "primitive": "os.MkdirAll",
       "func": "(*QuarantineWriter).WriteRecord",
-      "pattern": "{root}/.cog/observatory/quarantine/\u003ccall:sanitizeSourceName\u003e",
+      "pattern": "{p.root}/.cog/observatory/quarantine/\u003ccall:sanitizeSourceName\u003e",
       "category": "cog",
       "resolved": true,
       "subsystem": "internal:conversations",
@@ -145,7 +145,7 @@
       "file": "internal/conversations/quarantine.go",
       "primitive": "os.OpenFile",
       "func": "(*QuarantineWriter).WriteRecord",
-      "pattern": "{root}/.cog/observatory/quarantine/\u003ccall:sanitizeSourceName\u003e/quarantine.jsonl",
+      "pattern": "{p.root}/.cog/observatory/quarantine/\u003ccall:sanitizeSourceName\u003e/quarantine.jsonl",
       "category": "cog",
       "resolved": true,
       "subsystem": "internal:conversations",
@@ -430,6 +430,26 @@
       "resolved": false,
       "subsystem": "internal:engine",
       "raw": "archivePath"
+    },
+    {
+      "file": "internal/engine/bus_session.go",
+      "primitive": "os.Rename",
+      "func": "(*BusSessionManager).AppendEvent",
+      "pattern": "\u003ccall:m.EventsPath\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "eventsFile"
+    },
+    {
+      "file": "internal/engine/bus_session.go",
+      "primitive": "os.WriteFile",
+      "func": "(*BusSessionManager).AppendEvent",
+      "pattern": "\u003ccall:m.EventsPath\u003e.snapshot.tmp",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "stagePath"
     },
     {
       "file": "internal/engine/bus_session.go",
@@ -1872,6 +1892,36 @@
       "raw": "stagedCfg"
     },
     {
+      "file": "internal/providers/vitalsretention/nodemarker.go",
+      "primitive": "os.MkdirAll",
+      "func": "ensureNodeMarkers",
+      "pattern": "{base}/\u003ccall:sanitizeNodeKey\u003e",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:vitalsretention",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/providers/vitalsretention/nodemarker.go",
+      "primitive": "os.WriteFile",
+      "func": "ensureNodeMarkers",
+      "pattern": "{base}/.local-node",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:vitalsretention",
+      "raw": "filepath.Join(base, localMarkerFile)"
+    },
+    {
+      "file": "internal/providers/vitalsretention/nodemarker.go",
+      "primitive": "os.WriteFile",
+      "func": "ensureNodeMarkers",
+      "pattern": "{base}/\u003ccall:sanitizeNodeKey\u003e/.node",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:vitalsretention",
+      "raw": "filepath.Join(dir, nodeMarkerFile)"
+    },
+    {
       "file": "internal/providers/vitalsretention/store.go",
       "primitive": "os.MkdirAll",
       "func": "appendRow",
@@ -2553,23 +2603,23 @@
     }
   ],
   "summary": {
-    "total": 255,
+    "total": 260,
     "cog": 108,
     "home": 2,
     "elsewhere": 13,
-    "unanchored": 91,
-    "dynamic": 41,
+    "unanchored": 94,
+    "dynamic": 43,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 10,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 9,
-      "os.MkdirAll": 81,
+      "os.MkdirAll": 82,
       "os.MkdirTemp": 2,
       "os.OpenFile": 29,
-      "os.Rename": 35,
+      "os.Rename": 36,
       "os.Symlink": 1,
-      "os.WriteFile": 67,
+      "os.WriteFile": 70,
       "sql.Open(sqlite3)": 8
     }
   },

@@ -73,11 +73,19 @@ func (r *Recorder) maybeCompact(base, nodeKey string) {
 				warnf("vitals-retention: %v\n%s", err, debug.Stack())
 			}
 		}()
-		err := compactHook(r, base, nodeKey, cfg)
-		r.recordCompactResult(err)
-		if err != nil {
-			warnf("vitals-retention: compaction pass failed for node=%s: %v", nodeKey, err)
+		// Legacy alias directories (nodeKeysForRead) age and prune on the
+		// same schedule as the canonical one, so pre-node_id history still
+		// leaves the raw tier and respects the budget.
+		var err error
+		for _, key := range nodeKeysForRead(base, nodeKey) {
+			if e := compactHook(r, base, key, cfg); e != nil {
+				warnf("vitals-retention: compaction pass failed for node=%s: %v", key, e)
+				if err == nil {
+					err = e
+				}
+			}
 		}
+		r.recordCompactResult(err)
 	}()
 }
 

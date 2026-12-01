@@ -106,8 +106,12 @@ type Provider struct {
 	coverageCache map[string]SourceCoverage
 
 	// watermarks is the per-ingest-source delta state (ingest_watermark.go),
-	// loaded in LoadConfig and saved after each ApplyPlan. Guarded by p.mu.
+	// loaded from disk once per workspace root (watermarksRoot) by LoadConfig
+	// and saved after each ApplyPlan. Once loaded, the in-memory map is the
+	// authority: this process is the one that advances it, so LoadConfig does
+	// not re-read the file on later ticks. Guarded by p.mu.
 	watermarks      map[string]*sourceWatermark
+	watermarksRoot  string
 	watermarksDirty bool
 }
 
@@ -168,8 +172,18 @@ func (p *Provider) ResolveURI(uri string) (*ResolvedSlice, error) {
 // LoadConfig reads .cog/config/observatory.yaml (if present), discovers JSONL
 // source files in each configured SourceDir, initialises the index if not
 // already loaded, and loads the ontology from the ontology_dir when present.
+//
+// An empty root means "the workspace this provider already serves": the
+// autonomic self-heal loop calls LoadConfig("") on every provider, and taking
+// "" literally would point the provider at the process cwd, load an empty
+// watermark set over the live one, and turn the next new file into a full
+// re-ingest of the whole source (the repeated reason="no watermark" full
+// ingests of 2026-11-30).
 func (p *Provider) LoadConfig(root string) (any, error) {
 	p.mu.Lock()
+	if root == "" {
+		root = p.root
+	}
 	p.root = root
 	p.mu.Unlock()
 
@@ -204,12 +218,24 @@ func (p *Provider) LoadConfig(root string) (any, error) {
 	// Set up quarantine writer and coverage tracker.
 	quarantineDir := filepath.Join(root, QuarantineDir)
 
-	wms := loadWatermarks(root)
+	// Read the watermark file only when this provider has no marks for root
+	// yet (first load, or a different workspace). Re-reading it on every tick
+	// let any reload that came back empty (wrong root, unreadable file)
+	// silently replace the live marks.
+	p.mu.Lock()
+	needWMs := p.watermarks == nil || p.watermarksRoot != root
+	p.mu.Unlock()
+	var wms map[string]*sourceWatermark
+	if needWMs {
+		wms = loadWatermarks(root)
+	}
 
 	p.mu.Lock()
 	p.ontology = lo
-	if p.watermarks == nil || !p.watermarksDirty {
+	if wms != nil && (p.watermarks == nil || p.watermarksRoot != root) {
 		p.watermarks = wms
+		p.watermarksRoot = root
+		p.watermarksDirty = false
 	}
 	p.quarantine = NewQuarantineWriter(quarantineDir)
 	if p.coverage == nil {
