@@ -3186,7 +3186,7 @@
     },
     {
       "file": "internal/engine/cli_doctor_inference.go",
-      "line": 313,
+      "line": 325,
       "column": 10,
       "func": "checkArgvContracts",
       "subsystem": "internal:engine",
