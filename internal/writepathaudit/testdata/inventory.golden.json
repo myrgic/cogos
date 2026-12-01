@@ -3,8 +3,6 @@
   "sites": [
     {
       "file": "_legacy/wave4-providers/rbac_provider.go",
-      "line": 742,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "writeBindingFile",
       "pattern": "\u003ccall:rbacKindDir\u003e",
@@ -15,8 +13,6 @@
     },
     {
       "file": "_legacy/wave4-providers/rbac_provider.go",
-      "line": 750,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "writeBindingFile",
       "pattern": "\u003ccall:rbacKindDir\u003e/{action.Name}.yaml",
@@ -27,8 +23,6 @@
     },
     {
       "file": "harness/codex.go",
-      "line": 189,
-      "column": 18,
       "primitive": "os.CreateTemp",
       "func": "writeCodexSchemaFile",
       "pattern": "\u003cTempDir\u003e",
@@ -39,8 +33,6 @@
     },
     {
       "file": "harness/harness.go",
-      "line": 455,
-      "column": 16,
       "primitive": "os.OpenFile",
       "func": "(*Harness).RunInference",
       "pattern": "\u003ccall:os.Getenv\u003e",
@@ -51,8 +43,6 @@
     },
     {
       "file": "internal/coherence/coherence.go",
-      "line": 156,
-      "column": 17,
       "primitive": "os.CreateTemp",
       "func": "gitCogTreeHash",
       "pattern": "\u003cTempDir\u003e",
@@ -63,32 +53,6 @@
     },
     {
       "file": "internal/conversations/index.go",
-      "line": 108,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "NewIndex",
-      "pattern": "{root}/.cog/state/conversations",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:conversations",
-      "raw": "projDir"
-    },
-    {
-      "file": "internal/conversations/index.go",
-      "line": 1124,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "(*Index).writeMetaFileLocked",
-      "pattern": "\u003ccall:idx.metaPath\u003e\u003ccall:fmt.Sprintf\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:conversations",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/conversations/index.go",
-      "line": 1127,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "(*Index).writeMetaFileLocked",
       "pattern": "\u003ccall:idx.metaPath\u003e",
@@ -99,8 +63,26 @@
     },
     {
       "file": "internal/conversations/index.go",
-      "line": 1259,
-      "column": 12,
+      "primitive": "os.WriteFile",
+      "func": "(*Index).writeMetaFileLocked",
+      "pattern": "\u003ccall:idx.metaPath\u003e\u003ccall:fmt.Sprintf\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:conversations",
+      "raw": "tmp"
+    },
+    {
+      "file": "internal/conversations/index.go",
+      "primitive": "os.Rename",
+      "func": "(*Index).writeTurnsFileLocked",
+      "pattern": "\u003ccall:idx.turnsPath\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:conversations",
+      "raw": "path"
+    },
+    {
+      "file": "internal/conversations/index.go",
       "primitive": "os.WriteFile",
       "func": "(*Index).writeTurnsFileLocked",
       "pattern": "\u003ccall:idx.turnsPath\u003e\u003ccall:fmt.Sprintf\u003e",
@@ -111,20 +93,16 @@
     },
     {
       "file": "internal/conversations/index.go",
-      "line": 1262,
-      "column": 12,
-      "primitive": "os.Rename",
-      "func": "(*Index).writeTurnsFileLocked",
-      "pattern": "\u003ccall:idx.turnsPath\u003e",
-      "category": "dynamic",
-      "resolved": false,
+      "primitive": "os.MkdirAll",
+      "func": "NewIndex",
+      "pattern": "{root}/.cog/state/conversations",
+      "category": "cog",
+      "resolved": true,
       "subsystem": "internal:conversations",
-      "raw": "path"
+      "raw": "projDir"
     },
     {
       "file": "internal/conversations/ingest_watermark.go",
-      "line": 128,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "saveWatermarks",
       "pattern": "dirname({p.root}/.cog/state/conversations-ingest-watermarks.json)",
@@ -135,20 +113,6 @@
     },
     {
       "file": "internal/conversations/ingest_watermark.go",
-      "line": 136,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "saveWatermarks",
-      "pattern": "{p.root}/.cog/state/conversations-ingest-watermarks.json\u003ccall:fmt.Sprintf\u003e",
-      "category": "cog",
-      "resolved": false,
-      "subsystem": "internal:conversations",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/conversations/ingest_watermark.go",
-      "line": 139,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "saveWatermarks",
       "pattern": "{p.root}/.cog/state/conversations-ingest-watermarks.json",
@@ -158,9 +122,17 @@
       "raw": "path"
     },
     {
+      "file": "internal/conversations/ingest_watermark.go",
+      "primitive": "os.WriteFile",
+      "func": "saveWatermarks",
+      "pattern": "{p.root}/.cog/state/conversations-ingest-watermarks.json\u003ccall:fmt.Sprintf\u003e",
+      "category": "cog",
+      "resolved": false,
+      "subsystem": "internal:conversations",
+      "raw": "tmp"
+    },
+    {
       "file": "internal/conversations/quarantine.go",
-      "line": 154,
-      "column": 17,
       "primitive": "os.MkdirAll",
       "func": "(*QuarantineWriter).WriteRecord",
       "pattern": "{root}/.cog/observatory/quarantine/\u003ccall:sanitizeSourceName\u003e",
@@ -171,8 +143,6 @@
     },
     {
       "file": "internal/conversations/quarantine.go",
-      "line": 158,
-      "column": 16,
       "primitive": "os.OpenFile",
       "func": "(*QuarantineWriter).WriteRecord",
       "pattern": "{root}/.cog/observatory/quarantine/\u003ccall:sanitizeSourceName\u003e/quarantine.jsonl",
@@ -183,8 +153,6 @@
     },
     {
       "file": "internal/engine/benchmark.go",
-      "line": 201,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "SaveResults",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/episodic/experiments",
@@ -195,8 +163,6 @@
     },
     {
       "file": "internal/engine/benchmark.go",
-      "line": 249,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "SaveResults",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/episodic/experiments/\u003ccall:fmt.Sprintf\u003e",
@@ -207,20 +173,6 @@
     },
     {
       "file": "internal/engine/bep_provider.go",
-      "line": 118,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "(*BEPProvider).Start",
-      "pattern": "{root}/.cog/bin/agents/definitions",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "p.watchDir"
-    },
-    {
-      "file": "internal/engine/bep_provider.go",
-      "line": 512,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BEPProvider).InitPollingForTest",
       "pattern": "{root}/.cog/bin/agents/definitions",
@@ -230,9 +182,17 @@
       "raw": "p.watchDir"
     },
     {
+      "file": "internal/engine/bep_provider.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*BEPProvider).Start",
+      "pattern": "{root}/.cog/bin/agents/definitions",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "p.watchDir"
+    },
+    {
       "file": "internal/engine/bep_receiver.go",
-      "line": 87,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BEPProvider).ReceiveAgentCRD",
       "pattern": "{root}/.cog/bin/agents/definitions",
@@ -243,20 +203,6 @@
     },
     {
       "file": "internal/engine/bep_receiver.go",
-      "line": 97,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "(*BEPProvider).ReceiveAgentCRD",
-      "pattern": "{root}/.cog/bin/agents/definitions/{filename}.tmp",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "tmpPath"
-    },
-    {
-      "file": "internal/engine/bep_receiver.go",
-      "line": 101,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "(*BEPProvider).ReceiveAgentCRD",
       "pattern": "{root}/.cog/bin/agents/definitions/{filename}",
@@ -266,21 +212,37 @@
       "raw": "destPath"
     },
     {
-      "file": "internal/engine/blobs_cmd.go",
-      "line": 168,
-      "column": 13,
+      "file": "internal/engine/bep_receiver.go",
       "primitive": "os.WriteFile",
-      "func": "runBlobsCmd",
-      "pattern": "\u003cexpr\u003e",
-      "category": "dynamic",
-      "resolved": false,
+      "func": "(*BEPProvider).ReceiveAgentCRD",
+      "pattern": "{root}/.cog/bin/agents/definitions/{filename}.tmp",
+      "category": "cog",
+      "resolved": true,
       "subsystem": "internal:engine",
-      "raw": "outPath"
+      "raw": "tmpPath"
     },
     {
       "file": "internal/engine/blobs_cmd.go",
-      "line": 251,
-      "column": 14,
+      "primitive": "os.MkdirAll",
+      "func": "func literal (line 432)",
+      "pattern": "dirname({path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/engine/blobs_cmd.go",
+      "primitive": "os.WriteFile",
+      "func": "func literal (line 432)",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/blobs_cmd.go",
       "primitive": "os.MkdirAll",
       "func": "runBlobsCmd",
       "pattern": "dirname({p.OriginalPath})",
@@ -291,8 +253,16 @@
     },
     {
       "file": "internal/engine/blobs_cmd.go",
-      "line": 255,
-      "column": 14,
+      "primitive": "os.WriteFile",
+      "func": "runBlobsCmd",
+      "pattern": "\u003cexpr\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "outPath"
+    },
+    {
+      "file": "internal/engine/blobs_cmd.go",
       "primitive": "os.WriteFile",
       "func": "runBlobsCmd",
       "pattern": "{p.OriginalPath}",
@@ -302,33 +272,7 @@
       "raw": "absPath"
     },
     {
-      "file": "internal/engine/blobs_cmd.go",
-      "line": 433,
-      "column": 15,
-      "primitive": "os.MkdirAll",
-      "func": "func literal (line 432)",
-      "pattern": "dirname({path})",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "filepath.Dir(path)"
-    },
-    {
-      "file": "internal/engine/blobs_cmd.go",
-      "line": 436,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "func literal (line 432)",
-      "pattern": "{path}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "path"
-    },
-    {
       "file": "internal/engine/blobstore.go",
-      "line": 66,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BlobStore).Init",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs",
@@ -339,8 +283,6 @@
     },
     {
       "file": "internal/engine/blobstore.go",
-      "line": 72,
-      "column": 7,
       "primitive": "os.WriteFile",
       "func": "(*BlobStore).Init",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs/.gitkeep",
@@ -351,8 +293,6 @@
     },
     {
       "file": "internal/engine/blobstore.go",
-      "line": 89,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BlobStore).Store",
       "pattern": "dirname(\u003ccall:bs.blobPath\u003e)",
@@ -363,20 +303,6 @@
     },
     {
       "file": "internal/engine/blobstore.go",
-      "line": 95,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "(*BlobStore).Store",
-      "pattern": "\u003ccall:bs.blobPath\u003e.tmp",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/engine/blobstore.go",
-      "line": 98,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "(*BlobStore).Store",
       "pattern": "\u003ccall:bs.blobPath\u003e",
@@ -387,8 +313,16 @@
     },
     {
       "file": "internal/engine/blobstore.go",
-      "line": 273,
-      "column": 9,
+      "primitive": "os.WriteFile",
+      "func": "(*BlobStore).Store",
+      "pattern": "\u003ccall:bs.blobPath\u003e.tmp",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "tmp"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
       "primitive": "os.WriteFile",
       "func": "(*BlobStore).WritePointer",
       "pattern": "{path}",
@@ -399,8 +333,6 @@
     },
     {
       "file": "internal/engine/blobstore.go",
-      "line": 290,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "(*BlobStore).appendManifest",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs/manifest.jsonl",
@@ -411,8 +343,6 @@
     },
     {
       "file": "internal/engine/boot_node_root_grant.go",
-      "line": 292,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "persistNodeRootGrant",
       "pattern": "dirname(\u003cHome\u003e/.cog/vault/node-root-grant)",
@@ -423,20 +353,6 @@
     },
     {
       "file": "internal/engine/boot_node_root_grant.go",
-      "line": 296,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "persistNodeRootGrant",
-      "pattern": "\u003cHome\u003e/.cog/vault/node-root-grant.tmp",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/engine/boot_node_root_grant.go",
-      "line": 299,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "persistNodeRootGrant",
       "pattern": "\u003cHome\u003e/.cog/vault/node-root-grant",
@@ -446,9 +362,17 @@
       "raw": "path"
     },
     {
+      "file": "internal/engine/boot_node_root_grant.go",
+      "primitive": "os.WriteFile",
+      "func": "persistNodeRootGrant",
+      "pattern": "\u003cHome\u003e/.cog/vault/node-root-grant.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmp"
+    },
+    {
       "file": "internal/engine/build_tags.go",
-      "line": 50,
-      "column": 14,
       "primitive": "sql.Open(sqlite3)",
       "func": "func literal (line 49)",
       "pattern": ":memory:",
@@ -459,8 +383,6 @@
     },
     {
       "file": "internal/engine/bus_consumers.go",
-      "line": 161,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*ConsumerRegistry).persistLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/run/bus",
@@ -471,8 +393,6 @@
     },
     {
       "file": "internal/engine/bus_consumers.go",
-      "line": 166,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "(*ConsumerRegistry).persistLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/run/bus/\u003ccall:pathsafe.SanitizeComponent\u003e.cursors.jsonl",
@@ -483,22 +403,8 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 741,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "(*BusSessionManager).EnsureBus",
-      "pattern": "dirname(\u003ccall:m.EventsPath\u003e)",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "busDir"
-    },
-    {
-      "file": "internal/engine/bus_session.go",
-      "line": 745,
-      "column": 13,
       "primitive": "os.Create",
-      "func": "(*BusSessionManager).EnsureBus",
+      "func": "(*BusSessionManager).AppendEvent",
       "pattern": "\u003ccall:m.EventsPath\u003e",
       "category": "dynamic",
       "resolved": false,
@@ -507,56 +413,6 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 814,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "(*BusSessionManager).acquireRegistryLock",
-      "pattern": "\u003ccall:m.BusesDir\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "m.BusesDir()"
-    },
-    {
-      "file": "internal/engine/bus_session.go",
-      "line": 885,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "(*BusSessionManager).saveRegistry",
-      "pattern": "\u003ccall:m.BusesDir\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "m.BusesDir()"
-    },
-    {
-      "file": "internal/engine/bus_session.go",
-      "line": 893,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "(*BusSessionManager).saveRegistry",
-      "pattern": "\u003ccall:m.RegistryPath\u003e.tmp",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/engine/bus_session.go",
-      "line": 896,
-      "column": 12,
-      "primitive": "os.Rename",
-      "func": "(*BusSessionManager).saveRegistry",
-      "pattern": "\u003ccall:m.RegistryPath\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "m.RegistryPath()"
-    },
-    {
-      "file": "internal/engine/bus_session.go",
-      "line": 955,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "(*BusSessionManager).AppendEvent",
       "pattern": "\u003ccall:m.EventsPath\u003e",
@@ -567,8 +423,6 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 982,
-      "column": 19,
       "primitive": "os.Rename",
       "func": "(*BusSessionManager).AppendEvent",
       "pattern": "\u003ccall:m.BusesDir\u003e/\u003ccall:pathsafe.SanitizeComponent\u003e/events.\u003ccall:time.Now().UTC().Format\u003e.jsonl",
@@ -579,10 +433,8 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 988,
-      "column": 24,
       "primitive": "os.Create",
-      "func": "(*BusSessionManager).AppendEvent",
+      "func": "(*BusSessionManager).EnsureBus",
       "pattern": "\u003ccall:m.EventsPath\u003e",
       "category": "dynamic",
       "resolved": false,
@@ -591,10 +443,18 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1205,
-      "column": 12,
       "primitive": "os.MkdirAll",
-      "func": "(*BusSessionManager).updateRegistrySeqIfNewer",
+      "func": "(*BusSessionManager).EnsureBus",
+      "pattern": "dirname(\u003ccall:m.EventsPath\u003e)",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "busDir"
+    },
+    {
+      "file": "internal/engine/bus_session.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*BusSessionManager).acquireRegistryLock",
       "pattern": "\u003ccall:m.BusesDir\u003e",
       "category": "dynamic",
       "resolved": false,
@@ -603,8 +463,6 @@
     },
     {
       "file": "internal/engine/bus_session.go",
-      "line": 1288,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*BusSessionManager).resetRegistrySeq",
       "pattern": "\u003ccall:m.BusesDir\u003e",
@@ -614,21 +472,47 @@
       "raw": "m.BusesDir()"
     },
     {
-      "file": "internal/engine/cli_debug.go",
-      "line": 91,
-      "column": 12,
-      "primitive": "os.Create",
-      "func": "runDebugProfileCmd",
-      "pattern": "\u003cexpr\u003e",
+      "file": "internal/engine/bus_session.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*BusSessionManager).saveRegistry",
+      "pattern": "\u003ccall:m.BusesDir\u003e",
       "category": "dynamic",
       "resolved": false,
       "subsystem": "internal:engine",
-      "raw": "outPath"
+      "raw": "m.BusesDir()"
+    },
+    {
+      "file": "internal/engine/bus_session.go",
+      "primitive": "os.Rename",
+      "func": "(*BusSessionManager).saveRegistry",
+      "pattern": "\u003ccall:m.RegistryPath\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "m.RegistryPath()"
+    },
+    {
+      "file": "internal/engine/bus_session.go",
+      "primitive": "os.WriteFile",
+      "func": "(*BusSessionManager).saveRegistry",
+      "pattern": "\u003ccall:m.RegistryPath\u003e.tmp",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "tmp"
+    },
+    {
+      "file": "internal/engine/bus_session.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*BusSessionManager).updateRegistrySeqIfNewer",
+      "pattern": "\u003ccall:m.BusesDir\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "m.BusesDir()"
     },
     {
       "file": "internal/engine/cli_debug.go",
-      "line": 98,
-      "column": 12,
       "primitive": "io.Copy",
       "func": "runDebugProfileCmd",
       "pattern": "\u003cexpr\u003e",
@@ -638,9 +522,17 @@
       "raw": "f"
     },
     {
+      "file": "internal/engine/cli_debug.go",
+      "primitive": "os.Create",
+      "func": "runDebugProfileCmd",
+      "pattern": "\u003cexpr\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "outPath"
+    },
+    {
       "file": "internal/engine/cli_doctor.go",
-      "line": 1035,
-      "column": 13,
       "primitive": "sql.Open(sqlite3)",
       "func": "doctorIndexHealth",
       "pattern": "{root}/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
@@ -651,8 +543,6 @@
     },
     {
       "file": "internal/engine/cli_doctor.go",
-      "line": 1420,
-      "column": 13,
       "primitive": "sql.Open(sqlite3)",
       "func": "doctorOneStore",
       "pattern": "{path}?mode=ro\u0026_busy_timeout=3000",
@@ -663,8 +553,6 @@
     },
     {
       "file": "internal/engine/cli_install_unix.go",
-      "line": 44,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "addCogBinToPath",
       "pattern": "dirname({home}/.zshrc)",
@@ -675,8 +563,6 @@
     },
     {
       "file": "internal/engine/cli_install_unix.go",
-      "line": 48,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "addCogBinToPath",
       "pattern": "{home}/.zshrc",
@@ -687,44 +573,6 @@
     },
     {
       "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 299,
-      "column": 12,
-      "primitive": "os.Rename",
-      "func": "(*selfUpdater).runApply",
-      "pattern": "{home}/.cog/bin/cogos",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "binPath"
-    },
-    {
-      "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 303,
-      "column": 14,
-      "primitive": "os.Rename",
-      "func": "(*selfUpdater).runApply",
-      "pattern": "{home}/.cog/bin/cogos",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "binPath"
-    },
-    {
-      "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 346,
-      "column": 12,
-      "primitive": "os.Rename",
-      "func": "(*selfUpdater).rollback",
-      "pattern": "{binPath}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "binPath"
-    },
-    {
-      "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 430,
-      "column": 6,
       "primitive": "os.MkdirAll",
       "func": "(*selfUpdater).lockPath",
       "pattern": "\u003ccall:u.runDir\u003e",
@@ -735,8 +583,36 @@
     },
     {
       "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 452,
-      "column": 12,
+      "primitive": "os.Rename",
+      "func": "(*selfUpdater).rollback",
+      "pattern": "{binPath}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "binPath"
+    },
+    {
+      "file": "internal/engine/cli_selfupdate_unix.go",
+      "primitive": "os.Rename",
+      "func": "(*selfUpdater).runApply",
+      "pattern": "{home}/.cog/bin/cogos",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "binPath"
+    },
+    {
+      "file": "internal/engine/cli_selfupdate_unix.go",
+      "primitive": "os.Rename",
+      "func": "(*selfUpdater).runApply",
+      "pattern": "{home}/.cog/bin/cogos",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "binPath"
+    },
+    {
+      "file": "internal/engine/cli_selfupdate_unix.go",
       "primitive": "os.MkdirAll",
       "func": "acquireUpdaterLock",
       "pattern": "dirname({lockPath})",
@@ -747,8 +623,6 @@
     },
     {
       "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 455,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "acquireUpdaterLock",
       "pattern": "{lockPath}",
@@ -759,8 +633,6 @@
     },
     {
       "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 466,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "acquireUpdaterLock",
       "pattern": "{lockPath}",
@@ -771,44 +643,6 @@
     },
     {
       "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 561,
-      "column": 12,
-      "primitive": "os.OpenFile",
-      "func": "downloadFile",
-      "pattern": "{dst}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "dst"
-    },
-    {
-      "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 565,
-      "column": 15,
-      "primitive": "io.Copy",
-      "func": "downloadFile",
-      "pattern": "{dst}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "f"
-    },
-    {
-      "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 730,
-      "column": 14,
-      "primitive": "os.OpenFile",
-      "func": "copyFileMode",
-      "pattern": "{home}/.cog/bin/cogos.bak.tmp",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 734,
-      "column": 15,
       "primitive": "io.Copy",
       "func": "copyFileMode",
       "pattern": "{home}/.cog/bin/cogos.bak.tmp",
@@ -819,8 +653,16 @@
     },
     {
       "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 747,
-      "column": 12,
+      "primitive": "os.OpenFile",
+      "func": "copyFileMode",
+      "pattern": "{home}/.cog/bin/cogos.bak.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmp"
+    },
+    {
+      "file": "internal/engine/cli_selfupdate_unix.go",
       "primitive": "os.Rename",
       "func": "copyFileMode",
       "pattern": "{home}/.cog/bin/cogos.bak",
@@ -830,9 +672,27 @@
       "raw": "dst"
     },
     {
+      "file": "internal/engine/cli_selfupdate_unix.go",
+      "primitive": "io.Copy",
+      "func": "downloadFile",
+      "pattern": "{dst}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "f"
+    },
+    {
+      "file": "internal/engine/cli_selfupdate_unix.go",
+      "primitive": "os.OpenFile",
+      "func": "downloadFile",
+      "pattern": "{dst}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dst"
+    },
+    {
       "file": "internal/engine/cogdoc_service.go",
-      "line": 132,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "(*CogDocService).PatchAndSync",
       "pattern": "{res.Path}",
@@ -843,20 +703,6 @@
     },
     {
       "file": "internal/engine/config_write.go",
-      "line": 1047,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "atomicWriteConfigFile",
-      "pattern": "dirname({path})",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "dir"
-    },
-    {
-      "file": "internal/engine/config_write.go",
-      "line": 1050,
-      "column": 14,
       "primitive": "os.CreateTemp",
       "func": "atomicWriteConfigFile",
       "pattern": "dirname({path})",
@@ -867,8 +713,16 @@
     },
     {
       "file": "internal/engine/config_write.go",
-      "line": 1064,
-      "column": 12,
+      "primitive": "os.MkdirAll",
+      "func": "atomicWriteConfigFile",
+      "pattern": "dirname({path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/engine/config_write.go",
       "primitive": "os.Rename",
       "func": "atomicWriteConfigFile",
       "pattern": "{path}",
@@ -879,8 +733,6 @@
     },
     {
       "file": "internal/engine/daemon_detach_unix.go",
-      "line": 36,
-      "column": 14,
       "primitive": "os.MkdirAll",
       "func": "detachProcess",
       "pattern": "dirname(\u003cexpr\u003e/.cog/run/cogos.log)",
@@ -891,8 +743,6 @@
     },
     {
       "file": "internal/engine/daemon_detach_unix.go",
-      "line": 43,
-      "column": 18,
       "primitive": "os.OpenFile",
       "func": "detachProcess",
       "pattern": "{logPath}",
@@ -903,8 +753,6 @@
     },
     {
       "file": "internal/engine/daemon_lifecycle.go",
-      "line": 126,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "saveDaemonState",
       "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/run/daemon/state.yaml)",
@@ -915,8 +763,6 @@
     },
     {
       "file": "internal/engine/daemon_lifecycle.go",
-      "line": 133,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "saveDaemonState",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/run/daemon/state.yaml",
@@ -927,20 +773,16 @@
     },
     {
       "file": "internal/engine/decision_lineage_reconciler.go",
-      "line": 90,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "(*DecisionLineageReconciler).LoadConfig",
-      "pattern": "{root}/.cog/mem/semantic/lineage/projections",
-      "category": "cog",
-      "resolved": true,
+      "primitive": "os.Rename",
+      "func": "(*DecisionLineageReconciler).ApplyPlan",
+      "pattern": "\u003cexpr\u003e",
+      "category": "dynamic",
+      "resolved": false,
       "subsystem": "internal:engine",
-      "raw": "projDir"
+      "raw": "projPath"
     },
     {
       "file": "internal/engine/decision_lineage_reconciler.go",
-      "line": 238,
-      "column": 13,
       "primitive": "os.WriteFile",
       "func": "(*DecisionLineageReconciler).ApplyPlan",
       "pattern": "\u003cexpr\u003e.tmp",
@@ -951,32 +793,16 @@
     },
     {
       "file": "internal/engine/decision_lineage_reconciler.go",
-      "line": 245,
-      "column": 13,
-      "primitive": "os.Rename",
-      "func": "(*DecisionLineageReconciler).ApplyPlan",
-      "pattern": "\u003cexpr\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "projPath"
-    },
-    {
-      "file": "internal/engine/docs_generate.go",
-      "line": 54,
-      "column": 12,
       "primitive": "os.MkdirAll",
-      "func": "runDocsCmd",
-      "pattern": "{dir}/.cog/docs/generated",
+      "func": "(*DecisionLineageReconciler).LoadConfig",
+      "pattern": "{root}/.cog/mem/semantic/lineage/projections",
       "category": "cog",
       "resolved": true,
       "subsystem": "internal:engine",
-      "raw": "outDir"
+      "raw": "projDir"
     },
     {
       "file": "internal/engine/docs_generate.go",
-      "line": 174,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "generateDashboard",
       "pattern": "{dir}/.cog/docs/generated/DASHBOARD.md",
@@ -987,8 +813,16 @@
     },
     {
       "file": "internal/engine/docs_generate.go",
-      "line": 231,
-      "column": 12,
+      "primitive": "os.WriteFile",
+      "func": "generateInboxManifest",
+      "pattern": "{dir}/.cog/docs/generated/INBOX-MANIFEST.md",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/docs_generate.go",
       "primitive": "os.WriteFile",
       "func": "generateResearchIndex",
       "pattern": "{dir}/.cog/docs/generated/INDEX.md",
@@ -999,8 +833,6 @@
     },
     {
       "file": "internal/engine/docs_generate.go",
-      "line": 285,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "generateSkillCatalog",
       "pattern": "{dir}/.cog/docs/generated/CATALOG.md",
@@ -1011,20 +843,16 @@
     },
     {
       "file": "internal/engine/docs_generate.go",
-      "line": 351,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "generateInboxManifest",
-      "pattern": "{dir}/.cog/docs/generated/INBOX-MANIFEST.md",
+      "primitive": "os.MkdirAll",
+      "func": "runDocsCmd",
+      "pattern": "{dir}/.cog/docs/generated",
       "category": "cog",
       "resolved": true,
       "subsystem": "internal:engine",
-      "raw": "path"
+      "raw": "outDir"
     },
     {
       "file": "internal/engine/experiment.go",
-      "line": 230,
-      "column": 9,
       "primitive": "os.WriteFile",
       "func": "writeExperimentTemplate",
       "pattern": "{out}",
@@ -1035,8 +863,6 @@
     },
     {
       "file": "internal/engine/init.go",
-      "line": 68,
-      "column": 13,
       "primitive": "os.MkdirAll",
       "func": "RunInit",
       "pattern": "\u003cWorkspaceRoot\u003e/{dir}",
@@ -1047,20 +873,6 @@
     },
     {
       "file": "internal/engine/init.go",
-      "line": 91,
-      "column": 13,
-      "primitive": "os.WriteFile",
-      "func": "RunInit",
-      "pattern": "\u003cWorkspaceRoot\u003e/{f.target}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "target"
-    },
-    {
-      "file": "internal/engine/init.go",
-      "line": 101,
-      "column": 7,
       "primitive": "os.WriteFile",
       "func": "RunInit",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/VERSION",
@@ -1070,9 +882,17 @@
       "raw": "versionPath"
     },
     {
+      "file": "internal/engine/init.go",
+      "primitive": "os.WriteFile",
+      "func": "RunInit",
+      "pattern": "\u003cWorkspaceRoot\u003e/{f.target}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "target"
+    },
+    {
       "file": "internal/engine/ledger.go",
-      "line": 169,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "AppendEvent",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:pathsafe.SanitizeComponent\u003e",
@@ -1083,8 +903,6 @@
     },
     {
       "file": "internal/engine/ledger.go",
-      "line": 211,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "AppendEvent",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:pathsafe.SanitizeComponent\u003e/events.jsonl",
@@ -1095,8 +913,6 @@
     },
     {
       "file": "internal/engine/mcp_modality_proxy.go",
-      "line": 351,
-      "column": 18,
       "primitive": "os.WriteFile",
       "func": "(*MCPServer).toolMod3SpeakRawBytes",
       "pattern": "{in.OutputPath}",
@@ -1107,8 +923,6 @@
     },
     {
       "file": "internal/engine/mcp_modality_proxy.go",
-      "line": 853,
-      "column": 12,
       "primitive": "os.CreateTemp",
       "func": "(*modalityProxy).playAudio",
       "pattern": "\u003cTempDir\u003e",
@@ -1119,8 +933,6 @@
     },
     {
       "file": "internal/engine/mcp_server.go",
-      "line": 1600,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "WriteCogDoc",
       "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/mem/{path})",
@@ -1131,8 +943,6 @@
     },
     {
       "file": "internal/engine/mcp_server.go",
-      "line": 1652,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "WriteCogDoc",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/{path}",
@@ -1143,32 +953,6 @@
     },
     {
       "file": "internal/engine/mcp_stubs.go",
-      "line": 124,
-      "column": 13,
-      "primitive": "sql.Open(sqlite3)",
-      "func": "searchMemoryFTSDriftRepair",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
-    },
-    {
-      "file": "internal/engine/mcp_stubs.go",
-      "line": 231,
-      "column": 13,
-      "primitive": "sql.Open(sqlite3)",
-      "func": "searchMemoryFTS",
-      "pattern": "{dbPath}?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
-    },
-    {
-      "file": "internal/engine/mcp_stubs.go",
-      "line": 702,
-      "column": 9,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "EmitLedgerEvent",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/mcp-client/events.jsonl",
@@ -1179,8 +963,6 @@
     },
     {
       "file": "internal/engine/mcp_stubs.go",
-      "line": 725,
-      "column": 13,
       "primitive": "sql.Open(sqlite3)",
       "func": "buildMemoryIndexFromDB",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
@@ -1190,9 +972,27 @@
       "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
     },
     {
+      "file": "internal/engine/mcp_stubs.go",
+      "primitive": "sql.Open(sqlite3)",
+      "func": "searchMemoryFTS",
+      "pattern": "{dbPath}?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
+    },
+    {
+      "file": "internal/engine/mcp_stubs.go",
+      "primitive": "sql.Open(sqlite3)",
+      "func": "searchMemoryFTSDriftRepair",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
+    },
+    {
       "file": "internal/engine/memory_sections.go",
-      "line": 353,
-      "column": 14,
       "primitive": "os.CreateTemp",
       "func": "atomicWriteMemoryFile",
       "pattern": "dirname({candidate})",
@@ -1203,8 +1003,6 @@
     },
     {
       "file": "internal/engine/memory_sections.go",
-      "line": 375,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "atomicWriteMemoryFile",
       "pattern": "{candidate}",
@@ -1215,8 +1013,6 @@
     },
     {
       "file": "internal/engine/node_cmd.go",
-      "line": 329,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "syncJSON",
       "pattern": "\u003ccall:resolvePath\u003e",
@@ -1227,20 +1023,6 @@
     },
     {
       "file": "internal/engine/node_cmd.go",
-      "line": 362,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "syncSed",
-      "pattern": "\u003ccall:resolvePath\u003e",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "path"
-    },
-    {
-      "file": "internal/engine/node_cmd.go",
-      "line": 416,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "syncPlist",
       "pattern": "\u003ccall:resolvePath\u003e",
@@ -1250,9 +1032,17 @@
       "raw": "path"
     },
     {
+      "file": "internal/engine/node_cmd.go",
+      "primitive": "os.WriteFile",
+      "func": "syncSed",
+      "pattern": "\u003ccall:resolvePath\u003e",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
       "file": "internal/engine/node_identity.go",
-      "line": 321,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "persistNodeID",
       "pattern": "{dir}",
@@ -1263,8 +1053,6 @@
     },
     {
       "file": "internal/engine/node_identity.go",
-      "line": 326,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "persistNodeID",
       "pattern": "{dir}/node_id",
@@ -1275,8 +1063,6 @@
     },
     {
       "file": "internal/engine/node_identity.go",
-      "line": 335,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "persistNodeID",
       "pattern": "{dir}/node_id.source",
@@ -1287,8 +1073,6 @@
     },
     {
       "file": "internal/engine/observer.go",
-      "line": 336,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "writeConsolidationDoc",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/var/observer",
@@ -1299,8 +1083,6 @@
     },
     {
       "file": "internal/engine/observer.go",
-      "line": 381,
-      "column": 9,
       "primitive": "os.WriteFile",
       "func": "writeConsolidationDoc",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/var/observer/\u003ccall:fmt.Sprintf\u003e",
@@ -1311,8 +1093,6 @@
     },
     {
       "file": "internal/engine/process.go",
-      "line": 1081,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "ensureBEPDeviceIdentity",
       "pattern": "\u003ccall:nodeIDCertDir\u003e",
@@ -1323,8 +1103,6 @@
     },
     {
       "file": "internal/engine/process.go",
-      "line": 1120,
-      "column": 14,
       "primitive": "os.Rename",
       "func": "ensureBEPDeviceIdentity",
       "pattern": "{p}\u003ccall:fmt.Sprintf\u003e",
@@ -1335,8 +1113,6 @@
     },
     {
       "file": "internal/engine/projection_compiler.go",
-      "line": 173,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "writeCompilerState",
       "pattern": "dirname({cfg.StatePath})",
@@ -1347,20 +1123,6 @@
     },
     {
       "file": "internal/engine/projection_compiler.go",
-      "line": 181,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "writeCompilerState",
-      "pattern": "{cfg.StatePath}.tmp",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/engine/projection_compiler.go",
-      "line": 184,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "writeCompilerState",
       "pattern": "{cfg.StatePath}",
@@ -1370,21 +1132,27 @@
       "raw": "path"
     },
     {
-      "file": "internal/engine/projection_reconciler.go",
-      "line": 218,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "(*ProjectionReconciler).LoadConfig",
-      "pattern": "{root}/.cog/mem/semantic/lineage/projections",
-      "category": "cog",
+      "file": "internal/engine/projection_compiler.go",
+      "primitive": "os.WriteFile",
+      "func": "writeCompilerState",
+      "pattern": "{cfg.StatePath}.tmp",
+      "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:engine",
-      "raw": "projDir"
+      "raw": "tmp"
     },
     {
       "file": "internal/engine/projection_reconciler.go",
-      "line": 426,
-      "column": 13,
+      "primitive": "os.Rename",
+      "func": "(*ProjectionReconciler).ApplyPlan",
+      "pattern": "\u003cexpr\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "projPath"
+    },
+    {
+      "file": "internal/engine/projection_reconciler.go",
       "primitive": "os.WriteFile",
       "func": "(*ProjectionReconciler).ApplyPlan",
       "pattern": "\u003cexpr\u003e.tmp",
@@ -1395,32 +1163,16 @@
     },
     {
       "file": "internal/engine/projection_reconciler.go",
-      "line": 436,
-      "column": 13,
-      "primitive": "os.Rename",
-      "func": "(*ProjectionReconciler).ApplyPlan",
-      "pattern": "\u003cexpr\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:engine",
-      "raw": "projPath"
-    },
-    {
-      "file": "internal/engine/proprioceptive.go",
-      "line": 54,
-      "column": 6,
       "primitive": "os.MkdirAll",
-      "func": "NewProprioceptiveLogger",
-      "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/run/proprioceptive.jsonl)",
+      "func": "(*ProjectionReconciler).LoadConfig",
+      "pattern": "{root}/.cog/mem/semantic/lineage/projections",
       "category": "cog",
       "resolved": true,
       "subsystem": "internal:engine",
-      "raw": "dir"
+      "raw": "projDir"
     },
     {
       "file": "internal/engine/proprioceptive.go",
-      "line": 72,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "(*ProprioceptiveLogger).Log",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/run/proprioceptive.jsonl",
@@ -1430,9 +1182,17 @@
       "raw": "p.logPath"
     },
     {
+      "file": "internal/engine/proprioceptive.go",
+      "primitive": "os.MkdirAll",
+      "func": "NewProprioceptiveLogger",
+      "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/run/proprioceptive.jsonl)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dir"
+    },
+    {
       "file": "internal/engine/provider_mlx_supervised.go",
-      "line": 435,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*MLXSupervisedProvider).writePlist",
       "pattern": "dirname(\u003cHome\u003e/Library/LaunchAgents/\u003ccall:optStr\u003e.plist)",
@@ -1443,8 +1203,6 @@
     },
     {
       "file": "internal/engine/provider_mlx_supervised.go",
-      "line": 461,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "(*MLXSupervisedProvider).writePlist",
       "pattern": "\u003cHome\u003e/Library/LaunchAgents/\u003ccall:optStr\u003e.plist",
@@ -1455,32 +1213,6 @@
     },
     {
       "file": "internal/engine/remote_hydrate_spike.go",
-      "line": 195,
-      "column": 14,
-      "primitive": "os.CreateTemp",
-      "func": "streamFetch",
-      "pattern": "\u003cTempDir\u003e",
-      "category": "elsewhere",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "\"\""
-    },
-    {
-      "file": "internal/engine/remote_hydrate_spike.go",
-      "line": 204,
-      "column": 12,
-      "primitive": "io.Copy",
-      "func": "streamFetch",
-      "pattern": "\u003cTempDir\u003e",
-      "category": "elsewhere",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/engine/remote_hydrate_spike.go",
-      "line": 297,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "Promote",
       "pattern": "{bs.root}",
@@ -1491,8 +1223,6 @@
     },
     {
       "file": "internal/engine/remote_hydrate_spike.go",
-      "line": 303,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "Promote",
       "pattern": "{bs.root}/.authority",
@@ -1502,9 +1232,27 @@
       "raw": "marker"
     },
     {
+      "file": "internal/engine/remote_hydrate_spike.go",
+      "primitive": "io.Copy",
+      "func": "streamFetch",
+      "pattern": "\u003cTempDir\u003e",
+      "category": "elsewhere",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmp"
+    },
+    {
+      "file": "internal/engine/remote_hydrate_spike.go",
+      "primitive": "os.CreateTemp",
+      "func": "streamFetch",
+      "pattern": "\u003cTempDir\u003e",
+      "category": "elsewhere",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "\"\""
+    },
+    {
       "file": "internal/engine/room_board.go",
-      "line": 466,
-      "column": 12,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*RoomBoardStore).appendRoomEntryLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/rooms/events.jsonl",
@@ -1515,32 +1263,6 @@
     },
     {
       "file": "internal/engine/rotating_writer.go",
-      "line": 47,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "newRotatingWriter",
-      "pattern": "dirname({path})",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "filepath.Dir(path)"
-    },
-    {
-      "file": "internal/engine/rotating_writer.go",
-      "line": 50,
-      "column": 12,
-      "primitive": "os.OpenFile",
-      "func": "newRotatingWriter",
-      "pattern": "{path}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "path"
-    },
-    {
-      "file": "internal/engine/rotating_writer.go",
-      "line": 89,
-      "column": 13,
       "primitive": "os.OpenFile",
       "func": "(*rotatingWriter).Write",
       "pattern": "{path}",
@@ -1551,8 +1273,16 @@
     },
     {
       "file": "internal/engine/rotating_writer.go",
-      "line": 130,
-      "column": 7,
+      "primitive": "os.OpenFile",
+      "func": "(*rotatingWriter).rotateLocked",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "w.path"
+    },
+    {
+      "file": "internal/engine/rotating_writer.go",
       "primitive": "os.Rename",
       "func": "(*rotatingWriter).rotateLocked",
       "pattern": "\u003ccall:fmt.Sprintf\u003e",
@@ -1563,8 +1293,6 @@
     },
     {
       "file": "internal/engine/rotating_writer.go",
-      "line": 137,
-      "column": 15,
       "primitive": "os.Rename",
       "func": "(*rotatingWriter).rotateLocked",
       "pattern": "{path}.1",
@@ -1575,20 +1303,26 @@
     },
     {
       "file": "internal/engine/rotating_writer.go",
-      "line": 141,
-      "column": 16,
+      "primitive": "os.MkdirAll",
+      "func": "newRotatingWriter",
+      "pattern": "dirname({path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/engine/rotating_writer.go",
       "primitive": "os.OpenFile",
-      "func": "(*rotatingWriter).rotateLocked",
+      "func": "newRotatingWriter",
       "pattern": "{path}",
       "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:engine",
-      "raw": "w.path"
+      "raw": "path"
     },
     {
       "file": "internal/engine/run_board.go",
-      "line": 375,
-      "column": 13,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*RunBoardStore).commitLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/runs/events.jsonl",
@@ -1599,20 +1333,6 @@
     },
     {
       "file": "internal/engine/run_exec_hermes.go",
-      "line": 601,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "writeRunReport",
-      "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/run/runs/{runID}/report.md)",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "dir"
-    },
-    {
-      "file": "internal/engine/run_exec_hermes.go",
-      "line": 608,
-      "column": 14,
       "primitive": "os.CreateTemp",
       "func": "writeRunReport",
       "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/run/runs/{runID}/report.md)",
@@ -1623,8 +1343,16 @@
     },
     {
       "file": "internal/engine/run_exec_hermes.go",
-      "line": 621,
-      "column": 12,
+      "primitive": "os.MkdirAll",
+      "func": "writeRunReport",
+      "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/run/runs/{runID}/report.md)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/engine/run_exec_hermes.go",
       "primitive": "os.Rename",
       "func": "writeRunReport",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/run/runs/{runID}/report.md",
@@ -1635,8 +1363,6 @@
     },
     {
       "file": "internal/engine/serve.go",
-      "line": 1569,
-      "column": 19,
       "primitive": "os.MkdirTemp",
       "func": "(*Server).handleChat",
       "pattern": "\u003cTempDir\u003e",
@@ -1647,20 +1373,6 @@
     },
     {
       "file": "internal/engine/serve_attention.go",
-      "line": 46,
-      "column": 6,
-      "primitive": "os.MkdirAll",
-      "func": "newAttentionLog",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/run",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "dir"
-    },
-    {
-      "file": "internal/engine/serve_attention.go",
-      "line": 53,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "(*attentionLog).append",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/run/attention.jsonl",
@@ -1670,21 +1382,17 @@
       "raw": "l.path"
     },
     {
-      "file": "internal/engine/serve_blocks.go",
-      "line": 184,
-      "column": 18,
-      "primitive": "os.CreateTemp",
-      "func": "(*Server).handleBlockPut",
-      "pattern": "\u003cTempDir\u003e",
-      "category": "elsewhere",
+      "file": "internal/engine/serve_attention.go",
+      "primitive": "os.MkdirAll",
+      "func": "newAttentionLog",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/run",
+      "category": "cog",
       "resolved": true,
       "subsystem": "internal:engine",
-      "raw": "\"\""
+      "raw": "dir"
     },
     {
       "file": "internal/engine/serve_blocks.go",
-      "line": 195,
-      "column": 15,
       "primitive": "io.Copy",
       "func": "(*Server).handleBlockPut",
       "pattern": "\u003cTempDir\u003e",
@@ -1694,9 +1402,17 @@
       "raw": "tmpFile"
     },
     {
+      "file": "internal/engine/serve_blocks.go",
+      "primitive": "os.CreateTemp",
+      "func": "(*Server).handleBlockPut",
+      "pattern": "\u003cTempDir\u003e",
+      "category": "elsewhere",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "\"\""
+    },
+    {
       "file": "internal/engine/serve_claude_code.go",
-      "line": 460,
-      "column": 12,
       "primitive": "os.CreateTemp",
       "func": "writeTempMCPConfig",
       "pattern": "\u003cTempDir\u003e",
@@ -1707,8 +1423,6 @@
     },
     {
       "file": "internal/engine/serve_identity_grants.go",
-      "line": 744,
-      "column": 9,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*IdentityGrantRegistry).appendExtendEventLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/identity-grants/events.jsonl",
@@ -1719,8 +1433,6 @@
     },
     {
       "file": "internal/engine/serve_identity_grants.go",
-      "line": 802,
-      "column": 9,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*IdentityGrantRegistry).appendGrantEventLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/identity-grants/events.jsonl",
@@ -1731,8 +1443,6 @@
     },
     {
       "file": "internal/engine/serve_identity_grants.go",
-      "line": 846,
-      "column": 9,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*IdentityGrantRegistry).appendSupersessionEventLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/identity-grants/events.jsonl",
@@ -1743,8 +1453,6 @@
     },
     {
       "file": "internal/engine/serve_ledger_append.go",
-      "line": 201,
-      "column": 12,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "AppendLedgerEnvelope",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/room-archive/events.jsonl",
@@ -1755,8 +1463,6 @@
     },
     {
       "file": "internal/engine/serve_pairing.go",
-      "line": 147,
-      "column": 9,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*pairingStore).append",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/identity-pairing/events.jsonl",
@@ -1767,8 +1473,6 @@
     },
     {
       "file": "internal/engine/serve_share_links.go",
-      "line": 430,
-      "column": 9,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*ShareLinkStore).appendLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/identity-share-links/events.jsonl",
@@ -1779,8 +1483,6 @@
     },
     {
       "file": "internal/engine/session_journal.go",
-      "line": 145,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "NewSessionJournal",
       "pattern": "\u003ccall:DefaultSessionJournalDir\u003e",
@@ -1791,8 +1493,6 @@
     },
     {
       "file": "internal/engine/session_journal.go",
-      "line": 148,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "NewSessionJournal",
       "pattern": "\u003ccall:DefaultSessionJournalDir\u003e/\u003ccall:journalFileName\u003e.jsonl",
@@ -1803,8 +1503,6 @@
     },
     {
       "file": "internal/engine/stage_ui_supervisor.go",
-      "line": 548,
-      "column": 13,
       "primitive": "os.MkdirAll",
       "func": "(*stageUISupervisor).startChild",
       "pattern": "dirname({s.LogFile})",
@@ -1815,8 +1513,6 @@
     },
     {
       "file": "internal/engine/stage_ui_supervisor.go",
-      "line": 552,
-      "column": 15,
       "primitive": "os.OpenFile",
       "func": "(*stageUISupervisor).startChild",
       "pattern": "{s.LogFile}",
@@ -1827,8 +1523,6 @@
     },
     {
       "file": "internal/engine/stage_ui_supervisor.go",
-      "line": 981,
-      "column": 13,
       "primitive": "os.MkdirAll",
       "func": "writePidFile",
       "pattern": "dirname({s.PidFile})",
@@ -1839,8 +1533,6 @@
     },
     {
       "file": "internal/engine/stage_ui_supervisor.go",
-      "line": 985,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "writePidFile",
       "pattern": "{s.PidFile}",
@@ -1851,8 +1543,6 @@
     },
     {
       "file": "internal/engine/turn_storage.go",
-      "line": 250,
-      "column": 14,
       "primitive": "os.Create",
       "func": "PatchTurnSpeculative",
       "pattern": "\u003ccall:turnSidecarPath\u003e.tmp",
@@ -1863,8 +1553,6 @@
     },
     {
       "file": "internal/engine/turn_storage.go",
-      "line": 263,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "PatchTurnSpeculative",
       "pattern": "\u003ccall:turnSidecarPath\u003e",
@@ -1875,8 +1563,6 @@
     },
     {
       "file": "internal/engine/turn_storage.go",
-      "line": 352,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "appendTurnSidecar",
       "pattern": "dirname(\u003ccall:turnSidecarPath\u003e)",
@@ -1887,8 +1573,6 @@
     },
     {
       "file": "internal/engine/turn_storage.go",
-      "line": 361,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "appendTurnSidecar",
       "pattern": "\u003ccall:turnSidecarPath\u003e",
@@ -1899,8 +1583,6 @@
     },
     {
       "file": "internal/engine/worktree_spawn.go",
-      "line": 273,
-      "column": 9,
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*FilesystemLedgerWriter).EmitWorktreeEvent",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/worktree-reconciler/events.jsonl",
@@ -1911,8 +1593,6 @@
     },
     {
       "file": "internal/eval/mcp_tools.go",
-      "line": 375,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "writeDispatchTrigger",
       "pattern": "{p.root}/.cog/state",
@@ -1923,8 +1603,16 @@
     },
     {
       "file": "internal/eval/mcp_tools.go",
-      "line": 450,
-      "column": 12,
+      "primitive": "os.Rename",
+      "func": "writeFileAtomic",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:eval",
+      "raw": "path"
+    },
+    {
+      "file": "internal/eval/mcp_tools.go",
       "primitive": "os.WriteFile",
       "func": "writeFileAtomic",
       "pattern": "{path}.tmp",
@@ -1935,20 +1623,6 @@
     },
     {
       "file": "internal/eval/mcp_tools.go",
-      "line": 453,
-      "column": 12,
-      "primitive": "os.Rename",
-      "func": "writeFileAtomic",
-      "pattern": "{path}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:eval",
-      "raw": "path"
-    },
-    {
-      "file": "internal/eval/mcp_tools.go",
-      "line": 482,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "writePinBaseline",
       "pattern": "{p.root}/.cog/state",
@@ -1959,32 +1633,6 @@
     },
     {
       "file": "internal/linkfeed/linkfeed.go",
-      "line": 334,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "pullDiscordLinkFeed",
-      "pattern": "{root}/.cog/mem/semantic/inbox/links",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:linkfeed",
-      "raw": "inboxDir"
-    },
-    {
-      "file": "internal/linkfeed/linkfeed.go",
-      "line": 395,
-      "column": 14,
-      "primitive": "os.WriteFile",
-      "func": "pullDiscordLinkFeed",
-      "pattern": "{root}/.cog/mem/semantic/inbox/links/\u003ccall:fmt.Sprintf\u003e",
-      "category": "cog",
-      "resolved": false,
-      "subsystem": "internal:linkfeed",
-      "raw": "path"
-    },
-    {
-      "file": "internal/linkfeed/linkfeed.go",
-      "line": 538,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "enrichLink",
       "pattern": "{root}/.cog/mem/semantic/inbox/links/basename({p.Filename})",
@@ -1995,8 +1643,26 @@
     },
     {
       "file": "internal/linkfeed/linkfeed.go",
-      "line": 672,
-      "column": 9,
+      "primitive": "os.MkdirAll",
+      "func": "pullDiscordLinkFeed",
+      "pattern": "{root}/.cog/mem/semantic/inbox/links",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:linkfeed",
+      "raw": "inboxDir"
+    },
+    {
+      "file": "internal/linkfeed/linkfeed.go",
+      "primitive": "os.WriteFile",
+      "func": "pullDiscordLinkFeed",
+      "pattern": "{root}/.cog/mem/semantic/inbox/links/\u003ccall:fmt.Sprintf\u003e",
+      "category": "cog",
+      "resolved": false,
+      "subsystem": "internal:linkfeed",
+      "raw": "path"
+    },
+    {
+      "file": "internal/linkfeed/linkfeed.go",
       "primitive": "os.WriteFile",
       "func": "writeLinkFeedState",
       "pattern": "{root}/.cog/mem/semantic/research/link-feed-state.json",
@@ -2007,8 +1673,6 @@
     },
     {
       "file": "internal/providers/discord/discord_provider.go",
-      "line": 421,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "writeDiscordServerYAML",
       "pattern": "dirname({root}/.cog/config/discord/server.yaml)",
@@ -2019,8 +1683,6 @@
     },
     {
       "file": "internal/providers/discord/discord_provider.go",
-      "line": 424,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "writeDiscordServerYAML",
       "pattern": "{root}/.cog/config/discord/server.yaml",
@@ -2031,20 +1693,6 @@
     },
     {
       "file": "internal/providers/discord/discord_reconcile.go",
-      "line": 1243,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "writeState",
-      "pattern": "{root}/.cog/config/discord/.state.json.tmp",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "provider:discord",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/providers/discord/discord_reconcile.go",
-      "line": 1246,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "writeState",
       "pattern": "{root}/.cog/config/discord/.state.json",
@@ -2054,21 +1702,17 @@
       "raw": "sp"
     },
     {
-      "file": "internal/providers/pin/pin.go",
-      "line": 717,
-      "column": 12,
+      "file": "internal/providers/discord/discord_reconcile.go",
       "primitive": "os.WriteFile",
-      "func": "bumpPinFile",
-      "pattern": "{path}",
-      "category": "unanchored",
+      "func": "writeState",
+      "pattern": "{root}/.cog/config/discord/.state.json.tmp",
+      "category": "cog",
       "resolved": true,
-      "subsystem": "provider:pin",
-      "raw": "path"
+      "subsystem": "provider:discord",
+      "raw": "tmp"
     },
     {
       "file": "internal/providers/pin/pin.go",
-      "line": 1049,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "WritePinRecord",
       "pattern": "{root}/.cog/pins",
@@ -2079,8 +1723,6 @@
     },
     {
       "file": "internal/providers/pin/pin.go",
-      "line": 1059,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "WritePinRecord",
       "pattern": "{root}/.cog/pins/\u003ccall:sanitiseFilename\u003e.yaml",
@@ -2090,9 +1732,17 @@
       "raw": "path"
     },
     {
+      "file": "internal/providers/pin/pin.go",
+      "primitive": "os.WriteFile",
+      "func": "bumpPinFile",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:pin",
+      "raw": "path"
+    },
+    {
       "file": "internal/providers/selfupdate/outcome.go",
-      "line": 80,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "WriteProvenanceOutcome",
       "pattern": "dirname({root}/.cog/run/selfupdate-provenance.json)",
@@ -2103,20 +1753,6 @@
     },
     {
       "file": "internal/providers/selfupdate/outcome.go",
-      "line": 88,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "WriteProvenanceOutcome",
-      "pattern": "{root}/.cog/run/selfupdate-provenance.json.tmp",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "provider:selfupdate",
-      "raw": "tmp"
-    },
-    {
-      "file": "internal/providers/selfupdate/outcome.go",
-      "line": 91,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "WriteProvenanceOutcome",
       "pattern": "{root}/.cog/run/selfupdate-provenance.json",
@@ -2126,9 +1762,17 @@
       "raw": "path"
     },
     {
+      "file": "internal/providers/selfupdate/outcome.go",
+      "primitive": "os.WriteFile",
+      "func": "WriteProvenanceOutcome",
+      "pattern": "{root}/.cog/run/selfupdate-provenance.json.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "provider:selfupdate",
+      "raw": "tmp"
+    },
+    {
       "file": "internal/providers/selfupdate/spawn_unix.go",
-      "line": 38,
-      "column": 15,
       "primitive": "os.MkdirAll",
       "func": "spawnDetachedUpdater",
       "pattern": "dirname({root}/.cog/run/selfupdate.log)",
@@ -2139,8 +1783,6 @@
     },
     {
       "file": "internal/providers/selfupdate/spawn_unix.go",
-      "line": 43,
-      "column": 18,
       "primitive": "os.OpenFile",
       "func": "spawnDetachedUpdater",
       "pattern": "{logPath}",
@@ -2151,8 +1793,6 @@
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 741,
-      "column": 17,
       "primitive": "os.MkdirTemp",
       "func": "(*ghPagesStrategy).Deploy",
       "pattern": "\u003cTempDir\u003e",
@@ -2163,8 +1803,6 @@
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 760,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "(*ghPagesStrategy).Deploy",
       "pattern": "\u003cTempDir\u003e/.artifact-sha",
@@ -2175,8 +1813,6 @@
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 763,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "(*ghPagesStrategy).Deploy",
       "pattern": "\u003cTempDir\u003e/CNAME",
@@ -2187,32 +1823,16 @@
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 838,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "gateArtifact",
-      "pattern": "\u003cTempDir\u003e/.cogpublic",
-      "category": "elsewhere",
+      "primitive": "io.Copy",
+      "func": "copyFile",
+      "pattern": "{dst}",
+      "category": "unanchored",
       "resolved": true,
       "subsystem": "provider:site",
-      "raw": "stagedCfg"
+      "raw": "out"
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 949,
-      "column": 11,
-      "primitive": "os.MkdirAll",
-      "func": "func literal (line 939)",
-      "pattern": "{dst}/\u003ccall:filepath.Rel\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "provider:site",
-      "raw": "target"
-    },
-    {
-      "file": "internal/providers/site/site.go",
-      "line": 961,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "copyFile",
       "pattern": "dirname({dst})",
@@ -2223,8 +1843,6 @@
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 964,
-      "column": 14,
       "primitive": "os.OpenFile",
       "func": "copyFile",
       "pattern": "{dst}",
@@ -2235,44 +1853,26 @@
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 969,
-      "column": 11,
-      "primitive": "io.Copy",
-      "func": "copyFile",
-      "pattern": "{dst}",
-      "category": "unanchored",
+      "primitive": "os.MkdirAll",
+      "func": "func literal (line 939)",
+      "pattern": "{dst}/\u003ccall:filepath.Rel\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "provider:site",
+      "raw": "target"
+    },
+    {
+      "file": "internal/providers/site/site.go",
+      "primitive": "os.WriteFile",
+      "func": "gateArtifact",
+      "pattern": "\u003cTempDir\u003e/.cogpublic",
+      "category": "elsewhere",
       "resolved": true,
       "subsystem": "provider:site",
-      "raw": "out"
+      "raw": "stagedCfg"
     },
     {
       "file": "internal/providers/vitalsretention/store.go",
-      "line": 101,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "ensureVitalsGitignore",
-      "pattern": "{base}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "provider:vitalsretention",
-      "raw": "base"
-    },
-    {
-      "file": "internal/providers/vitalsretention/store.go",
-      "line": 113,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "ensureVitalsGitignore",
-      "pattern": "{base}/.gitignore",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "provider:vitalsretention",
-      "raw": "marker"
-    },
-    {
-      "file": "internal/providers/vitalsretention/store.go",
-      "line": 122,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "appendRow",
       "pattern": "{base}/\u003ccall:sanitizeNodeKey\u003e/raw/{name}",
@@ -2283,8 +1883,6 @@
     },
     {
       "file": "internal/providers/vitalsretention/store.go",
-      "line": 132,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "appendRow",
       "pattern": "\u003ccall:dayFilePath\u003e",
@@ -2295,20 +1893,26 @@
     },
     {
       "file": "internal/providers/vitalsretention/store.go",
-      "line": 151,
-      "column": 12,
       "primitive": "os.MkdirAll",
-      "func": "writeRows",
-      "pattern": "{base}/{nodeKey}/{toTier}/{metric}",
+      "func": "ensureVitalsGitignore",
+      "pattern": "{base}",
       "category": "unanchored",
       "resolved": true,
       "subsystem": "provider:vitalsretention",
-      "raw": "dir"
+      "raw": "base"
     },
     {
       "file": "internal/providers/vitalsretention/store.go",
-      "line": 158,
-      "column": 12,
+      "primitive": "os.WriteFile",
+      "func": "ensureVitalsGitignore",
+      "pattern": "{base}/.gitignore",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:vitalsretention",
+      "raw": "marker"
+    },
+    {
+      "file": "internal/providers/vitalsretention/store.go",
       "primitive": "os.Create",
       "func": "writeRows",
       "pattern": "\u003ccall:dayFilePath\u003e.tmp",
@@ -2319,8 +1923,16 @@
     },
     {
       "file": "internal/providers/vitalsretention/store.go",
-      "line": 185,
-      "column": 12,
+      "primitive": "os.MkdirAll",
+      "func": "writeRows",
+      "pattern": "{base}/{nodeKey}/{toTier}/{metric}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:vitalsretention",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/providers/vitalsretention/store.go",
       "primitive": "os.Rename",
       "func": "writeRows",
       "pattern": "\u003ccall:dayFilePath\u003e",
@@ -2331,56 +1943,6 @@
     },
     {
       "file": "internal/testkernel/experiment/injectors.go",
-      "line": 28,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "(MemoryFileDriftInjector).Inject",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/semantic",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:testkernel",
-      "raw": "dir"
-    },
-    {
-      "file": "internal/testkernel/experiment/injectors.go",
-      "line": 35,
-      "column": 13,
-      "primitive": "os.WriteFile",
-      "func": "(MemoryFileDriftInjector).Inject",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/semantic/\u003ccall:fmt.Sprintf\u003e",
-      "category": "cog",
-      "resolved": false,
-      "subsystem": "internal:testkernel",
-      "raw": "p"
-    },
-    {
-      "file": "internal/testkernel/experiment/injectors.go",
-      "line": 60,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "(WorktreeDivergenceInjector).Inject",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/semantic",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "internal:testkernel",
-      "raw": "dir"
-    },
-    {
-      "file": "internal/testkernel/experiment/injectors.go",
-      "line": 79,
-      "column": 13,
-      "primitive": "os.WriteFile",
-      "func": "(WorktreeDivergenceInjector).Inject",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/semantic/\u003ccall:fmt.Sprintf\u003e",
-      "category": "cog",
-      "resolved": false,
-      "subsystem": "internal:testkernel",
-      "raw": "p"
-    },
-    {
-      "file": "internal/testkernel/experiment/injectors.go",
-      "line": 101,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(ConfigDriftInjector).Inject",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/config",
@@ -2391,8 +1953,6 @@
     },
     {
       "file": "internal/testkernel/experiment/injectors.go",
-      "line": 105,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "(ConfigDriftInjector).Inject",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/config/kernel.yaml",
@@ -2403,8 +1963,26 @@
     },
     {
       "file": "internal/testkernel/experiment/injectors.go",
-      "line": 129,
-      "column": 12,
+      "primitive": "os.MkdirAll",
+      "func": "(MemoryFileDriftInjector).Inject",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/semantic",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:testkernel",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/testkernel/experiment/injectors.go",
+      "primitive": "os.WriteFile",
+      "func": "(MemoryFileDriftInjector).Inject",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/semantic/\u003ccall:fmt.Sprintf\u003e",
+      "category": "cog",
+      "resolved": false,
+      "subsystem": "internal:testkernel",
+      "raw": "p"
+    },
+    {
+      "file": "internal/testkernel/experiment/injectors.go",
       "primitive": "os.Symlink",
       "func": "(ProjectionSymlinkInjector).Inject",
       "pattern": "{p.TargetPath}",
@@ -2414,21 +1992,27 @@
       "raw": "p.TargetPath"
     },
     {
-      "file": "internal/testkernel/experiment/manifest.go",
-      "line": 41,
-      "column": 12,
+      "file": "internal/testkernel/experiment/injectors.go",
       "primitive": "os.MkdirAll",
-      "func": "RunDir",
-      "pattern": "{root}/first-instruments-runs/{runID}",
-      "category": "unanchored",
+      "func": "(WorktreeDivergenceInjector).Inject",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/semantic",
+      "category": "cog",
       "resolved": true,
       "subsystem": "internal:testkernel",
       "raw": "dir"
     },
     {
+      "file": "internal/testkernel/experiment/injectors.go",
+      "primitive": "os.WriteFile",
+      "func": "(WorktreeDivergenceInjector).Inject",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/mem/semantic/\u003ccall:fmt.Sprintf\u003e",
+      "category": "cog",
+      "resolved": false,
+      "subsystem": "internal:testkernel",
+      "raw": "p"
+    },
+    {
       "file": "internal/testkernel/experiment/manifest.go",
-      "line": 103,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "NewObservationWriter",
       "pattern": "{root}/first-instruments-runs/{runID}/observations.jsonl",
@@ -2438,9 +2022,17 @@
       "raw": "path"
     },
     {
+      "file": "internal/testkernel/experiment/manifest.go",
+      "primitive": "os.MkdirAll",
+      "func": "RunDir",
+      "pattern": "{root}/first-instruments-runs/{runID}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:testkernel",
+      "raw": "dir"
+    },
+    {
       "file": "internal/testkernel/testkernel.go",
-      "line": 581,
-      "column": 13,
       "primitive": "os.MkdirAll",
       "func": "makeMinimalWorkspace",
       "pattern": "{d}",
@@ -2451,20 +2043,6 @@
     },
     {
       "file": "internal/testkernel/testkernel.go",
-      "line": 588,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "makeMinimalWorkspace",
-      "pattern": "\u003ccall:t.TempDir\u003e/projects/cog_lab_package/identities/identity_test.md",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "internal:testkernel",
-      "raw": "identityFile"
-    },
-    {
-      "file": "internal/testkernel/testkernel.go",
-      "line": 593,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "makeMinimalWorkspace",
       "pattern": "\u003ccall:t.TempDir\u003e/.cog/config/identity.yaml",
@@ -2474,9 +2052,17 @@
       "raw": "filepath.Join(root, \".cog\", \"config\", \"identity.yaml\")"
     },
     {
+      "file": "internal/testkernel/testkernel.go",
+      "primitive": "os.WriteFile",
+      "func": "makeMinimalWorkspace",
+      "pattern": "\u003ccall:t.TempDir\u003e/projects/cog_lab_package/identities/identity_test.md",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:testkernel",
+      "raw": "identityFile"
+    },
+    {
       "file": "pkg/alias/alias.go",
-      "line": 323,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "writeFile",
       "pattern": "dirname({m.nodeDir}/aliases.yaml)",
@@ -2487,20 +2073,6 @@
     },
     {
       "file": "pkg/alias/alias.go",
-      "line": 328,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "writeFile",
-      "pattern": "{m.nodeDir}/aliases.yaml.tmp.\u003ccall:fmt.Sprintf\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "pkg:alias",
-      "raw": "tmp"
-    },
-    {
-      "file": "pkg/alias/alias.go",
-      "line": 331,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "writeFile",
       "pattern": "{m.nodeDir}/aliases.yaml",
@@ -2510,9 +2082,17 @@
       "raw": "path"
     },
     {
+      "file": "pkg/alias/alias.go",
+      "primitive": "os.WriteFile",
+      "func": "writeFile",
+      "pattern": "{m.nodeDir}/aliases.yaml.tmp.\u003ccall:fmt.Sprintf\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "pkg:alias",
+      "raw": "tmp"
+    },
+    {
       "file": "pkg/cogblock/ledger.go",
-      "line": 230,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "AppendEvent",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:pathsafe.SanitizeComponent\u003e",
@@ -2523,8 +2103,6 @@
     },
     {
       "file": "pkg/cogblock/ledger.go",
-      "line": 280,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "AppendEvent",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:pathsafe.SanitizeComponent\u003e/events.jsonl",
@@ -2535,8 +2113,6 @@
     },
     {
       "file": "pkg/cogdoc_review/abstract.go",
-      "line": 446,
-      "column": 10,
       "primitive": "os.WriteFile",
       "func": "WriteAbstractToFrontmatter",
       "pattern": "{path}",
@@ -2547,8 +2123,6 @@
     },
     {
       "file": "pkg/cogdoc_review/abstract.go",
-      "line": 452,
-      "column": 9,
       "primitive": "os.WriteFile",
       "func": "WriteAbstractToFrontmatter",
       "pattern": "{path}",
@@ -2559,80 +2133,6 @@
     },
     {
       "file": "pkg/coordination/coordination.go",
-      "line": 66,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "CreateClaim",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/claims",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "pkg:coordination",
-      "raw": "claimDir"
-    },
-    {
-      "file": "pkg/coordination/coordination.go",
-      "line": 93,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "CreateClaim",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/claims/\u003ccall:pathToClaim\u003e",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "pkg:coordination",
-      "raw": "claimFile"
-    },
-    {
-      "file": "pkg/coordination/coordination.go",
-      "line": 197,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "CreateCheckpoint",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/signals/checkpoint/{name}",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "pkg:coordination",
-      "raw": "signalDir"
-    },
-    {
-      "file": "pkg/coordination/coordination.go",
-      "line": 205,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "CreateCheckpoint",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/signals/checkpoint/{name}/\u003ccall:AgentID\u003e",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "pkg:coordination",
-      "raw": "signalFile"
-    },
-    {
-      "file": "pkg/coordination/coordination.go",
-      "line": 249,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "CreateHandoff",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/handoffs",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "pkg:coordination",
-      "raw": "handoffDir"
-    },
-    {
-      "file": "pkg/coordination/coordination.go",
-      "line": 269,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "CreateHandoff",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/handoffs/\u003ccall:fmt.Sprintf\u003e",
-      "category": "cog",
-      "resolved": false,
-      "subsystem": "pkg:coordination",
-      "raw": "handoffFile"
-    },
-    {
-      "file": "pkg/coordination/coordination.go",
-      "line": 319,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "AcceptHandoff",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/handoffs/archive",
@@ -2643,8 +2143,6 @@
     },
     {
       "file": "pkg/coordination/coordination.go",
-      "line": 326,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "AcceptHandoff",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/handoffs/archive/{handoffFile}",
@@ -2655,8 +2153,6 @@
     },
     {
       "file": "pkg/coordination/coordination.go",
-      "line": 343,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "CreateBroadcast",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/broadcasts/{channel}",
@@ -2667,8 +2163,6 @@
     },
     {
       "file": "pkg/coordination/coordination.go",
-      "line": 362,
-      "column": 12,
       "primitive": "os.WriteFile",
       "func": "CreateBroadcast",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/broadcasts/{channel}/\u003ccall:fmt.Sprintf\u003e",
@@ -2678,9 +2172,67 @@
       "raw": "broadcastFile"
     },
     {
+      "file": "pkg/coordination/coordination.go",
+      "primitive": "os.MkdirAll",
+      "func": "CreateCheckpoint",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/signals/checkpoint/{name}",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "pkg:coordination",
+      "raw": "signalDir"
+    },
+    {
+      "file": "pkg/coordination/coordination.go",
+      "primitive": "os.WriteFile",
+      "func": "CreateCheckpoint",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/signals/checkpoint/{name}/\u003ccall:AgentID\u003e",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "pkg:coordination",
+      "raw": "signalFile"
+    },
+    {
+      "file": "pkg/coordination/coordination.go",
+      "primitive": "os.MkdirAll",
+      "func": "CreateClaim",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/claims",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "pkg:coordination",
+      "raw": "claimDir"
+    },
+    {
+      "file": "pkg/coordination/coordination.go",
+      "primitive": "os.WriteFile",
+      "func": "CreateClaim",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/claims/\u003ccall:pathToClaim\u003e",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "pkg:coordination",
+      "raw": "claimFile"
+    },
+    {
+      "file": "pkg/coordination/coordination.go",
+      "primitive": "os.MkdirAll",
+      "func": "CreateHandoff",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/handoffs",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "pkg:coordination",
+      "raw": "handoffDir"
+    },
+    {
+      "file": "pkg/coordination/coordination.go",
+      "primitive": "os.WriteFile",
+      "func": "CreateHandoff",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/handoffs/\u003ccall:fmt.Sprintf\u003e",
+      "category": "cog",
+      "resolved": false,
+      "subsystem": "pkg:coordination",
+      "raw": "handoffFile"
+    },
+    {
       "file": "pkg/filelock/lock.go",
-      "line": 54,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "Acquire",
       "pattern": "{path}",
@@ -2691,8 +2243,6 @@
     },
     {
       "file": "pkg/modality/supervisor.go",
-      "line": 94,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*ProcessSupervisor).Start",
       "pattern": "{m.logDir}",
@@ -2703,20 +2253,6 @@
     },
     {
       "file": "pkg/modality/wire.go",
-      "line": 246,
-      "column": 12,
-      "primitive": "os.OpenFile",
-      "func": "drainStderr",
-      "pattern": "{stderrLogPath}",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "pkg:modality",
-      "raw": "path"
-    },
-    {
-      "file": "pkg/modality/wire.go",
-      "line": 251,
-      "column": 9,
       "primitive": "io.Copy",
       "func": "drainStderr",
       "pattern": "{stderrLogPath}",
@@ -2726,9 +2262,17 @@
       "raw": "f"
     },
     {
+      "file": "pkg/modality/wire.go",
+      "primitive": "os.OpenFile",
+      "func": "drainStderr",
+      "pattern": "{stderrLogPath}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "pkg:modality",
+      "raw": "path"
+    },
+    {
       "file": "pkg/substrate/bep/cmd/bep-cert/main.go",
-      "line": 103,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "runGen",
       "pattern": "\u003ccall:bep.ExpandCertDir\u003e",
@@ -2739,8 +2283,6 @@
     },
     {
       "file": "pkg/substrate/bep/index.go",
-      "line": 335,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "PersistIndex",
       "pattern": "{stateDir}",
@@ -2751,20 +2293,6 @@
     },
     {
       "file": "pkg/substrate/bep/index.go",
-      "line": 352,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "PersistIndex",
-      "pattern": "{stateDir}/index.json.tmp",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "pkg:substrate",
-      "raw": "tmpPath"
-    },
-    {
-      "file": "pkg/substrate/bep/index.go",
-      "line": 355,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "PersistIndex",
       "pattern": "{stateDir}/index.json",
@@ -2774,9 +2302,17 @@
       "raw": "path"
     },
     {
+      "file": "pkg/substrate/bep/index.go",
+      "primitive": "os.WriteFile",
+      "func": "PersistIndex",
+      "pattern": "{stateDir}/index.json.tmp",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "pkg:substrate",
+      "raw": "tmpPath"
+    },
+    {
       "file": "pkg/substrate/bep/tls.go",
-      "line": 61,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "GenerateBEPCert",
       "pattern": "{certDir}",
@@ -2787,8 +2323,6 @@
     },
     {
       "file": "pkg/substrate/bep/tls.go",
-      "line": 124,
-      "column": 12,
       "primitive": "os.OpenFile",
       "func": "writeFileAtomic",
       "pattern": "dirname({path})/\u003ccall:fmt.Sprintf\u003e",
@@ -2799,8 +2333,6 @@
     },
     {
       "file": "pkg/substrate/bep/tls.go",
-      "line": 143,
-      "column": 13,
       "primitive": "os.Rename",
       "func": "writeFileAtomic",
       "pattern": "{path}",
@@ -2811,8 +2343,6 @@
     },
     {
       "file": "pkg/substrate/reconcile/state.go",
-      "line": 80,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "AcquireStateLock",
       "pattern": "dirname({root}/.cog/config/{resourceType}/.state.json.lock)",
@@ -2823,8 +2353,6 @@
     },
     {
       "file": "pkg/substrate/reconcile/state.go",
-      "line": 118,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "WriteState",
       "pattern": "dirname({root}/.cog/config/{res.Name}/.state.json)",
@@ -2835,20 +2363,6 @@
     },
     {
       "file": "pkg/substrate/reconcile/state.go",
-      "line": 124,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "WriteState",
-      "pattern": "{root}/.cog/config/{res.Name}/.state.json.tmp",
-      "category": "cog",
-      "resolved": true,
-      "subsystem": "pkg:substrate",
-      "raw": "tmp"
-    },
-    {
-      "file": "pkg/substrate/reconcile/state.go",
-      "line": 127,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "WriteState",
       "pattern": "{root}/.cog/config/{res.Name}/.state.json",
@@ -2858,9 +2372,17 @@
       "raw": "sp"
     },
     {
+      "file": "pkg/substrate/reconcile/state.go",
+      "primitive": "os.WriteFile",
+      "func": "WriteState",
+      "pattern": "{root}/.cog/config/{res.Name}/.state.json.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "pkg:substrate",
+      "raw": "tmp"
+    },
+    {
       "file": "sdk/cogos.go",
-      "line": 414,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*memoryProjector).setMemory",
       "pattern": "dirname({root}/.cog/mem/{uri.Path}.cog.md.md)",
@@ -2871,8 +2393,6 @@
     },
     {
       "file": "sdk/cogos.go",
-      "line": 469,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "writeAtomicFile",
       "pattern": "dirname({root}/.cog/mem/{uri.Path}.cog.md.md)",
@@ -2883,20 +2403,6 @@
     },
     {
       "file": "sdk/cogos.go",
-      "line": 474,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "writeAtomicFile",
-      "pattern": "{root}/.cog/mem/{uri.Path}.cog.md.md\u003ccall:fmt.Sprintf\u003e",
-      "category": "cog",
-      "resolved": false,
-      "subsystem": "sdk",
-      "raw": "tmpPath"
-    },
-    {
-      "file": "sdk/cogos.go",
-      "line": 478,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "writeAtomicFile",
       "pattern": "{root}/.cog/mem/{uri.Path}.cog.md.md",
@@ -2906,9 +2412,17 @@
       "raw": "path"
     },
     {
+      "file": "sdk/cogos.go",
+      "primitive": "os.WriteFile",
+      "func": "writeAtomicFile",
+      "pattern": "{root}/.cog/mem/{uri.Path}.cog.md.md\u003ccall:fmt.Sprintf\u003e",
+      "category": "cog",
+      "resolved": false,
+      "subsystem": "sdk",
+      "raw": "tmpPath"
+    },
+    {
       "file": "sdk/constellation/db.go",
-      "line": 35,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "Open",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state",
@@ -2919,8 +2433,6 @@
     },
     {
       "file": "sdk/constellation/db.go",
-      "line": 42,
-      "column": 13,
       "primitive": "sql.Open(sqlite3)",
       "func": "Open",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?_journal_mode=WAL\u0026_busy_timeout=5000",
@@ -2931,8 +2443,6 @@
     },
     {
       "file": "sdk/constellation/store_guard.go",
-      "line": 201,
-      "column": 13,
       "primitive": "sql.Open(sqlite3)",
       "func": "checkStoreIntegrity",
       "pattern": "\u003ccall:fmt.Sprintf\u003e",
@@ -2943,8 +2453,6 @@
     },
     {
       "file": "sdk/constellation/store_guard.go",
-      "line": 266,
-      "column": 12,
       "primitive": "os.Rename",
       "func": "renameAside",
       "pattern": "{target}",
@@ -2955,34 +2463,8 @@
     },
     {
       "file": "sdk/internal/fs/fs.go",
-      "line": 23,
-      "column": 12,
-      "primitive": "os.MkdirAll",
-      "func": "WriteAtomic",
-      "pattern": "dirname({path})",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "sdk",
-      "raw": "dir"
-    },
-    {
-      "file": "sdk/internal/fs/fs.go",
-      "line": 29,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "WriteAtomic",
-      "pattern": "{path}\u003ccall:fmt.Sprintf\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "sdk",
-      "raw": "tmpPath"
-    },
-    {
-      "file": "sdk/internal/fs/fs.go",
-      "line": 34,
-      "column": 12,
-      "primitive": "os.Rename",
-      "func": "WriteAtomic",
+      "primitive": "os.OpenFile",
+      "func": "AppendLine",
       "pattern": "{path}",
       "category": "unanchored",
       "resolved": true,
@@ -2991,8 +2473,6 @@
     },
     {
       "file": "sdk/internal/fs/fs.go",
-      "line": 106,
-      "column": 9,
       "primitive": "os.MkdirAll",
       "func": "EnsureDir",
       "pattern": "dirname({path})",
@@ -3003,10 +2483,18 @@
     },
     {
       "file": "sdk/internal/fs/fs.go",
-      "line": 116,
-      "column": 12,
-      "primitive": "os.OpenFile",
-      "func": "AppendLine",
+      "primitive": "os.MkdirAll",
+      "func": "WriteAtomic",
+      "pattern": "dirname({path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "sdk",
+      "raw": "dir"
+    },
+    {
+      "file": "sdk/internal/fs/fs.go",
+      "primitive": "os.Rename",
+      "func": "WriteAtomic",
       "pattern": "{path}",
       "category": "unanchored",
       "resolved": true,
@@ -3014,9 +2502,17 @@
       "raw": "path"
     },
     {
+      "file": "sdk/internal/fs/fs.go",
+      "primitive": "os.WriteFile",
+      "func": "WriteAtomic",
+      "pattern": "{path}\u003ccall:fmt.Sprintf\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "sdk",
+      "raw": "tmpPath"
+    },
+    {
       "file": "sdk/kernel.go",
-      "line": 271,
-      "column": 12,
       "primitive": "os.MkdirAll",
       "func": "(*Kernel).WriteFile",
       "pattern": "dirname({root}/{relativePath})",
@@ -3027,20 +2523,6 @@
     },
     {
       "file": "sdk/kernel.go",
-      "line": 276,
-      "column": 12,
-      "primitive": "os.WriteFile",
-      "func": "(*Kernel).WriteFile",
-      "pattern": "{root}/{relativePath}\u003ccall:fmt.Sprintf\u003e",
-      "category": "dynamic",
-      "resolved": false,
-      "subsystem": "sdk",
-      "raw": "tmpPath"
-    },
-    {
-      "file": "sdk/kernel.go",
-      "line": 280,
-      "column": 9,
       "primitive": "os.Rename",
       "func": "(*Kernel).WriteFile",
       "pattern": "{root}/{relativePath}",
@@ -3050,9 +2532,17 @@
       "raw": "fullPath"
     },
     {
+      "file": "sdk/kernel.go",
+      "primitive": "os.WriteFile",
+      "func": "(*Kernel).WriteFile",
+      "pattern": "{root}/{relativePath}\u003ccall:fmt.Sprintf\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "sdk",
+      "raw": "tmpPath"
+    },
+    {
       "file": "sdk/thread.go",
-      "line": 182,
-      "column": 12,
       "primitive": "os.Create",
       "func": "(*threadProjector).setThread",
       "pattern": "\u003ccall:p.threadPath\u003e",
@@ -3086,8 +2576,6 @@
   "subprocess_sites": [
     {
       "file": "envspec/envspec.go",
-      "line": 258,
-      "column": 9,
       "func": "Exec",
       "subsystem": "other",
       "raw": "exec.Command(name, args...)",
@@ -3096,8 +2584,6 @@
     },
     {
       "file": "envspec/resolvers.go",
-      "line": 165,
-      "column": 9,
       "func": "(*BitwardenCLIResolver).Resolve",
       "subsystem": "other",
       "raw": "exec.CommandContext(ctx, bw, \"get\", \"password\", name)",
@@ -3106,8 +2592,6 @@
     },
     {
       "file": "envspec/resolvers.go",
-      "line": 305,
-      "column": 9,
       "func": "(*KeychainResolver).get",
       "subsystem": "other",
       "raw": "exec.CommandContext(ctx, \"security\", \"find-generic-password\", \"-s\", r.service, \"-a\", account, \"-w\")",
@@ -3116,8 +2600,6 @@
     },
     {
       "file": "envspec/resolvers.go",
-      "line": 321,
-      "column": 9,
       "func": "(*KeychainResolver).set",
       "subsystem": "other",
       "raw": "exec.CommandContext(ctx, \"security\", \"add-generic-password\", \"-s\", r.service, \"-a\", account, \"-w\", value, \"-U\")",
@@ -3126,8 +2608,6 @@
     },
     {
       "file": "harness/codex.go",
-      "line": 324,
-      "column": 9,
       "func": "(*Harness).runCodexInference",
       "subsystem": "harness",
       "raw": "exec.CommandContext(ctx, CodexCommand, args...)",
@@ -3136,8 +2616,6 @@
     },
     {
       "file": "harness/codex.go",
-      "line": 471,
-      "column": 9,
       "func": "(*Harness).runCodexInferenceStream",
       "subsystem": "harness",
       "raw": "exec.CommandContext(ctx, CodexCommand, args...)",
@@ -3146,8 +2624,6 @@
     },
     {
       "file": "harness/harness.go",
-      "line": 422,
-      "column": 9,
       "func": "(*Harness).RunInference",
       "subsystem": "harness",
       "raw": "exec.CommandContext(ctx, ClaudeCommand, args...)",
@@ -3156,8 +2632,6 @@
     },
     {
       "file": "harness/harness.go",
-      "line": 856,
-      "column": 9,
       "func": "(*Harness).RunInferenceStream",
       "subsystem": "harness",
       "raw": "exec.CommandContext(ctx, ClaudeCommand, args...)",
@@ -3166,8 +2640,6 @@
     },
     {
       "file": "internal/acp/claudecli.go",
-      "line": 99,
-      "column": 9,
       "func": "Spawn",
       "subsystem": "internal:acp",
       "raw": "exec.CommandContext(ctx, bin, args...)",
@@ -3176,8 +2648,6 @@
     },
     {
       "file": "internal/coherence/coherence.go",
-      "line": 95,
-      "column": 9,
       "func": "gitCmd",
       "subsystem": "internal:coherence",
       "raw": "exec.CommandContext(ctx, \"git\", args...)",
@@ -3186,8 +2656,6 @@
     },
     {
       "file": "internal/engine/cli_doctor_inference.go",
-      "line": 325,
-      "column": 10,
       "func": "checkArgvContracts",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binPath, args...)",
@@ -3196,18 +2664,6 @@
     },
     {
       "file": "internal/engine/cli_doctor_secrets.go",
-      "line": 382,
-      "column": 9,
-      "func": "gitTracked",
-      "subsystem": "internal:engine",
-      "raw": "exec.Command(\"git\", \"-C\", dir, \"ls-files\", \"--error-unmatch\", filepath.Base(path))",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/cli_doctor_secrets.go",
-      "line": 389,
-      "column": 9,
       "func": "gitIgnored",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"git\", \"-C\", dir, \"check-ignore\", \"-q\", filepath.Base(path))",
@@ -3215,19 +2671,15 @@
       "dir_known": false
     },
     {
-      "file": "internal/engine/cli_doctor_syncthing.go",
-      "line": 85,
-      "column": 14,
-      "func": "findSyncthingProcesses",
+      "file": "internal/engine/cli_doctor_secrets.go",
+      "func": "gitTracked",
       "subsystem": "internal:engine",
-      "raw": "exec.Command(\"tasklist\", \"/FI\", \"IMAGENAME eq syncthing.exe\", \"/FO\", \"CSV\", \"/NH\")",
+      "raw": "exec.Command(\"git\", \"-C\", dir, \"ls-files\", \"--error-unmatch\", filepath.Base(path))",
       "dir": "",
       "dir_known": false
     },
     {
       "file": "internal/engine/cli_doctor_syncthing.go",
-      "line": 98,
-      "column": 14,
       "func": "findSyncthingProcesses",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"pgrep\", \"-x\", \"syncthing\")",
@@ -3235,9 +2687,15 @@
       "dir_known": false
     },
     {
+      "file": "internal/engine/cli_doctor_syncthing.go",
+      "func": "findSyncthingProcesses",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"tasklist\", \"/FI\", \"IMAGENAME eq syncthing.exe\", \"/FO\", \"CSV\", \"/NH\")",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/engine/cli_reconcile.go",
-      "line": 271,
-      "column": 9,
       "func": "reconcileResolveWorkspace",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"git\", \"rev-parse\", \"--show-toplevel\")",
@@ -3246,8 +2704,6 @@
     },
     {
       "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 422,
-      "column": 9,
       "func": "runLaunchctlKick",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"launchctl\", \"kickstart\", \"-k\", domainTarget)",
@@ -3256,8 +2712,6 @@
     },
     {
       "file": "internal/engine/cli_selfupdate_unix.go",
-      "line": 673,
-      "column": 14,
       "func": "smokeTestVersion",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binPath, \"version\")",
@@ -3266,8 +2720,6 @@
     },
     {
       "file": "internal/engine/daemon_detach_unix.go",
-      "line": 55,
-      "column": 9,
       "func": "detachProcess",
       "subsystem": "internal:engine",
       "raw": "exec.Command(exe, args...)",
@@ -3276,48 +2728,6 @@
     },
     {
       "file": "internal/engine/daemon_lifecycle.go",
-      "line": 424,
-      "column": 9,
-      "func": "(*NerdctlRuntime).Start",
-      "subsystem": "internal:engine",
-      "raw": "exec.Command(n.bin, args...)",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/daemon_lifecycle.go",
-      "line": 433,
-      "column": 9,
-      "func": "(*NerdctlRuntime).Stop",
-      "subsystem": "internal:engine",
-      "raw": "exec.Command(n.bin, \"stop\", containerID)",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/daemon_lifecycle.go",
-      "line": 442,
-      "column": 9,
-      "func": "(*NerdctlRuntime).Status",
-      "subsystem": "internal:engine",
-      "raw": "exec.Command(n.bin, \"inspect\", containerID)",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/daemon_lifecycle.go",
-      "line": 477,
-      "column": 9,
-      "func": "(*NerdctlRuntime).Logs",
-      "subsystem": "internal:engine",
-      "raw": "exec.Command(n.bin, args...)",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/daemon_lifecycle.go",
-      "line": 492,
-      "column": 9,
       "func": "(*NerdctlRuntime).Exec",
       "subsystem": "internal:engine",
       "raw": "exec.Command(n.bin, args...)",
@@ -3326,8 +2736,14 @@
     },
     {
       "file": "internal/engine/daemon_lifecycle.go",
-      "line": 501,
-      "column": 9,
+      "func": "(*NerdctlRuntime).Logs",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(n.bin, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/daemon_lifecycle.go",
       "func": "(*NerdctlRuntime).Pull",
       "subsystem": "internal:engine",
       "raw": "exec.Command(n.bin, \"pull\", image)",
@@ -3335,19 +2751,31 @@
       "dir_known": false
     },
     {
-      "file": "internal/engine/daemon_stop_windows.go",
-      "line": 37,
-      "column": 14,
-      "func": "stopBareMetalPID",
+      "file": "internal/engine/daemon_lifecycle.go",
+      "func": "(*NerdctlRuntime).Start",
       "subsystem": "internal:engine",
-      "raw": "exec.Command(\"taskkill\", \"/PID\", strconv.Itoa(pid))",
+      "raw": "exec.Command(n.bin, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/daemon_lifecycle.go",
+      "func": "(*NerdctlRuntime).Status",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(n.bin, \"inspect\", containerID)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/daemon_lifecycle.go",
+      "func": "(*NerdctlRuntime).Stop",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(n.bin, \"stop\", containerID)",
       "dir": "",
       "dir_known": false
     },
     {
       "file": "internal/engine/daemon_stop_windows.go",
-      "line": 56,
-      "column": 11,
       "func": "stopBareMetalPID",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"taskkill\", \"/F\", \"/PID\", strconv.Itoa(pid))",
@@ -3356,8 +2784,14 @@
     },
     {
       "file": "internal/engine/daemon_stop_windows.go",
-      "line": 77,
-      "column": 14,
+      "func": "stopBareMetalPID",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"taskkill\", \"/PID\", strconv.Itoa(pid))",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/daemon_stop_windows.go",
       "func": "windowsPIDAlive",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"tasklist\", \"/FI\", fmt.Sprintf(\"PID eq %d\", pid), \"/NH\")",
@@ -3366,8 +2800,6 @@
     },
     {
       "file": "internal/engine/managed_session_drain.go",
-      "line": 338,
-      "column": 15,
       "func": "func literal (line 337)",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"git\", append([]string{\"-C\", rec.Worktree}, args...)...)",
@@ -3376,18 +2808,6 @@
     },
     {
       "file": "internal/engine/managed_session_hermes.go",
-      "line": 314,
-      "column": 9,
-      "func": "(*hermesProcess).start",
-      "subsystem": "internal:engine",
-      "raw": "exec.Command(argv[0], argv[1:]...)",
-      "dir": "{cwd}",
-      "dir_known": true
-    },
-    {
-      "file": "internal/engine/managed_session_hermes.go",
-      "line": 1928,
-      "column": 9,
       "func": "(*HermesACPDriver).runClassProbe",
       "subsystem": "internal:engine",
       "raw": "exec.Command(argv[0], argv[1:]...)",
@@ -3395,9 +2815,15 @@
       "dir_known": true
     },
     {
+      "file": "internal/engine/managed_session_hermes.go",
+      "func": "(*hermesProcess).start",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(argv[0], argv[1:]...)",
+      "dir": "{cwd}",
+      "dir_known": true
+    },
+    {
       "file": "internal/engine/managed_session_procs.go",
-      "line": 46,
-      "column": 14,
       "func": "psSnapshot",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"ps\", \"-A\", \"-o\", \"pid=,ppid=,rss=\")",
@@ -3406,8 +2832,6 @@
     },
     {
       "file": "internal/engine/mcp_architecture.go",
-      "line": 156,
-      "column": 9,
       "func": "(*MCPServer).execArchitectureTool",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"python3\", cmdArgs...)",
@@ -3416,8 +2840,6 @@
     },
     {
       "file": "internal/engine/mcp_modality_proxy.go",
-      "line": 879,
-      "column": 9,
       "func": "(*modalityProxy).playAudio",
       "subsystem": "internal:engine",
       "raw": "exec.Command(player, args...)",
@@ -3426,8 +2848,6 @@
     },
     {
       "file": "internal/engine/mcp_server.go",
-      "line": 3268,
-      "column": 10,
       "func": "(*MCPServer).toolGrepFiles",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, rgPath, args...)",
@@ -3436,8 +2856,6 @@
     },
     {
       "file": "internal/engine/memory.go",
-      "line": 21,
-      "column": 15,
       "func": "MemorySearch",
       "subsystem": "internal:engine",
       "raw": "exec.Command(cogScript, \"memory\", \"search\", query)",
@@ -3446,8 +2864,6 @@
     },
     {
       "file": "internal/engine/node_cmd.go",
-      "line": 124,
-      "column": 14,
       "func": "findPIDOnPort",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"lsof\", \"-ti\", fmt.Sprintf(\":%d\", port))",
@@ -3456,18 +2872,6 @@
     },
     {
       "file": "internal/engine/node_cmd.go",
-      "line": 136,
-      "column": 14,
-      "func": "processUptime",
-      "subsystem": "internal:engine",
-      "raw": "exec.Command(\"ps\", \"-o\", \"etime=\", \"-p\", pid)",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/node_cmd.go",
-      "line": 185,
-      "column": 14,
       "func": "processName",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"ps\", \"-o\", \"comm=\", \"-p\", pid)",
@@ -3475,19 +2879,15 @@
       "dir_known": false
     },
     {
-      "file": "internal/engine/podman_runtime.go",
-      "line": 71,
-      "column": 10,
-      "func": "func literal (line 70)",
+      "file": "internal/engine/node_cmd.go",
+      "func": "processUptime",
       "subsystem": "internal:engine",
-      "raw": "exec.Command(p.bin, args...)",
+      "raw": "exec.Command(\"ps\", \"-o\", \"etime=\", \"-p\", pid)",
       "dir": "",
       "dir_known": false
     },
     {
       "file": "internal/engine/podman_runtime.go",
-      "line": 231,
-      "column": 9,
       "func": "(*PodmanRuntime).Logs",
       "subsystem": "internal:engine",
       "raw": "exec.Command(p.bin, p.global(args...)...)",
@@ -3495,9 +2895,15 @@
       "dir_known": false
     },
     {
+      "file": "internal/engine/podman_runtime.go",
+      "func": "func literal (line 70)",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(p.bin, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/engine/projection_compiler.go",
-      "line": 388,
-      "column": 9,
       "func": "parseCogdoc",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"python3\", cogblockPath, \"parse\", sourcePath)",
@@ -3506,18 +2912,6 @@
     },
     {
       "file": "internal/engine/provider_claudecode.go",
-      "line": 69,
-      "column": 9,
-      "func": "func literal (line 68)",
-      "subsystem": "internal:engine",
-      "raw": "exec.CommandContext(ctx, binary, \"auth\", \"status\", \"--json\")",
-      "dir": "{home}",
-      "dir_known": true
-    },
-    {
-      "file": "internal/engine/provider_claudecode.go",
-      "line": 208,
-      "column": 9,
       "func": "(*ClaudeCodeProvider).Ping",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, p.cliBinary, \"--version\")",
@@ -3525,19 +2919,15 @@
       "dir_known": false
     },
     {
-      "file": "internal/engine/provider_claudeoauth.go",
-      "line": 224,
-      "column": 15,
-      "func": "detectClaudeCodeVersion",
+      "file": "internal/engine/provider_claudecode.go",
+      "func": "func literal (line 68)",
       "subsystem": "internal:engine",
-      "raw": "exec.Command(cmd, \"--version\")",
-      "dir": "",
-      "dir_known": false
+      "raw": "exec.CommandContext(ctx, binary, \"auth\", \"status\", \"--json\")",
+      "dir": "{home}",
+      "dir_known": true
     },
     {
       "file": "internal/engine/provider_claudeoauth.go",
-      "line": 302,
-      "column": 14,
       "func": "(*claudeCodeCredentialSource).readKeychain",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"security\", \"find-generic-password\", \"-s\", \"Claude Code-credentials\", \"-w\")",
@@ -3546,8 +2936,14 @@
     },
     {
       "file": "internal/engine/provider_claudeoauth.go",
-      "line": 560,
-      "column": 9,
+      "func": "detectClaudeCodeVersion",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(cmd, \"--version\")",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/provider_claudeoauth.go",
       "func": "runClaudeTokenRefreshActuator",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(runCtx, actuatorPath)",
@@ -3556,18 +2952,6 @@
     },
     {
       "file": "internal/engine/provider_codex.go",
-      "line": 132,
-      "column": 9,
-      "func": "func literal (line 131)",
-      "subsystem": "internal:engine",
-      "raw": "exec.CommandContext(ctx, binary, \"login\", \"status\")",
-      "dir": "{home}",
-      "dir_known": true
-    },
-    {
-      "file": "internal/engine/provider_codex.go",
-      "line": 371,
-      "column": 9,
       "func": "(*CodexProvider).Ping",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binary, \"--version\")",
@@ -3575,9 +2959,15 @@
       "dir_known": false
     },
     {
+      "file": "internal/engine/provider_codex.go",
+      "func": "func literal (line 131)",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(ctx, binary, \"login\", \"status\")",
+      "dir": "{home}",
+      "dir_known": true
+    },
+    {
       "file": "internal/engine/provider_env.go",
-      "line": 44,
-      "column": 9,
       "func": "NewProviderCommandContext",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binary, args...)",
@@ -3586,18 +2976,6 @@
     },
     {
       "file": "internal/engine/provider_lms_model_state.go",
-      "line": 387,
-      "column": 14,
-      "func": "(*LMSModelStateProvider).probeParallelLocal",
-      "subsystem": "internal:engine",
-      "raw": "exec.CommandContext(psCtx, p.lmsCLI, \"ps\", \"--json\")",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/provider_lms_model_state.go",
-      "line": 768,
-      "column": 11,
       "func": "(*LMSModelStateProvider).buildActuatorCmd",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, p.lmsCLI, \"unload\", model)",
@@ -3606,8 +2984,6 @@
     },
     {
       "file": "internal/engine/provider_lms_model_state.go",
-      "line": 786,
-      "column": 10,
       "func": "(*LMSModelStateProvider).buildActuatorCmd",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, p.lmsCLI, args...)",
@@ -3616,8 +2992,6 @@
     },
     {
       "file": "internal/engine/provider_lms_model_state.go",
-      "line": 818,
-      "column": 9,
       "func": "(*LMSModelStateProvider).buildActuatorCmd",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, p.nodeBin, args...)",
@@ -3626,8 +3000,14 @@
     },
     {
       "file": "internal/engine/provider_lms_model_state.go",
-      "line": 1324,
-      "column": 14,
+      "func": "(*LMSModelStateProvider).probeParallelLocal",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(psCtx, p.lmsCLI, \"ps\", \"--json\")",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/provider_lms_model_state.go",
       "func": "gitTopLevel",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"git\", \"rev-parse\", \"--show-toplevel\")",
@@ -3636,8 +3016,6 @@
     },
     {
       "file": "internal/engine/provider_pi.go",
-      "line": 288,
-      "column": 9,
       "func": "(*PiProvider).Ping",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, p.piBinary, \"--help\")",
@@ -3646,8 +3024,6 @@
     },
     {
       "file": "internal/engine/service_supervisor_launchctl.go",
-      "line": 394,
-      "column": 9,
       "func": "(*LaunchctlController).runLaunchctl",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"launchctl\", args...)",
@@ -3656,18 +3032,6 @@
     },
     {
       "file": "internal/engine/service_supervisor_launchctl.go",
-      "line": 404,
-      "column": 9,
-      "func": "(*LaunchctlController).runLaunchctlWithExit",
-      "subsystem": "internal:engine",
-      "raw": "exec.CommandContext(ctx, \"launchctl\", args...)",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/service_supervisor_launchctl.go",
-      "line": 422,
-      "column": 9,
       "func": "(*LaunchctlController).runLaunchctlOutput",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"launchctl\", args...)",
@@ -3676,8 +3040,14 @@
     },
     {
       "file": "internal/engine/service_supervisor_launchctl.go",
-      "line": 449,
-      "column": 9,
+      "func": "(*LaunchctlController).runLaunchctlWithExit",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(ctx, \"launchctl\", args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/service_supervisor_launchctl.go",
       "func": "currentUID",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"id\", \"-u\")",
@@ -3686,8 +3056,6 @@
     },
     {
       "file": "internal/engine/service_supervisor_launchctl.go",
-      "line": 459,
-      "column": 9,
       "func": "homeDir",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"sh\", \"-c\", \"echo $HOME\")",
@@ -3696,8 +3064,6 @@
     },
     {
       "file": "internal/engine/stage_ui_supervisor.go",
-      "line": 558,
-      "column": 9,
       "func": "(*stageUISupervisor).startChild",
       "subsystem": "internal:engine",
       "raw": "exec.Command(s.cmd[0], s.cmd[1:]...)",
@@ -3706,18 +3072,6 @@
     },
     {
       "file": "internal/engine/stage_ui_supervisor_windows.go",
-      "line": 40,
-      "column": 9,
-      "func": "terminateProcess",
-      "subsystem": "internal:engine",
-      "raw": "exec.Command(\"taskkill\", \"/PID\", strconv.Itoa(pid))",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/engine/stage_ui_supervisor_windows.go",
-      "line": 49,
-      "column": 12,
       "func": "killProcess",
       "subsystem": "internal:engine",
       "raw": "exec.Command(\"taskkill\", \"/F\", \"/PID\", strconv.Itoa(pid))",
@@ -3725,9 +3079,15 @@
       "dir_known": false
     },
     {
+      "file": "internal/engine/stage_ui_supervisor_windows.go",
+      "func": "terminateProcess",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"taskkill\", \"/PID\", strconv.Itoa(pid))",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/engine/transition_hooks.go",
-      "line": 225,
-      "column": 9,
       "func": "(*Process).execShellHook",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"sh\", \"-c\", h.Shell)",
@@ -3736,8 +3096,6 @@
     },
     {
       "file": "internal/engine/worktree_reconciler.go",
-      "line": 831,
-      "column": 9,
       "func": "(*CLIGitAdapter).ListWorktrees",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"git\", \"worktree\", \"list\", \"--porcelain\")",
@@ -3746,8 +3104,6 @@
     },
     {
       "file": "internal/engine/worktree_reconciler.go",
-      "line": 862,
-      "column": 9,
       "func": "(*CLIGitAdapter).RemoveWorktree",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"git\", \"worktree\", \"remove\", \"--force\", path)",
@@ -3756,8 +3112,6 @@
     },
     {
       "file": "internal/engine/worktree_reconciler.go",
-      "line": 935,
-      "column": 9,
       "func": "gitHasUncommittedChanges",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"git\", \"--no-optional-locks\", \"status\", \"--porcelain\")",
@@ -3766,18 +3120,6 @@
     },
     {
       "file": "internal/engine/worktree_reconciler.go",
-      "line": 951,
-      "column": 9,
-      "func": "gitHasUnmergedCommits",
-      "subsystem": "internal:engine",
-      "raw": "exec.CommandContext(ctx, \"git\", \"rev-parse\", \"--abbrev-ref\", \"@{upstream}\")",
-      "dir": "{wts[i].Path}",
-      "dir_known": true
-    },
-    {
-      "file": "internal/engine/worktree_reconciler.go",
-      "line": 963,
-      "column": 10,
       "func": "gitHasUnmergedCommits",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"git\", \"rev-list\", \"--count\", upstreamRef+\"..HEAD\")",
@@ -3785,9 +3127,15 @@
       "dir_known": true
     },
     {
+      "file": "internal/engine/worktree_reconciler.go",
+      "func": "gitHasUnmergedCommits",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(ctx, \"git\", \"rev-parse\", \"--abbrev-ref\", \"@{upstream}\")",
+      "dir": "{wts[i].Path}",
+      "dir_known": true
+    },
+    {
       "file": "internal/engine/worktree_spawn.go",
-      "line": 134,
-      "column": 9,
       "func": "realGitAdd",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, \"git\", args...)",
@@ -3796,8 +3144,6 @@
     },
     {
       "file": "internal/linkfeed/linkfeed.go",
-      "line": 977,
-      "column": 9,
       "func": "runCogCommand",
       "subsystem": "internal:linkfeed",
       "raw": "exec.CommandContext(ctx, cogScript, args...)",
@@ -3806,8 +3152,6 @@
     },
     {
       "file": "internal/providers/all/all.go",
-      "line": 126,
-      "column": 9,
       "func": "gitRoot",
       "subsystem": "provider:all",
       "raw": "exec.Command(\"git\", \"rev-parse\", \"--show-toplevel\")",
@@ -3816,8 +3160,6 @@
     },
     {
       "file": "internal/providers/daemon/lms_model_state.go",
-      "line": 513,
-      "column": 17,
       "func": "checkParallelDrift",
       "subsystem": "provider:daemon",
       "raw": "exec.CommandContext(psCtx, e.lmsCLIPath, \"ps\", \"--json\")",
@@ -3826,8 +3168,6 @@
     },
     {
       "file": "internal/providers/daemon/mlx_inference.go",
-      "line": 217,
-      "column": 9,
       "func": "checkLaunchctlLabel",
       "subsystem": "provider:daemon",
       "raw": "exec.CommandContext(ctx, \"launchctl\", \"list\", label)",
@@ -3836,8 +3176,6 @@
     },
     {
       "file": "internal/providers/discord/discord_reconcile.go",
-      "line": 486,
-      "column": 9,
       "func": "runTokenCommand",
       "subsystem": "provider:discord",
       "raw": "exec.CommandContext(ctx, bin, argv[1:]...)",
@@ -3846,8 +3184,6 @@
     },
     {
       "file": "internal/providers/marginbridge/marginbridge.go",
-      "line": 455,
-      "column": 9,
       "func": "(execGHClient).api",
       "subsystem": "provider:marginbridge",
       "raw": "exec.CommandContext(ctx, \"gh\", \"api\", path)",
@@ -3856,8 +3192,6 @@
     },
     {
       "file": "internal/providers/pin/pin.go",
-      "line": 239,
-      "column": 9,
       "func": "(*localGitHeadResolver).ResolveHead",
       "subsystem": "provider:pin",
       "raw": "exec.CommandContext(ctx, \"git\", \"-C\", targetPath, \"rev-parse\", \"HEAD\")",
@@ -3866,8 +3200,6 @@
     },
     {
       "file": "internal/providers/selfupdate/spawn_unix.go",
-      "line": 65,
-      "column": 9,
       "func": "spawnDetachedUpdater",
       "subsystem": "provider:selfupdate",
       "raw": "exec.Command(exe, args...)",
@@ -3876,28 +3208,6 @@
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 601,
-      "column": 9,
-      "func": "siteBuild",
-      "subsystem": "provider:site",
-      "raw": "exec.CommandContext(ctx, \"bash\", \"build.sh\")",
-      "dir": "{appDir}",
-      "dir_known": true
-    },
-    {
-      "file": "internal/providers/site/site.go",
-      "line": 655,
-      "column": 9,
-      "func": "ghAPI",
-      "subsystem": "provider:site",
-      "raw": "exec.CommandContext(ctx, \"gh\", \"api\", path)",
-      "dir": "",
-      "dir_known": false
-    },
-    {
-      "file": "internal/providers/site/site.go",
-      "line": 853,
-      "column": 10,
       "func": "gateArtifact",
       "subsystem": "provider:site",
       "raw": "exec.CommandContext(ctx, \"python3\", args...)",
@@ -3906,8 +3216,14 @@
     },
     {
       "file": "internal/providers/site/site.go",
-      "line": 929,
-      "column": 9,
+      "func": "ghAPI",
+      "subsystem": "provider:site",
+      "raw": "exec.CommandContext(ctx, \"gh\", \"api\", path)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/providers/site/site.go",
       "func": "gitRun",
       "subsystem": "provider:site",
       "raw": "exec.CommandContext(ctx, \"git\", args...)",
@@ -3915,9 +3231,15 @@
       "dir_known": true
     },
     {
+      "file": "internal/providers/site/site.go",
+      "func": "siteBuild",
+      "subsystem": "provider:site",
+      "raw": "exec.CommandContext(ctx, \"bash\", \"build.sh\")",
+      "dir": "{appDir}",
+      "dir_known": true
+    },
+    {
       "file": "internal/testkernel/experiment/injectors.go",
-      "line": 64,
-      "column": 10,
       "func": "func literal (line 63)",
       "subsystem": "internal:testkernel",
       "raw": "exec.Command(\"git\", args...)",
@@ -3926,8 +3248,6 @@
     },
     {
       "file": "pkg/cogdoc_review/abstract.go",
-      "line": 242,
-      "column": 9,
       "func": "callClaudeCode",
       "subsystem": "pkg:cogdoc_review",
       "raw": "exec.CommandContext(ctx, \"claude\", args...)",
@@ -3936,8 +3256,6 @@
     },
     {
       "file": "pkg/modality/wire.go",
-      "line": 64,
-      "column": 9,
       "func": "NewSubprocessConn",
       "subsystem": "pkg:modality",
       "raw": "exec.Command(command, args...)",
@@ -3946,8 +3264,6 @@
     },
     {
       "file": "pkg/skills/skills.go",
-      "line": 310,
-      "column": 9,
       "func": "Exec",
       "subsystem": "pkg:skills",
       "raw": "exec.CommandContext(ctx, execPath)",
@@ -3956,8 +3272,6 @@
     },
     {
       "file": "sdk/clients/event.go",
-      "line": 38,
-      "column": 9,
       "func": "(*EventClient).EmitContext",
       "subsystem": "sdk",
       "raw": "exec.CommandContext(ctx, cogPath, \"emit\", eventName)",
@@ -3966,8 +3280,6 @@
     },
     {
       "file": "sdk/clients/event.go",
-      "line": 62,
-      "column": 9,
       "func": "(*EventClient).EmitDryRunContext",
       "subsystem": "sdk",
       "raw": "exec.CommandContext(ctx, cogPath, \"emit\", eventName, \"--dry-run\")",
@@ -3976,8 +3288,6 @@
     },
     {
       "file": "sdk/inference.go",
-      "line": 132,
-      "column": 9,
       "func": "(*inferenceProjector).runInference",
       "subsystem": "sdk",
       "raw": "exec.CommandContext(ctx, p.getClaudeCommand(), args...)",
@@ -3986,8 +3296,6 @@
     },
     {
       "file": "sdk/internal/git/git.go",
-      "line": 20,
-      "column": 9,
       "func": "gitCommandCtx",
       "subsystem": "sdk",
       "raw": "exec.CommandContext(ctx, \"git\", args...)",
