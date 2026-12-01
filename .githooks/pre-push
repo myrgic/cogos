@@ -50,12 +50,30 @@ fi
 # operator LAN subnet, home paths, tokens). This is the exact command ci.yml's
 # lint job runs as "Public release gate — scan"; before it was here, a leaked
 # name was only learned about from a red PR after a ~7 minute CI run.
-# Scope: tracked files at HEAD (what is being pushed), ~1s on this repo.
+# Scope: the COMMITTED content of every ref being pushed (git's pre-push
+# stdin), not the working tree. Each pushed tip is exported with git archive
+# into a temp dir and scanned there with --root/--tree, so an uncommitted edit
+# cannot refuse a push and a committed leak cannot hide behind a reverted
+# working copy. ~1s per ref on this repo.
 echo "pre-push: public release gate (.cogpublic content guards)"
-if ! python3 ./scripts/cogpublic-guard.py; then
-  echo "pre-push: FAILED — public release gate (this is the same check ci.yml's lint job runs)" >&2
-  rc=1
-fi
+zero_sha="0000000000000000000000000000000000000000"
+gate_dirs=""
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ -n "${local_sha:-}" ] || continue
+  [ "$local_sha" = "$zero_sha" ] && continue   # branch deletion: nothing to scan
+  gate_dir="$(mktemp -d)"
+  gate_dirs="$gate_dirs $gate_dir"
+  if ! git archive "$local_sha" | tar -x -C "$gate_dir"; then
+    echo "pre-push: FAILED — could not export $local_sha for the public release gate" >&2
+    rc=1
+    continue
+  fi
+  if ! python3 ./scripts/cogpublic-guard.py --root "$gate_dir" --tree; then
+    echo "pre-push: FAILED — public release gate on ${local_sha} (this is the same check ci.yml's lint job runs)" >&2
+    rc=1
+  fi
+done
+for d in $gate_dirs; do rm -rf "$d"; done
 
 # doctor-local builds the binary (~20s). Deliberately on pre-push, NOT
 # pre-commit: a 20s tax on every commit is how a guard earns a habit of
