@@ -9,10 +9,10 @@ import (
 	"testing"
 )
 
-func TestIngestLineReader_SkipsOversizedKeepsNeighbours(t *testing.T) {
+func TestLineReader_SkipsOversizedKeepsNeighbours(t *testing.T) {
 	big := strings.Repeat("x", 50)
 	in := "a\r\n" + big + "\n\nb\n" + big + "\nc" // last line has no newline
-	lr := newIngestLineReader(strings.NewReader(in), 10)
+	lr := newLineReader(strings.NewReader(in), 10)
 	var got []string
 	for lr.Scan() {
 		got = append(got, string(lr.Bytes()))
@@ -29,9 +29,9 @@ func TestIngestLineReader_SkipsOversizedKeepsNeighbours(t *testing.T) {
 	}
 }
 
-func TestIngestLineReader_LineAtLimitIsKept(t *testing.T) {
+func TestLineReader_LineAtLimitIsKept(t *testing.T) {
 	exact := strings.Repeat("y", 10)
-	lr := newIngestLineReader(strings.NewReader(exact+"\n"+exact), 10)
+	lr := newLineReader(strings.NewReader(exact+"\n"+exact), 10)
 	n := 0
 	for lr.Scan() {
 		if string(lr.Bytes()) != exact {

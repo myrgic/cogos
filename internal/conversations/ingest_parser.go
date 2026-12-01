@@ -23,8 +23,6 @@
 package conversations
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -149,7 +147,7 @@ func newIngestAccumulator(maxTurnLen int) *ingestAccumulator {
 //     Oversized. One such record used to fail the whole file (bufio.Scanner:
 //     token too long), and with it every ingest of the source, forever.
 func (a *ingestAccumulator) ConsumeFile(r io.Reader) error {
-	scanner := newIngestLineReader(r, maxScannerTokenSize)
+	scanner := newLineReader(r, maxScannerTokenSize)
 	defer func() {
 		if n := scanner.Skipped(); n > 0 {
 			a.Oversized += n
@@ -425,66 +423,3 @@ func ingestStableID(rec ingestRecord) string {
 func indexKeyForIngest(source, sessionID string) string {
 	return source + "/" + sessionID
 }
-
-// ingestLineReader yields the lines of r like bufio.Scanner with ScanLines
-// (trailing "\n" and one "\r" removed; the slice is valid until the next
-// Scan), except that a line longer than max is drained and skipped instead of
-// ending the scan with bufio.ErrTooLong. It never holds more than max bytes of
-// one line.
-type ingestLineReader struct {
-	br      *bufio.Reader
-	max     int
-	buf     []byte
-	line    []byte
-	skipped int
-	err     error
-	done    bool
-}
-
-func newIngestLineReader(r io.Reader, max int) *ingestLineReader {
-	return &ingestLineReader{br: bufio.NewReaderSize(r, 64*1024), max: max}
-}
-
-func (l *ingestLineReader) Scan() bool {
-	for !l.done {
-		l.buf = l.buf[:0]
-		over := false
-		for {
-			frag, err := l.br.ReadSlice('\n')
-			if !over {
-				if len(l.buf)+len(bytes.TrimSuffix(frag, []byte("\n"))) > l.max {
-					over = true
-					l.buf = l.buf[:0]
-				} else {
-					l.buf = append(l.buf, frag...)
-				}
-			}
-			if err == bufio.ErrBufferFull {
-				continue
-			}
-			if err != nil {
-				l.done = true
-				if err != io.EOF {
-					l.err = err
-					return false
-				}
-			}
-			break
-		}
-		if over {
-			l.skipped++
-			continue
-		}
-		if l.done && len(l.buf) == 0 {
-			return false
-		}
-		line := bytes.TrimSuffix(l.buf, []byte("\n"))
-		l.line = bytes.TrimSuffix(line, []byte("\r"))
-		return true
-	}
-	return false
-}
-
-func (l *ingestLineReader) Bytes() []byte { return l.line }
-func (l *ingestLineReader) Err() error    { return l.err }
-func (l *ingestLineReader) Skipped() int  { return l.skipped }
