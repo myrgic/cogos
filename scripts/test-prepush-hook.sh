@@ -27,6 +27,15 @@
 # abort the test before it could report PASS.
 set -u
 
+# The controls commit in a throwaway clone. CI runners have no git identity,
+# and a commit that fails for lack of one makes the push fail for the wrong
+# reason (RESULT: AMBIGUOUS). Give every commit here an explicit identity.
+GIT_AUTHOR_NAME="prepush-test"
+GIT_AUTHOR_EMAIL="prepush-test@example.invalid"
+GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+
 cd "$(git rev-parse --show-toplevel)" || exit 1
 
 # --- refuse to run unless the hook is actually installed ---------------------
