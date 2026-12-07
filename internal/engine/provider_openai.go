@@ -412,17 +412,18 @@ type openaiModel struct {
 }
 
 type openaiChatRequest struct {
-	Model         string                 `json:"model"`
-	Messages      []openaiMessage        `json:"messages"`
-	Stream        bool                   `json:"stream"`
-	StreamOptions *openaiStreamOptions   `json:"stream_options,omitempty"` // only sent when streaming; requests a usage-bearing terminal chunk
-	MaxTokens     int                    `json:"max_tokens,omitempty"`
-	Temperature   *float64               `json:"temperature,omitempty"`
-	TopP          *float64               `json:"top_p,omitempty"`
-	Stop          []string               `json:"stop,omitempty"`
-	Tools         []openaiTool           `json:"tools,omitempty"`
-	ToolChoice    interface{}            `json:"tool_choice,omitempty"` // string or object
-	Options       map[string]interface{} `json:"-"`                     // not sent, internal only
+	Model           string                 `json:"model"`
+	Messages        []openaiMessage        `json:"messages"`
+	Stream          bool                   `json:"stream"`
+	StreamOptions   *openaiStreamOptions   `json:"stream_options,omitempty"` // only sent when streaming; requests a usage-bearing terminal chunk
+	MaxTokens       int                    `json:"max_tokens,omitempty"`
+	Temperature     *float64               `json:"temperature,omitempty"`
+	TopP            *float64               `json:"top_p,omitempty"`
+	Stop            []string               `json:"stop,omitempty"`
+	Tools           []openaiTool           `json:"tools,omitempty"`
+	ToolChoice      interface{}            `json:"tool_choice,omitempty"` // string or object
+	ReasoningEffort *string                `json:"reasoning_effort,omitempty"` // per-request; absent = unchanged behavior, see CompletionRequest.ReasoningEffort
+	Options         map[string]interface{} `json:"-"`                          // not sent, internal only
 }
 
 // openaiStreamOptions carries the OpenAI `stream_options` object. include_usage
@@ -584,12 +585,13 @@ func buildOpenAIRequest(model string, req *CompletionRequest, stream bool, maxTo
 	}
 
 	or := &openaiChatRequest{
-		Model:       model,
-		Messages:    msgs,
-		Stream:      stream,
-		Temperature: req.Temperature,
-		TopP:        req.TopP,
-		Stop:        req.Stop,
+		Model:           model,
+		Messages:        msgs,
+		Stream:          stream,
+		Temperature:     req.Temperature,
+		TopP:            req.TopP,
+		Stop:            req.Stop,
+		ReasoningEffort: req.ReasoningEffort,
 	}
 
 	// Request usage on the terminal SSE chunk. Non-streaming responses always
