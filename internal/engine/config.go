@@ -34,6 +34,12 @@ const (
 	// hardcoded limit — agentic workflows push dispatch budgets past any
 	// fixed number.
 	DefaultDispatchTimeoutCapSeconds = 600
+	// DefaultMCPSessionTimeoutSeconds is how long an MCP streamable-HTTP
+	// session may sit with no client request before the kernel closes it,
+	// when kernel.yaml sets no mcp_session_timeout_seconds. Without a bound,
+	// every client that went away without a DELETE kept its session and read
+	// goroutine for the life of the kernel (myrgic/cogos#755).
+	DefaultMCPSessionTimeoutSeconds = 1800
 )
 
 // hasUsableCogConfig reports whether dir looks like a real workspace root for
@@ -254,6 +260,15 @@ type Config struct {
 	// Configurable via max_tool_output_bytes in kernel.yaml.
 	MaxToolOutputBytes int
 
+	// MCPSessionTimeoutSeconds closes an MCP streamable-HTTP session after
+	// this many seconds with no client request. 0 means use
+	// DefaultMCPSessionTimeoutSeconds (30 min); a negative value disables
+	// the timeout (the pre-#755 behaviour: idle sessions are never closed).
+	// A client whose session expired gets 404 on its next request and must
+	// re-initialize, as the MCP spec requires. Configurable via
+	// mcp_session_timeout_seconds in kernel.yaml.
+	MCPSessionTimeoutSeconds int
+
 	// CoreInference is the node's declared N-tier inference contract.
 	// Loaded from .cog/config/core-inference.yaml; falls back to
 	// inference.DefaultCoreInferenceConfig() if the file is absent.
@@ -316,6 +331,10 @@ type kernelConfigSection struct {
 	// 0 means use DefaultMaxToolOutputBytes (32 KiB).
 	// Floor: MinToolOutputBytes (4 KiB).
 	MaxToolOutputBytes int `yaml:"max_tool_output_bytes,omitempty"`
+
+	// MCPSessionTimeoutSeconds bounds idle MCP sessions. 0 means use
+	// DefaultMCPSessionTimeoutSeconds; negative disables the timeout.
+	MCPSessionTimeoutSeconds int `yaml:"mcp_session_timeout_seconds,omitempty"`
 
 	// Routing holds optional routing knobs from kernel.yaml. Currently only
 	// the per-provider model deny table.
@@ -512,6 +531,9 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	applyStageUISection(cfg, s.StageUI)
 	if s.MaxToolOutputBytes != 0 {
 		cfg.MaxToolOutputBytes = s.MaxToolOutputBytes
+	}
+	if s.MCPSessionTimeoutSeconds != 0 {
+		cfg.MCPSessionTimeoutSeconds = s.MCPSessionTimeoutSeconds
 	}
 	if s.ManagedSessions != nil {
 		cfg.ManagedSessions = s.ManagedSessions

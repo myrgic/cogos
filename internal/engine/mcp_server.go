@@ -173,12 +173,30 @@ func NewMCPServer(cfg *Config, nucleus *Nucleus, process *Process) *MCPServer {
 // the tools remain registered and return a "not configured" response in
 // that case so clients get a consistent error shape.
 func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Process, ctrl AgentController) *MCPServer {
+	// m is assigned below; the InitializedHandler closure only runs once a
+	// client initializes, long after construction returns.
+	var m *MCPServer
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "cogos",
 		Version: BuildTime,
-	}, nil)
+	}, &mcp.ServerOptions{
+		// When a session closes (client DELETE, idle timeout, or transport
+		// error), drop its transport↔harness correlation so the map is
+		// bounded by live sessions rather than by every session ever opened
+		// (myrgic/cogos#755). One goroutine per live session, gone on close.
+		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
+			if req == nil || req.Session == nil {
+				return
+			}
+			ss := req.Session
+			go func() {
+				_ = ss.Wait()
+				m.correlation.forget(ss.ID())
+			}()
+		},
+	})
 
-	m := &MCPServer{
+	m = &MCPServer{
 		server:           server,
 		cfg:              cfg,
 		nucleus:          nucleus,
@@ -208,10 +226,24 @@ func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Pro
 
 	m.handler = mcp.NewStreamableHTTPHandler(
 		func(r *http.Request) *mcp.Server { return server },
-		nil,
+		&mcp.StreamableHTTPOptions{SessionTimeout: mcpSessionTimeout(cfg)},
 	)
 
 	return m
+}
+
+// mcpSessionTimeout resolves the idle-session bound for the streamable-HTTP
+// handler: cfg.MCPSessionTimeoutSeconds when positive, the default when 0 or
+// cfg is nil, and 0 (never close) when negative. See myrgic/cogos#755.
+func mcpSessionTimeout(cfg *Config) time.Duration {
+	secs := DefaultMCPSessionTimeoutSeconds
+	if cfg != nil && cfg.MCPSessionTimeoutSeconds != 0 {
+		secs = cfg.MCPSessionTimeoutSeconds
+	}
+	if secs < 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // SetAgentController wires a live AgentController into an already-built
