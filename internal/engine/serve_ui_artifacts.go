@@ -130,6 +130,7 @@ var uiForwardingHeaders = []string{
 	"Cf-Connecting-Ip", "Cf-Ray", "Cf-Visitor", "Cf-Ipcountry", "Cdn-Loop",
 	"True-Client-Ip", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
 	"X-Real-Ip", "Forwarded", "Tailscale-User-Login", "Tailscale-Funnel-Request",
+	"Via", "X-Forwarded-Port", "X-Forwarded-Server", "X-Client-Ip", "X-Original-Forwarded-For",
 }
 
 // uiCGNAT is 100.64.0.0/10, the carrier-grade NAT range Tailscale assigns from.
@@ -138,6 +139,12 @@ var _, uiCGNAT, _ = net.ParseCIDR("100.64.0.0/10")
 // uiRequestIsLocal reports whether r reached the kernel's own listener from a
 // loopback, private, link-local or tailnet peer with no forwarding headers.
 // It fails closed: an unparsable peer address is not local.
+//
+// Limit: this is a denylist of proxy headers, so a forwarder that dials from
+// loopback and adds none of them (a bare TCP relay, `ssh -R`) is
+// indistinguishable from a local caller. cloudflared and tailscale serve/funnel
+// both add headers and are covered. Anyone exposing the kernel port through a
+// header-less relay must not rely on this layer alone.
 func uiRequestIsLocal(r *http.Request) bool {
 	for _, h := range uiForwardingHeaders {
 		if len(r.Header.Values(h)) > 0 {
@@ -162,21 +169,53 @@ func uiArtifactExposure(root *os.Root, name string, rootLocalOnly bool) string {
 	if rootLocalOnly {
 		return uiExposureLocal
 	}
-	f, err := root.Open(path.Join(name, uiArtifactManifestName))
+	// The artifact entry and its manifest must both be what they claim to be.
+	// os.Root follows symlinks that stay INSIDE the root, so without these
+	// checks "x/artifact.json -> ../pub/artifact.json" would let x inherit
+	// pub's declaration. Lstat does not follow.
+	if st, err := root.Lstat(name); err != nil || !st.IsDir() {
+		return uiExposureLocal
+	}
+	mp := path.Join(name, uiArtifactManifestName)
+	if st, err := root.Lstat(mp); err != nil || !st.Mode().IsRegular() {
+		return uiExposureLocal
+	}
+	f, err := root.Open(mp)
 	if err != nil {
 		return uiExposureLocal
 	}
 	defer f.Close()
+	dec := json.NewDecoder(io.LimitReader(f, 4096))
 	var m struct {
 		Exposure string `json:"exposure"`
 	}
-	if err := json.NewDecoder(io.LimitReader(f, 4096)).Decode(&m); err != nil {
+	if err := dec.Decode(&m); err != nil {
+		return uiExposureLocal
+	}
+	// Exactly one JSON value: trailing data means malformed, hence local.
+	if _, err := dec.Token(); err != io.EOF {
 		return uiExposureLocal
 	}
 	if m.Exposure == uiExposurePublic {
 		return uiExposurePublic
 	}
 	return uiExposureLocal
+}
+
+// uiNoSymlinks reports whether no component of rel (relative to root) is a
+// symlink. Non-local callers are held to this: the exposure rule is decided on
+// the first path segment, so a symlink inside a public artifact that points at
+// a sibling (local) artifact would otherwise walk around it.
+func uiNoSymlinks(root *os.Root, rel string) bool {
+	cur := ""
+	for _, seg := range strings.Split(rel, "/") {
+		cur = path.Join(cur, seg)
+		st, err := root.Lstat(cur)
+		if err != nil || st.Mode()&fs.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // uiResolve finds the first configured root holding an entry called name.
@@ -371,9 +410,11 @@ func (s *Server) handleUIArtifacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	if !uiRequestIsLocal(r) && uiArtifactExposure(root, name, rc.LocalOnly) != uiExposurePublic {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
+	if !uiRequestIsLocal(r) {
+		if uiArtifactExposure(root, name, rc.LocalOnly) != uiExposurePublic || !uiNoSymlinks(root, clean) {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
 	}
 
 	st, err := root.Stat(clean)
@@ -394,7 +435,7 @@ func (s *Server) handleUIArtifacts(w http.ResponseWriter, r *http.Request) {
 		found := false
 		for _, name := range uiArtifactIndexNames {
 			cand := path.Join(clean, name)
-			if s2, err2 := root.Stat(cand); err2 == nil && !s2.IsDir() {
+			if s2, err2 := root.Stat(cand); err2 == nil && !s2.IsDir() && (uiRequestIsLocal(r) || uiNoSymlinks(root, cand)) {
 				clean, st, found = cand, s2, true
 				break
 			}

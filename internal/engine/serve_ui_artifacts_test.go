@@ -480,7 +480,8 @@ func TestUIArtifacts_OnlyExactPublicOpensAnArtifact(t *testing.T) {
 		"empty-file": ``, "not-json": `public`, "wrong-type": `{"exposure":true}`,
 		"loud-case": `{"exposure":"PUBLIC"}`, "other-word": `{"exposure":"world"}`,
 		"explicit-local": `{"exposure":"local"}`, "no-field": `{"public":true}`,
-		"array": `["public"]`, "trailing-junk": `{"exposure":"public"` + strings.Repeat(" ", 0),
+		"array": `["public"]`, "unterminated": `{"exposure":"public"`,
+		"trailing-junk": `{"exposure":"public"} garbage`, "two-values": `{"exposure":"public"}{"exposure":"local"}`,
 	}
 	for name, body := range cases {
 		writeArtifact(t, ws, name, "index.html", "<title>x</title>")
@@ -519,6 +520,56 @@ func TestUIArtifacts_SymlinkedManifestIsNotFollowed(t *testing.T) {
 	rec := getFrom(t, s.handleUIArtifacts, "/ui/sneaky/", "127.0.0.1:1", map[string]string{"Cf-Connecting-Ip": "203.0.113.9"})
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("status %d, want 404: a symlinked manifest must not declare public", rec.Code)
+	}
+}
+
+// os.Root follows symlinks that stay inside the root, so a non-local request
+// must not be able to borrow another artifact's declaration or contents that
+// way. (Reviewer findings 1+2 on #763.)
+func TestUIArtifacts_InRootSymlinksCannotCrossArtifacts(t *testing.T) {
+	s, ws := newArtifactTestServer(t)
+	ui := filepath.Join(ws, uiArtifactsDirName)
+	writeArtifact(t, ws, "pub", "index.html", "<title>pub</title>")
+	writeManifest(t, ws, "pub", `{"exposure":"public"}`)
+	writeArtifact(t, ws, "sec", "index.html", "<title>sec</title>SECRET-BODY")
+	writeArtifact(t, ws, "borrower", "index.html", "<title>b</title>SECRET-BORROWER")
+	link := func(oldname, newname string) {
+		t.Helper()
+		if err := os.Symlink(oldname, newname); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+	}
+	// 1. borrower inherits pub's declaration through a symlinked manifest.
+	link("../pub/artifact.json", filepath.Join(ui, "borrower", uiArtifactManifestName))
+	// 2. public artifact contains a link into a local sibling.
+	link("../sec", filepath.Join(ui, "pub", "sec"))
+	// 3. a top-level alias pointing at the public artifact.
+	link("sec", filepath.Join(ui, "alias"))
+
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	for _, target := range []string{"/ui/borrower/", "/ui/pub/sec/", "/ui/pub/sec/index.html", "/ui/pub/sec", "/ui/alias/", "/ui/alias/index.html"} {
+		rec := getFrom(t, s.handleUIArtifacts, target, "127.0.0.1:1", tunnel)
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "SECRET") {
+			t.Errorf("non-local %s = %d %q, want 404 with no secret", target, rec.Code, rec.Body.String())
+		}
+	}
+	// pub itself is still reachable.
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/pub/", "127.0.0.1:1", tunnel); rec.Code != http.StatusOK {
+		t.Errorf("pub = %d, want 200", rec.Code)
+	}
+}
+
+// A non-local directory request without the trailing slash must be a 404, not
+// a 301: the redirect would confirm the artifact exists.
+func TestUIArtifacts_NonLocalNoSlashIsNotARedirect(t *testing.T) {
+	s, ws := newArtifactTestServer(t)
+	writeArtifact(t, ws, "private", "index.html", "<title>p</title>")
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	for _, target := range []string{"/ui/private", "/ui/private/index.html", "/ui/private/%69ndex.html", "/ui/private?x=1", "/ui//private/"} {
+		rec := getFrom(t, s.handleUIArtifacts, target, "127.0.0.1:1", tunnel)
+		if rec.Code != http.StatusNotFound || rec.Header().Get("Location") != "" {
+			t.Errorf("non-local %s = %d Location=%q, want plain 404", target, rec.Code, rec.Header().Get("Location"))
+		}
 	}
 }
 
@@ -574,6 +625,35 @@ func TestUIArtifacts_MultipleRoots(t *testing.T) {
 	_, names = indexNames(t, getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", "127.0.0.1:1", tunnel))
 	if strings.Join(names, ",") != "pub" {
 		t.Errorf("tunnel index = %v, want [pub]", names)
+	}
+}
+
+// A name resolves to the FIRST root holding it, and exposure is judged for that
+// root's copy: a later root's public copy cannot be reached around a local one.
+func TestUIArtifacts_FirstRootShadowsLaterPublicCopy(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	for dir, body := range map[string]string{a: "FIRST-LOCAL", b: "SECOND-PUBLIC"} {
+		if err := os.MkdirAll(filepath.Join(dir, "dup"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dup", "index.html"), []byte("<title>x</title>"+body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(b, "dup", uiArtifactManifestName), []byte(`{"exposure":"public"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{cfg: &Config{WorkspaceRoot: a, UIRoots: []UIRootConfig{{Path: a}, {Path: b}}}}
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/dup/", "127.0.0.1:1", tunnel); rec.Code != http.StatusNotFound {
+		t.Errorf("non-local dup = %d %q, want 404 (first root's copy is local)", rec.Code, rec.Body.String())
+	}
+	_, names := indexNames(t, getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", "127.0.0.1:1", tunnel))
+	if len(names) != 0 {
+		t.Errorf("non-local index = %v, want none", names)
+	}
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/dup/", "127.0.0.1:1", nil); !strings.Contains(rec.Body.String(), "FIRST-LOCAL") {
+		t.Error("local caller must get the first root's copy")
 	}
 }
 
