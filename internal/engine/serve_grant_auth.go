@@ -386,7 +386,8 @@ func requiredScopeForRequest(r *http.Request) string {
 	}
 
 	// Inference: the routes that spend provider tokens.
-	if path == "/v1/chat/completions" || path == "/v1/messages" {
+	if path == "/v1/chat/completions" || path == "/v1/messages" ||
+		path == "/v1/responses" || strings.HasPrefix(path, "/v1/responses/") {
 		return ScopeInference
 	}
 

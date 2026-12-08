@@ -48,6 +48,7 @@ type AnthropicProvider struct {
 	maxTokens int
 	timeout   time.Duration
 	client    *http.Client
+	gw        *GatewayProviderConfig // RFC-0010 lossless gateway settings; nil = defaults
 }
 
 // NewAnthropicProvider creates an AnthropicProvider from a ProviderConfig.
@@ -76,6 +77,7 @@ func NewAnthropicProvider(name string, cfg ProviderConfig) *AnthropicProvider {
 		maxTokens: maxTokens,
 		timeout:   timeout,
 		client:    &http.Client{Timeout: timeout},
+		gw:        cfg.Gateway,
 	}
 }
 

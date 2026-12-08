@@ -122,6 +122,7 @@ func classifyHTTPFamily(path string) string {
 		{"/v1/chat/completions", "openai"},
 		{"/v1/models", "openai"},
 		{"/v1/messages", "anthropic"},
+		{"/v1/responses", "openai"},
 		{"/v1/bus", "bus"},
 		{"/v1/events", "bus"},
 		{"/v1/blocks", "bus"},

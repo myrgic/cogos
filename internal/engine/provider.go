@@ -559,6 +559,9 @@ type ProviderConfig struct {
 	Headers       map[string]string      `yaml:"headers,omitempty" json:"headers,omitempty"`
 	Options       map[string]interface{} `yaml:"options,omitempty" json:"options,omitempty"`
 	Enabled       *bool                  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Gateway configures the lossless inference gateway's use of this provider
+	// (RFC-0010). Optional; see gateway_provider.go.
+	Gateway *GatewayProviderConfig `yaml:"gateway,omitempty" json:"gateway,omitempty"`
 }
 
 // IsEnabled returns whether the provider is active (default: true).
