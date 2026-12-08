@@ -218,6 +218,15 @@ func uiNoSymlinks(root *os.Root, rel string) bool {
 	return true
 }
 
+// uiErrDetail is the error text safe to show this caller. OS errors embed the
+// absolute path they failed on, so only local callers get them.
+func uiErrDetail(r *http.Request, err error) string {
+	if uiRequestIsLocal(r) {
+		return err.Error()
+	}
+	return "internal error"
+}
+
 // uiResolve finds the first configured root holding an entry called name.
 func (s *Server) uiResolve(name string) (UIRootConfig, bool) {
 	for _, rc := range s.uiRoots() {
@@ -239,22 +248,28 @@ func (s *Server) listUIArtifacts(local bool) ([]UIArtifact, error) {
 	out := []UIArtifact{}
 	seen := map[string]bool{}
 	for _, rc := range s.uiRoots() {
+		// A missing, unreadable or non-directory root contributes nothing; it
+		// must neither fail the whole index (hiding the other roots' public
+		// artifacts) nor put its path into an error body.
 		entries, err := os.ReadDir(rc.Path)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
 		if err != nil {
-			return nil, err
+			continue
 		}
 		oroot, err := os.OpenRoot(rc.Path)
 		if err != nil {
-			return nil, err
+			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || seen[e.Name()] || !rc.allows(e.Name()) {
+			if strings.HasPrefix(e.Name(), ".") || seen[e.Name()] || !rc.allows(e.Name()) {
 				continue
 			}
+			// Mirror uiResolve: the first root holding ANY entry of this name
+			// owns it, so a later root's copy cannot be listed while serving
+			// 404s for it.
 			seen[e.Name()] = true
+			if !e.IsDir() {
+				continue
+			}
 			a := UIArtifact{
 				Name:     e.Name(),
 				Path:     filepath.Join(uiArtifactsDirName, e.Name()),
@@ -284,12 +299,14 @@ func (s *Server) listUIArtifacts(local bool) ([]UIArtifact, error) {
 				return nil
 			})
 			for _, name := range uiArtifactIndexNames {
-				idx := filepath.Join(dir, name)
-				if st, err := os.Stat(idx); err == nil && !st.IsDir() {
-					a.HasIndex = true
-					a.Title = uiArtifactTitle(idx)
-					break
+				rel := path.Join(e.Name(), name)
+				st, err := oroot.Stat(rel)
+				if err != nil || st.IsDir() || (!local && !uiNoSymlinks(oroot, rel)) {
+					continue
 				}
+				a.HasIndex = true
+				a.Title = uiArtifactTitle(oroot, rel)
+				break
 			}
 			out = append(out, a)
 		}
@@ -311,8 +328,8 @@ func (s *Server) listUIArtifacts(local bool) ([]UIArtifact, error) {
 // (observed: a title reading "le>REAL TI" instead of "REAL TITLE"), or panics
 // near the end of the buffer. HTML tag names are ASCII, so folding only ASCII
 // is both sufficient and byte-for-byte length-preserving.
-func uiArtifactTitle(p string) string {
-	f, err := os.Open(p)
+func uiArtifactTitle(root *os.Root, rel string) string {
+	f, err := root.Open(rel)
 	if err != nil {
 		return ""
 	}
@@ -349,7 +366,7 @@ func (s *Server) handleUIArtifactIndex(w http.ResponseWriter, r *http.Request) {
 	local := uiRequestIsLocal(r)
 	arts, err := s.listUIArtifacts(local)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "artifact_index_failed", err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "artifact_index_failed", uiErrDetail(r, err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -378,7 +395,7 @@ func (s *Server) handleUIArtifacts(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/ui")
 	rel = strings.TrimPrefix(rel, "/")
 	if rel == "" {
-		s.renderUIArtifactIndexHTML(w, uiRequestIsLocal(r))
+		s.renderUIArtifactIndexHTML(w, r, uiRequestIsLocal(r))
 		return
 	}
 
@@ -406,7 +423,7 @@ func (s *Server) handleUIArtifacts(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		writeJSONError(w, http.StatusInternalServerError, "artifact_root_failed", err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "artifact_root_failed", uiErrDetail(r, err))
 		return
 	}
 	defer root.Close()
@@ -465,10 +482,10 @@ func (s *Server) handleUIArtifacts(w http.ResponseWriter, r *http.Request) {
 }
 
 // renderUIArtifactIndexHTML renders the human-facing list at GET /ui/.
-func (s *Server) renderUIArtifactIndexHTML(w http.ResponseWriter, local bool) {
+func (s *Server) renderUIArtifactIndexHTML(w http.ResponseWriter, r *http.Request, local bool) {
 	arts, err := s.listUIArtifacts(local)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, uiErrDetail(r, err), http.StatusInternalServerError)
 		return
 	}
 	var b strings.Builder

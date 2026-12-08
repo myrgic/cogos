@@ -704,3 +704,107 @@ func TestLoadConfigNoUIBlockKeepsDefaultRoot(t *testing.T) {
 		t.Errorf("UIRoots = %+v, want none (default single root)", cfg.UIRoots)
 	}
 }
+
+// ---- round-2 review findings on #763 ---------------------------------------
+
+// A public artifact whose index.html is a symlink must not put the link
+// target's title into the non-local index, nor be reported as having an index.
+func TestUIArtifacts_NonLocalIndexIgnoresSymlinkedIndexFile(t *testing.T) {
+	s, ws := newArtifactTestServer(t)
+	writeArtifact(t, ws, "pub", "real.txt", "x")
+	writeManifest(t, ws, "pub", `{"exposure":"public"}`)
+	// A LOCAL sibling's index, reachable from pub through an in-root symlink
+	// (os.Root permits links that stay inside the root).
+	writeArtifact(t, ws, "sec", "index.html", "<title>SIBLING-TITLE</title>")
+	if err := os.Symlink("../sec/index.html", filepath.Join(ws, uiArtifactsDirName, "pub", "index.html")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	for _, h := range []struct {
+		name string
+		fn   http.HandlerFunc
+		url  string
+	}{{"json", s.handleUIArtifactIndex, "/v1/ui/artifacts"}, {"html", s.handleUIArtifacts, "/ui/"}} {
+		if body := getFrom(t, h.fn, h.url, "127.0.0.1:1", tunnel).Body.String(); strings.Contains(body, "SIBLING-TITLE") {
+			t.Errorf("%s: non-local index leaked a local sibling's title via symlink: %s", h.name, body)
+		}
+	}
+}
+
+// Non-local callers never see OS error text (it embeds absolute paths), and an
+// unusable root must not take the other roots' public artifacts down with it.
+func TestUIArtifacts_BrokenRootDoesNotFailIndexOrLeakPath(t *testing.T) {
+	good := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(good, "pub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for f, b := range map[string]string{"index.html": "<title>p</title>", uiArtifactManifestName: `{"exposure":"public"}`} {
+		if err := os.WriteFile(filepath.Join(good, "pub", f), []byte(b), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notADir := filepath.Join(t.TempDir(), "SECRET-ROOT-PATH")
+	if err := os.WriteFile(notADir, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{cfg: &Config{WorkspaceRoot: good, UIRoots: []UIRootConfig{{Path: notADir}, {Path: good}}}}
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	rec := getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", "127.0.0.1:1", tunnel)
+	_, names := indexNames(t, rec)
+	if rec.Code != http.StatusOK || len(names) != 1 || names[0] != "pub" {
+		t.Errorf("index = %d %v, want 200 [pub] despite a broken root", rec.Code, names)
+	}
+	for _, target := range []string{"/ui/", "/ui/pub/", "/ui/missing/"} {
+		if body := getFrom(t, s.handleUIArtifacts, target, "127.0.0.1:1", tunnel).Body.String(); strings.Contains(body, "SECRET-ROOT-PATH") {
+			t.Errorf("%s leaked a root path: %s", target, body)
+		}
+	}
+	if uiErrDetail(httptest.NewRequest(http.MethodGet, "/", nil), os.ErrPermission) == os.ErrPermission.Error() {
+		t.Error("uiErrDetail returned raw error text to a non-local (default httptest peer) caller")
+	}
+}
+
+// A name owned by a non-directory entry in an earlier root is not listed from a
+// later root either: index and serve must agree.
+func TestUIArtifacts_EarlierRootFileShadowsLaterDirectoryInIndexToo(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(a, "dup"), []byte("file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(b, "dup"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for f, body := range map[string]string{"index.html": "<title>d</title>", uiArtifactManifestName: `{"exposure":"public"}`} {
+		if err := os.WriteFile(filepath.Join(b, "dup", f), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{cfg: &Config{WorkspaceRoot: a, UIRoots: []UIRootConfig{{Path: a}, {Path: b}}}}
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/dup/", "127.0.0.1:1", tunnel); rec.Code != http.StatusNotFound {
+		t.Errorf("serve = %d, want 404", rec.Code)
+	}
+	if _, names := indexNames(t, getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", "127.0.0.1:1", tunnel)); len(names) != 0 {
+		t.Errorf("index lists %v but serving 404s: dead link", names)
+	}
+}
+
+// Top-level files and ..odd names obey the same rule (previously traced by
+// hand only).
+func TestUIArtifacts_NonLocalTopLevelFilesAndDotDotNames(t *testing.T) {
+	s, ws := newArtifactTestServer(t)
+	writeArtifact(t, ws, "..odd", "index.html", "<title>o</title>ODD-SECRET") // creates ui/
+	if err := os.WriteFile(filepath.Join(ws, uiArtifactsDirName, "file.txt"), []byte("TOP-SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	for _, target := range []string{"/ui/file.txt", "/ui/..odd/", "/ui/..odd/index.html"} {
+		rec := getFrom(t, s.handleUIArtifacts, target, "127.0.0.1:1", tunnel)
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "SECRET") {
+			t.Errorf("non-local %s = %d, want 404", target, rec.Code)
+		}
+		if rec := getFrom(t, s.handleUIArtifacts, target, "127.0.0.1:1", nil); rec.Code != http.StatusOK {
+			t.Errorf("local %s = %d, want 200", target, rec.Code)
+		}
+	}
+}
