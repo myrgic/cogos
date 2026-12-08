@@ -786,8 +786,8 @@ func TestStoreEncryptionAndReload(t *testing.T) {
 	if _, again := s.PutBlock(Part{Type: PartText, Text: "secret words"}); again {
 		t.Fatal("duplicate block stored twice")
 	}
-	s.RegisterReasoning(Part{Type: PartReasoning, Provider: FormatAnthropic, Model: "m1", Opaque: raw(obj{"signature": "s1"})})
-	s.Stash("k", []Part{{Type: PartReasoning, Provider: FormatAnthropic, Opaque: raw(obj{"signature": "s1"})}})
+	s.RegisterReasoning(Part{Type: PartReasoning, Provider: FormatAnthropic, Model: "model-plain-marker", Opaque: raw(obj{"signature": "sig-plain-marker"})})
+	s.Stash("k", []Part{{Type: PartReasoning, Provider: FormatAnthropic, Opaque: raw(obj{"signature": "sig-plain-marker"})}})
 	var found bool
 	_ = filepath.Walk(filepath.Join(dir, "blocks"), func(p string, info os.FileInfo, err error) error {
 		if info != nil && !info.IsDir() {
@@ -806,7 +806,8 @@ func TestStoreEncryptionAndReload(t *testing.T) {
 		f, _ := os.Open(filepath.Join(dir, "index", name+".jsonl"))
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
-			if strings.Contains(sc.Text(), "m1") || strings.Contains(sc.Text(), "s1") {
+			// Random base64 ciphertext can contain any short string, so the markers are long.
+			if strings.Contains(sc.Text(), "plain-marker") {
 				t.Errorf("index %s not sealed: %s", name, sc.Text())
 			}
 		}
@@ -820,7 +821,7 @@ func TestStoreEncryptionAndReload(t *testing.T) {
 	if !s2.GetBlock(h, &p) || p.Text != "secret words" {
 		t.Fatal("reload failed")
 	}
-	if _, model, _, ok := s2.LookupReasoning(raw(obj{"signature": "s1", "thinking": "changed"})); !ok || model != "m1" {
+	if _, model, _, ok := s2.LookupReasoning(raw(obj{"signature": "sig-plain-marker", "thinking": "changed"})); !ok || model != "model-plain-marker" {
 		t.Fatal("provenance lost on reload")
 	}
 	if len(s2.Unstash("k")) != 1 {
