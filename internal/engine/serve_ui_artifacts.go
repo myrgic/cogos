@@ -26,6 +26,23 @@
 //   - Absent directory is not an error: a workspace with no ui/ serves
 //     an empty index. The route exists unconditionally so /v1/manifest
 //     advertises a surface that is always really there.
+//   - Local by default. An artifact is served only to local requests unless
+//     it declares itself public (see "Exposure" below). A "local" request is
+//     one that reached the kernel's own listener from a loopback/private/
+//     tailnet peer WITHOUT the headers a forwarding proxy or tunnel adds.
+//
+// Exposure. <root>/<name>/artifact.json may carry {"exposure":"public"}. Any
+// other content — no file, unreadable, malformed, unknown value, or a root
+// configured local_only — means "local". A non-local request for a local
+// artifact gets the same 404 as a name that does not exist, and the artifact
+// is left out of /ui/ and /v1/ui/artifacts, so its existence is not disclosed.
+// The kernel does not run the tunnel; this is the kernel-side half of "a new
+// artifact is not on the public internet unless it says so".
+//
+// Roots. kernel.yaml `ui.roots` lets one kernel serve artifacts from several
+// directories (first root holding a name wins; `only` limits a root to the
+// listed names; `local_only` pins every artifact in a root to local). Absent,
+// the single root is $WORKSPACE/ui exactly as before.
 package engine
 
 import (
@@ -36,6 +53,7 @@ import (
 	"io"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -47,6 +65,15 @@ import (
 
 // uiArtifactsDirName is the workspace-relative directory hosting artifacts.
 const uiArtifactsDirName = "ui"
+
+// uiArtifactManifestName is the optional per-artifact declaration file.
+const uiArtifactManifestName = "artifact.json"
+
+// Exposure values. Anything that is not exactly uiExposurePublic is local.
+const (
+	uiExposureLocal  = "local"
+	uiExposurePublic = "public"
+)
 
 // uiArtifactIndexNames are tried, in order, when a directory is requested.
 var uiArtifactIndexNames = []string{"index.html", "index.htm"}
@@ -61,59 +88,173 @@ type UIArtifact struct {
 	Files    int       `json:"files"`
 	Bytes    int64     `json:"bytes"`
 	Modified time.Time `json:"modified"`
+	// Exposure is "local" (default) or "public". See the file header.
+	Exposure string `json:"exposure"`
+	// Root is the directory this artifact was found in. Reported to local
+	// requests only; omitted for everyone else.
+	Root string `json:"root,omitempty"`
 }
 
-// uiArtifactsRoot returns the absolute artifacts directory for this server.
+// uiArtifactsRoot returns the absolute DEFAULT artifacts directory.
 func (s *Server) uiArtifactsRoot() string {
 	return filepath.Join(s.WorkspaceRoot(), uiArtifactsDirName)
 }
 
-// listUIArtifacts enumerates artifact directories. A missing artifacts root
-// yields an empty slice and no error — an empty desk is a valid desk.
-func (s *Server) listUIArtifacts() ([]UIArtifact, error) {
-	root := s.uiArtifactsRoot()
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, fs.ErrNotExist) {
-		return []UIArtifact{}, nil
+// uiRoots returns the configured artifact roots, in priority order. With no
+// `ui.roots` configured it is the single $WORKSPACE/ui root.
+func (s *Server) uiRoots() []UIRootConfig {
+	if s.cfg != nil && len(s.cfg.UIRoots) > 0 {
+		return s.cfg.UIRoots
 	}
+	return []UIRootConfig{{Path: s.uiArtifactsRoot()}}
+}
+
+// allows reports whether the root's `only` list admits name (empty = all).
+func (rc UIRootConfig) allows(name string) bool {
+	if len(rc.Only) == 0 {
+		return true
+	}
+	for _, n := range rc.Only {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// uiForwardingHeaders are request headers a reverse proxy or tunnel adds. A
+// request carrying any of them did not come straight to the kernel's own
+// listener, whatever its TCP peer address says (cloudflared and tailscale
+// serve both dial the kernel from 127.0.0.1).
+var uiForwardingHeaders = []string{
+	"Cf-Connecting-Ip", "Cf-Ray", "Cf-Visitor", "Cf-Ipcountry", "Cdn-Loop",
+	"True-Client-Ip", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+	"X-Real-Ip", "Forwarded", "Tailscale-User-Login", "Tailscale-Funnel-Request",
+}
+
+// uiCGNAT is 100.64.0.0/10, the carrier-grade NAT range Tailscale assigns from.
+var _, uiCGNAT, _ = net.ParseCIDR("100.64.0.0/10")
+
+// uiRequestIsLocal reports whether r reached the kernel's own listener from a
+// loopback, private, link-local or tailnet peer with no forwarding headers.
+// It fails closed: an unparsable peer address is not local.
+func uiRequestIsLocal(r *http.Request) bool {
+	for _, h := range uiForwardingHeaders {
+		if len(r.Header.Values(h)) > 0 {
+			return false
+		}
+	}
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || uiCGNAT.Contains(ip)
+}
+
+// uiArtifactExposure reads <name>/artifact.json through root (so a symlinked
+// manifest cannot read outside it) and returns "public" only for an explicit
+// {"exposure":"public"}. Every failure mode is "local".
+func uiArtifactExposure(root *os.Root, name string, rootLocalOnly bool) string {
+	if rootLocalOnly {
+		return uiExposureLocal
+	}
+	f, err := root.Open(path.Join(name, uiArtifactManifestName))
 	if err != nil {
-		return nil, err
+		return uiExposureLocal
 	}
-	out := make([]UIArtifact, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+	defer f.Close()
+	var m struct {
+		Exposure string `json:"exposure"`
+	}
+	if err := json.NewDecoder(io.LimitReader(f, 4096)).Decode(&m); err != nil {
+		return uiExposureLocal
+	}
+	if m.Exposure == uiExposurePublic {
+		return uiExposurePublic
+	}
+	return uiExposureLocal
+}
+
+// uiResolve finds the first configured root holding an entry called name.
+func (s *Server) uiResolve(name string) (UIRootConfig, bool) {
+	for _, rc := range s.uiRoots() {
+		if !rc.allows(name) {
 			continue
 		}
-		a := UIArtifact{
-			Name: e.Name(),
-			Path: filepath.Join(uiArtifactsDirName, e.Name()),
-			URL:  "/ui/" + e.Name() + "/",
+		if _, err := os.Lstat(filepath.Join(rc.Path, name)); err == nil {
+			return rc, true
 		}
-		dir := filepath.Join(root, e.Name())
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil //nolint:nilerr // a partially readable artifact still lists
-			}
-			info, err := d.Info()
-			if err != nil {
-				return nil //nolint:nilerr
-			}
-			a.Files++
-			a.Bytes += info.Size()
-			if info.ModTime().After(a.Modified) {
-				a.Modified = info.ModTime()
-			}
-			return nil
-		})
-		for _, name := range uiArtifactIndexNames {
-			idx := filepath.Join(dir, name)
-			if st, err := os.Stat(idx); err == nil && !st.IsDir() {
-				a.HasIndex = true
-				a.Title = uiArtifactTitle(idx)
-				break
-			}
+	}
+	return UIRootConfig{}, false
+}
+
+// listUIArtifacts enumerates artifact directories across every root, first
+// root winning on a name. When local is false only public artifacts are
+// returned. A missing root yields nothing and no error — an empty desk is a
+// valid desk.
+func (s *Server) listUIArtifacts(local bool) ([]UIArtifact, error) {
+	out := []UIArtifact{}
+	seen := map[string]bool{}
+	for _, rc := range s.uiRoots() {
+		entries, err := os.ReadDir(rc.Path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
 		}
-		out = append(out, a)
+		if err != nil {
+			return nil, err
+		}
+		oroot, err := os.OpenRoot(rc.Path)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || seen[e.Name()] || !rc.allows(e.Name()) {
+				continue
+			}
+			seen[e.Name()] = true
+			a := UIArtifact{
+				Name:     e.Name(),
+				Path:     filepath.Join(uiArtifactsDirName, e.Name()),
+				URL:      "/ui/" + e.Name() + "/",
+				Exposure: uiArtifactExposure(oroot, e.Name(), rc.LocalOnly),
+			}
+			if !local && a.Exposure != uiExposurePublic {
+				continue
+			}
+			if local {
+				a.Root = rc.Path
+			}
+			dir := filepath.Join(rc.Path, e.Name())
+			_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return nil //nolint:nilerr // a partially readable artifact still lists
+				}
+				info, err := d.Info()
+				if err != nil {
+					return nil //nolint:nilerr
+				}
+				a.Files++
+				a.Bytes += info.Size()
+				if info.ModTime().After(a.Modified) {
+					a.Modified = info.ModTime()
+				}
+				return nil
+			})
+			for _, name := range uiArtifactIndexNames {
+				idx := filepath.Join(dir, name)
+				if st, err := os.Stat(idx); err == nil && !st.IsDir() {
+					a.HasIndex = true
+					a.Title = uiArtifactTitle(idx)
+					break
+				}
+			}
+			out = append(out, a)
+		}
+		oroot.Close()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -166,18 +307,27 @@ func asciiLowerInPlace(b []byte) []byte {
 
 // handleUIArtifactIndex serves GET /v1/ui/artifacts as JSON.
 func (s *Server) handleUIArtifactIndex(w http.ResponseWriter, r *http.Request) {
-	arts, err := s.listUIArtifacts()
+	local := uiRequestIsLocal(r)
+	arts, err := s.listUIArtifacts(local)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "artifact_index_failed", err.Error())
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-cache")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"root":      s.uiArtifactsRoot(),
+	body := map[string]any{
 		"count":     len(arts),
 		"artifacts": arts,
-	})
+	}
+	if local { // filesystem layout is for local callers only
+		body["root"] = s.uiArtifactsRoot()
+		roots := make([]string, 0, len(s.uiRoots()))
+		for _, rc := range s.uiRoots() {
+			roots = append(roots, rc.Path)
+		}
+		body["roots"] = roots
+	}
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 // handleUIArtifacts serves GET /ui/{path...}.
@@ -189,26 +339,39 @@ func (s *Server) handleUIArtifacts(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/ui")
 	rel = strings.TrimPrefix(rel, "/")
 	if rel == "" {
-		s.renderUIArtifactIndexHTML(w)
+		s.renderUIArtifactIndexHTML(w, uiRequestIsLocal(r))
 		return
 	}
-
-	root, err := os.OpenRoot(s.uiArtifactsRoot())
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			http.Error(w, "no artifacts directory in this workspace", http.StatusNotFound)
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, "artifact_root_failed", err.Error())
-		return
-	}
-	defer root.Close()
 
 	clean := path.Clean(rel)
 	// Reject only genuine traversal: "." or a leading ".." SEGMENT. A plain
 	// HasPrefix(clean, "..") would also reject a legitimately named file such
 	// as "..foo.txt", which os.Root resolves safely anyway.
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+
+	// The first path segment names the artifact (or a top-level file). Find
+	// the root that owns it, then apply the exposure rule BEFORE touching the
+	// filesystem further: a refused request is indistinguishable from a miss.
+	name, _, _ := strings.Cut(clean, "/")
+	rc, ok := s.uiResolve(name)
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	root, err := os.OpenRoot(rc.Path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "artifact_root_failed", err.Error())
+		return
+	}
+	defer root.Close()
+	if !uiRequestIsLocal(r) && uiArtifactExposure(root, name, rc.LocalOnly) != uiExposurePublic {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -261,8 +424,8 @@ func (s *Server) handleUIArtifacts(w http.ResponseWriter, r *http.Request) {
 }
 
 // renderUIArtifactIndexHTML renders the human-facing list at GET /ui/.
-func (s *Server) renderUIArtifactIndexHTML(w http.ResponseWriter) {
-	arts, err := s.listUIArtifacts()
+func (s *Server) renderUIArtifactIndexHTML(w http.ResponseWriter, local bool) {
+	arts, err := s.listUIArtifacts(local)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -279,13 +442,19 @@ a.c:hover{border-color:#58a6ff}
 .m{color:#8b949e;font-size:11.5px;margin-top:3px}
 .e{color:#8b949e}
 code{background:#1c2129;padding:1px 5px;border-radius:4px;font-size:12px}
-</style></head><body><h1>Workspace artifacts</h1><div class="s">served read-only from <code>`)
-	b.WriteString(html.EscapeString(s.uiArtifactsRoot()))
-	b.WriteString(`</code> · same origin as the kernel API</div>`)
+</style></head><body><h1>Workspace artifacts</h1><div class="s">served read-only`)
+	if local {
+		b.WriteString(` from <code>` + html.EscapeString(s.uiArtifactsRoot()) + `</code>`)
+	}
+	b.WriteString(` · same origin as the kernel API</div>`)
 	if len(arts) == 0 {
-		b.WriteString(`<div class="e">No artifacts. Create <code>` +
-			html.EscapeString(s.uiArtifactsRoot()) +
-			`/&lt;name&gt;/index.html</code> and reload — no kernel restart needed.</div>`)
+		if local {
+			b.WriteString(`<div class="e">No artifacts. Create <code>` +
+				html.EscapeString(s.uiArtifactsRoot()) +
+				`/&lt;name&gt;/index.html</code> and reload — no kernel restart needed.</div>`)
+		} else {
+			b.WriteString(`<div class="e">No public artifacts.</div>`)
+		}
 	}
 	for _, a := range arts {
 		title := a.Title

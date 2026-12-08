@@ -41,8 +41,21 @@ func writeArtifact(t *testing.T, ws, name, file, body string) string {
 
 func get(t *testing.T, h http.HandlerFunc, target string) *httptest.ResponseRecorder {
 	t.Helper()
+	return getFrom(t, h, target, "127.0.0.1:50000", nil)
+}
+
+// getFrom issues a GET as an explicit peer, with optional extra headers. The
+// httptest default peer (192.0.2.1, TEST-NET-1) is neither loopback nor
+// private, so tests of local behaviour must say where they come from.
+func getFrom(t *testing.T, h http.HandlerFunc, target, remote string, hdr map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	h(rec, httptest.NewRequest(http.MethodGet, target, nil))
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.RemoteAddr = remote
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	h(rec, req)
 	return rec
 }
 
@@ -372,5 +385,242 @@ func TestUIArtifacts_SymlinkSizeNotFollowedInIndex(t *testing.T) {
 	// And the symlink is still not servable through os.Root.
 	if rec := get(t, s.handleUIArtifacts, "/ui/art/link.bin"); rec.Code == http.StatusOK {
 		t.Errorf("symlink served with status %d; want refusal", rec.Code)
+	}
+}
+
+// ---- exposure: local by default -------------------------------------------
+
+func writeManifest(t *testing.T, ws, name, body string) {
+	t.Helper()
+	writeArtifact(t, ws, name, uiArtifactManifestName, body)
+}
+
+type uiIndex struct {
+	Root      string       `json:"root"`
+	Roots     []string     `json:"roots"`
+	Count     int          `json:"count"`
+	Artifacts []UIArtifact `json:"artifacts"`
+}
+
+func indexNames(t *testing.T, rec *httptest.ResponseRecorder) (uiIndex, []string) {
+	t.Helper()
+	var got uiIndex
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, a := range got.Artifacts {
+		names = append(names, a.Name)
+	}
+	return got, names
+}
+
+// The hard default: an artifact with no declaration is local. Reached through
+// a tunnel (loopback peer + Cf-Connecting-Ip) or from a public address it is a
+// 404 identical to a name that does not exist, and it is absent from both
+// indexes. Reached locally it is served.
+func TestUIArtifacts_UndeclaredIsLocalOnly(t *testing.T) {
+	s, ws := newArtifactTestServer(t)
+	writeArtifact(t, ws, "private", "index.html", "<title>p</title>SECRET-BODY")
+	writeArtifact(t, ws, "shared", "index.html", "<title>s</title>")
+	writeManifest(t, ws, "shared", `{"exposure":"public"}`)
+
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	for _, tc := range []struct {
+		name   string
+		remote string
+		hdr    map[string]string
+	}{
+		{"cloudflared (loopback peer + CF header)", "127.0.0.1:1", tunnel},
+		{"cloudflared via X-Forwarded-For", "127.0.0.1:1", map[string]string{"X-Forwarded-For": "203.0.113.9"}},
+		{"tailscale funnel", "127.0.0.1:1", map[string]string{"Tailscale-Funnel-Request": "?1"}},
+		{"direct public peer", "203.0.113.9:1", nil},
+		{"unparsable peer fails closed", "not-an-addr", nil},
+	} {
+		rec := getFrom(t, s.handleUIArtifacts, "/ui/private/", tc.remote, tc.hdr)
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "SECRET-BODY") {
+			t.Errorf("%s: /ui/private/ = %d, want 404 and no body", tc.name, rec.Code)
+		}
+		// Same answer as a name that does not exist: nothing to tell them apart.
+		miss := getFrom(t, s.handleUIArtifacts, "/ui/nonexistent/", tc.remote, tc.hdr)
+		if miss.Code != rec.Code || miss.Body.String() != rec.Body.String() {
+			t.Errorf("%s: refused (%d %q) differs from a miss (%d %q)", tc.name,
+				rec.Code, rec.Body.String(), miss.Code, miss.Body.String())
+		}
+		_, names := indexNames(t, getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", tc.remote, tc.hdr))
+		if len(names) != 1 || names[0] != "shared" {
+			t.Errorf("%s: index = %v, want only [shared]", tc.name, names)
+		}
+		html := getFrom(t, s.handleUIArtifacts, "/ui/", tc.remote, tc.hdr).Body.String()
+		if strings.Contains(html, "private") {
+			t.Errorf("%s: /ui/ lists the local-only artifact", tc.name)
+		}
+		if rec := getFrom(t, s.handleUIArtifacts, "/ui/shared/", tc.remote, tc.hdr); rec.Code != http.StatusOK {
+			t.Errorf("%s: declared-public artifact = %d, want 200", tc.name, rec.Code)
+		}
+	}
+
+	// Local callers (loopback, LAN, tailnet) see and fetch everything.
+	for _, remote := range []string{"127.0.0.1:1", "[::1]:1", "192.168.10.5:1", "100.101.102.103:1"} {
+		if rec := getFrom(t, s.handleUIArtifacts, "/ui/private/", remote, nil); rec.Code != http.StatusOK {
+			t.Errorf("local peer %s: /ui/private/ = %d, want 200", remote, rec.Code)
+		}
+		got, names := indexNames(t, getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", remote, nil))
+		if len(names) != 2 || got.Root == "" {
+			t.Errorf("local peer %s: index = %v root=%q, want both artifacts + root", remote, names, got.Root)
+		}
+	}
+}
+
+// Every way of failing to declare "public" means local. Only the exact string
+// opens an artifact up.
+func TestUIArtifacts_OnlyExactPublicOpensAnArtifact(t *testing.T) {
+	s, ws := newArtifactTestServer(t)
+	cases := map[string]string{ // name -> artifact.json body
+		"empty-file": ``, "not-json": `public`, "wrong-type": `{"exposure":true}`,
+		"loud-case": `{"exposure":"PUBLIC"}`, "other-word": `{"exposure":"world"}`,
+		"explicit-local": `{"exposure":"local"}`, "no-field": `{"public":true}`,
+		"array": `["public"]`, "trailing-junk": `{"exposure":"public"` + strings.Repeat(" ", 0),
+	}
+	for name, body := range cases {
+		writeArtifact(t, ws, name, "index.html", "<title>x</title>")
+		writeManifest(t, ws, name, body)
+	}
+	writeArtifact(t, ws, "open", "index.html", "<title>o</title>")
+	writeManifest(t, ws, "open", `{"exposure":"public","note":"extra fields are fine"}`)
+	writeArtifact(t, ws, "no-manifest", "index.html", "<title>n</title>")
+
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+	for name := range cases {
+		if rec := getFrom(t, s.handleUIArtifacts, "/ui/"+name+"/", "127.0.0.1:1", tunnel); rec.Code != http.StatusNotFound {
+			t.Errorf("%s (%s): status %d, want 404", name, cases[name], rec.Code)
+		}
+	}
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/no-manifest/", "127.0.0.1:1", tunnel); rec.Code != http.StatusNotFound {
+		t.Errorf("no-manifest: status %d, want 404", rec.Code)
+	}
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/open/", "127.0.0.1:1", tunnel); rec.Code != http.StatusOK {
+		t.Errorf("open: status %d, want 200", rec.Code)
+	}
+}
+
+// A symlinked artifact.json pointing outside the root must not be followed: it
+// cannot be used to read (or forge) a declaration from elsewhere.
+func TestUIArtifacts_SymlinkedManifestIsNotFollowed(t *testing.T) {
+	s, ws := newArtifactTestServer(t)
+	writeArtifact(t, ws, "sneaky", "index.html", "<title>x</title>")
+	outside := filepath.Join(ws, "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"exposure":"public"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, uiArtifactsDirName, "sneaky", uiArtifactManifestName)); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	rec := getFrom(t, s.handleUIArtifacts, "/ui/sneaky/", "127.0.0.1:1", map[string]string{"Cf-Connecting-Ip": "203.0.113.9"})
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status %d, want 404: a symlinked manifest must not declare public", rec.Code)
+	}
+}
+
+// ---- roots ----------------------------------------------------------------
+
+func twoRootServer(t *testing.T) (*Server, string, string) {
+	t.Helper()
+	ws, other := t.TempDir(), t.TempDir()
+	mk := func(dir, name, body string) {
+		p := filepath.Join(dir, name, "index.html")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(ws, "pub", "<title>pub</title>")
+	if err := os.WriteFile(filepath.Join(ws, "pub", uiArtifactManifestName), []byte(`{"exposure":"public"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mk(other, "pub", "<title>shadowed</title>")      // same name, lower priority
+	mk(other, "secret", "<title>secret</title>")     // only in the second root
+	mk(other, "unlisted", "<title>unlisted</title>") // excluded by `only`
+	s := &Server{cfg: &Config{WorkspaceRoot: ws, UIRoots: []UIRootConfig{
+		{Path: filepath.Join(ws)},
+		{Path: other, Only: []string{"secret", "pub"}, LocalOnly: true},
+	}}}
+	return s, ws, other
+}
+
+func TestUIArtifacts_MultipleRoots(t *testing.T) {
+	s, _, _ := twoRootServer(t)
+	tunnel := map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}
+
+	_, names := indexNames(t, getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", "127.0.0.1:1", nil))
+	if strings.Join(names, ",") != "pub,secret" { // "unlisted" is filtered by `only`
+		t.Errorf("local index = %v, want [pub secret]", names)
+	}
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/pub/", "127.0.0.1:1", nil); !strings.Contains(rec.Body.String(), "<title>pub</title>") {
+		t.Error("first root must win a name collision")
+	}
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/unlisted/", "127.0.0.1:1", nil); rec.Code != http.StatusNotFound {
+		t.Errorf("name outside `only` = %d, want 404", rec.Code)
+	}
+	// local_only root: pinned local even if its artifact.json said public.
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/secret/", "127.0.0.1:1", nil); rec.Code != http.StatusOK {
+		t.Errorf("local fetch of local_only root = %d, want 200", rec.Code)
+	}
+	if rec := getFrom(t, s.handleUIArtifacts, "/ui/secret/", "127.0.0.1:1", tunnel); rec.Code != http.StatusNotFound {
+		t.Errorf("tunnel fetch of local_only root = %d, want 404", rec.Code)
+	}
+	_, names = indexNames(t, getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", "127.0.0.1:1", tunnel))
+	if strings.Join(names, ",") != "pub" {
+		t.Errorf("tunnel index = %v, want [pub]", names)
+	}
+}
+
+// Filesystem layout is for local callers only.
+func TestUIArtifacts_RootsNotDisclosedToNonLocal(t *testing.T) {
+	s, ws, other := twoRootServer(t)
+	rec := getFrom(t, s.handleUIArtifactIndex, "/v1/ui/artifacts", "127.0.0.1:1", map[string]string{"Cf-Connecting-Ip": "203.0.113.9"})
+	for _, leak := range []string{ws, other, `"root"`, `"roots"`} {
+		if strings.Contains(rec.Body.String(), leak) {
+			t.Errorf("non-local index leaks %q: %s", leak, rec.Body.String())
+		}
+	}
+	html := getFrom(t, s.handleUIArtifacts, "/ui/", "127.0.0.1:1", map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}).Body.String()
+	if strings.Contains(html, ws) || strings.Contains(html, other) {
+		t.Error("non-local /ui/ page leaks a filesystem path")
+	}
+}
+
+func TestLoadConfigUIRoots(t *testing.T) {
+	t.Parallel()
+	root := makeWorkspace(t)
+	yml := "ui:\n  roots:\n    - path: ui\n    - path: /srv/private-ui\n      only: [digi-el]\n      local_only: true\n    - path: ''\n"
+	if err := os.WriteFile(filepath.Join(root, ".cog", "config", "kernel.yaml"), []byte(yml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.UIRoots) != 2 {
+		t.Fatalf("UIRoots = %+v, want 2 (empty path skipped)", cfg.UIRoots)
+	}
+	if cfg.UIRoots[0].Path != filepath.Join(root, "ui") {
+		t.Errorf("relative path resolved to %q", cfg.UIRoots[0].Path)
+	}
+	if r := cfg.UIRoots[1]; r.Path != "/srv/private-ui" || !r.LocalOnly || len(r.Only) != 1 || r.Only[0] != "digi-el" {
+		t.Errorf("second root = %+v", r)
+	}
+}
+
+func TestLoadConfigNoUIBlockKeepsDefaultRoot(t *testing.T) {
+	t.Parallel()
+	cfg, err := LoadConfig(makeWorkspace(t), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.UIRoots) != 0 {
+		t.Errorf("UIRoots = %+v, want none (default single root)", cfg.UIRoots)
 	}
 }
