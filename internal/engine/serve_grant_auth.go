@@ -34,7 +34,11 @@
 //   - EXEMPT, unconditionally: GET on any path other than /mcp and
 //     /v1/identity/*, GET/HEAD /health, and POST /v1/identity/verify (the
 //     verification authority itself — gating it would be circular: a caller
-//     with no grant could never learn whether ITS token is valid).
+//     with no grant could never learn whether ITS token is valid). The GET
+//     exemption has a growing list of carve-outs, all in isGrantExemptRequest;
+//     the content reads among them are the ledger query (scope ledger:read)
+//     and the content-addressed store (scope blocks:read), which is where
+//     stored chats and stored Responses API items can be read back.
 //   - /v1/identity/* is gated on EVERY method, not just writes (ledger L03,
 //     audit F1 HIGH). The blanket "GET is exempt" rule above used to cover
 //     the identity read routes too, and one of them — the zero-paste
@@ -269,6 +273,25 @@ const (
 	// fixed once for managed-sessions. Fixing the class here too.
 	ScopeLedgerAppend = "ledger:append"
 
+	// ScopeLedgerRead authorizes GET /v1/ledger, the kernel-wide event
+	// query. Every stored chat turn and every stored Responses API response
+	// is reachable through it (empty session_id means ALL sessions), so it
+	// left the blanket GET exemption on the Responses endpoint's first blind
+	// review (PR #761). Its own scope rather than ScopeLedgerAppend: reading
+	// the whole ledger and appending to an allowlisted bucket are different
+	// authorities, and a grant that may append should not thereby read
+	// everyone's conversations.
+	ScopeLedgerRead = "ledger:read"
+
+	// ScopeBlocksRead authorizes the content-addressed store reads:
+	// GET /v1/blobs/{digest}, GET /v1/blocks/{hash}, GET /v1/blocks/manifest
+	// and POST /v1/blocks/verify. Stored Responses API items and every other
+	// blob are content-addressed here, so holding a digest used to be the
+	// only thing between an unauthenticated local caller and the content;
+	// the manifest listed every digest. Block sync between nodes and
+	// `cogos blobs hydrate --from` present a grant carrying this scope.
+	ScopeBlocksRead = "blocks:read"
+
 	// ScopeStageLocal authorizes a caller to reach the Stage UI listener's
 	// /local routes when stage_ui.local_auth is "enforce"
 	// (serve_stage_ui_guard.go). Those routes act as the Stage host itself
@@ -388,6 +411,16 @@ func requiredScopeForRequest(r *http.Request) string {
 	// has written it.
 	if path == "/v1/ledger/append" || path == "/v1/ledger/entry" {
 		return ScopeLedgerAppend
+	}
+
+	// Ledger query and the content-addressed store reads (see the two scopes'
+	// doc comments). isGrantExemptRequest carves these out of the blanket
+	// GET exemption, so the mapping is reached on GET as well.
+	if path == ledgerQueryPath {
+		return ScopeLedgerRead
+	}
+	if isBlockStoreReadRequest(r) {
+		return ScopeBlocksRead
 	}
 
 	// Inference: the routes that spend provider tokens. /v1/responses/{id}
@@ -759,6 +792,12 @@ func isGrantExemptRequest(r *http.Request) bool {
 	if r.URL.Path == "/v1/ledger/entry" {
 		return false
 	}
+	// The ledger query and the content-addressed store reads are gated on GET
+	// too (ScopeLedgerRead, ScopeBlocksRead): stored conversations are
+	// readable through them, which is why they left the blanket exemption.
+	if r.URL.Path == ledgerQueryPath || isBlockStoreReadRequest(r) {
+		return false
+	}
 	// Stored Responses API conversations are content read-back for the same
 	// reason, and a stored response is scoped to the grant that created it
 	// (serve_responses_store.go), so the gate must run to identify the
@@ -782,4 +821,25 @@ func isIdentityRoutePath(path string) bool {
 		return true
 	}
 	return strings.HasPrefix(path, identityRoutePrefix+"/")
+}
+
+// ledgerQueryPath is GET /v1/ledger, the kernel-wide event query (serve.go).
+// Exact match: /v1/ledger/append and /v1/ledger/entry have their own scope.
+const ledgerQueryPath = "/v1/ledger"
+
+// isBlockStoreReadRequest reports whether r reads the content-addressed store:
+// any GET or HEAD under /v1/blobs/ or /v1/blocks/ (a blob by digest, a block
+// by hash, the manifest), and POST /v1/blocks/verify, which answers which of a
+// list of hashes this node holds. PUT /v1/blocks/{hash} is a write and keeps
+// the ordinary write-route rule (any live grant).
+func isBlockStoreReadRequest(r *http.Request) bool {
+	p := r.URL.Path
+	under := strings.HasPrefix(p, "/v1/blobs/") || strings.HasPrefix(p, "/v1/blocks/")
+	if !under {
+		return false
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	return r.Method == http.MethodPost && p == "/v1/blocks/verify"
 }

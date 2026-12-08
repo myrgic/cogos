@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ManifestShard is one content-addressed file entry in a model manifest.
@@ -357,12 +358,13 @@ func runBlobsCmd(args []string, workspace string) {
 
 	case "remote-hydrate":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: cogos blobs remote-hydrate <manifest.json> --from <node> [--target <dir>] [--promote]")
+			fmt.Fprintln(os.Stderr, "usage: cogos blobs remote-hydrate <manifest.json> --from <node> [--grant-file <path>] [--target <dir>] [--promote]")
 			os.Exit(1)
 		}
 		manifestPath := args[1]
 		fromNode := ""
 		targetDir := ""
+		grantFile := ""
 		promote := false
 		for i := 2; i < len(args); i++ {
 			switch args[i] {
@@ -379,6 +381,13 @@ func runBlobsCmd(args []string, workspace string) {
 					os.Exit(1)
 				}
 				targetDir = args[i+1]
+				i++
+			case "--grant-file":
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "error: --grant-file requires a value")
+					os.Exit(1)
+				}
+				grantFile = args[i+1]
 				i++
 			case "--promote":
 				promote = true
@@ -415,7 +424,12 @@ func runBlobsCmd(args []string, workspace string) {
 		}
 
 		fmt.Fprintf(os.Stderr, "Hydrating %q (%d shards) from %s ...\n", manifest.ModelID, len(shards), fromURL)
-		rep, err := RemoteHydrate(bs, fromURL, shards, nil)
+		grant, err := remoteGrantToken(grantFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		rep, err := RemoteHydrate(bs, fromURL, shards, grantClient(grant, 60*time.Second))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: remote-hydrate: %v\n", err)
 			os.Exit(1)
