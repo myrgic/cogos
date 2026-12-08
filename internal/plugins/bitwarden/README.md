@@ -35,11 +35,11 @@ cannot be recovered by hashing guesses. TOTP codes get no fingerprint or length.
 The directory is the namespace; the file cannot claim another owner.
 
 ```yaml
-# .cog/config/providers/user/chaz/vault.yaml        → provider user/chaz/vault
+# .cog/config/providers/user/alice/vault.yaml        → provider user/alice/vault
 plugin: bitwarden
-served_from: eclipse        # node whose kernel can reach the broker socket
+served_from: node-a        # node whose kernel can reach the broker socket
 config:
-  socket: /home/vault-chaz/.cog/vaultd/vaultd.sock
+  socket: /home/vault-alice/.cog/vaultd/vaultd.sock
 ```
 
 Scopes: `user/<user>/…` (a person's vault), `node/<node>/…` (a node's own
@@ -52,17 +52,17 @@ short host name.
 See the comment on `broker.Config` for every field. The essentials:
 
 ```yaml
-vault: vault-chaz
-owner: chaz
+vault: vault-alice
+owner: alice
 server: https://localhost:8224             # or https://vault.bitwarden.com
-ca_file: /home/vault-chaz/vaultwarden/tls/cert.pem
-appdata_dir: /home/vault-chaz/.cog/vaultd/bw   # never the system vault's bw state
-socket: /home/vault-chaz/.cog/vaultd/vaultd.sock
+ca_file: /home/vault-alice/vaultwarden/tls/cert.pem
+appdata_dir: /home/vault-alice/.cog/vaultd/bw   # never the system vault's bw state
+socket: /home/vault-alice/.cog/vaultd/vaultd.sock
 socket_mode: "0660"                        # group-shared with the kernel's user
 unlock_listen: 192.168.1.20:8225           # LAN only, TLS required off loopback
-tls_cert: /home/vault-chaz/.cog/vaultd/tls/cert.pem
-tls_key: /home/vault-chaz/.cog/vaultd/tls/key.pem
-apikey_command: [/opt/cog-node/bin/vault-get, --json, user-vault/chaz-apikey]
+tls_cert: /home/vault-alice/.cog/vaultd/tls/cert.pem
+tls_key: /home/vault-alice/.cog/vaultd/tls/key.pem
+apikey_command: [/opt/cog-node/bin/vault-get, --json, user-vault/alice-apikey]
 exposed_folder: Cog                        # Cog sees only this folder
 default_policy: ask                        # allow | ask | deny, per item in policies
 idle_lock: 15m

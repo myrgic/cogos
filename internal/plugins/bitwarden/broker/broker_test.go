@@ -46,7 +46,7 @@ func newFake() *fakeBW {
 		{ID: "id-gh", Type: 1, Name: "github/deploy-token", FolderID: "f-cog",
 			Login:  &Login{Username: secretUser, Password: secretGH, URIs: []LoginURI{{URI: "https://github.com"}}},
 			Fields: []Field{{Name: "api_token", Value: secretFld}}},
-		{ID: "id-unifi", Type: 1, Name: "unifi/holonet", FolderID: "f-cog",
+		{ID: "id-unifi", Type: 1, Name: "unifi/lan", FolderID: "f-cog",
 			Login: &Login{Password: "TESTSECRET-unifi", TOTP: "JBSWY3DPEHPK3PXP"}},
 		{ID: "id-bank", Type: 1, Name: "bank/personal", FolderID: "f-other",
 			Login: &Login{Password: secretOut}},
@@ -198,7 +198,7 @@ func TestLockedVaultRefusesAndNeverLeaks(t *testing.T) {
 }
 
 func TestEveryOpNeverReturnsAValue(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Policies["unifi/holonet"] = PolicyAllow })
+	r := newRig(t, func(c *Config) { c.Policies["unifi/lan"] = PolicyAllow })
 	r.unlock(t)
 	reqs := []uservault.Request{
 		{Op: uservault.OpStatus},
@@ -208,7 +208,7 @@ func TestEveryOpNeverReturnsAValue(t *testing.T) {
 		{Op: uservault.OpInject, Item: "github/deploy-token", Sink: "env-sink"},
 		{Op: uservault.OpInject, Item: "github/deploy-token", Field: "field:api_token", Sink: "file-sink"},
 		{Op: uservault.OpInject, Item: "github/deploy-token", Field: "username", Sink: "file-sink"},
-		{Op: uservault.OpInject, Item: "unifi/holonet", Field: "totp", Sink: "file-sink"},
+		{Op: uservault.OpInject, Item: "unifi/lan", Field: "totp", Sink: "file-sink"},
 		{Op: uservault.OpDeposit, Item: "github/deploy-token"},
 		{Op: uservault.OpSync},
 		{Op: uservault.OpLock},
@@ -306,10 +306,10 @@ func TestUndeclaredSinkRefused(t *testing.T) {
 }
 
 func TestAskPolicyNeedsSingleUseApproval(t *testing.T) {
-	r := newRig(t, nil) // unifi/holonet falls to default policy ask
+	r := newRig(t, nil) // unifi/lan falls to default policy ask
 	r.unlock(t)
 	ctx := context.Background()
-	req := uservault.Request{Op: uservault.OpInject, Item: "unifi/holonet", Sink: "file-sink", Caller: "cog@test: rotate"}
+	req := uservault.Request{Op: uservault.OpInject, Item: "unifi/lan", Sink: "file-sink", Caller: "cog@test: rotate"}
 	res, err := r.b.Inject(ctx, req)
 	if err != nil || res.Status != "approval_required" || res.Approval == nil {
 		t.Fatalf("first call: %v %+v", err, res)
@@ -355,7 +355,7 @@ func TestDeniedApproval(t *testing.T) {
 	r := newRig(t, nil)
 	r.unlock(t)
 	ctx := context.Background()
-	req := uservault.Request{Item: "unifi/holonet", Sink: "file-sink"}
+	req := uservault.Request{Item: "unifi/lan", Sink: "file-sink"}
 	res, _ := r.b.Inject(ctx, req)
 	_ = r.b.Decide(ctx, res.Approval.URL[strings.LastIndex(res.Approval.URL, "/")+1:], false, "")
 	req.ApprovalID = res.Approval.ID
@@ -440,9 +440,9 @@ func TestEnsureCreatesOnceInFolder(t *testing.T) {
 }
 
 func TestTOTPHasNoFingerprintOrLength(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Policies["unifi/holonet"] = PolicyAllow })
+	r := newRig(t, func(c *Config) { c.Policies["unifi/lan"] = PolicyAllow })
 	r.unlock(t)
-	res, err := r.b.Inject(context.Background(), uservault.Request{Item: "unifi/holonet", Field: "totp", Sink: "file-sink"})
+	res, err := r.b.Inject(context.Background(), uservault.Request{Item: "unifi/lan", Field: "totp", Sink: "file-sink"})
 	if err != nil || res.ValueHash != "" || res.Length != 0 {
 		t.Fatalf("totp: %v %+v", err, res)
 	}

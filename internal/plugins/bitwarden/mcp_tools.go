@@ -12,21 +12,21 @@ import (
 )
 
 type providerIn struct {
-	Provider string `json:"provider" jsonschema:"provider id, <scope>/<owner>/<instance>, e.g. user/chaz/vault"`
+	Provider string `json:"provider" jsonschema:"provider id, <scope>/<owner>/<instance>, e.g. user/alice/vault"`
 }
 
 type searchIn struct {
-	Provider string `json:"provider" jsonschema:"provider id, e.g. user/chaz/vault"`
+	Provider string `json:"provider" jsonschema:"provider id, e.g. user/alice/vault"`
 	Query    string `json:"query,omitempty" jsonschema:"matches item names and URIs; empty lists the exposed folder"`
 }
 
 type itemIn struct {
-	Provider string `json:"provider" jsonschema:"provider id, e.g. user/chaz/vault"`
+	Provider string `json:"provider" jsonschema:"provider id, e.g. user/alice/vault"`
 	Item     string `json:"item" jsonschema:"item name in the exposed folder, or an id_hash"`
 }
 
 type injectIn struct {
-	Provider   string `json:"provider" jsonschema:"provider id, e.g. user/chaz/vault"`
+	Provider   string `json:"provider" jsonschema:"provider id, e.g. user/alice/vault"`
 	Item       string `json:"item" jsonschema:"item name in the exposed folder, or an id_hash"`
 	Field      string `json:"field,omitempty" jsonschema:"password (default), username, totp, notes, or field:<name>"`
 	Sink       string `json:"sink,omitempty" jsonschema:"name of a sink declared by the vault's owner (see cog_vault_status); not used by deposit"`
@@ -35,7 +35,7 @@ type injectIn struct {
 }
 
 type ensureIn struct {
-	Provider   string `json:"provider" jsonschema:"provider id, e.g. user/chaz/vault"`
+	Provider   string `json:"provider" jsonschema:"provider id, e.g. user/alice/vault"`
 	Name       string `json:"name" jsonschema:"item name to create in the exposed folder"`
 	URI        string `json:"uri,omitempty"`
 	Length     int    `json:"length,omitempty" jsonschema:"generated password length, 12 to 128, default 32"`

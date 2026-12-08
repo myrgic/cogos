@@ -41,9 +41,9 @@ func (*Plugin) Scopes() []plugin.Scope {
 // DeclConfig is the plugin-specific block of a declaration:
 //
 //	plugin: bitwarden
-//	served_from: eclipse
+//	served_from: node-a
 //	config:
-//	  socket: /home/vault-chaz/.cog/vaultd/vaultd.sock
+//	  socket: /home/vault-alice/.cog/vaultd/vaultd.sock
 type DeclConfig struct {
 	Socket string `yaml:"socket"`
 	// Literal secrets are refused; these exist only to detect them.

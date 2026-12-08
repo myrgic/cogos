@@ -5,7 +5,7 @@
 // bitwarden plugin over a Unix socket. It never returns a secret value; see
 // internal/plugins/bitwarden.
 //
-//	cog-vaultd -config /home/vault-chaz/.cog/vaultd/config.yaml
+//	cog-vaultd -config /home/vault-alice/.cog/vaultd/config.yaml
 package main
 
 import (

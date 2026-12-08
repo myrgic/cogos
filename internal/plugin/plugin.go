@@ -13,7 +13,7 @@
 //	user/<user>/<instance>            belongs to one person; Cog acts for them, never as them
 //
 // The three-segment string is the provider's ID everywhere: in tool
-// arguments, in cog:secret references (?provider=user/chaz/vault), and in
+// arguments, in cog:secret references (?provider=user/alice/vault), and in
 // audit lines. The reconcile registry, which forbids ':' and allows two
 // segments, sees it as "<kind>/<scope>.<owner>.<instance>".
 //
@@ -24,7 +24,7 @@
 //	.cog/config/providers/<scope>/<owner>/<instance>.yaml
 //
 //	plugin: bitwarden          # which plugin drives it
-//	served_from: eclipse       # node that runs it; "" = every node may serve it
+//	served_from: node-a       # node that runs it; "" = every node may serve it
 //	config: { … }              # plugin-specific; secrets never inline
 //
 // The directory encodes the namespace, so moving a file between scopes is the

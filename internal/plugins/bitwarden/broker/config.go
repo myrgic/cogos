@@ -20,17 +20,17 @@ import (
 
 // Config is the broker's own config file, owned by the vault's OS user.
 //
-//	vault: vault-chaz
-//	owner: chaz
+//	vault: vault-alice
+//	owner: alice
 //	server: https://localhost:8224          # or https://vault.bitwarden.com
-//	ca_file: /home/vault-chaz/vaultwarden/tls/cert.pem
-//	appdata_dir: /home/vault-chaz/.cog/vaultd/bw   # BITWARDENCLI_APPDATA_DIR
-//	socket: /home/vault-chaz/.cog/vaultd/vaultd.sock
+//	ca_file: /home/vault-alice/vaultwarden/tls/cert.pem
+//	appdata_dir: /home/vault-alice/.cog/vaultd/bw   # BITWARDENCLI_APPDATA_DIR
+//	socket: /home/vault-alice/.cog/vaultd/vaultd.sock
 //	socket_mode: "0660"
 //	unlock_listen: 192.168.1.20:8225        # LAN only; TLS unless loopback
-//	unlock_url_base: https://eclipse.holonet:8225
+//	unlock_url_base: https://vault-host.lan:8225
 //	tls_cert: …   tls_key: …
-//	apikey_command: [/opt/cog-node/bin/vault-get, --json, user-vault/chaz-apikey]
+//	apikey_command: [/opt/cog-node/bin/vault-get, --json, user-vault/alice-apikey]
 //	exposed_folder: Cog
 //	default_policy: ask                     # allow | ask | deny
 //	policies: { "github/deploy-token": allow }
@@ -48,7 +48,7 @@ import (
 //	    command: [/opt/cog-node/bin/vault-drop, --name, "{item}"]
 //	  - name: unifi-key-file
 //	    kind: file
-//	    path: /home/vault-chaz/.cog/run/unifi.key
+//	    path: /home/vault-alice/.cog/run/unifi.key
 //	deposit_sink: system-vault
 type Config struct {
 	Vault       string            `yaml:"vault"`
