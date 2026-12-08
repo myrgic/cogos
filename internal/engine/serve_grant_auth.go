@@ -347,6 +347,11 @@ func requiredScopeForRequest(r *http.Request) string {
 		return ScopeAdmin
 	}
 
+	// Internal OAuth routes (serve_oauth.go): consent, introspect, admin.
+	if isOAuthInternalPath(path) {
+		return oauthRequiredScope(path)
+	}
+
 	// Share-link store (serve_share_links.go): every method, including reads.
 	if path == shareLinkRoutePrefix || strings.HasPrefix(path, shareLinkRoutePrefix+"/") {
 		return ScopeStageKeys
@@ -630,6 +635,18 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 				"a share link cannot act as a grant on this API")
 			return
 		}
+		// An OAuth token (K1 store, identity-oauth bucket) is refused by name
+		// for the same reason: it is the connector's credential, and it must
+		// never satisfy VerifyAny on this API (narrower than the home key, N2/Q7).
+		// The stage's /mcp verifies it by introspection (oauth:introspect), never
+		// by presenting it here. Checked after the share-link refusal and before
+		// VerifyAny, so a live OAuth token gets the named 403 rather than a
+		// generic invalid_grant.
+		if s.oauth != nil && s.oauth.IsToken(token) {
+			writeJSONError(w, http.StatusForbidden, "oauth_token_not_grant",
+				"an OAuth access token cannot act as a grant on this API")
+			return
+		}
 		grant, ok := s.identityGrants.VerifyAny(token)
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "invalid_grant",
@@ -688,6 +705,16 @@ func isGrantExemptRequest(r *http.Request) bool {
 	// POST /v1/identity/verify already returned true above; that is the one
 	// deliberate hole and it is method- and path-exact.
 	if isIdentityRoutePath(r.URL.Path) {
+		return false
+	}
+	// The public OAuth AS paths (discovery doc, /oauth/*) authenticate inside
+	// their own handlers (serve_oauth.go): the client has no grant to present.
+	if isOAuthPublicPath(r.URL.Path) {
+		return true
+	}
+	// Internal /v1/oauth/* is gated on every method, GET included (the grant
+	// list must need a grant), like the share-link store below.
+	if isOAuthInternalPath(r.URL.Path) {
 		return false
 	}
 	// The share-link store is gated on every method too.

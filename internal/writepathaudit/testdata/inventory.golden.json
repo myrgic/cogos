@@ -1512,6 +1512,16 @@
       "raw": "bucket"
     },
     {
+      "file": "internal/engine/serve_oauth_store.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "(*OAuthStore).appendLocked",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/identity-oauth/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "oauthLedgerSession"
+    },
+    {
       "file": "internal/engine/serve_pairing.go",
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*pairingStore).append",
@@ -2633,14 +2643,14 @@
     }
   ],
   "summary": {
-    "total": 263,
-    "cog": 108,
+    "total": 264,
+    "cog": 109,
     "home": 2,
     "elsewhere": 13,
     "unanchored": 98,
     "dynamic": 42,
     "by_primitive": {
-      "engine.AppendEvent(bucket)": 10,
+      "engine.AppendEvent(bucket)": 11,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 9,
