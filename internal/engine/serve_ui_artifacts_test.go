@@ -461,7 +461,7 @@ func TestUIArtifacts_UndeclaredIsLocalOnly(t *testing.T) {
 	}
 
 	// Local callers (loopback, LAN, tailnet) see and fetch everything.
-	for _, remote := range []string{"127.0.0.1:1", "[::1]:1", "192.168.10.5:1", "100.101.102.103:1"} {
+	for _, remote := range []string{"127.0.0.1:1", "[::1]:1", "10.20.30.40:1", "100.101.102.103:1"} {
 		if rec := getFrom(t, s.handleUIArtifacts, "/ui/private/", remote, nil); rec.Code != http.StatusOK {
 			t.Errorf("local peer %s: /ui/private/ = %d, want 200", remote, rec.Code)
 		}
