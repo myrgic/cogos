@@ -63,7 +63,7 @@ cleanup() {
     rm -rf "$WS_A" "$WS_B" "$MODELDIR" "$DEST" "$DEST"2 "$DEST"3 \
            /tmp/smoke-mwc-manifest.json /tmp/smoke-mwc-manifest-v2.json \
            /tmp/smoke-mwc-big.bin /tmp/smoke-mwc-big-back.bin \
-           ${SMOKE_GRANT_FILE:+"$SMOKE_GRANT_FILE"} 2>/dev/null || true
+           ${SMOKE_GRANT_FILE:+"$SMOKE_GRANT_FILE"} ${SMOKE_GRANT_HDR:+"$SMOKE_GRANT_HDR"} 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -113,9 +113,13 @@ python3 -m json.tool /tmp/smoke-mwc-manifest.json >/dev/null && ok "manifest is 
 GRANT_ARGS=()
 HYDRATE_GRANT=()
 if [ -n "${SMOKE_GRANT:-}" ]; then
-    GRANT_ARGS=(-H "X-Cogos-Grant: $SMOKE_GRANT")
+    # Both files are private (umask 077), so the grant never sits on a
+    # command line where ps could show it.
     SMOKE_GRANT_FILE=$( umask 077 && mktemp /tmp/smoke-mwc-grant.XXXXXX )
+    SMOKE_GRANT_HDR=$( umask 077 && mktemp /tmp/smoke-mwc-grant-hdr.XXXXXX )
     printf '%s' "$SMOKE_GRANT" > "$SMOKE_GRANT_FILE"
+    printf 'X-Cogos-Grant: %s\n' "$SMOKE_GRANT" > "$SMOKE_GRANT_HDR"
+    GRANT_ARGS=(-H "@$SMOKE_GRANT_HDR")
     HYDRATE_GRANT=(--grant-file "$SMOKE_GRANT_FILE")
 fi
 

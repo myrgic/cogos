@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -77,4 +78,23 @@ func grantClient(token, baseURL string, timeout time.Duration) *http.Client {
 	c.Transport = &grantTransport{token: token, host: host}
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return errGrantRedirect }
 	return c
+}
+
+// grantOverCleartext reports whether a grant sent to baseURL would cross a
+// network unencrypted at the HTTP layer: plain http to a host that is not
+// loopback. A tailnet address still reports true here (the CLI cannot tell),
+// which is why the caller only warns.
+func grantOverCleartext(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	h := u.Hostname()
+	if strings.EqualFold(h, "localhost") {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	return true
 }

@@ -59,3 +59,18 @@ func TestRemoteGrantToken_NoAmbientEnv(t *testing.T) {
 		t.Fatalf("remoteGrantToken(\"\") = %q, %v; want empty, nil", got, err)
 	}
 }
+
+func TestGrantOverCleartext(t *testing.T) {
+	for u, want := range map[string]bool{
+		"http://127.0.0.1:6931":    false,
+		"http://localhost:6931":    false,
+		"http://[::1]:6931":        false,
+		"https://node-a.example":   false,
+		"http://node-a:6931":       true,
+		"http://192.168.10.191:80": true,
+	} {
+		if got := grantOverCleartext(u); got != want {
+			t.Errorf("grantOverCleartext(%q) = %v, want %v", u, got, want)
+		}
+	}
+}

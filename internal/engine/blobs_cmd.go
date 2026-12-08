@@ -429,6 +429,9 @@ func runBlobsCmd(args []string, workspace string) {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
+		if grant != "" && grantOverCleartext(fromURL) {
+			fmt.Fprintf(os.Stderr, "warning: sending a grant to %s over plain http; anyone on that network path can read it. Use https, or a link that encrypts (loopback, a tailnet).\n", fromURL)
+		}
 		rep, err := RemoteHydrate(bs, fromURL, shards, grantClient(grant, fromURL, 60*time.Second))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: remote-hydrate: %v\n", err)
