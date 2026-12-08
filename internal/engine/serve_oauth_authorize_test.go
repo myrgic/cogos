@@ -410,7 +410,7 @@ func TestOAuthAuthorize_SSRF_ClientHostNotAllowlisted(t *testing.T) {
 
 func TestOAuthSSRF_PrivateAddressesRefused(t *testing.T) {
 	for _, ip := range []string{
-		"127.0.0.1", "10.0.0.5", "172.16.3.4", "192.168.10.191", "169.254.169.254", "100.64.1.1", "0.0.0.0",
+		"127.0.0.1", "10.0.0.5", "172.16.3.4", "192.168.1.20", "169.254.169.254", "100.64.1.1", "0.0.0.0",
 		"::1", "fe80::1", "fc00::1", "::ffff:10.0.0.1", "224.0.0.1", "240.0.0.1", "64:ff9b::a00:1",
 	} {
 		if oauthPublicIP(net.ParseIP(ip)) {
