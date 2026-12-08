@@ -253,6 +253,8 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/mcp", true},
 		{"/v1/chat/completions", true},
 		{"/v1/messages", true},
+		{"/v1/responses", true},
+		{"/v1/responses/resp_x", true},
 		{"/v1/context/foveated", true},
 		{"/v1/peer-awareness", true},
 		// Round 6: run-log surfaces whose rows carry model-emitted content
