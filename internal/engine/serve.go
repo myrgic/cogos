@@ -39,6 +39,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/myrgic/cogos/internal/providers/vitalsretention"
 	"log/slog"
 	"net"
 	"net/http"
@@ -221,6 +222,14 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// handlers don't need nil-safety for the common case; tests can
 	// override via the exported fields if they want an isolated fixture.
 	s.busSessions = NewBusSessionManager(cfg.WorkspaceRoot)
+	setProcessVitalsBus(s.busSessions)
+	// RFC-040: key vitals files by this machine's node_id instead of the
+	// hostname, which a laptop changes with the network (nodemarker.go in
+	// vitalsretention folds the old hostname directories in at read time).
+	if process != nil && process.NodeID != "" {
+		nodeID := process.NodeID
+		vitalsretention.SetNodeKeySource(vitalsretention.NodeKeyFunc(func() string { return nodeID }))
+	}
 	s.spanEmitter = &serverSpanEmitter{bus: s.busSessions}
 
 	// Piece 1: install the dashboard chat inlet handler on the engine's bus

@@ -164,6 +164,9 @@ func (s *Server) registerDebugRoutes(mux *http.ServeMux) {
 	// expvar counters (Go runtime memstats + cmdline + any process-registered
 	// expvar.Publish vars).
 	s.routeH(mux, "GET /debug/vars", debugLoopbackOnly(expvar.Handler()))
+	if s.busSessions != nil {
+		publishBusDebugVars(s.busSessions)
+	}
 }
 
 // debugLoopbackOnly wraps a handler in the four-layer guard described in the

@@ -69,7 +69,8 @@ func goldenPaths(t *testing.T) (jsonPath, mdPath string) {
 
 func marshalReport(t *testing.T, r *Report) []byte {
 	t.Helper()
-	out, err := json.MarshalIndent(r, "", "  ")
+	// The JSON golden is the line-insensitive view (see golden.go).
+	out, err := json.MarshalIndent(GoldenView(r), "", "  ")
 	if err != nil {
 		t.Fatalf("marshal report: %v", err)
 	}
@@ -110,7 +111,8 @@ func diffAgainstGolden(t *testing.T, report *Report) (jsonDiffers, mdDiffers boo
 	}
 	gotJSON := marshalReport(t, report)
 	gotMD := RenderMarkdown(report)
-	return string(gotJSON) != string(wantJSON), gotMD != string(wantMD)
+	// Markdown keeps file:line for humans but is matched with lines stripped.
+	return string(gotJSON) != string(wantJSON), NormalizeMarkdown(gotMD) != NormalizeMarkdown(string(wantMD))
 }
 
 func TestInventory_MatchesGolden(t *testing.T) {
@@ -667,22 +669,22 @@ func TestRound4GateFindings_NeverElsewhere(t *testing.T) {
 			},
 		},
 		{
-			name: "mcp_server.go:1600 (WriteCogDoc's os.MkdirAll) — REGRESSION GUARD: this exact site was the round-4 gate's headline finding (stamped elsewhere under a MORE specific, MORE false heading) and must never relapse",
+			name: "mcp_server.go:1632 (WriteCogDoc's os.MkdirAll) — REGRESSION GUARD: this exact site was the round-4 gate's headline finding (stamped elsewhere under a MORE specific, MORE false heading) and must never relapse",
 			gate: `internal/engine/mcp_server.go:1600 (os.MkdirAll, pattern "dirname()") ... Both stamped resolved:true, category:"elsewhere". REGRESSION: the prior gate had these in the DYNAMIC honesty margin.`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1600)
+				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1632)
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/mem") {
-					t.Errorf("mcp_server.go:1600 = category %q pattern %q, want cog / .cog/mem (containedJoin's filepath.Clean(full) branch, not its own \"\", err guard)", s.Category, s.Pattern)
+					t.Errorf("mcp_server.go:1632 = category %q pattern %q, want cog / .cog/mem (containedJoin's filepath.Clean(full) branch, not its own \"\", err guard)", s.Category, s.Pattern)
 				}
 			},
 		},
 		{
-			name: "mcp_server.go:1652 (WriteCogDoc's os.WriteFile) — REGRESSION GUARD, same call chain as :1600",
+			name: "mcp_server.go:1684 (WriteCogDoc's os.WriteFile) — REGRESSION GUARD, same call chain as :1632",
 			gate: `internal/engine/mcp_server.go:1652 (os.WriteFile, pattern "") ... Both stamped resolved:true, category:"elsewhere".`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1652)
+				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1684)
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/mem") {
-					t.Errorf("mcp_server.go:1652 = category %q pattern %q, want cog / .cog/mem", s.Category, s.Pattern)
+					t.Errorf("mcp_server.go:1684 = category %q pattern %q, want cog / .cog/mem", s.Category, s.Pattern)
 				}
 			},
 		},
