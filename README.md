@@ -445,6 +445,7 @@ as `X-Cogos-Grant`, `Authorization: Bearer`, or `x-api-key`.
 | `POST /v1/handoffs/offer` · `POST /v1/handoffs/{id}/claim` · `POST /v1/handoffs/{id}/complete` · `GET /v1/handoffs` | Handoffs between sessions (first claim wins) |
 | `GET /v1/claude-code/projects` · `POST /v1/claude-code/spawn` | List Claude Code projects and sessions; spawn or resume one |
 | `GET /v1/bus/:id/events/stream` | SSE stream of bus events |
+| `GET /v1/unifi/devices` · `GET /v1/unifi/clients` | Read-only UniFi gateway inventory for periodic observers; needs a grant with the `network:read` scope, even for GET (see [internal/unifi/README.md](internal/unifi/README.md)) |
 | `GET /health` | Liveness (identity, state, trust); no grant needed |
 | `GET /` | Embedded dashboard |
 | `POST /mcp` · `DELETE /mcp` | MCP Streamable HTTP |

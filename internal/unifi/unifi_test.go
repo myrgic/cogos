@@ -251,3 +251,54 @@ func TestUnconfiguredStatus(t *testing.T) {
 		t.Fatalf("unexpected: %s", text)
 	}
 }
+
+func serveHTTP(t *testing.T, p *Provider, auth Authorizer, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/unifi/{kind}", HTTPHandler(p, auth))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+	return rec
+}
+
+func TestHTTPRefusesWithoutAuthBeforeContactingConsole(t *testing.T) {
+	srv, seen, _ := fakeConsole(t)
+	p := setup(t, srv, pinFor(srv))
+	for _, auth := range []Authorizer{nil, func(*http.Request) bool { return false }} {
+		rec := serveHTTP(t, p, auth, "/v1/unifi/devices")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+	}
+	if len(*seen) != 0 {
+		t.Fatalf("console contacted without auth: %v", *seen)
+	}
+}
+
+func TestHTTPDevicesAndUnknownKind(t *testing.T) {
+	srv, _, bad := fakeConsole(t)
+	p := setup(t, srv, pinFor(srv))
+	allow := func(*http.Request) bool { return true }
+	rec := serveHTTP(t, p, allow, "/v1/unifi/devices?limit=999&offset=1")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "U7-Pro") || !strings.Contains(rec.Body.String(), "limit=200") {
+		t.Fatalf("devices: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := serveHTTP(t, p, allow, "/v1/unifi/wifi"); rec.Code != http.StatusNotFound {
+		t.Fatalf("wifi via HTTP: status %d, want 404", rec.Code)
+	}
+	if rec := serveHTTP(t, p, allow, "/v1/unifi/clients?limit=-1"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad limit: status %d, want 400", rec.Code)
+	}
+	if bad.Load() != 0 {
+		t.Fatal("non-GET request reached console")
+	}
+}
+
+func TestHTTPUnconfigured503(t *testing.T) {
+	p := NewProvider()
+	p.SetWorkspace(t.TempDir())
+	rec := serveHTTP(t, p, func(*http.Request) bool { return true }, "/v1/unifi/clients")
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"configured":false`) {
+		t.Fatalf("unconfigured: %d %s", rec.Code, rec.Body.String())
+	}
+}

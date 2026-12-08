@@ -60,6 +60,29 @@ separate, opt-in tool set with its own confirmation step.
 4. Call `cog_unifi_status` again: `api_ok: true` and the key's fingerprint
    (`sha256:` + 12 hex chars, never the key) mean you're set.
 
+## HTTP surface for observers
+
+A script that polls on a timer shouldn't need an `/mcp` grant, which carries
+the `write` scope. It can use two read-only routes instead:
+
+```
+GET /v1/unifi/devices?offset=0&limit=200&filter=...
+GET /v1/unifi/clients?offset=0&limit=200&filter=...
+X-Cogos-Grant: <grant with scope network:read>
+```
+
+- 200: `{"result": {offset, limit, count, totalCount, data: [...]}}`, redacted
+  like the MCP tools. `limit` is capped at 200.
+- 403: no verified grant with `network:read` (or node-root). The handler
+  checks the scope itself, so it still refuses when
+  `disable_write_route_grant_auth` turns the gate off.
+- 503: `{"error": ..., "configured": false}` when unconfigured, or the console
+  error when it can't be read.
+
+Use the kernel's own listen address. Each node has its own port, so don't
+hard-code one. Mint a dedicated `network:read` grant for the observer and
+keep it in the vault, just like the API key.
+
 ## Not covered by the Integration API
 
 Event streams, historical statistics and alarms live only in the older

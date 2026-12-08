@@ -359,4 +359,17 @@ func RegisterUniFi(provider *unifi.Provider) {
 		}
 		unifi.RegisterTools(srv.Server(), srv.TrackTool, provider, srv.MaxToolOutputBytes())
 	}
+	// Read-only HTTP surface for observers that should not hold an /mcp
+	// (write-scoped) grant. The route is carved out of the GET exemption in
+	// serve_grant_auth.go and the handler re-checks the scope itself, so it
+	// fails closed even with the grant gate disabled.
+	prevHTTP := engine.RegisterHTTPExtensions
+	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
+		if prevHTTP != nil {
+			prevHTTP(s, mux)
+		}
+		s.Route(mux, "GET /v1/unifi/{kind}", unifi.HTTPHandler(provider, func(r *http.Request) bool {
+			return engine.RequestGrantHasScope(r, engine.ScopeNetworkRead)
+		}))
+	}
 }
