@@ -499,6 +499,10 @@ func (e *chainError) Error() string {
 	return fmt.Sprintf("response chain is broken at %s: %v", e.missingID, e.cause)
 }
 
+// Unwrap lets callers test the cause (errResponseNotFound for an unknown or
+// foreign id) without logging a plain miss as a broken chain.
+func (e *chainError) Unwrap() error { return e.cause }
+
 // history returns the items of the chain ending at id, oldest first: each
 // response's input items followed by its output items.
 func (rl *responseLog) history(owner, id string) ([]json.RawMessage, error) {
@@ -561,12 +565,30 @@ type responsesCogos struct {
 	Output    []responseItemRef `json:"output"`
 }
 
+// blobAddress renders a bare sha256 hex digest as the address the blob
+// route serves (GET /v1/blobs/sha256:<hex>), so a client can use the field
+// as the permalink as-is.
+func blobAddress(hex string) string {
+	if hex == "" || strings.HasPrefix(hex, "sha256:") {
+		return hex
+	}
+	return "sha256:" + hex
+}
+
+func blobAddressRefs(refs []responseItemRef) []responseItemRef {
+	out := make([]responseItemRef, len(refs))
+	for i, r := range refs {
+		out[i] = responseItemRef{ID: r.ID, Address: blobAddress(r.Address)}
+	}
+	return out
+}
+
 func cogosBinding(rec *responseRecord) *responsesCogos {
 	return &responsesCogos{
 		LedgerRef: rec.LedgerRef,
 		ParentRef: rec.ParentRef,
-		Object:    rec.ObjectAddress,
-		Input:     rec.Input,
-		Output:    rec.Output,
+		Object:    blobAddress(rec.ObjectAddress),
+		Input:     blobAddressRefs(rec.Input),
+		Output:    blobAddressRefs(rec.Output),
 	}
 }

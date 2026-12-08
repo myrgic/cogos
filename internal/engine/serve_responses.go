@@ -386,26 +386,32 @@ func responsesContentToOpenAI(raw json.RawMessage, param string) (json.RawMessag
 }
 
 // functionCallOutputText flattens a function_call_output's output, which is
-// a string or an array of input_text parts.
-func functionCallOutputText(raw json.RawMessage) string {
+// a string or an array of input_text parts. Any other part type (an image or
+// file returned by a tool) is refused rather than silently dropped, since the
+// tool message the kernel forwards carries text only.
+func functionCallOutputText(raw json.RawMessage, param string) (string, *responsesRequestError) {
 	if len(raw) == 0 {
-		return ""
+		return "", nil
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
+		return s, nil
 	}
 	var parts []responsesInputPart
 	if err := json.Unmarshal(raw, &parts); err == nil {
 		var texts []string
-		for _, p := range parts {
+		for i, p := range parts {
+			if p.Type != "" && p.Type != "input_text" && p.Type != "output_text" {
+				return "", badResponsesRequest("unsupported_content_type", fmt.Sprintf("%s[%d].type", param, i),
+					"function_call_output part type %q is not supported by this kernel; only text", p.Type)
+			}
 			if p.Text != "" {
 				texts = append(texts, p.Text)
 			}
 		}
-		return strings.Join(texts, "\n")
+		return strings.Join(texts, "\n"), nil
 	}
-	return string(raw)
+	return string(raw), nil
 }
 
 // responsesInputToMessages converts the input field (a string, or an array
@@ -502,9 +508,13 @@ func responsesInputToMessages(raw json.RawMessage) ([]oaiMessage, *responsesRequ
 				return nil, badResponsesRequest("missing_required_parameter", param+".call_id",
 					"function_call_output items need call_id")
 			}
+			text, perr := functionCallOutputText(it.Output, param+".output")
+			if perr != nil {
+				return nil, perr
+			}
 			out = append(out, oaiMessage{
 				Role:       "tool",
-				Content:    mustMarshalString(functionCallOutputText(it.Output)),
+				Content:    mustMarshalString(text),
 				ToolCallID: it.CallID,
 			})
 		case "reasoning":

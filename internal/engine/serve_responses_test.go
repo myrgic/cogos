@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -193,12 +194,39 @@ func TestResponses_ChainRebuildsFromLog(t *testing.T) {
 		t.Fatalf("tool call/result not replayed: %+v", msgs)
 	}
 
-	// Every item is addressable in the blob store by the hash the binding gives.
-	bs := srv.process.BlobStore()
-	for _, ref := range append(append([]responseItemRef{}, second.Cogos.Input...), second.Cogos.Output...) {
-		if !bs.Exists(ref.Address) {
-			t.Fatalf("item %s (%s) is not in the blob store", ref.ID, ref.Address)
+	// Every item, and the response object itself, resolves at the blob route
+	// by exactly the address the binding gives: the address is the permalink.
+	refs := append(append([]responseItemRef{}, second.Cogos.Input...), second.Cogos.Output...)
+	refs = append(refs, responseItemRef{ID: second.ID, Address: second.Cogos.Object})
+	for _, ref := range refs {
+		if !strings.HasPrefix(ref.Address, "sha256:") {
+			t.Fatalf("item %s address %q is not a sha256: address", ref.ID, ref.Address)
 		}
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/blobs/"+ref.Address, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /v1/blobs/%s for item %s = %d: %s", ref.Address, ref.ID, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestResponses_FunctionCallOutputImageIsRefused(t *testing.T) {
+	t.Parallel()
+	srv := newResponsesTestServer(t, NewStubProvider("stub", ""))
+	w := postResponses(t, srv, `{"model":"stub","input":[
+		{"type":"function_call","call_id":"c1","name":"snap","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c1","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}`, nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "function_call_output part type") {
+		t.Fatalf("image tool output = %d %s; want 400 naming the part type", w.Code, w.Body.String())
+	}
+}
+
+func TestResponses_ChainErrorUnwrapsNotFound(t *testing.T) {
+	t.Parallel()
+	srv := newResponsesTestServer(t, NewStubProvider("stub", ""))
+	_, err := srv.responsesState().history("", "resp_unknown")
+	if !errors.Is(err, errResponseNotFound) {
+		t.Fatalf("history(unknown) = %v; want errResponseNotFound through the chain error", err)
 	}
 }
 
