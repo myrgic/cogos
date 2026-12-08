@@ -445,6 +445,7 @@ as `X-Cogos-Grant`, `Authorization: Bearer`, or `x-api-key`.
 | `POST /v1/handoffs/offer` · `POST /v1/handoffs/{id}/claim` · `POST /v1/handoffs/{id}/complete` · `GET /v1/handoffs` | Handoffs between sessions (first claim wins) |
 | `GET /v1/claude-code/projects` · `POST /v1/claude-code/spawn` | List Claude Code projects and sessions; spawn or resume one |
 | `GET /v1/bus/:id/events/stream` | SSE stream of bus events |
+| `GET /v1/unifi/devices` · `GET /v1/unifi/clients` | Read-only UniFi gateway inventory for periodic observers; needs a grant with the `network:read` scope, even for GET (see [internal/unifi/README.md](internal/unifi/README.md)) |
 | `GET /health` | Liveness (identity, state, trust); no grant needed |
 | `GET /` | Embedded dashboard |
 | `POST /mcp` · `DELETE /mcp` | MCP Streamable HTTP |
@@ -463,6 +464,7 @@ as `X-Cogos-Grant`, `Authorization: Bearer`, or `x-api-key`.
 | **Context and workspace** | `cog_assemble_context`, `cog_ingest`, `cog_query_field`, `cog_get_state`, `cog_emit_event`, `cog_read_file`, `cog_grep_files`, `cog_render_peer_awareness_packet` |
 | **Experiments** | `cog_run_experiment`, `cog_list_experiments`, `cog_get_experiment_status`, `cog_pin_baseline` |
 | **Catalog** | `cog_tool_search`, `cog_tool_invoke` |
+| **UniFi gateway** (read-only, network admins only; see [internal/unifi/README.md](internal/unifi/README.md)) | `cog_unifi_status`, `cog_unifi_sites`, `cog_unifi_devices`, `cog_unifi_clients`, `cog_unifi_networks`, `cog_unifi_wifi`, `cog_unifi_wans`, `cog_unifi_firewall` |
 | **Voice (Mod³ bridge)** | `mod3_speak`, `mod3_stop`, `mod3_voices`, `mod3_status`, `mod3_tail_logs`, `mod3_register_session`, `mod3_deregister_session`, `mod3_list_sessions` |
 
 ### Providers
