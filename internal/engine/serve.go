@@ -1081,6 +1081,16 @@ type oaiChatRequest struct {
 	User                string              `json:"user,omitempty"`
 	N                   *int                `json:"n,omitempty"`
 	StreamOptions       *oaiStreamOpts      `json:"stream_options,omitempty"`
+	// ReasoningEffort is an OpenAI-compatible reasoning-model knob ("none", "minimal", "low",
+	// "medium", "high", ...; accepted values vary by backend). Forwarded verbatim to the provider
+	// with NO default and NO validation here: an absent field changes nothing for any existing
+	// caller, and a caller that sends "none" gets exactly that through to the backend (see
+	// buildOpenAIRequest and OpenAICompatProvider.marshalRequest's defaultOptions merge, which
+	// still applies when this field is absent). Added 2026-12-07: a per-request reasoning toggle
+	// was previously only available as a provider-level default_options.reasoning_effort override
+	// (provider_openai.go), which is all-callers-or-none; this lets one caller ask for it without
+	// changing every other caller's behavior.
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 }
 
 // oaiStreamOpts carries OpenAI stream_options (e.g. include_usage).
@@ -1360,11 +1370,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	creq := &CompletionRequest{
-		MaxTokens:     maxToks,
-		Temperature:   req.Temperature,
-		TopP:          req.TopP,
-		Stop:          req.Stop,
-		InteractionID: block.ID,
+		MaxTokens:       maxToks,
+		Temperature:     req.Temperature,
+		TopP:            req.TopP,
+		Stop:            req.Stop,
+		ReasoningEffort: req.ReasoningEffort,
+		InteractionID:   block.ID,
 		Metadata: RequestMetadata{
 			RequestID:    uuid.New().String(),
 			ProcessState: "active", // chat requests are always active interactions
