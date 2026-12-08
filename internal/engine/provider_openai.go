@@ -421,7 +421,7 @@ type openaiChatRequest struct {
 	TopP            *float64               `json:"top_p,omitempty"`
 	Stop            []string               `json:"stop,omitempty"`
 	Tools           []openaiTool           `json:"tools,omitempty"`
-	ToolChoice      interface{}            `json:"tool_choice,omitempty"` // string or object
+	ToolChoice      interface{}            `json:"tool_choice,omitempty"`      // string or object
 	ReasoningEffort *string                `json:"reasoning_effort,omitempty"` // per-request; absent = unchanged behavior, see CompletionRequest.ReasoningEffort
 	Options         map[string]interface{} `json:"-"`                          // not sent, internal only
 }

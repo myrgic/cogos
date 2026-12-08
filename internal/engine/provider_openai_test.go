@@ -321,7 +321,6 @@ func TestBuildOpenAIRequestReasoningEffortPassthrough(t *testing.T) {
 	})
 }
 
-
 func TestParseOpenAIResponseBasic(t *testing.T) {
 	t.Parallel()
 	or := &openaiChatResponse{
