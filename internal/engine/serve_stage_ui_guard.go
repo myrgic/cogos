@@ -82,6 +82,10 @@ type stageGuard struct {
 	keysMode string
 	shadow   *keyShadow
 
+	// connector is stage_ui.connector_auth (serve_stage_ui_connector.go); nil
+	// when off.
+	connector *connectorAuth
+
 	// localAuthEnforce is stage_ui.local_auth=enforce: every /local request
 	// must present a live grant with scope stage:local naming localActor
 	// (see localGrantOK) naming localActor. grants supplies the registry it is verified against;
@@ -169,6 +173,9 @@ type stageReqInfo struct {
 	path string
 	self bool
 	ws   bool
+	// conn is the kernel's connector verdict for a request it let through,
+	// compared with the Stage's answer in afterResponse. nil when undecided.
+	conn *connectorVerdict
 }
 
 func stageIsWebSocket(r *http.Request) bool {
@@ -530,6 +537,9 @@ func (g *stageGuard) afterResponse(resp *http.Response) error {
 		resp.ContentLength = int64(len(out))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
 		return nil
+	}
+	if info != nil && info.conn != nil && g.connector != nil {
+		g.connector.observe(*info.conn, resp.StatusCode)
 	}
 	if info == nil || !stageIsKeyedPath(info.path) {
 		return nil
