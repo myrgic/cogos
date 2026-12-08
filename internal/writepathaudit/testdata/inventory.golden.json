@@ -22,6 +22,16 @@
       "raw": "path"
     },
     {
+      "file": "cmd/cog-vaultd/main.go",
+      "primitive": "os.MkdirAll",
+      "func": "run",
+      "pattern": "{cfg.AppDataDir}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "cmd",
+      "raw": "cfg.AppDataDir"
+    },
+    {
       "file": "harness/codex.go",
       "primitive": "os.CreateTemp",
       "func": "writeCodexSchemaFile",
@@ -1722,6 +1732,46 @@
       "raw": "path"
     },
     {
+      "file": "internal/plugins/bitwarden/broker/broker.go",
+      "primitive": "os.MkdirAll",
+      "func": "loadOrCreateKey",
+      "pattern": "dirname({cfg.AppDataDir}/fingerprint.key)",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:plugins",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/plugins/bitwarden/broker/broker.go",
+      "primitive": "os.OpenFile",
+      "func": "loadOrCreateKey",
+      "pattern": "{cfg.AppDataDir}/fingerprint.key",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:plugins",
+      "raw": "path"
+    },
+    {
+      "file": "internal/plugins/bitwarden/broker/sinks.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeFileSink",
+      "pattern": "dirname({s.Path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:plugins",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/plugins/bitwarden/broker/sinks.go",
+      "primitive": "os.Rename",
+      "func": "writeFileSink",
+      "pattern": "{s.Path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:plugins",
+      "raw": "path"
+    },
+    {
       "file": "internal/providers/discord/discord_provider.go",
       "primitive": "os.MkdirAll",
       "func": "writeDiscordServerYAML",
@@ -2633,21 +2683,21 @@
     }
   ],
   "summary": {
-    "total": 263,
+    "total": 268,
     "cog": 108,
     "home": 2,
     "elsewhere": 13,
-    "unanchored": 98,
+    "unanchored": 103,
     "dynamic": 42,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 10,
       "io.Copy": 7,
       "os.Create": 6,
-      "os.CreateTemp": 9,
-      "os.MkdirAll": 82,
+      "os.CreateTemp": 10,
+      "os.MkdirAll": 84,
       "os.MkdirTemp": 2,
-      "os.OpenFile": 31,
-      "os.Rename": 38,
+      "os.OpenFile": 32,
+      "os.Rename": 39,
       "os.Symlink": 1,
       "os.WriteFile": 69,
       "sql.Open(sqlite3)": 8
@@ -3229,6 +3279,38 @@
       "raw": "exec.CommandContext(ctx, cogScript, args...)",
       "dir": "{root}",
       "dir_known": true
+    },
+    {
+      "file": "internal/plugins/bitwarden/broker/broker.go",
+      "func": "(*Broker).notify",
+      "subsystem": "internal:plugins",
+      "raw": "exec.CommandContext(ctx, b.cfg.NotifyCmd[0], b.cfg.NotifyCmd[1:]...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/plugins/bitwarden/broker/broker.go",
+      "func": "runCapture",
+      "subsystem": "internal:plugins",
+      "raw": "exec.CommandContext(ctx, argv[0], argv[1:]...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/plugins/bitwarden/broker/bw.go",
+      "func": "(*cliBW).run",
+      "subsystem": "internal:plugins",
+      "raw": "exec.CommandContext(ctx, b.bin, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/plugins/bitwarden/broker/sinks.go",
+      "func": "runSink",
+      "subsystem": "internal:plugins",
+      "raw": "exec.CommandContext(ctx, argv[0], argv[1:]...)",
+      "dir": "",
+      "dir_known": false
     },
     {
       "file": "internal/providers/all/all.go",

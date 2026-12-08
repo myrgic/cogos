@@ -49,6 +49,8 @@ import (
 	"github.com/myrgic/cogos/internal/conversations"
 	"github.com/myrgic/cogos/internal/engine"
 	"github.com/myrgic/cogos/internal/eval"
+	"github.com/myrgic/cogos/internal/plugin"
+	"github.com/myrgic/cogos/internal/plugins/bitwarden"
 	"github.com/myrgic/cogos/internal/providers/component"
 	"github.com/myrgic/cogos/internal/providers/daemon"
 	"github.com/myrgic/cogos/internal/providers/marginbridge" // registers "margin-bridge" with pkg/reconcile
@@ -331,4 +333,54 @@ type conversationsURIResolver struct {
 
 func (r *conversationsURIResolver) ResolveURI(_ context.Context, uri string) (any, error) {
 	return r.p.ResolveURI(uri)
+}
+
+// RegisterPlugins installs the user-configured plugins (today: bitwarden)
+// and serves the providers declared for them under
+// .cog/config/providers/<scope>/<owner>/<instance>.yaml. Each provider becomes
+// an observe-only reconcile entry ("<kind>/<scope>.<owner>.<instance>") and
+// each plugin registers its tools once. With no declarations the tools stay
+// registered, list no providers, and do no I/O.
+func RegisterPlugins(host *plugin.Host) {
+	if host == nil {
+		return
+	}
+	plugin.Register(bitwarden.New())
+
+	prevSetWorkspace := engine.SetProvidersWorkspace
+	engine.SetProvidersWorkspace = func(workspaceRoot string) {
+		if prevSetWorkspace != nil {
+			prevSetWorkspace(workspaceRoot)
+		}
+		if workspaceRoot != "" {
+			for _, err := range host.Load(workspaceRoot) {
+				fmt.Fprintf(os.Stderr, "plugins: %v\n", err)
+			}
+		}
+	}
+	prev := engine.RegisterMCPExtensions
+	engine.RegisterMCPExtensions = func(srv *engine.MCPServer) {
+		if prev != nil {
+			prev(srv)
+		}
+		for _, p := range plugin.Registered() {
+			p.RegisterTools(srv.Server(), srv.TrackTool, host, srv.MaxToolOutputBytes())
+		}
+	}
+}
+
+// LocalNodeName is the name providers' served_from is compared against:
+// COG_NODE_NAME, else the short host name, lowercased.
+func LocalNodeName() string {
+	if n := strings.TrimSpace(os.Getenv("COG_NODE_NAME")); n != "" {
+		return strings.ToLower(n)
+	}
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	if i := strings.IndexByte(h, '.'); i > 0 {
+		h = h[:i]
+	}
+	return strings.ToLower(h)
 }
