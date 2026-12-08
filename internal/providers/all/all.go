@@ -54,6 +54,7 @@ import (
 	"github.com/myrgic/cogos/internal/providers/marginbridge" // registers "margin-bridge" with pkg/reconcile
 	_ "github.com/myrgic/cogos/internal/providers/site"       // registers "site" with pkg/reconcile
 	"github.com/myrgic/cogos/internal/providers/vitalsretention"
+	"github.com/myrgic/cogos/internal/unifi"
 	"github.com/myrgic/cogos/internal/workspace"
 	subidentity "github.com/myrgic/cogos/pkg/substrate/identity"
 	"github.com/myrgic/cogos/pkg/substrate/reconcile"
@@ -331,4 +332,31 @@ type conversationsURIResolver struct {
 
 func (r *conversationsURIResolver) ResolveURI(_ context.Context, uri string) (any, error) {
 	return r.p.ResolveURI(uri)
+}
+
+// RegisterUniFi chains the read-only UniFi gateway tools (cog_unifi_*) onto
+// engine.RegisterMCPExtensions and feeds the provider the workspace root so it
+// can find .cog/config/unifi/config.yaml. With no config file the tools stay
+// registered and report "not configured"; nothing contacts the network until
+// a tool is called.
+func RegisterUniFi(provider *unifi.Provider) {
+	if provider == nil {
+		return
+	}
+	prevSetWorkspace := engine.SetProvidersWorkspace
+	engine.SetProvidersWorkspace = func(workspaceRoot string) {
+		if prevSetWorkspace != nil {
+			prevSetWorkspace(workspaceRoot)
+		}
+		if workspaceRoot != "" {
+			provider.SetWorkspace(workspaceRoot)
+		}
+	}
+	prev := engine.RegisterMCPExtensions
+	engine.RegisterMCPExtensions = func(srv *engine.MCPServer) {
+		if prev != nil {
+			prev(srv)
+		}
+		unifi.RegisterTools(srv.Server(), srv.TrackTool, provider, srv.MaxToolOutputBytes())
+	}
 }
