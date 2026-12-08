@@ -277,7 +277,9 @@ const (
 	// query. Every stored chat turn and every stored Responses API response
 	// is reachable through it (empty session_id means ALL sessions), so it
 	// left the blanket GET exemption on the Responses endpoint's first blind
-	// review (PR #761). Its own scope rather than ScopeLedgerAppend: reading
+	// review (PR #761). GET /v1/conversation, which rebuilds full chat turns
+	// from the same ledger events, needs it too. Its own scope rather than
+	// ScopeLedgerAppend: reading
 	// the whole ledger and appending to an allowlisted bucket are different
 	// authorities, and a grant that may append should not thereby read
 	// everyone's conversations.
@@ -289,7 +291,7 @@ const (
 	// blob are content-addressed here, so holding a digest used to be the
 	// only thing between an unauthenticated local caller and the content;
 	// the manifest listed every digest. Block sync between nodes and
-	// `cogos blobs hydrate --from` present a grant carrying this scope.
+	// `cogos blobs remote-hydrate --from` present a grant carrying this scope.
 	ScopeBlocksRead = "blocks:read"
 
 	// ScopeStageLocal authorizes a caller to reach the Stage UI listener's
@@ -416,7 +418,7 @@ func requiredScopeForRequest(r *http.Request) string {
 	// Ledger query and the content-addressed store reads (see the two scopes'
 	// doc comments). isGrantExemptRequest carves these out of the blanket
 	// GET exemption, so the mapping is reached on GET as well.
-	if path == ledgerQueryPath {
+	if isLedgerContentRead(path) {
 		return ScopeLedgerRead
 	}
 	if isBlockStoreReadRequest(r) {
@@ -795,7 +797,7 @@ func isGrantExemptRequest(r *http.Request) bool {
 	// The ledger query and the content-addressed store reads are gated on GET
 	// too (ScopeLedgerRead, ScopeBlocksRead): stored conversations are
 	// readable through them, which is why they left the blanket exemption.
-	if r.URL.Path == ledgerQueryPath || isBlockStoreReadRequest(r) {
+	if isLedgerContentRead(r.URL.Path) || isBlockStoreReadRequest(r) {
 		return false
 	}
 	// Stored Responses API conversations are content read-back for the same
@@ -826,6 +828,17 @@ func isIdentityRoutePath(path string) bool {
 // ledgerQueryPath is GET /v1/ledger, the kernel-wide event query (serve.go).
 // Exact match: /v1/ledger/append and /v1/ledger/entry have their own scope.
 const ledgerQueryPath = "/v1/ledger"
+
+// conversationReadPath is GET /v1/conversation: full untruncated chat turns,
+// rebuilt from the same turn.completed ledger events, so it carries the same
+// scope as the ledger query (otherwise it would be a way round it).
+const conversationReadPath = "/v1/conversation"
+
+// isLedgerContentRead reports whether path reads stored conversation content
+// out of the ledger and so needs ScopeLedgerRead.
+func isLedgerContentRead(path string) bool {
+	return path == ledgerQueryPath || path == conversationReadPath
+}
 
 // isBlockStoreReadRequest reports whether r reads the content-addressed store:
 // any GET or HEAD under /v1/blobs/ or /v1/blocks/ (a blob by digest, a block

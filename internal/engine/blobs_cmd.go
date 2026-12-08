@@ -429,7 +429,7 @@ func runBlobsCmd(args []string, workspace string) {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
-		rep, err := RemoteHydrate(bs, fromURL, shards, grantClient(grant, 60*time.Second))
+		rep, err := RemoteHydrate(bs, fromURL, shards, grantClient(grant, fromURL, 60*time.Second))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: remote-hydrate: %v\n", err)
 			os.Exit(1)
@@ -491,7 +491,9 @@ Commands:
   dehydrate <path>  Replace large files with blob pointers
   manifest <model-dir> [--model-id <id>]
                     Emit a model.manifest JSON (shard path/hash/size) to stdout
-  remote-hydrate <manifest.json> --from <node> [--target <dir>] [--promote]
+  remote-hydrate <manifest.json> --from <node> [--grant-file <path>] [--target <dir>] [--promote]
                     Pull missing blocks from a remote node, optionally
-                    materialize into --target and self-promote on partition`)
+                    materialize into --target and self-promote on partition.
+                    The remote needs a grant with scope blocks:read, from
+                    --grant-file or $COGOS_REMOTE_GRANT`)
 }

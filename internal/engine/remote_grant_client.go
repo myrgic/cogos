@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -34,15 +36,18 @@ func remoteGrantToken(grantFile string) (string, error) {
 	return strings.TrimSpace(os.Getenv(RemoteGrantEnv)), nil
 }
 
-// grantTransport adds the X-Cogos-Grant header to every request that does not
-// already carry one. It clones the request rather than mutating the caller's.
+// grantTransport adds the X-Cogos-Grant header to requests bound for host
+// (the node the grant was issued for) that do not already carry one. It never
+// attaches the grant to any other host. It clones the request rather than
+// mutating the caller's.
 type grantTransport struct {
 	token string
+	host  string // scheme-less host[:port] of the node the grant belongs to
 	base  http.RoundTripper
 }
 
 func (t *grantTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if t.token != "" && r.Header.Get(GrantHeaderName) == "" {
+	if t.token != "" && strings.EqualFold(r.URL.Host, t.host) && r.Header.Get(GrantHeaderName) == "" {
 		r = r.Clone(r.Context())
 		r.Header.Set(GrantHeaderName, t.token)
 	}
@@ -53,12 +58,24 @@ func (t *grantTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return base.RoundTrip(r)
 }
 
-// grantClient returns an http.Client that presents token on every request.
-// An empty token yields a plain client, so callers need not branch.
-func grantClient(token string, timeout time.Duration) *http.Client {
+// errGrantRedirect is returned when a grant-carrying client is redirected.
+// The block routes never redirect, so a redirect is either a misconfigured
+// --from or someone on the path steering the request: either way, stop.
+var errGrantRedirect = errors.New("remote answered with a redirect; refusing to follow it with a grant")
+
+// grantClient returns an http.Client that presents token to the node at
+// baseURL, and only to it, and that follows no redirects. An empty token
+// yields a plain client, so callers need not branch.
+func grantClient(token, baseURL string, timeout time.Duration) *http.Client {
 	c := &http.Client{Timeout: timeout}
-	if token != "" {
-		c.Transport = &grantTransport{token: token}
+	if token == "" {
+		return c
 	}
+	host := ""
+	if u, err := url.Parse(baseURL); err == nil {
+		host = u.Host
+	}
+	c.Transport = &grantTransport{token: token, host: host}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return errGrantRedirect }
 	return c
 }

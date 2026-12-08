@@ -29,7 +29,7 @@ func newConnStub(keys, tokens []string) *connStub {
 	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c.hits.Add(1)
 		if r.URL.Path == "/mcp" {
-			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			tok, _ := bearerToken(r)
 			if !tk[tok] {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -211,7 +211,7 @@ func TestConnectorAuth_Enforce_OAuthDoor(t *testing.T) {
 		{"not an access token", "Bearer " + ckWeb, 401, "unauthorized: invalid token", wantMeta + `, error="invalid_token"`},
 		{"unknown access token", "Bearer cgat_nope", 401, "unauthorized: invalid token", wantMeta + `, error="invalid_token"`},
 		{"approver device revoked", "Bearer " + f.dead, 401, "unauthorized: invalid token", wantMeta + `, error="invalid_token"`},
-		{"other resource", "Bearer " + f.other, 401, "unauthorized: token not issued for this resource", wantMeta + `, error="invalid_token"`},
+		{"tab after scheme", "Bearer\t" + f.live, 200, "", ""},
 	}
 	for _, c := range cases {
 		var hdr []string
@@ -243,6 +243,51 @@ func TestConnectorAuth_Enforce_OAuthDoor(t *testing.T) {
 		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 			t.Errorf("%s: cache-control %q", c.name, got)
 		}
+	}
+}
+
+// Audience is the Stage's call (its STAGE_OAUTH_RESOURCE may differ from the
+// kernel's oauth.resource): a live token for another resource goes upstream.
+func TestConnectorAuth_Enforce_AudienceLeftToStage(t *testing.T) {
+	f := newConnFixture(t, StageUIConnectorAuthEnforce, func(f *connFixture) ([]string, []string) {
+		return []string{ckWeb}, []string{f.live, f.other}
+	})
+	before := f.stub.hits.Load()
+	rec := shadowDo(f.h, "POST", "/mcp", "", false, "Authorization", "Bearer "+f.other)
+	if rec.Code != http.StatusOK || f.stub.hits.Load() == before {
+		t.Fatalf("token for another resource = %d, reached=%v; the Stage decides audience", rec.Code, f.stub.hits.Load() > before)
+	}
+}
+
+// /mcp-connector//KEY/ is KEY to the Stage (it strips slashes); same here.
+func TestConnectorAuth_Enforce_DoubleSlashKey(t *testing.T) {
+	f := newConnFixture(t, StageUIConnectorAuthEnforce, agreeingStage)
+	if rec := shadowDo(f.h, "POST", "/mcp-connector//"+ckWeb+"/mcp", "", false); rec.Code != http.StatusOK {
+		t.Fatalf("double slash before a good key = %d, want it admitted", rec.Code)
+	}
+	if rec := shadowDo(f.h, "POST", "/mcp-connector//"+ckBad+"/mcp", "", false); rec.Code != http.StatusForbidden {
+		t.Fatalf("double slash before a bad key = %d, want 403", rec.Code)
+	}
+}
+
+// With no stage/ key for the connector actor in the mirror (keys_sync off or
+// not yet run), the key door is the Stage's alone, even under enforce.
+func TestConnectorAuth_Enforce_EmptyMirrorLeavesKeyDoorToStage(t *testing.T) {
+	stub := newConnStub([]string{ckWeb}, nil)
+	defer stub.srv.Close()
+	links := NewShareLinkStoreWithLedger("")
+	links.appendEvent = func(string, string, *EventEnvelope) error { return nil }
+	cfg := StageUIConfig{Upstream: stub.srv.URL, PublicHost: guardTH, ConnectorAuth: StageUIConnectorAuthEnforce}
+	cfg.shareLinks = func() *ShareLinkStore { return links }
+	h, g, err := newStageUIHandlerG(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := shadowDo(h, "POST", "/mcp-connector/"+ckWeb+"/mcp", "", false); rec.Code != http.StatusOK {
+		t.Fatalf("empty mirror refused a key the Stage admits: %d", rec.Code)
+	}
+	if s := g.connector.stats(); s.Refused != 0 || s.SkippedNoStore != 1 {
+		t.Fatalf("stats = %+v", s)
 	}
 }
 

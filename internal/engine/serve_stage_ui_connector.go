@@ -34,14 +34,23 @@
 //	               not cgat_                    401 "invalid token"
 //	               unknown/expired/dead grant   401 "invalid token"
 //	               approver device not live     401 "invalid token" (same as introspection's inactive)
-//	               audience != oauth.resource   401 "token not issued for this resource"
-//	               otherwise                    upstream
+//	               otherwise                    upstream (audience, scope, actor and client
+//	                                            stay the Stage's: its resource is its own
+//	                                            STAGE_OAUTH_RESOURCE, which the kernel does not read)
 //	/mcp-connector/<key>/...
 //	               key not a live "share" link on a stage/ surface,
 //	               or its actor is not connector_actor   403 "key does not resolve to a principal"
 //	               otherwise                    upstream
 //	/mcp-connector/guest/..., /mcp-connector/enroll/...
 //	               not decided (Stage-local credentials the kernel does not hold); counted as skipped
+//
+// The key segment is read the way the Stage reads it (leading slashes
+// stripped, so /mcp-connector//KEY/ is KEY). The key door is left to the Stage
+// whenever the mirror holds no live stage/ key for connector_actor at all:
+// that is keys_sync off or not yet run, and refusing there would turn a sync
+// outage into a connector outage. A key minted after the last sync is still
+// refused under enforce, which is why shadow must read zero disagreements
+// before enforce is turned on.
 //
 // WebSocket upgrades are not decided (the Stage refuses them on /mcp itself).
 // A key-door refusal does not count toward the lockout, matching today, where
@@ -58,6 +67,10 @@
 //
 //	stage-ui: connector-disagree door=<key|oauth> stage=<known|unknown> kernel=<known|unknown> reason=<why> hash=<8 hex> suppressed=<n>
 //
+// The challenge's resource_metadata URL is built from the kernel's
+// oauth.resource, which is the resource the kernel's own protected-resource
+// metadata route describes.
+//
 // The credential itself and its full hash are never logged.
 package engine
 
@@ -70,6 +83,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // Stage UI connector_auth modes.
@@ -129,7 +143,7 @@ type connectorAuth struct {
 	actor    string
 	links    func() *ShareLinkStore
 	oauth    func() *OAuthStore
-	resource func() string // the OAuth resource (audience) /mcp tokens must carry
+	resource func() string // the kernel's oauth.resource: where the challenge points for metadata
 	now      func() time.Time
 
 	agreeKnown         atomic.Int64
@@ -191,25 +205,48 @@ func stageConnectorKeySegment(p string) (seg string, ok bool) {
 	if !strings.HasPrefix(p, stageConnectorKeyPrefix) {
 		return "", false
 	}
-	rest := p[len(stageConnectorKeyPrefix):]
+	// connector_asgi: raw.strip("/").split("/", 1)[0].
+	rest := strings.TrimLeft(p[len(stageConnectorKeyPrefix):], "/")
 	if i := strings.IndexByte(rest, '/'); i >= 0 {
 		rest = rest[:i]
 	}
 	return rest, true
 }
 
-// bearerToken mirrors oauth_gate._bearer: "Bearer <tok>" (case-insensitive
-// scheme), first Authorization header only.
+// bearerToken mirrors oauth_gate._bearer: the first Authorization header,
+// split once on any run of whitespace (Python's str.split(None, 1)), scheme
+// "bearer" in any case, non-empty token.
 func bearerToken(r *http.Request) (string, bool) {
 	vals := r.Header.Values("Authorization")
 	if len(vals) == 0 {
 		return "", false
 	}
-	parts := strings.SplitN(strings.TrimSpace(vals[0]), " ", 2)
-	if len(parts) == 2 && strings.EqualFold(parts[0], "bearer") && strings.TrimSpace(parts[1]) != "" {
-		return strings.TrimSpace(parts[1]), true
+	v := strings.TrimSpace(vals[0])
+	i := strings.IndexFunc(v, unicode.IsSpace)
+	if i < 0 {
+		return "", false
+	}
+	scheme, tok := v[:i], strings.TrimSpace(v[i:])
+	if strings.EqualFold(scheme, "bearer") && tok != "" {
+		return tok, true
 	}
 	return "", false
+}
+
+// mirrorHoldsActor reports whether the share-link mirror holds at least one
+// live stage/ share key for actor. Without one the mirror is not a basis for
+// refusing anything on the key door.
+func mirrorHoldsActor(st *ShareLinkStore, actor string) bool {
+	now := time.Now().UTC()
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	for _, l := range st.byHash {
+		if l.Kind == ShareLinkKindShare && l.Actor == actor &&
+			strings.HasPrefix(l.Surface, stageSurfacePrefix) && !l.expired(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func hash8(s string) string {
@@ -243,7 +280,7 @@ func (c *connectorAuth) verdict(r *http.Request, info *stageReqInfo) (v connecto
 		return connectorVerdict{door: "key", known: false, reason: "empty"}, true
 	}
 	st := c.links()
-	if st == nil {
+	if st == nil || !mirrorHoldsActor(st, c.actor) {
 		c.skippedNoStore.Add(1)
 		return v, false
 	}
@@ -285,10 +322,6 @@ func (c *connectorAuth) oauthVerdict(r *http.Request) (connectorVerdict, bool) {
 	info, found := store.Resolve(tok)
 	if !found || !info.Grant.ApproverDeviceLive(c.links()) {
 		v.reason, v.message, v.errCode = "inactive", "unauthorized: invalid token", "invalid_token"
-		return v, true
-	}
-	if res := c.resourceURL(); res != "" && strings.TrimRight(info.Grant.Resource, "/") != res {
-		v.reason, v.message, v.errCode = "audience", "unauthorized: token not issued for this resource", "invalid_token"
 		return v, true
 	}
 	v.known = true

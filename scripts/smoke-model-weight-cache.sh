@@ -119,7 +119,7 @@ note "5. PUT every shard into node A (streaming /v1/blocks/{hash})"
 put_ok=1
 for f in config.json model-00001-of-00002.safetensors model-00002-of-00002.safetensors tokenizer.json; do
     h=$(sha "$MODELDIR/$f")
-    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 -X PUT "${GRANT_ARGS[@]}" \
+    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 -X PUT ${GRANT_ARGS[@]+"${GRANT_ARGS[@]}"} \
         --data-binary @"$MODELDIR/$f" -H "Content-Type: application/octet-stream" \
         "$BASE_A/v1/blocks/$h")
     [ "$code" = "201" ] || put_ok=0
@@ -147,7 +147,7 @@ note "9. DRIFT: re-publish one shard, only it re-pulls"
 head -c 6291456 /dev/urandom > "$MODELDIR/model-00002-of-00002.safetensors"
 ( cd "$WS_A" && "$COGOS_BIN" blobs manifest "$MODELDIR" --model-id "$MODEL_ID" ) > /tmp/smoke-mwc-manifest-v2.json
 newh=$(sha "$MODELDIR/model-00002-of-00002.safetensors")
-curl -s -o /dev/null -X PUT "${GRANT_ARGS[@]}" --data-binary @"$MODELDIR/model-00002-of-00002.safetensors" \
+curl -s -o /dev/null -X PUT ${GRANT_ARGS[@]+"${GRANT_ARGS[@]}"} --data-binary @"$MODELDIR/model-00002-of-00002.safetensors" \
     -H "Content-Type: application/octet-stream" "$BASE_A/v1/blocks/$newh"
 rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest-v2.json --from "$BASE_A" --target "$DEST" )
 echo "$rep" | grep -qE "already local:[[:space:]]*3" && \
@@ -162,7 +162,7 @@ echo "$rep" | grep -qiE "reconcile|split-brain" && ok "PROMOTE: claims authority
 
 note "11. INTEGRITY REJECTION on PUT"
 fakehash=$(echo -n "claimed identity" | shasum -a 256 | awk '{print $1}')
-code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "${GRANT_ARGS[@]}" --data-binary "bytes that do not match the hash" \
+code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT ${GRANT_ARGS[@]+"${GRANT_ARGS[@]}"} --data-binary "bytes that do not match the hash" \
     -H "Content-Type: application/octet-stream" "$BASE_A/v1/blocks/$fakehash")
 [ "$code" = "409" ] && ok "corrupt PUT refused (HTTP 409)" || bad "integrity rejection (got HTTP $code)"
 
@@ -171,9 +171,9 @@ if [ "$BIG_MB" -gt 0 ]; then
     bytes=$((BIG_MB * 1024 * 1024))
     head -c "$bytes" /dev/urandom > /tmp/smoke-mwc-big.bin
     bigh=$(sha /tmp/smoke-mwc-big.bin)
-    pcode=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "${GRANT_ARGS[@]}" --data-binary @/tmp/smoke-mwc-big.bin \
+    pcode=$(curl -s -o /dev/null -w "%{http_code}" -X PUT ${GRANT_ARGS[@]+"${GRANT_ARGS[@]}"} --data-binary @/tmp/smoke-mwc-big.bin \
         -H "Content-Type: application/octet-stream" "$BASE_A/v1/blocks/$bigh")
-    curl -s "${GRANT_ARGS[@]}" -o /tmp/smoke-mwc-big-back.bin "$BASE_A/v1/blocks/$bigh"
+    curl -s ${GRANT_ARGS[@]+"${GRANT_ARGS[@]}"} -o /tmp/smoke-mwc-big-back.bin "$BASE_A/v1/blocks/$bigh"
     backh=$(sha /tmp/smoke-mwc-big-back.bin)
     [ "$pcode" = "201" ] && [ "$backh" = "$bigh" ] && ok "${BIG_MB}MB PUT+GET byte-identical (no 500MB cap)" || bad "${BIG_MB}MB round-trip"
 else

@@ -20,10 +20,13 @@ var contentReadCases = []struct {
 }{
 	{"ledger query", http.MethodGet, "/v1/ledger", ScopeLedgerRead},
 	{"ledger query with params", http.MethodGet, "/v1/ledger?session_id=x&limit=5", ScopeLedgerRead},
+	{"conversation", http.MethodGet, "/v1/conversation?session_id=x", ScopeLedgerRead},
 	{"blob by digest", http.MethodGet, "/v1/blobs/" + "sha256-0000", ScopeBlocksRead},
 	{"block by hash", http.MethodGet, "/v1/blocks/0000000000000000000000000000000000000000000000000000000000000000", ScopeBlocksRead},
 	{"block manifest", http.MethodGet, "/v1/blocks/manifest", ScopeBlocksRead},
-	{"block head", http.MethodHead, "/v1/blocks/manifest", ScopeBlocksRead},
+	{"block manifest head", http.MethodHead, "/v1/blocks/manifest", ScopeBlocksRead},
+	{"blob head", http.MethodHead, "/v1/blobs/sha256-0000", ScopeBlocksRead},
+	{"block head", http.MethodHead, "/v1/blocks/0000000000000000000000000000000000000000000000000000000000000000", ScopeBlocksRead},
 	{"block verify", http.MethodPost, "/v1/blocks/verify", ScopeBlocksRead},
 }
 
