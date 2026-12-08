@@ -390,8 +390,11 @@ func requiredScopeForRequest(r *http.Request) string {
 		return ScopeLedgerAppend
 	}
 
-	// Inference: the routes that spend provider tokens.
-	if path == "/v1/chat/completions" || path == "/v1/messages" {
+	// Inference: the routes that spend provider tokens. /v1/responses/{id}
+	// reads back stored conversation content from the same surface, so it
+	// carries the same scope.
+	if path == "/v1/chat/completions" || path == "/v1/messages" ||
+		path == "/v1/responses" || strings.HasPrefix(path, "/v1/responses/") {
 		return ScopeInference
 	}
 
@@ -754,6 +757,13 @@ func isGrantExemptRequest(r *http.Request) bool {
 	// another grant's appended content (source_uri, room_id, content,
 	// metadata) -- exactly what gating both methods was meant to prevent.
 	if r.URL.Path == "/v1/ledger/entry" {
+		return false
+	}
+	// Stored Responses API conversations are content read-back for the same
+	// reason, and a stored response is scoped to the grant that created it
+	// (serve_responses_store.go), so the gate must run to identify the
+	// caller; an exempt GET would always look like the anonymous owner.
+	if strings.HasPrefix(r.URL.Path, "/v1/responses/") {
 		return false
 	}
 	// Every other GET (and HEAD, which ServeMux treats as GET for handler

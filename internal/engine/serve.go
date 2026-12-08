@@ -135,6 +135,11 @@ type Server struct {
 	// serve_share_links.go.
 	shareLinks *ShareLinkStore
 
+	// responses is the /v1/responses conversation index over the
+	// content-addressed log (serve_responses_store.go), built on first use.
+	responses     *responseLog
+	responsesOnce sync.Once
+
 	// oauth is the ledger-backed OAuth grant/token store (serve_oauth_store.go),
 	// bucket identity-oauth. Separate from identityGrants on purpose: an OAuth
 	// token must never satisfy the :6932 grant gate. Non-nil after NewServer;
@@ -347,6 +352,9 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.route(mux, "PATCH /v1/settings/context", s.handlePatchContextSettings)
 	s.route(mux, "POST /v1/chat/completions", s.handleChat)
 	s.route(mux, "POST /v1/messages", s.handleAnthropicMessages)
+	s.route(mux, "POST /v1/responses", s.handleResponses)
+	s.route(mux, "GET /v1/responses/{id}", s.handleGetResponse)
+	s.route(mux, "DELETE /v1/responses/{id}", s.handleDeleteResponse)
 	s.route(mux, "GET /v1/hud/state", s.handleHUDState)
 	s.route(mux, "GET /v1/proprioceptive", s.handleProprioceptive)
 	s.route(mux, "GET /v1/ledger", s.handleLedger)
@@ -1363,6 +1371,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			Priority:     PriorityNormal,
 			Source:       "http",
 		},
+	}
+	if isResponsesSurface(r.Context()) {
+		creq.Metadata.Source = "http-responses"
 	}
 
 	// Convert OpenAI-format tool definitions to internal ToolDefinition and

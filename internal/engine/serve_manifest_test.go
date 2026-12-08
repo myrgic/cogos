@@ -140,6 +140,8 @@ func TestClassifyHTTPFamily(t *testing.T) {
 		{"/v1/chat/completions", "openai"},
 		{"/v1/models", "openai"},
 		{"/v1/messages", "anthropic"},
+		{"/v1/responses", "openai"},
+		{"/v1/responses/resp_x", "openai"},
 		{"/v1/bus/send", "bus"},
 		{"/v1/events", "bus"},
 		{"/v1/sessions", "sessions"},

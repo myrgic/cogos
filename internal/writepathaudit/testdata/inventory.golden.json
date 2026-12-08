@@ -1532,6 +1532,16 @@
       "raw": "pairingLedgerSession"
     },
     {
+      "file": "internal/engine/serve_responses_store.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "(*responseLog).appendLocked",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/responses/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "responsesLedgerSession"
+    },
+    {
       "file": "internal/engine/serve_share_links.go",
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*ShareLinkStore).appendLocked",
@@ -2643,14 +2653,14 @@
     }
   ],
   "summary": {
-    "total": 264,
-    "cog": 109,
+    "total": 265,
+    "cog": 110,
     "home": 2,
     "elsewhere": 13,
     "unanchored": 98,
     "dynamic": 42,
     "by_primitive": {
-      "engine.AppendEvent(bucket)": 11,
+      "engine.AppendEvent(bucket)": 12,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 9,

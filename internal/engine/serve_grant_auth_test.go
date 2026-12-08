@@ -943,6 +943,9 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 	routes := []routeCase{
 		{"chat-completions", http.MethodPost, "/v1/chat/completions", ScopeInference},
 		{"anthropic-messages", http.MethodPost, "/v1/messages", ScopeInference},
+		{"openai-responses", http.MethodPost, "/v1/responses", ScopeInference},
+		{"openai-responses-get", http.MethodGet, "/v1/responses/resp_x", ScopeInference},
+		{"openai-responses-delete", http.MethodDelete, "/v1/responses/resp_x", ScopeInference},
 		{"config-patch", http.MethodPatch, "/v1/config", ScopeWrite},
 		{"config-rollback", http.MethodPost, "/v1/config/rollback", ScopeWrite},
 		{"mcp", http.MethodPost, "/mcp", ScopeWrite},
