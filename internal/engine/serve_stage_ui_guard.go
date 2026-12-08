@@ -539,7 +539,7 @@ func (g *stageGuard) afterResponse(resp *http.Response) error {
 		return nil
 	}
 	if info != nil && info.conn != nil && g.connector != nil {
-		g.connector.observe(*info.conn, resp.StatusCode)
+		g.connector.observe(*info.conn, resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
 	}
 	if info == nil || !stageIsKeyedPath(info.path) {
 		return nil

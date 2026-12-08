@@ -10,17 +10,16 @@ import (
 	"time"
 )
 
-// RemoteGrantEnv names the environment variable a CLI client reads a grant
-// token from when it talks to ANOTHER node's daemon (remote hydrate, remote
-// manifest). It exists because the block store's read routes are gated by
-// scope blocks:read: a peer that pulls blocks needs a grant that the serving
-// node issued, carrying that scope (or the serving node's root grant).
-const RemoteGrantEnv = "COGOS_REMOTE_GRANT"
-
-// remoteGrantToken resolves the grant a remote-reading CLI command presents.
-// A --grant-file path wins; otherwise $COGOS_REMOTE_GRANT; otherwise no grant
-// (the request goes out bare and an enforcing peer answers 401). The token
-// value is never printed.
+// remoteGrantToken resolves the grant a remote-reading CLI command presents
+// to ANOTHER node's daemon (remote hydrate). The block store's read routes are
+// gated by scope blocks:read, so a peer that pulls blocks needs a grant the
+// serving node issued with that scope (or that node's root grant).
+//
+// The grant comes only from an explicit --grant-file, named on the same
+// command line as --from, so it cannot ride along to a host the operator did
+// not mean it for (an ambient environment variable could). With no file the
+// request goes out bare and an enforcing peer answers 401. The token value is
+// never printed.
 func remoteGrantToken(grantFile string) (string, error) {
 	if grantFile != "" {
 		b, err := os.ReadFile(grantFile)
@@ -33,7 +32,7 @@ func remoteGrantToken(grantFile string) (string, error) {
 		}
 		return t, nil
 	}
-	return strings.TrimSpace(os.Getenv(RemoteGrantEnv)), nil
+	return "", nil
 }
 
 // grantTransport adds the X-Cogos-Grant header to requests bound for host

@@ -49,8 +49,14 @@
 // whenever the mirror holds no live stage/ key for connector_actor at all:
 // that is keys_sync off or not yet run, and refusing there would turn a sync
 // outage into a connector outage. A key minted after the last sync is still
-// refused under enforce, which is why shadow must read zero disagreements
-// before enforce is turned on.
+// refused under enforce until it reaches the mirror. keys_sync.py reconciles
+// when the Stage's key set changes, so the gap is normally one sync pass; a
+// failed pass is retried every RETRY_S (300 s), and that whole time a new
+// claude-web key is refused at the edge. The mirror carries no freshness mark
+// the kernel could check (keys_sync does not run on a timer when nothing
+// changes), so the guard is operational: run shadow until
+// disagree_stage_known_kernel_unknown and challenge_mismatch both read 0 over
+// a period that includes a key being issued, and only then turn on enforce.
 //
 // WebSocket upgrades are not decided (the Stage refuses them on /mcp itself).
 // A key-door refusal does not count toward the lockout, matching today, where
@@ -69,7 +75,10 @@
 //
 // The challenge's resource_metadata URL is built from the kernel's
 // oauth.resource, which is the resource the kernel's own protected-resource
-// metadata route describes.
+// metadata route describes. Shadow compares it with the Stage's own
+// WWW-Authenticate whenever both refuse /mcp and counts any difference as
+// challenge_mismatch, since a client follows that header to find where to
+// sign in.
 //
 // The credential itself and its full hash are never logged.
 package engine
@@ -135,6 +144,10 @@ type connectorVerdict struct {
 	message string // the Stage's refusal message for the oauth door
 	errCode string // "invalid_token" or "" (bearer missing: challenge without error)
 	hash8   string // first 8 hex of the credential's sha256, for the log
+	// challenge is the WWW-Authenticate value the kernel sends (enforce) or
+	// expects from the Stage (shadow) when it refuses the oauth door. It is
+	// built from the incoming request, before the proxy rewrites the host.
+	challenge string
 }
 
 // connectorAuth holds the connector_auth state and counters.
@@ -154,6 +167,7 @@ type connectorAuth struct {
 	skippedStageLocal  atomic.Int64 // guest / enroll doors
 	skippedNoStore     atomic.Int64
 	skippedUnavailable atomic.Int64 // Stage answered 503 on /mcp
+	challengeMismatch  atomic.Int64 // both refused /mcp, but the WWW-Authenticate values differ
 
 	mu         sync.Mutex
 	winStart   time.Time
@@ -174,6 +188,11 @@ type ConnectorAuthStats struct {
 	SkippedStageLocal  int64  `json:"skipped_stage_local"`
 	SkippedNoStore     int64  `json:"skipped_no_store"`
 	SkippedUnavailable int64  `json:"skipped_stage_unavailable"`
+	// ChallengeMismatch counts /mcp requests both sides refused where the
+	// Stage's WWW-Authenticate differed from the one the kernel would send.
+	// It should stay 0 in shadow before enforce is turned on, because a
+	// client follows that challenge to find where to sign in.
+	ChallengeMismatch int64 `json:"challenge_mismatch"`
 }
 
 func (c *connectorAuth) stats() ConnectorAuthStats {
@@ -187,6 +206,7 @@ func (c *connectorAuth) stats() ConnectorAuthStats {
 		SkippedStageLocal:  c.skippedStageLocal.Load(),
 		SkippedNoStore:     c.skippedNoStore.Load(),
 		SkippedUnavailable: c.skippedUnavailable.Load(),
+		ChallengeMismatch:  c.challengeMismatch.Load(),
 	}
 	s.Agreements = s.AgreeKnown + s.AgreeUnknown
 	s.Disagreements = s.DisagreeKernelMiss + s.DisagreeKernelHit
@@ -265,7 +285,11 @@ func (c *connectorAuth) verdict(r *http.Request, info *stageReqInfo) (v connecto
 	}
 	p := info.path
 	if p == stageConnectorOAuthPath {
-		return c.oauthVerdict(r)
+		v, decided = c.oauthVerdict(r)
+		if decided && !v.known {
+			v.challenge = c.challengeFor(r, v)
+		}
+		return v, decided
 	}
 	seg, ok := stageConnectorKeySegment(p)
 	if !ok {
@@ -357,9 +381,9 @@ func (c *connectorAuth) writeRefusal(w http.ResponseWriter, r *http.Request, v c
 		return
 	}
 	body := stageOAuthRefusalBody(v.message)
-	www := `Bearer resource_metadata="` + c.metadataURL(r) + `"`
-	if v.errCode != "" {
-		www += `, error="` + v.errCode + `"`
+	www := v.challenge
+	if www == "" {
+		www = c.challengeFor(r, v)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
@@ -369,9 +393,21 @@ func (c *connectorAuth) writeRefusal(w http.ResponseWriter, r *http.Request, v c
 	_, _ = w.Write(body)
 }
 
+// challengeFor is the WWW-Authenticate value the Stage sends when it refuses
+// /mcp: the resource-metadata URL, plus error="invalid_token" when a token was
+// presented.
+func (c *connectorAuth) challengeFor(r *http.Request, v connectorVerdict) string {
+	www := `Bearer resource_metadata="` + c.metadataURL(r) + `"`
+	if v.errCode != "" {
+		www += `, error="` + v.errCode + `"`
+	}
+	return www
+}
+
 // observe compares the kernel's verdict with the Stage's answer (shadow and,
-// for what enforce lets through, enforce). It only reads.
-func (c *connectorAuth) observe(v connectorVerdict, status int) {
+// for what enforce lets through, enforce). stageChallenge is the Stage's
+// WWW-Authenticate header, compared when both sides refuse /mcp. It only reads.
+func (c *connectorAuth) observe(v connectorVerdict, status int, stageChallenge string) {
 	var stageKnown bool
 	switch v.door {
 	case "key":
@@ -382,6 +418,9 @@ func (c *connectorAuth) observe(v connectorVerdict, status int) {
 			return
 		}
 		stageKnown = status != http.StatusUnauthorized
+		if !stageKnown && !v.known && v.challenge != "" && stageChallenge != v.challenge {
+			c.challengeMismatch.Add(1)
+		}
 	default:
 		return
 	}

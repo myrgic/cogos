@@ -49,3 +49,13 @@ func TestGrantClient_OnlyToItsHostAndNoRedirects(t *testing.T) {
 		t.Fatal("no token should give a plain client")
 	}
 }
+
+// The grant never comes from the environment: an ambient variable would ride
+// along to whatever host --from names.
+func TestRemoteGrantToken_NoAmbientEnv(t *testing.T) {
+	t.Setenv("COGOS_REMOTE_GRANT", "ambient-token")
+	got, err := remoteGrantToken("")
+	if err != nil || got != "" {
+		t.Fatalf("remoteGrantToken(\"\") = %q, %v; want empty, nil", got, err)
+	}
+}

@@ -278,7 +278,9 @@ const (
 	// is reachable through it (empty session_id means ALL sessions), so it
 	// left the blanket GET exemption on the Responses endpoint's first blind
 	// review (PR #761). GET /v1/conversation, which rebuilds full chat turns
-	// from the same ledger events, needs it too. Its own scope rather than
+	// from the same ledger events, and GET /v1/events and /v1/events/stream,
+	// whose turn.completed events carry prompt and response previews, need it
+	// too. Its own scope rather than
 	// ScopeLedgerAppend: reading
 	// the whole ledger and appending to an allowlisted bucket are different
 	// authorities, and a grant that may append should not thereby read
@@ -834,10 +836,22 @@ const ledgerQueryPath = "/v1/ledger"
 // scope as the ledger query (otherwise it would be a way round it).
 const conversationReadPath = "/v1/conversation"
 
+// eventsQueryPath and eventsStreamPath are GET /v1/events (the ledger query
+// by event type) and its live SSE stream. turn.completed events carry prompt
+// and response previews, so both read the same content as the ledger query.
+const (
+	eventsQueryPath  = "/v1/events"
+	eventsStreamPath = "/v1/events/stream"
+)
+
 // isLedgerContentRead reports whether path reads stored conversation content
 // out of the ledger and so needs ScopeLedgerRead.
 func isLedgerContentRead(path string) bool {
-	return path == ledgerQueryPath || path == conversationReadPath
+	switch path {
+	case ledgerQueryPath, conversationReadPath, eventsQueryPath, eventsStreamPath:
+		return true
+	}
+	return false
 }
 
 // isBlockStoreReadRequest reports whether r reads the content-addressed store:

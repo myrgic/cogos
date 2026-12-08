@@ -494,6 +494,6 @@ Commands:
   remote-hydrate <manifest.json> --from <node> [--grant-file <path>] [--target <dir>] [--promote]
                     Pull missing blocks from a remote node, optionally
                     materialize into --target and self-promote on partition.
-                    The remote needs a grant with scope blocks:read, from
-                    --grant-file or $COGOS_REMOTE_GRANT`)
+                    The remote needs a grant with scope blocks:read, read
+                    from --grant-file and sent only to the --from host`)
 }

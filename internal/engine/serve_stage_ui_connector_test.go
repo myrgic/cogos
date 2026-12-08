@@ -15,6 +15,8 @@ import (
 type connStub struct {
 	srv  *httptest.Server
 	hits atomic.Int64
+	// challenge, when set, is the WWW-Authenticate the stub sends with a 401.
+	challenge string
 }
 
 func newConnStub(keys, tokens []string) *connStub {
@@ -31,6 +33,9 @@ func newConnStub(keys, tokens []string) *connStub {
 		if r.URL.Path == "/mcp" {
 			tok, _ := bearerToken(r)
 			if !tk[tok] {
+				if c.challenge != "" {
+					w.Header().Set("WWW-Authenticate", c.challenge)
+				}
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -366,5 +371,27 @@ func TestConnectorAuth_ModeParsing(t *testing.T) {
 	}
 	if got, ok := normalizeStageUIConnectorAuthMode("yes"); ok || got != "off" {
 		t.Errorf("unknown mode must be off and flagged, got %q,%v", got, ok)
+	}
+}
+
+// Shadow compares the Stage's WWW-Authenticate with the one the kernel would
+// send when both refuse /mcp, because a client follows it to sign in.
+func TestConnectorAuth_Shadow_ComparesChallenge(t *testing.T) {
+	enf := newConnFixture(t, StageUIConnectorAuthEnforce, agreeingStage)
+	want := shadowDo(enf.h, "POST", "/mcp", "", false, "Authorization", "Bearer cgat_nope").Header().Get("WWW-Authenticate")
+	if want == "" {
+		t.Fatal("enforce refusal carried no challenge")
+	}
+
+	f := newConnFixture(t, StageUIConnectorAuthShadow, agreeingStage)
+	f.stub.challenge = `Bearer resource_metadata="https://somewhere.else/.well-known/oauth-protected-resource/mcp", error="invalid_token"`
+	shadowDo(f.h, "POST", "/mcp", "", false, "Authorization", "Bearer cgat_nope")
+	if got := f.g.connector.stats().ChallengeMismatch; got != 1 {
+		t.Fatalf("mismatched challenge: challenge_mismatch = %d, want 1", got)
+	}
+	f.stub.challenge = want
+	shadowDo(f.h, "POST", "/mcp", "", false, "Authorization", "Bearer cgat_nope")
+	if got := f.g.connector.stats().ChallengeMismatch; got != 1 {
+		t.Fatalf("matching challenge counted as a mismatch: challenge_mismatch = %d, want 1", got)
 	}
 }

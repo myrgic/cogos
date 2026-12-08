@@ -62,7 +62,8 @@ cleanup() {
     done
     rm -rf "$WS_A" "$WS_B" "$MODELDIR" "$DEST" "$DEST"2 "$DEST"3 \
            /tmp/smoke-mwc-manifest.json /tmp/smoke-mwc-manifest-v2.json \
-           /tmp/smoke-mwc-big.bin /tmp/smoke-mwc-big-back.bin 2>/dev/null || true
+           /tmp/smoke-mwc-big.bin /tmp/smoke-mwc-big-back.bin \
+           ${SMOKE_GRANT_FILE:+"$SMOKE_GRANT_FILE"} 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -106,13 +107,16 @@ python3 -m json.tool /tmp/smoke-mwc-manifest.json >/dev/null && ok "manifest is 
 
 # Node A gates block writes on a live grant and block reads on scope
 # blocks:read. Set SMOKE_GRANT to a grant node A issued (its node-root grant,
-# or one minted with blocks:read); it goes on every curl to node A and, via
-# COGOS_REMOTE_GRANT, on node B's remote-hydrate pulls. The value is never
-# echoed.
+# or one minted with blocks:read); it goes on every curl to node A and, via a
+# private --grant-file, on node B's remote-hydrate pulls from node A. The
+# value is never echoed.
 GRANT_ARGS=()
+HYDRATE_GRANT=()
 if [ -n "${SMOKE_GRANT:-}" ]; then
     GRANT_ARGS=(-H "X-Cogos-Grant: $SMOKE_GRANT")
-    export COGOS_REMOTE_GRANT="$SMOKE_GRANT"
+    SMOKE_GRANT_FILE=$( umask 077 && mktemp /tmp/smoke-mwc-grant.XXXXXX )
+    printf '%s' "$SMOKE_GRANT" > "$SMOKE_GRANT_FILE"
+    HYDRATE_GRANT=(--grant-file "$SMOKE_GRANT_FILE")
 fi
 
 note "5. PUT every shard into node A (streaming /v1/blocks/{hash})"
@@ -128,7 +132,7 @@ done
 
 note "6. COLD hydrate node B from node A + materialize"
 rm -rf "$DEST"
-rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest.json --from "$BASE_A" --target "$DEST" )
+rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest.json --from "$BASE_A" ${HYDRATE_GRANT[@]+"${HYDRATE_GRANT[@]}"} --target "$DEST" )
 echo "$rep" | grep -qE "pulled:[[:space:]]*4" && ok "COLD: 4 shards pulled" || bad "COLD pulled count"
 
 note "7. Integrity: materialized == originals"
@@ -139,7 +143,7 @@ done
 [ "$mism" = "0" ] && ok "all 4 materialized files byte-identical" || bad "integrity mismatch"
 
 note "8. WARM hydrate (cache hits, zero transfer)"
-rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest.json --from "$BASE_A" --target "$DEST"2 )
+rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest.json --from "$BASE_A" ${HYDRATE_GRANT[@]+"${HYDRATE_GRANT[@]}"} --target "$DEST"2 )
 echo "$rep" | grep -qE "already local:[[:space:]]*4" && \
 echo "$rep" | grep -qE "pulled:[[:space:]]*0" && ok "WARM: 4 cache hits, 0 pulled" || bad "WARM cache hits"
 
@@ -149,12 +153,12 @@ head -c 6291456 /dev/urandom > "$MODELDIR/model-00002-of-00002.safetensors"
 newh=$(sha "$MODELDIR/model-00002-of-00002.safetensors")
 curl -s -o /dev/null -X PUT ${GRANT_ARGS[@]+"${GRANT_ARGS[@]}"} --data-binary @"$MODELDIR/model-00002-of-00002.safetensors" \
     -H "Content-Type: application/octet-stream" "$BASE_A/v1/blocks/$newh"
-rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest-v2.json --from "$BASE_A" --target "$DEST" )
+rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest-v2.json --from "$BASE_A" ${HYDRATE_GRANT[@]+"${HYDRATE_GRANT[@]}"} --target "$DEST" )
 echo "$rep" | grep -qE "already local:[[:space:]]*3" && \
 echo "$rep" | grep -qE "pulled:[[:space:]]*1" && ok "DRIFT: 3 hits, 1 re-pulled" || bad "DRIFT delta"
 
 note "10. PROMOTE reachability gate"
-rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest.json --from "$BASE_A" --target "$DEST"3 --promote 2>&1 )
+rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest.json --from "$BASE_A" ${HYDRATE_GRANT[@]+"${HYDRATE_GRANT[@]}"} --target "$DEST"3 --promote 2>&1 )
 echo "$rep" | grep -qiE "not promoted|reachable" && ok "PROMOTE: defers when remote reachable" || bad "PROMOTE reachable"
 rep=$( cd "$WS_B" && "$COGOS_BIN" blobs remote-hydrate /tmp/smoke-mwc-manifest.json --from "http://127.0.0.1:1" --target "$DEST"3 --promote 2>&1 )
 echo "$rep" | grep -qiE "self-promoted|local authority" && \
