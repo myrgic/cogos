@@ -67,6 +67,7 @@ type OpenAICompatProvider struct {
 	timeout        time.Duration
 	client         *http.Client
 	defaultOptions map[string]interface{} // extra fields merged into every request body
+	gw             *GatewayProviderConfig // RFC-0010 lossless gateway settings; nil = defaults
 
 	// availMu guards the Available() TTL cache (#441). The router's probeAll and
 	// the per-request /v1/providers handler can call Available() concurrently;
@@ -135,6 +136,7 @@ func NewOpenAICompatProvider(name string, cfg ProviderConfig) *OpenAICompatProvi
 		timeout:        timeout,
 		client:         &http.Client{Timeout: timeout},
 		defaultOptions: defaultOpts,
+		gw:             cfg.Gateway,
 	}
 }
 

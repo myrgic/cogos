@@ -252,6 +252,13 @@ type Config struct {
 	// regardless of this flag.
 	IdentityNakedDefault bool
 
+	// GatewayLossless sends clean-transport inference requests (the path that
+	// skips context assembly) through the lossless inference gateway (RFC-0010)
+	// when the routed provider can be called in a public wire format. Default
+	// false: only requests carrying "X-Cogos-Gateway: lossless" use it, and
+	// /v1/responses always does.
+	GatewayLossless bool
+
 	// MaxToolOutputBytes caps the byte length of any cog_* MCP tool text
 	// response before it is sent to the agent. Responses that exceed the cap
 	// are truncated at a UTF-8 rune boundary and annotated with an explicit
@@ -314,6 +321,7 @@ type kernelConfigSection struct {
 	EnableReconcileControl      *bool    `yaml:"enable_reconcile_control"`
 	WriteRouteGrantAuthDisabled *bool    `yaml:"disable_write_route_grant_auth"`
 	IdentityNakedDefault        *bool    `yaml:"identity_naked_default,omitempty"`
+	GatewayLossless             *bool    `yaml:"gateway_lossless,omitempty"`
 	LocalModel                  string   `yaml:"local_model"`
 	HarnessProvider             string   `yaml:"harness_provider"`
 	// DispatchTimeoutCapSeconds caps dispatch timeout_seconds requests.
@@ -503,6 +511,9 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	}
 	if s.IdentityNakedDefault != nil {
 		cfg.IdentityNakedDefault = *s.IdentityNakedDefault
+	}
+	if s.GatewayLossless != nil {
+		cfg.GatewayLossless = *s.GatewayLossless
 	}
 	if s.LocalModel != "" {
 		cfg.LocalModel = s.LocalModel

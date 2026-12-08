@@ -467,6 +467,7 @@ var loopbackOnlyPrefixes = []string{
 	"/v1/messages",
 	"/v1/peer-awareness",
 	"/v1/proprioceptive",
+	"/v1/responses",
 	"/v1/sessions",
 	"/v1/skills",
 	"/v1/tool-calls",

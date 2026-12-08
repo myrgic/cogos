@@ -7,6 +7,7 @@
 //	GET  /v1/resolve                       — resolve a cog: URI to a filesystem path
 //	POST /v1/chat/completions              — OpenAI-compatible chat (streaming + non-streaming)
 //	POST /v1/messages                      — Anthropic Messages-compatible chat
+//	POST /v1/responses                     — OpenAI Responses-compatible (lossless gateway, RFC-0010)
 //	POST /v1/context/foveated              — foveated context assembly for Claude Code hook
 //	GET  /v1/hud/state                     — compact kernel state snapshot for Claude Code HUD hook
 //	GET  /v1/proprioceptive                — last 50 proprioceptive log entries + light cone status
@@ -39,6 +40,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/myrgic/cogos/internal/gateway"
 	"github.com/myrgic/cogos/internal/providers/vitalsretention"
 	"log/slog"
 	"net"
@@ -61,6 +63,8 @@ import (
 
 // Server wraps the HTTP server and its dependencies.
 type Server struct {
+	gwOnce            sync.Once        // lossless inference gateway (serve_gateway.go)
+	gw                *gateway.Gateway // nil if its store could not open
 	cfg               *Config
 	nucleus           *Nucleus
 	process           *Process
@@ -320,6 +324,8 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.route(mux, "PATCH /v1/settings/context", s.handlePatchContextSettings)
 	s.route(mux, "POST /v1/chat/completions", s.handleChat)
 	s.route(mux, "POST /v1/messages", s.handleAnthropicMessages)
+	s.route(mux, "POST /v1/responses", s.handleResponses)
+	s.route(mux, "GET /v1/responses/{id}", s.handleGetResponse)
 	s.route(mux, "GET /v1/hud/state", s.handleHUDState)
 	s.route(mux, "GET /v1/proprioceptive", s.handleProprioceptive)
 	s.route(mux, "GET /v1/ledger", s.handleLedger)
@@ -1687,6 +1693,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				"code":    nil,
 			},
 		})
+		return
+	}
+
+	// RFC-0010: the lossless gateway serves the request in its own wire format
+	// when asked (X-Cogos-Gateway: lossless) or configured for clean transport.
+	if s.serveLossless(w, r, gateway.FormatChat, body, provider, creq.ModelOverride, bound, !useFullEmbodiment) {
 		return
 	}
 

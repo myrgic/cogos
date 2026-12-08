@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/myrgic/cogos/internal/gateway"
 )
 
 type anthropicMessagesRequest struct {
@@ -571,6 +572,12 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"error": map[string]string{"type": "no_provider", "message": err.Error()},
 		})
+		return
+	}
+
+	// RFC-0010: the lossless gateway serves the request in its own wire format
+	// when asked (X-Cogos-Gateway: lossless) or configured for clean transport.
+	if s.serveLossless(w, r, gateway.FormatAnthropic, body, provider, creq.ModelOverride, bound, !useFullEmbodiment) {
 		return
 	}
 

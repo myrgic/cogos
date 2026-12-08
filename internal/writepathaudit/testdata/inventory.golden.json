@@ -1682,6 +1682,76 @@
       "raw": "stateDir"
     },
     {
+      "file": "internal/gateway/store.go",
+      "primitive": "os.OpenFile",
+      "func": "(*Store).AppendReceipt",
+      "pattern": "{dir}/receipts.jsonl",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:gateway",
+      "raw": "filepath.Join(s.dir, \"receipts.jsonl\")"
+    },
+    {
+      "file": "internal/gateway/store.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*Store).PutBlock",
+      "pattern": "dirname(\u003ccall:s.blockPath\u003e)",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:gateway",
+      "raw": "filepath.Dir(p)"
+    },
+    {
+      "file": "internal/gateway/store.go",
+      "primitive": "os.Rename",
+      "func": "(*Store).PutBlock",
+      "pattern": "\u003ccall:s.blockPath\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:gateway",
+      "raw": "p"
+    },
+    {
+      "file": "internal/gateway/store.go",
+      "primitive": "os.WriteFile",
+      "func": "(*Store).PutBlock",
+      "pattern": "\u003ccall:s.blockPath\u003e.tmp",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:gateway",
+      "raw": "tmp"
+    },
+    {
+      "file": "internal/gateway/store.go",
+      "primitive": "os.WriteFile",
+      "func": "(*Store).PutResponse",
+      "pattern": "{dir}/responses/\u003ccall:safeName\u003e.json",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:gateway",
+      "raw": "filepath.Join(s.dir, \"responses\", safeName(r.ID)+\".json\")"
+    },
+    {
+      "file": "internal/gateway/store.go",
+      "primitive": "os.OpenFile",
+      "func": "(*Store).appendIndex",
+      "pattern": "{dir}/index/{name}.jsonl",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:gateway",
+      "raw": "filepath.Join(s.dir, \"index\", name+\".jsonl\")"
+    },
+    {
+      "file": "internal/gateway/store.go",
+      "primitive": "os.MkdirAll",
+      "func": "OpenStore",
+      "pattern": "{dir}/{d}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:gateway",
+      "raw": "filepath.Join(dir, d)"
+    },
+    {
       "file": "internal/linkfeed/linkfeed.go",
       "primitive": "os.WriteFile",
       "func": "enrichLink",
@@ -2633,23 +2703,23 @@
     }
   ],
   "summary": {
-    "total": 263,
+    "total": 270,
     "cog": 108,
     "home": 2,
     "elsewhere": 13,
-    "unanchored": 98,
-    "dynamic": 42,
+    "unanchored": 102,
+    "dynamic": 45,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 10,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 9,
-      "os.MkdirAll": 82,
+      "os.MkdirAll": 84,
       "os.MkdirTemp": 2,
-      "os.OpenFile": 31,
-      "os.Rename": 38,
+      "os.OpenFile": 33,
+      "os.Rename": 39,
       "os.Symlink": 1,
-      "os.WriteFile": 69,
+      "os.WriteFile": 71,
       "sql.Open(sqlite3)": 8
     }
   },
