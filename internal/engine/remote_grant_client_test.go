@@ -67,7 +67,7 @@ func TestGrantOverCleartext(t *testing.T) {
 		"http://[::1]:6931":        false,
 		"https://node-a.example":   false,
 		"http://node-a:6931":       true,
-		"http://192.168.10.191:80": true,
+		"http://192.0.2.10:80":     true,
 	} {
 		if got := grantOverCleartext(u); got != want {
 			t.Errorf("grantOverCleartext(%q) = %v, want %v", u, got, want)
