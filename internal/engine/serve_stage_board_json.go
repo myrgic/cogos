@@ -30,11 +30,10 @@
 //     stage_id itself is not an item field. An item with no stage_id (made
 //     in the kernel, not by the Stage) keeps its kernel id.
 //   - A field whose value the Stage stores as JSON is loaded back as JSON.
-//     board_sync.py's JSON_FIELDS list misses some of them (unread,
-//     collected, acked_at, parked, truncated, action_done, answer,
-//     answered_to, relay), so its own read-back gets those as JSON text;
-//     here they come back as the Stage wrote them. stageBoardJSONFields is
-//     the full list.
+//     stageBoardJSONFields is the list, the same as board_sync.py's
+//     JSON_FIELDS. An item written before JSON_FIELDS grew holds some of
+//     those (answer, action) as plain strings; they come back as strings,
+//     unless the old string itself parses as JSON.
 //   - author is the item's stage_author field. The kernel keeps "author"
 //     for the writing actor and drops a field of that name on create, so the
 //     Stage's author name has to travel as stage_author; an item written
@@ -58,11 +57,10 @@
 // stage_ui.owned_prefixes, then POST /v1/stage-ui/reload. The flip waits for
 // all of these, because until then the kernel's board or key store can
 // differ from what the Python Stage answers:
-//   - STAGE_BOARD_KERNEL=1, and board_sync.py's writes accepted by the
-//     kernel. As of this file they are not all: a set is one item.set entry
-//     per field (field, value) and an archive needs a closure, so board_sync's
-//     multi-field set and empty archive are refused (body_bad,
-//     closure_missing), and its author field is dropped on create.
+//   - STAGE_BOARD_KERNEL=1, with a board_sync.py that sends one item.set
+//     per field, a closure on every archive, and the author as stage_author
+//     (myrgic/stage-python#67). An earlier board_sync had its multi-field
+//     sets and empty archives refused and its author dropped.
 //   - Every write to a cache item going through board_op, so the kernel gets
 //     it. Some do not today (pending.py, workerstage.py, board_answer.py
 //     change items after board_op returns). `stage-cli board check` showing
@@ -106,8 +104,9 @@ const stageBoardAuthorField = "stage_author"
 
 // stageBoardJSONFields are the Stage item fields whose values are not
 // strings. board_sync.py encodes every non-string value as JSON text, so these
-// are loaded back as JSON. The first group is board_sync.py's JSON_FIELDS; the
-// second is the rest of the Stage's non-string item fields (board.py: unread,
+// are loaded back as JSON. board_sync.py's JSON_FIELDS holds the same names;
+// change both together. The first group is its older list; the second is the
+// rest of the Stage's non-string item fields (board.py: unread,
 // collected, acked_at; pending.py: parked, answer, relay, action_done;
 // board_answer.py: answered_to; board.py add: truncated; pending.py: action;
 // workerstage.py: reported). A list by name drifts as the Stage adds fields:
