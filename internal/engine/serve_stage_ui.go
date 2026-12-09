@@ -598,8 +598,19 @@ func stageUIRouteGroup(clean string) string {
 	return "/" + segs[0] + "/" + segs[1]
 }
 
+// uiForwardingHeaders are request headers a reverse proxy or tunnel adds
+// (backported from main's serve_ui_artifacts.go for this hotfix only; main
+// defines it there). cloudflared and tailscale serve both dial the kernel from
+// 127.0.0.1, so the peer address alone cannot tell a tunnelled caller.
+var uiForwardingHeaders = []string{
+	"Cf-Connecting-Ip", "Cf-Ray", "Cf-Visitor", "Cf-Ipcountry", "Cdn-Loop",
+	"True-Client-Ip", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+	"X-Real-Ip", "Forwarded", "Tailscale-User-Login", "Tailscale-Funnel-Request",
+	"Via", "X-Forwarded-Port", "X-Forwarded-Server", "X-Client-Ip", "X-Original-Forwarded-For",
+}
+
 // stageUIForwarded reports whether r carries any header a reverse proxy or
-// tunnel adds (uiForwardingHeaders, serve_ui_artifacts.go).
+// tunnel adds (uiForwardingHeaders above).
 func stageUIForwarded(r *http.Request) bool {
 	for _, h := range uiForwardingHeaders {
 		if len(r.Header.Values(h)) > 0 {
