@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // kernelRouteBody is what the stub kernel Stage route answers with.
@@ -22,11 +22,11 @@ func allowAll(http.ResponseWriter, *http.Request) bool { return true }
 
 func kernelRoutesMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("GET /v1/rooms/{room}/entries", stageUIAuthedRoute{authorize: allowAll,
+	mux.Handle("GET /v1/rooms/{room}/entries", stageUIAuthedRoute{prefix: "/v1/rooms", authorize: allowAll,
 		h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(kernelRouteBody + ":" + r.PathValue("room")))
 		})})
-	mux.Handle("GET /v1/groups/{rest...}", stageUIAuthedRoute{authorize: allowAll,
+	mux.Handle("GET /v1/groups/{rest...}", stageUIAuthedRoute{prefix: "/v1/groups", authorize: allowAll,
 		h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("groups:" + r.PathValue("rest")))
 		})})
@@ -258,6 +258,15 @@ func TestStageUIReloadReadsKernelYAML(t *testing.T) {
 		t.Fatalf("after a refused reload got %v, want the old list kept", got)
 	}
 
+	// A file a restart would ignore (any field fails to decode) is refused.
+	writeKernelYAML(t, s, "heartbeat_interval: notanint\nstage_ui:\n  owned_prefixes: [\"/v1/groups\"]\n")
+	if _, err = s.reloadStageUIOwnedPrefixes(); err == nil {
+		t.Fatal("reload applied a kernel.yaml that LoadConfig would ignore")
+	}
+	if got := s.stageUIOwned.load(); len(got) != 1 || got[0] != "/v1/rooms" {
+		t.Fatalf("after a refused reload got %v", got)
+	}
+
 	// No stage_ui block at all is an error, not a silent hand-back.
 	writeKernelYAML(t, s, "port: 6931\n")
 	if _, err = s.reloadStageUIOwnedPrefixes(); err == nil {
@@ -309,22 +318,72 @@ func TestStageUIKernelRouteEncodedPathCannotEscape(t *testing.T) {
 	}
 }
 
-// Unclean and trailing-slash paths are matched in their cleaned form: served
-// by the route after its authorizer, never answered with a mux redirect.
-func TestStageUIKernelRouteCleanPaths(t *testing.T) {
+// An unclean spelling of an owned path is never served by a kernel route:
+// the listener's key and connector checks read the raw path, so only a path
+// that is already clean reaches the Stage mux. It gets the owned 502.
+func TestStageUIKernelRouteUncleanPaths502(t *testing.T) {
 	up, hits := ownedUpstream(t)
 	h := ownedHandler(t, up.URL, StageUIConfig{
 		OwnedPrefixes: []string{"/v1/rooms"},
 		kernelRoutes:  kernelRoutesMux(),
 	})
-	for _, target := range []string{"/v1//rooms/abc/entries", "/v1/rooms/abc/entries/", "/v1/rooms/./abc/entries"} {
+	for _, target := range []string{"/v1//rooms/abc/entries", "/v1/rooms/abc/entries/", "/v1/rooms/./abc/entries", "/x/../v1/rooms/abc/entries", "/v1/rooms/%2E/abc/entries"} {
 		rec := ownedRequest(t, h, http.MethodGet, target, nil)
-		if rec.Code != http.StatusOK || rec.Body.String() != kernelRouteBody+":abc" {
-			t.Fatalf("%s: got %d %q", target, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("%s: got %d %q, want 502", target, rec.Code, rec.Body.String())
 		}
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("upstream hits %d", hits.Load())
+	}
+}
+
+// With keys enforced and a keyed prefix owned, the unclean spellings that the
+// key check does not recognise must not reach the kernel route either.
+func TestStageUIKernelRouteUncleanKeyedPathsRefused(t *testing.T) {
+	up, _ := ownedUpstream(t)
+	st := shadowStore(t, map[string]string{"tok-good": "device"})
+	mux := http.NewServeMux()
+	mux.Handle("GET /r/{key}/thing", stageUIAuthedRoute{prefix: "/r", authorize: allowAll,
+		h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("kernel-r")) })})
+	cfg := StageUIConfig{Upstream: up.URL, PublicHost: guardTH, Keys: "enforce",
+		OwnedPrefixes: []string{"/r"}, kernelRoutes: mux}
+	cfg.shareLinks = func() *ShareLinkStore { return st }
+	h, _, err := newStageUIHandlerG(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"/r/UNKNOWNKEY/thing", "//r/UNKNOWNKEY/thing", "/./r/UNKNOWNKEY/thing", "/x/../r/UNKNOWNKEY/thing"} {
+		rec := shadowDo(h, http.MethodGet, target, "198.51.100.7", false)
+		if rec.Body.String() == "kernel-r" {
+			t.Fatalf("%s reached the kernel route past key enforcement (%d)", target, rec.Code)
+		}
+	}
+}
+
+// A route is served only while its own literal prefix is owned.
+func TestStageUIKernelRouteOwnPrefixMustBeOwned(t *testing.T) {
+	up, _ := ownedUpstream(t)
+	mux := http.NewServeMux()
+	mux.Handle("GET /v1/{group}/x", stageUIAuthedRoute{prefix: stageUIPatternPrefix("GET /v1/{group}/x"), authorize: allowAll,
+		h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("wide")) })})
+	h := ownedHandler(t, up.URL, StageUIConfig{OwnedPrefixes: []string{"/v1/rooms"}, kernelRoutes: mux})
+	if rec := ownedRequest(t, h, http.MethodGet, "/v1/rooms/x", nil); rec.Body.String() == "wide" {
+		t.Fatal("a route whose prefix (/v1) is wider than the owned /v1/rooms was served")
+	}
+}
+
+func TestStageUIPatternPrefix(t *testing.T) {
+	for in, want := range map[string]string{
+		"GET /v1/rooms/{room}/entries": "/v1/rooms",
+		"/v1/rooms/{rest...}":          "/v1/rooms",
+		"POST example.com/r/{key}":     "/r",
+		"GET /v1/{group}/x":            "/v1",
+		"GET /mcp":                     "/mcp",
+	} {
+		if got := stageUIPatternPrefix(in); got != want {
+			t.Errorf("stageUIPatternPrefix(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -362,22 +421,32 @@ func TestStageUIOwnedSetReloadUnderLoad(t *testing.T) {
 			}
 		}
 	}()
+	var sawPython, sawKernel atomic.Int64
+	var readers sync.WaitGroup
 	for i := 0; i < 8; i++ {
-		wg.Add(1)
+		readers.Add(1)
 		go func() {
-			defer wg.Done()
+			defer readers.Done()
 			for j := 0; j < 200; j++ {
 				rec := ownedRequest(t, h, http.MethodGet, "/v1/rooms/abc/entries", nil)
-				if b := rec.Body.String(); b != ownedUpstreamBody && b != kernelRouteBody+":abc" {
+				switch b := rec.Body.String(); b {
+				case ownedUpstreamBody:
+					sawPython.Add(1)
+				case kernelRouteBody + ":abc":
+					sawKernel.Add(1)
+				default:
 					t.Errorf("unexpected body %d %q", rec.Code, b)
 					return
 				}
 			}
 		}()
 	}
-	time.Sleep(50 * time.Millisecond)
+	readers.Wait()
 	close(stop)
 	wg.Wait()
+	if sawPython.Load() == 0 || sawKernel.Load() == 0 {
+		t.Fatalf("saw python %d, kernel %d; the reloads never interleaved with requests", sawPython.Load(), sawKernel.Load())
+	}
 }
 
 // Through the real main listener and grant middleware: only an admin grant

@@ -11,7 +11,8 @@
 // prefix is served from the Stage mux when a pattern there matches it, and
 // still answers 502 when none does, so a migration gap stays loud. The Stage
 // mux is consulted only after the listener's own checks have passed, and is
-// matched against the same cleaned path the owned check saw: the
+// served only for a request whose path is already clean, so every check
+// sees the same path: the
 // guard (host, origin, lockouts, /local rules) and, for the paths they cover,
 // key enforcement (keyed /r/ /k/ /h/ paths only), local auth and connector
 // auth. It is NOT behind the main listener's grant middleware or CORS.
@@ -48,6 +49,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"gopkg.in/yaml.v3"
@@ -133,13 +135,42 @@ func (s *Server) RegisterStageUIRoute(pattern string, authorize StageUIRouteAuth
 	if h == nil {
 		panic("stage-ui: RegisterStageUIRoute " + pattern + " without a handler")
 	}
-	s.stageUIKernelRoutes().Handle(pattern, stageUIAuthedRoute{authorize: authorize, h: h})
+	s.stageUIKernelRoutes().Handle(pattern, stageUIAuthedRoute{
+		prefix:    stageUIPatternPrefix(pattern),
+		authorize: authorize,
+		h:         h,
+	})
+}
+
+// stageUIPatternPrefix is the literal path a pattern starts with: its path
+// segments up to the first wildcard ("GET /v1/rooms/{room}/entries" gives
+// "/v1/rooms"). A route is served only while this prefix is itself under an
+// owned prefix, so "GET /v1/{group}/x" (prefix "/v1") is not served just
+// because "/v1/rooms" is owned.
+func stageUIPatternPrefix(pattern string) string {
+	p := pattern
+	if i := strings.IndexByte(p, ' '); i >= 0 {
+		p = strings.TrimLeft(p[i+1:], " \t")
+	}
+	if i := strings.IndexByte(p, '/'); i > 0 {
+		p = p[i:] // drop a host
+	}
+	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	var lit []string
+	for _, seg := range segs {
+		if seg == "" || strings.Contains(seg, "{") {
+			break
+		}
+		lit = append(lit, seg)
+	}
+	return "/" + strings.Join(lit, "/")
 }
 
 // stageUIAuthedRoute is every handler RegisterStageUIRoute puts on the Stage
 // mux. serveStageUIKernelRoute serves only these, so a redirect or 405 that
 // http.ServeMux synthesises itself is never served as a kernel route.
 type stageUIAuthedRoute struct {
+	prefix    string
 	authorize StageUIRouteAuthorizer
 	h         http.Handler
 }
@@ -156,14 +187,19 @@ func (a stageUIAuthedRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // match, leaves the response untouched so the caller can answer 502 — a wrong
 // method included: an owned path the kernel does not serve stays loud.
 //
-// clean is the cleaned, decoded path the owned-prefix check used. The mux is
-// matched against exactly that path, not r's own (http.ServeMux matches the
-// escaped path, where "%2E%2E" is a literal segment), so a request can only
-// reach a route through the prefix the owned check saw. Paths the listener
-// cleans lose a trailing slash, so register patterns without one ({rest...}
-// covers a subtree).
-func serveStageUIKernelRoute(mux *http.ServeMux, w http.ResponseWriter, r *http.Request, clean string) bool {
-	if mux == nil {
+// clean is the cleaned, decoded path the owned-prefix check used. A kernel
+// route is served only when the request's own decoded path already equals
+// clean: the listener's key and connector checks read the raw path, so an
+// unclean spelling ("//r/...", "/x/../r/...", "%2E%2E", a trailing slash)
+// could slip past them while cleaning to a kernel route. Such a request gets
+// the owned 502 instead. Register patterns without a trailing slash
+// ({rest...} covers a subtree). The mux is then matched against a copy of r
+// whose path is exactly clean (http.ServeMux matches the escaped path).
+//
+// owned is the list the caller checked; the matched route's own literal
+// prefix must also be under it (see stageUIPatternPrefix).
+func serveStageUIKernelRoute(mux *http.ServeMux, w http.ResponseWriter, r *http.Request, clean string, owned []string) bool {
+	if mux == nil || r.URL.Path != clean {
 		return false
 	}
 	u := *r.URL
@@ -175,11 +211,13 @@ func serveStageUIKernelRoute(mux *http.ServeMux, w http.ResponseWriter, r *http.
 	if pattern == "" {
 		return false
 	}
-	if _, ok := h.(stageUIAuthedRoute); !ok {
+	route, ok := h.(stageUIAuthedRoute)
+	if !ok || !hasAnyOwnedPrefix(route.prefix, owned) {
 		return false
 	}
 	// Serve through the mux itself (not the handler Handler returned) so
-	// r2.PathValue is populated for the route.
+	// r2.PathValue is populated. This matches a second time; routes are
+	// registered at wiring time, so the two matches agree in practice.
 	mux.ServeHTTP(w, r2)
 	return true
 }
@@ -196,14 +234,12 @@ func stageUIOwnedFromFile(cogDir string) (owned []string, present bool, err erro
 	if err != nil {
 		return nil, false, fmt.Errorf("read kernel.yaml: %w", err)
 	}
-	var doc struct {
-		StageUI *stageUISection `yaml:"stage_ui"`
-		V3      struct {
-			StageUI *stageUISection `yaml:"stage_ui"`
-		} `yaml:"v3"`
-	}
+	// Decode the whole file into the type LoadConfig uses. LoadConfig ignores
+	// the entire file when any field fails to decode, so a reload that read
+	// only stage_ui could apply a list a restart would not; refuse instead.
+	var doc kernelConfig
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, false, fmt.Errorf("parse kernel.yaml: %w", err)
+		return nil, false, fmt.Errorf("parse kernel.yaml (a restart would ignore this file): %w", err)
 	}
 	present = doc.StageUI != nil || doc.V3.StageUI != nil
 	if doc.V3.StageUI != nil && len(doc.V3.StageUI.OwnedPrefixes) > 0 {

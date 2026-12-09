@@ -547,8 +547,9 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			serveStageUIStatic(w, r, c.StaticDir) {
 			return
 		}
-		if hasAnyOwnedPrefix(clean, ownedSet.load()) {
-			if serveStageUIKernelRoute(kernelRoutes, w, r, clean) {
+		ownedNow := ownedSet.load()
+		if hasAnyOwnedPrefix(clean, ownedNow) {
+			if serveStageUIKernelRoute(kernelRoutes, w, r, clean, ownedNow) {
 				tally.noteKernel(clean)
 				return
 			}
