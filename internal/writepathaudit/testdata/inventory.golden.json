@@ -944,7 +944,7 @@
     {
       "file": "internal/engine/ledger.go",
       "primitive": "os.MkdirAll",
-      "func": "AppendEvent",
+      "func": "appendEventLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:pathsafe.SanitizeComponent\u003e",
       "category": "cog",
       "resolved": false,
@@ -954,7 +954,7 @@
     {
       "file": "internal/engine/ledger.go",
       "primitive": "os.OpenFile",
-      "func": "AppendEvent",
+      "func": "appendEventLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:pathsafe.SanitizeComponent\u003e/events.jsonl",
       "category": "cog",
       "resolved": false,
@@ -1570,6 +1570,16 @@
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "filepath.Join(dir, journalFileName(sessionID)+\".jsonl\")"
+    },
+    {
+      "file": "internal/engine/stage_ownership.go",
+      "primitive": "os.OpenFile",
+      "func": "syncStageOwnershipFile",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
     },
     {
       "file": "internal/engine/stage_ui_supervisor.go",
@@ -2653,11 +2663,11 @@
     }
   ],
   "summary": {
-    "total": 265,
+    "total": 266,
     "cog": 110,
     "home": 2,
     "elsewhere": 13,
-    "unanchored": 98,
+    "unanchored": 99,
     "dynamic": 42,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 12,
@@ -2666,7 +2676,7 @@
       "os.CreateTemp": 9,
       "os.MkdirAll": 82,
       "os.MkdirTemp": 2,
-      "os.OpenFile": 31,
+      "os.OpenFile": 32,
       "os.Rename": 38,
       "os.Symlink": 1,
       "os.WriteFile": 69,
