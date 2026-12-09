@@ -6,6 +6,54 @@ import (
 	"testing"
 )
 
+// Under a wildcard entry: a trailing slash, a literal "*" in the path and a
+// wildcard-tail route are all loud 502s, never the upstream, never served.
+func TestStageUIWildcardOwnedEdges(t *testing.T) {
+	up, hits := ownedUpstream(t)
+	mux := http.NewServeMux()
+	mux.Handle("GET /r/{key}/board.json", stageUIAuthedRoute{prefix: stageUIPatternPrefix("GET /r/{key}/board.json"), authorize: allowAll,
+		h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("kernel:" + r.PathValue("key"))) })})
+	mux.Handle("GET /r/{rest...}", stageUIAuthedRoute{prefix: stageUIPatternPrefix("GET /r/{rest...}"), authorize: allowAll,
+		h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("tail")) })})
+	h := ownedHandler(t, up.URL, StageUIConfig{OwnedPrefixes: []string{"/r/*/board.json"}, kernelRoutes: mux})
+	before := hits.Load()
+	for _, p := range []string{"/r/AbC123/board.json/", "/r/AbC123/board.json/x"} {
+		rec := ownedRequest(t, h, http.MethodGet, p, nil)
+		if rec.Code != http.StatusBadGateway {
+			t.Errorf("%s: got %d %q, want 502", p, rec.Code, rec.Body.String())
+		}
+	}
+	if hits.Load() != before {
+		t.Error("an owned path reached the upstream")
+	}
+	// A literal "*" segment is just a key value to the route.
+	if rec := ownedRequest(t, h, http.MethodGet, "/r/*/board.json", nil); rec.Body.String() != "kernel:*" {
+		t.Errorf("literal *: got %d %q", rec.Code, rec.Body.String())
+	}
+	// GET /r/{rest...} has prefix /r, which /r/*/board.json does not own.
+	if rec := ownedRequest(t, h, http.MethodGet, "/r/AbC123/other", nil); rec.Body.String() == "tail" {
+		t.Error("a /r/{rest...} route was served under /r/*/board.json")
+	}
+}
+
+// A wildcard list reloads from kernel.yaml like a literal one.
+func TestStageUIReloadWildcardList(t *testing.T) {
+	s := newTestServer(t)
+	s.stageUIOwned = newStageUIOwnedSet(nil)
+	writeKernelYAML(t, s, "stage_ui:\n  owned_prefixes: [\"/r/*/board.json\", \"/k/*/board.json\"]\n")
+	res, err := s.reloadStageUIOwnedPrefixes()
+	if err != nil || len(res.After) != 2 || res.After[0] != "/r/*/board.json" {
+		t.Fatalf("reload: %+v %v", res, err)
+	}
+	writeKernelYAML(t, s, "stage_ui:\n  owned_prefixes: [\"/r/{key}/board.json\"]\n")
+	if _, err := s.reloadStageUIOwnedPrefixes(); err == nil {
+		t.Fatal("a {name} entry was accepted on reload")
+	}
+	if got := s.stageUIOwned.load(); len(got) != 2 {
+		t.Fatalf("a failed reload changed the list: %v", got)
+	}
+}
+
 func TestOwnedPrefixMatchWildcard(t *testing.T) {
 	type c struct {
 		p, pre string
@@ -35,12 +83,13 @@ func TestOwnedPrefixMatchWildcard(t *testing.T) {
 }
 
 func TestValidateOwnedPrefixesWildcards(t *testing.T) {
-	for _, ok := range []string{"/r/*/board.json", "/k/*/board.json", "/v1/rooms", "/"} {
+	for _, ok := range []string{"/r/*/board.json", "/k/*/board.json", "/v1/rooms", "/v1/rooms/", "/"} {
 		if err := validateStageUIOwnedPrefixes([]string{ok}); err != nil {
 			t.Errorf("%q: unexpected error %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"/*/board.json", "/r/{key}/board.json", "/r/k*/board.json", "/r/**", "r/*"} {
+	for _, bad := range []string{"/*/board.json", "/r/{key}/board.json", "/r/k*/board.json", "/r/**", "r/*",
+		"/r/*//board.json", "/r/*/./board.json", "/r/../board.json", "//r"} {
 		if err := validateStageUIOwnedPrefixes([]string{bad}); err == nil {
 			t.Errorf("%q: accepted, want an error", bad)
 		}

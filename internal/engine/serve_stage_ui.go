@@ -339,7 +339,16 @@ func validateStageUIOwnedPrefixes(prefixes []string) error {
 		if strings.ContainsAny(p, "{}") {
 			return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: write a wildcard segment as *, not {name}", i, p)
 		}
-		for j, seg := range strings.Split(strings.Trim(p, "/"), "/") {
+		if p == "/" {
+			continue
+		}
+		for j, seg := range strings.Split(strings.TrimSuffix(strings.TrimPrefix(p, "/"), "/"), "/") {
+			// A cleaned request path never holds an empty, "." or ".."
+			// segment, so such an entry would own nothing and let the group
+			// it names proxy again.
+			if seg == "" || seg == "." || seg == ".." {
+				return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: empty, . or .. segment (write the cleaned path)", i, p)
+			}
 			if strings.Contains(seg, "*") && seg != "*" {
 				return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: * must be a whole segment", i, p)
 			}
