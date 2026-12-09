@@ -7,7 +7,7 @@ Source of truth read: `apps/stage/stage.py` lifespan (lines ~2340–2460, `origi
 ## 1. Caveats on the spec
 
 - **Card text is truncated.** The board API returns `text` capped at 300 characters for every card, including b-aa1b42 and b-eacb51. The full fate-category definitions named in the dispatch brief are not recoverable from the board. This table therefore defines its own four categories (§2), each tied to a ruling. If Duet's categories differ, the rows still stand; only the labels move.
-- **0a output is absent.** No 0a file exists on `origin/main` or in any branch under `docs/` (checked `docs/briefs/`, `docs/rfc-drafts/`, `git log --all` for stage/0a/migrat/fate). This table lands at `docs/stage-loop-fate-table.md` as a parallel slug. If 0a later lands elsewhere, move it.
+- **0a output landed after this table was drafted.** When drafted, no 0a file existed on `origin/main`. 0a has since merged as `docs/rfc-drafts/stage-route-inventory-2026-12-09.md` (merge `6679f1a`). This table sits beside it at `docs/rfc-drafts/stage-loop-fate-table-2026-12-09.md`, the same date-suffixed convention.
 - **"Route group" is not a term in the source docs.** The brief's category names were guesses. I used the rulings' own vocabulary instead.
 - **Card b-aa1b42's own state** is "running", set by front, with "Dispatched to a Haiku work thread." It is a dispatch marker, not a spec.
 
@@ -97,7 +97,7 @@ Row 18 (front door) is not on this list: campaign Q9 (pilot-ruled, P-23) already
 
 ## 7. What is blocked on 0a
 
-- The first code slice (b-eacb51, static UI + avatar packs into `stage_ui owned_prefixes`) waits on 0a. This table does not block on 0a, but its file location and naming should be reconciled with 0a's output when 0a lands.
+- The first code slice (b-eacb51, static UI + avatar packs into `stage_ui owned_prefixes`) waits on 0a. This table does not block on 0a. Naming reconciled: 0a's output is `stage-route-inventory-2026-12-09.md` and this file uses the same convention.
 - Rows 20 and 21 (keys and board boot) overlap with the L1 and L3 slices (B1, B2, B6, B7), which are kernel-side. 0a's output may already name owners for them.
 
 ## 8. Not verified (declared ignorance)
