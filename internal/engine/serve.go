@@ -440,6 +440,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.registerRunRoutes(mux)
 	s.registerRoomRoutes(mux)
 	s.registerStageUIRoutes(mux)
+	s.registerStageAppShellRoutes()
 	s.registerStageOwnershipRoutes(mux)
 	s.registerPairingRoutes(mux)
 	s.registerOAuthRoutes(mux)
