@@ -59,7 +59,8 @@
 //     Host allowlist, websocket Origin, /local rules, key-guess lockout.
 //     A refused request never reaches static serving or the upstream.
 //  1. GET /v1/stage-ui/stats is answered by the listener itself (see below).
-//     It is never proxied and counts nothing.
+//     It is never proxied and counts nothing. Only a loopback caller that did
+//     not come through a tunnel or proxy gets the counters; anyone else 404.
 //  2. GET /v1/stage-ui/supervisor is answered by the listener itself, reporting
 //     the upstream supervisor's state (enabled=false when none is configured).
 //     Also never proxied; see stage_ui_supervisor.go.
@@ -88,7 +89,9 @@
 //	{"upstream": {"/v1/rooms": 4}, "owned_fallthrough": {"/v1/mods": 2}}
 //
 // The group key is the first two segments of the cleaned path (/v1/rooms), the
-// single segment when there is only one (/health), and / for the root. Both
+// single segment when there is only one (/health), and / for the root. A
+// keyed path counts under its first segment only (/r/…, /k/…, /h/…, /pair/…),
+// so no key or pairing code is ever a counter key. Both
 // maps are empty until the listener sees traffic. A non-zero
 // owned_fallthrough is the loud signal the migration wants: traffic is asking
 // for a route the kernel owns but does not serve.
@@ -535,6 +538,15 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		}
 		clean := path.Clean(r.URL.Path)
 		if clean == stageUIStatsPath {
+			// Operators only: a loopback caller that did not come through the
+			// tunnel (the guard's "self") and carries no proxy or tunnel
+			// header at all (uiForwardingHeaders: tailscale serve/funnel dials
+			// from loopback too, without Cf-Connecting-Ip). Anyone else gets
+			// the Stage's own plain 404, the same answer an unknown path gives.
+			if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info == nil || !info.self || stageUIForwarded(r) {
+				writeStageKeyRefusal(w, false)
+				return
+			}
 			serveStageUIStats(w, r, tally)
 			return
 		}
@@ -637,6 +649,8 @@ func (t *stageUITally) snapshot() stageUIRouteStats {
 
 // stageUIRouteGroup is the counter key of a cleaned path: its first two
 // segments (/v1/rooms), its single segment (/health), or / for the root.
+// A keyed path (/r/ /k/ /h/ /pair/) keeps only its first segment and "…":
+// the key or code never becomes a counter key.
 func stageUIRouteGroup(clean string) string {
 	rest := strings.Trim(strings.TrimPrefix(clean, "/"), "/")
 	if rest == "" {
@@ -646,8 +660,29 @@ func stageUIRouteGroup(clean string) string {
 	if len(segs) < 2 {
 		return "/" + segs[0]
 	}
+	if stageUIKeyedGroup[segs[0]] {
+		// The second segment of a keyed path is a room, member or home key
+		// (or a pairing code): a bearer secret. A counter key is shown by
+		// /v1/stage-ui/stats, so it must never carry one.
+		return "/" + segs[0] + "/…"
+	}
 	return "/" + segs[0] + "/" + segs[1]
 }
+
+// stageUIForwarded reports whether r carries any header a reverse proxy or
+// tunnel adds (uiForwardingHeaders, serve_ui_artifacts.go).
+func stageUIForwarded(r *http.Request) bool {
+	for _, h := range uiForwardingHeaders {
+		if len(r.Header.Values(h)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// stageUIKeyedGroup lists the first path segments whose second segment is a
+// key or code (see keyedClass). stageUIRouteGroup redacts that segment.
+var stageUIKeyedGroup = map[string]bool{"r": true, "k": true, "h": true, "pair": true}
 
 // serveStageUIStats answers GET /v1/stage-ui/stats from the counters. It runs
 // behind the guard like every other request, and touches no counter itself.
