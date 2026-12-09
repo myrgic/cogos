@@ -62,7 +62,7 @@ Per-request subsystems with no lifespan loop (not counted in the 22): oracles (`
 | 24 | Oscine bridge (`oscine.py`: `ws_bridge`, `serve`, `api_send`) | — (per request) | reverse-proxies the Oscine DAW sidecar; websocket bridge; re-checks pairing every RECHECK_S | STAY-PARKED | Migration map §2.5: "keep as-is: the stage stays the front door and proxies the myrgic repo." This is the map's resolution, not a Chaz ruling. Presentation proxy; no kernel route cited. |
 | 25 | MonEngine (`monengine.py`) | — (per request) | serves MonEngine packs under the room key | UNRULED | Not in migration map §2.3–2.4 or rulings. Recorded. |
 | 26 | Oracles (`oracles.py`) | — (per request) | zelda-pack player, field dump waits, Vroku's pack | UNRULED | Per-request wait at `oracles.py:537`, not a loop. Migration map has no row. Recorded. |
-| 27 | JevLab runs (`jevlab.py`) | — (per request) | Ornith ladder runs for the Experiment Console widget | UNRULED | No ruling. Recorded. |
+| 27 | JevLab runs (`jevlab.py`) | — (per request) | local-model ladder runs for the Experiment Console widget | UNRULED | No ruling. Recorded. |
 | 28 | Energy dashboard (`stage.py:2473` energy_data) | — (per request) | serves two workspace JSON files (workflow, p0) | UNRULED | Static file read; migration map §2.3 C38 resolution is PP or KA, not decided. Recorded. |
 
 ## 5. Totals
@@ -103,5 +103,5 @@ Row 18 (front door) is not on this list: campaign Q9 (pilot-ruled, P-23) already
 ## 8. Not verified (declared ignorance)
 
 - Whether any loop is already dead behind an env flag in the live config: `~/.hermes/profiles/cog/lanes/runs/stage/stage.env` was not read in this phase (read-only recon, card scope). Flags are reported at their code defaults.
-- Whether the Eclipse Stage (cog-node, per the campaign log 2026-10-29) runs the same lifespan as the darkstar `origin/main` read here. The table reflects the code, not the live process.
+- Whether the main node's Stage (cog-node, per the campaign log 2026-10-29) runs the same lifespan as the laptop-node `origin/main` read here. The table reflects the code, not the live process.
 - Row 5 (`elsewhere.loop`) and row 19 (`repo_board`) were not read past their first 40 lines.
