@@ -14,6 +14,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	stdhash "hash"
 	"log/slog"
@@ -155,15 +156,73 @@ func HashEvent(canonicalBytes []byte, algorithm string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// ErrLedgerBucketReserved is returned by AppendEvent for a bucket that one
+// kernel store owns (reservedLedgerBuckets).
+var ErrLedgerBucketReserved = errors.New("ledger: bucket is reserved")
+
+// reservedLedgerBuckets names buckets that exactly one kernel store writes.
+// The bucket namespace is shared with session ids, and several AppendEvent
+// callers pass ids that are not validated (CLI emit, process and tool events,
+// consolidation), so a session that happened to be named like one of these
+// would splice its events into that store's log and break its replay.
+// AppendEvent refuses them; only the owning store's own path
+// (appendReservedLedgerEvent) writes there. Names are compared after
+// sanitising and case-folded, since a case-insensitive filesystem maps
+// "Stage-Ownership" onto the same directory.
+var reservedLedgerBuckets = map[string]bool{
+	StageOwnershipLedgerBucket: true,
+}
+
+// isReservedLedgerBucket reports whether sessionID resolves to a reserved
+// bucket directory.
+func isReservedLedgerBucket(sessionID string) bool {
+	return reservedLedgerBuckets[strings.ToLower(pathsafe.SanitizeComponent(sessionID))]
+}
+
 // AppendEvent appends an event to the process ledger with hash chaining.
 // The ledger lives at .cog/ledger/{sessionID}/events.jsonl.
 // Safe for concurrent callers (serialized via appendMu).
 //
 // Uses an in-memory cache for the last event per session, turning the previous
 // O(N) file scan per append into O(1) after the first access.
+//
+// The event is published to live subscribers once it is written (not
+// fsynced). A reserved bucket (reservedLedgerBuckets) is refused.
 func AppendEvent(workspaceRoot, sessionID string, envelope *EventEnvelope) error {
+	if isReservedLedgerBucket(sessionID) {
+		return fmt.Errorf("%w: %q", ErrLedgerBucketReserved, sessionID)
+	}
 	appendMu.Lock()
 	defer appendMu.Unlock()
+	if err := appendEventLocked(workspaceRoot, sessionID, envelope); err != nil {
+		return err
+	}
+	publishLedgerEvent(envelope)
+	return nil
+}
+
+// appendReservedLedgerEvent appends like AppendEvent but neither refuses a
+// reserved bucket nor publishes: it is the write path of the store that owns
+// the bucket, which makes the line durable first and then publishes it itself
+// with publishLedgerEvent, so no subscriber sees a change the disk may lose.
+func appendReservedLedgerEvent(workspaceRoot, sessionID string, envelope *EventEnvelope) error {
+	appendMu.Lock()
+	defer appendMu.Unlock()
+	return appendEventLocked(workspaceRoot, sessionID, envelope)
+}
+
+// publishLedgerEvent fans envelope out to every registered broker so live
+// subscribers see it without tailing the JSONL. Publish is fire-and-forget: a
+// slow consumer cannot hold up the ledger (source of truth). When no broker
+// is installed (unit tests), the snapshot is nil and this is a no-op.
+func publishLedgerEvent(envelope *EventEnvelope) {
+	for _, broker := range brokerSnapshot() {
+		broker.Publish(envelope)
+	}
+}
+
+// appendEventLocked writes one hash-chained line. Callers hold appendMu.
+func appendEventLocked(workspaceRoot, sessionID string, envelope *EventEnvelope) error {
 	ledgerDir := filepath.Join(workspaceRoot, ".cog", "ledger", pathsafe.SanitizeComponent(sessionID))
 	eventsFile := filepath.Join(ledgerDir, "events.jsonl")
 
@@ -254,14 +313,6 @@ func AppendEvent(workspaceRoot, sessionID string, envelope *EventEnvelope) error
 
 	// Update cache after successful write.
 	setCachedLastEvent(sessionID, envelope)
-
-	// Publish to every registered broker so live subscribers see this
-	// event without needing to tail the JSONL. Publish is fire-and-forget:
-	// a slow consumer cannot hold up the ledger (source of truth). When no
-	// broker is installed (unit tests), the snapshot is nil and we no-op.
-	for _, broker := range brokerSnapshot() {
-		broker.Publish(envelope)
-	}
 	return nil
 }
 

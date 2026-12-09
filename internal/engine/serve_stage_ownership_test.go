@@ -3,9 +3,11 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -106,12 +108,11 @@ func TestStageOwnershipRoutes_ReadNeedsGrant(t *testing.T) {
 	var list struct {
 		Subjects     []StageOwnership `json:"subjects"`
 		DefaultOwner string           `json:"default_owner"`
-		Writable     bool             `json:"writable"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
-	if len(list.Subjects) != 0 || list.DefaultOwner != StageOwnerPython || !list.Writable {
+	if len(list.Subjects) != 0 || list.DefaultOwner != StageOwnerPython {
 		t.Errorf("list = %+v", list)
 	}
 	if rec := doOwnershipRequest(t, srv, "GET", "/v1/stage/ownership/user:abc", reader, ""); rec.Code != http.StatusBadRequest {
@@ -191,5 +192,38 @@ func TestStageOwnershipRoutes_ConflictAndBadInput(t *testing.T) {
 	got := decodeOwnership(t, doOwnershipRequest(t, srv, "GET", "/v1/stage/ownership/group:approvals", reader, ""))
 	if got.Owner != StageOwnerKernel || got.Fence != 1 {
 		t.Errorf("record = %+v; want kernel at fence 1", got)
+	}
+}
+
+// After a failed fsync every ownership route answers 503 and the kernel may
+// write nothing, rather than serving the pre-failure owner.
+func TestStageOwnershipRoutes_503AfterFailedFsync(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	admin := mintScopedTestGrant(t, srv, "test-ownership-admin", ScopeAdmin)
+	reader := mintScopedTestGrant(t, srv, "test-ownership-reader", ScopeInference)
+	if rec := doOwnershipRequest(t, srv, "POST", "/v1/stage/ownership/room:abc", admin,
+		`{"owner":"kernel","expected_fence":0,"reason":"flip"}`); rec.Code != http.StatusOK {
+		t.Fatalf("first flip = %d %s", rec.Code, rec.Body.String())
+	}
+	srv.stageOwnership.syncFile = func(string) error { return errors.New("disk gone") }
+	rec := doOwnershipRequest(t, srv, "POST", "/v1/stage/ownership/room:abc", admin,
+		`{"owner":"python","expected_fence":1,"reason":"flip back"}`)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "may have been recorded") {
+		t.Fatalf("flip with a failing fsync = %d %s; want 503 saying it may be recorded", rec.Code, rec.Body.String())
+	}
+	for _, c := range []struct{ method, path, grant, body string }{
+		{"GET", "/v1/stage/ownership", reader, ""},
+		{"GET", "/v1/stage/ownership/room:abc", reader, ""},
+		{"GET", "/v1/stage/ownership/group:push", reader, ""},
+		{"POST", "/v1/stage/ownership/group:push", admin, `{"owner":"kernel","expected_fence":0,"reason":"x"}`},
+	} {
+		rec := doOwnershipRequest(t, srv, c.method, c.path, c.grant, c.body)
+		if rec.Code != http.StatusServiceUnavailable || ownershipErrorType(t, rec) != "unavailable" {
+			t.Errorf("%s %s on a broken record = %d %s; want 503 unavailable", c.method, c.path, rec.Code, rec.Body.String())
+		}
+	}
+	if srv.StageKernelMayWrite("room:abc") {
+		t.Error("StageKernelMayWrite = true on a broken record")
 	}
 }

@@ -39,7 +39,9 @@ func (s *Server) registerStageOwnershipRoutes(mux *http.ServeMux) {
 // StageKernelMayWrite reports whether the kernel may write subject
 // ("room:<id>" or "group:<name>"): true only when the ownership record names
 // the kernel as its owner. With no record loaded (a log that failed to
-// replay) the answer is always false.
+// replay), or after a write failed (the change may have been recorded, and
+// only a restart re-reads the log), the answer is always false and the GET
+// routes answer 503.
 func (s *Server) StageKernelMayWrite(subject string) bool {
 	return s.stageOwnership.KernelMayWrite(subject)
 }
@@ -72,10 +74,14 @@ func (s *Server) handleStageOwnershipList(w http.ResponseWriter, r *http.Request
 	if st == nil {
 		return
 	}
+	subjects, err := st.List()
+	if err != nil {
+		writeStageOwnershipError(w, err)
+		return
+	}
 	writeRoomJSON(w, http.StatusOK, map[string]any{
-		"subjects":      st.List(),
+		"subjects":      subjects,
 		"default_owner": StageOwnerPython,
-		"writable":      !st.Broken(),
 	})
 }
 
@@ -104,7 +110,8 @@ type stageOwnershipSetBody struct {
 
 // handleStageOwnershipSet serves POST /v1/stage/ownership/{subject}. 200 with
 // the record after the change; 400 on a bad subject, owner, fence or reason;
-// 409 with the current record's fence named when expected_fence is stale.
+// 409 with the current record's fence named when expected_fence is stale;
+// 503 once a write has failed, on this and every other ownership route.
 func (s *Server) handleStageOwnershipSet(w http.ResponseWriter, r *http.Request) {
 	st := s.stageOwnershipOr503(w)
 	if st == nil {

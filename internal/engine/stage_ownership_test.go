@@ -4,9 +4,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func openTestOwnershipStore(t *testing.T, root string) *StageOwnershipStore {
@@ -16,6 +18,15 @@ func openTestOwnershipStore(t *testing.T, root string) *StageOwnershipStore {
 		t.Fatalf("OpenStageOwnershipStore: %v", err)
 	}
 	return st
+}
+
+func mustListOwnership(t *testing.T, st *StageOwnershipStore) []StageOwnership {
+	t.Helper()
+	out, err := st.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	return out
 }
 
 func TestStageOwnership_DefaultOwnerIsPython(t *testing.T) {
@@ -33,7 +44,7 @@ func TestStageOwnership_DefaultOwnerIsPython(t *testing.T) {
 			t.Errorf("KernelMayWrite(%s) = true for a subject never written", subject)
 		}
 	}
-	if got := st.List(); len(got) != 0 {
+	if got := mustListOwnership(t, st); len(got) != 0 {
 		t.Errorf("List() = %v; want empty", got)
 	}
 	var nilStore *StageOwnershipStore
@@ -73,7 +84,7 @@ func TestStageOwnership_FlipIncrementsFence(t *testing.T) {
 	if st.KernelMayWrite("room:abc") {
 		t.Error("KernelMayWrite = true after the room went back to python")
 	}
-	if got := st.List(); len(got) != 1 || got[0].Subject != "room:abc" {
+	if got := mustListOwnership(t, st); len(got) != 1 || got[0].Subject != "room:abc" {
 		t.Errorf("List() = %+v", got)
 	}
 }
@@ -101,7 +112,7 @@ func TestStageOwnership_BadSubjectRefused(t *testing.T) {
 	st := openTestOwnershipStore(t, t.TempDir())
 	bad := []string{
 		"", "room", "room:", "group:", "rooms:abc", "user:abc", "abc",
-		"room:../x", "room:.hidden", "room:a b", "room:a/b", "group:Approvals",
+		"room:../x", "room:.hidden", "room:a b", "room:a/b", "group:Approvals", "room:ABC", "room:aBc",
 		"group:1push", "group:a.b", "ROOM:abc", "room:" + strings.Repeat("a", 129),
 	}
 	for _, subject := range bad {
@@ -118,7 +129,7 @@ func TestStageOwnership_BadSubjectRefused(t *testing.T) {
 			t.Errorf("KernelMayWrite(%q) = true", subject)
 		}
 	}
-	for _, subject := range []string{"room:abc", "room:A_b-c.d", "room:" + strings.Repeat("f", 64), "group:approvals", "group:boards"} {
+	for _, subject := range []string{"room:abc", "room:a_b-c.d", "room:" + strings.Repeat("f", 64), "group:approvals", "group:boards"} {
 		if !ValidStageOwnershipSubject(subject) {
 			t.Errorf("ValidStageOwnershipSubject(%q) = false", subject)
 		}
@@ -133,7 +144,7 @@ func TestStageOwnership_BadSubjectRefused(t *testing.T) {
 			t.Errorf("Set(owner=%q by=%q reason len %d): err = %v; want invalid", c.owner, c.by, len(c.reason), err)
 		}
 	}
-	if len(st.List()) != 0 {
+	if len(mustListOwnership(t, st)) != 0 {
 		t.Error("a refused write was recorded")
 	}
 }
@@ -156,10 +167,10 @@ func TestStageOwnership_PersistsAcrossReopen(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, ".cog", "ledger", StageOwnershipLedgerBucket, "events.jsonl")); err != nil {
 		t.Fatalf("the ownership log is not under .cog/ledger: %v", err)
 	}
-	want := st.List()
+	want := mustListOwnership(t, st)
 
 	re := openTestOwnershipStore(t, root)
-	got := re.List()
+	got := mustListOwnership(t, re)
 	if len(got) != len(want) {
 		t.Fatalf("after reopen List() = %+v; want %+v", got, want)
 	}
@@ -186,7 +197,13 @@ func TestStageOwnership_CorruptLogFailsClosed(t *testing.T) {
 	t.Parallel()
 	cases := map[string]func(good string) string{
 		"unparseable line": func(good string) string { return good + "{not json\n" },
-		"torn last line":   func(good string) string { return good + good[:len(good)/2] },
+		// A torn fragment that a newline closed (here followed by nothing,
+		// in the middle case by a good line) is a malformed whole line.
+		"terminated torn line": func(good string) string { return good + good[:len(good)/2] + "\n" },
+		"torn line mid-file":   func(good string) string { return good + good[:len(good)/2] + "\n" + good },
+		"unterminated line that parses but is wrong": func(good string) string {
+			return good + strings.TrimSuffix(good, "\n")
+		},
 		"fence gap": func(good string) string {
 			return good + strings.Replace(firstOwnershipLogLine(good), `"fence":1`, `"fence":3`, 1) + "\n"
 		},
@@ -324,7 +341,7 @@ func TestStageOwnership_WriteAheadAndFailClosed(t *testing.T) {
 	if _, err := st.Set("room:abc", StageOwnerPython, 1, "test", "flip back"); !errors.Is(err, ErrStageOwnershipUnavailable) {
 		t.Fatalf("Set with a failing fsync: err = %v; want unavailable", err)
 	}
-	if rec, _ := st.Get("room:abc"); rec.Owner != StageOwnerKernel || rec.Fence != 1 {
+	if rec := st.subjects["room:abc"]; rec.Owner != StageOwnerKernel || rec.Fence != 1 {
 		t.Errorf("memory changed after a failed fsync: %+v", rec)
 	}
 	if !st.Broken() || st.KernelMayWrite("room:abc") {
@@ -340,8 +357,11 @@ func TestStageOwnership_WriteAheadAndFailClosed(t *testing.T) {
 	if _, err := st2.Set("room:abc", StageOwnerKernel, 0, "test", "flip"); !errors.Is(err, ErrStageOwnershipUnavailable) {
 		t.Fatalf("Set with a failing append: err = %v; want unavailable", err)
 	}
-	if rec, _ := st2.Get("room:abc"); !rec.Default {
-		t.Errorf("memory changed after a failed append: %+v", rec)
+	if _, ok := st2.subjects["room:abc"]; ok {
+		t.Errorf("memory changed after a failed append: %+v", st2.subjects["room:abc"])
+	}
+	if _, err := st2.Get("room:abc"); !errors.Is(err, ErrStageOwnershipUnavailable) {
+		t.Errorf("Get after a failed append: err = %v; want unavailable", err)
 	}
 }
 
@@ -368,5 +388,278 @@ func TestStageOwnership_ServerFailsClosedOnCorruptLog(t *testing.T) {
 	rec := doOwnershipRequest(t, srv, "GET", "/v1/stage/ownership/room:abc", "", "")
 	if rec.Code != 503 {
 		t.Errorf("GET with no record loaded = %d; want 503", rec.Code)
+	}
+}
+
+// After a failed fsync the change may be on disk, so the store answers no
+// reads at all (not the stale in-memory owner), and a restart replays it.
+func TestStageOwnership_FailedFsyncFailsReadsClosed(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	st := openTestOwnershipStore(t, root)
+	if _, err := st.Set("room:abc", StageOwnerKernel, 0, "test", "flip"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	st.syncFile = func(string) error { return errors.New("disk gone") }
+	rec, err := st.Set("room:abc", StageOwnerPython, 1, "test", "flip back")
+	if !errors.Is(err, ErrStageOwnershipUnavailable) || !strings.Contains(err.Error(), "may have been recorded") {
+		t.Fatalf("Set with a failing fsync: err = %v; want unavailable, saying the change may be recorded", err)
+	}
+	if rec != (StageOwnership{}) {
+		t.Errorf("a failed Set returned a record: %+v", rec)
+	}
+	for _, subject := range []string{"room:abc", "group:push"} {
+		if _, err := st.Get(subject); !errors.Is(err, ErrStageOwnershipUnavailable) {
+			t.Errorf("Get(%s) on a broken store: err = %v; want unavailable", subject, err)
+		}
+		if st.KernelMayWrite(subject) {
+			t.Errorf("KernelMayWrite(%s) = true on a broken store", subject)
+		}
+	}
+	if got, err := st.List(); !errors.Is(err, ErrStageOwnershipUnavailable) || got != nil {
+		t.Errorf("List on a broken store = %v, %v; want nil, unavailable", got, err)
+	}
+	// The line reached the file before the fsync failed: a restart replays it.
+	re := openTestOwnershipStore(t, root)
+	if got, err := re.Get("room:abc"); err != nil || got.Owner != StageOwnerPython || got.Fence != 2 {
+		t.Errorf("after restart = %+v, %v; want python at fence 2", got, err)
+	}
+}
+
+// Subscribers hear of a change only after its fsync, and never of one whose
+// fsync failed.
+func TestStageOwnership_PublishOnlyAfterFsync(t *testing.T) {
+	t.Parallel()
+	st := openTestOwnershipStore(t, t.TempDir())
+	var calls []string
+	realAppend, realSync := st.appendEvent, st.syncFile
+	st.appendEvent = func(ws, bucket string, env *EventEnvelope) error {
+		calls = append(calls, "append")
+		return realAppend(ws, bucket, env)
+	}
+	st.syncFile = func(path string) error {
+		calls = append(calls, "sync")
+		return realSync(path)
+	}
+	var published []*EventEnvelope
+	st.publish = func(env *EventEnvelope) {
+		calls = append(calls, "publish")
+		published = append(published, env)
+	}
+	if _, err := st.Set("room:pub", StageOwnerKernel, 0, "test", "flip"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if strings.Join(calls, ",") != "append,sync,publish" {
+		t.Fatalf("calls = %v; want append, sync, publish", calls)
+	}
+	if len(published) != 1 || published[0].HashedPayload.Type != StageOwnershipEventType ||
+		published[0].HashedPayload.Data["subject"] != "room:pub" || published[0].Metadata.Hash == "" {
+		t.Fatalf("published = %+v", published)
+	}
+	calls = nil
+	st.syncFile = func(string) error {
+		calls = append(calls, "sync")
+		return errors.New("disk gone")
+	}
+	if _, err := st.Set("room:pub", StageOwnerPython, 1, "test", "flip back"); !errors.Is(err, ErrStageOwnershipUnavailable) {
+		t.Fatalf("Set with a failing fsync: err = %v", err)
+	}
+	if strings.Join(calls, ",") != "append,sync" || len(published) != 1 {
+		t.Errorf("calls = %v, published %d; a change whose fsync failed was published", calls, len(published))
+	}
+}
+
+// The production path end to end: a registered broker sees the change after
+// a successful Set and nothing from the reserved-bucket append itself.
+func TestStageOwnership_PublishReachesBroker(t *testing.T) {
+	b := NewEventBroker(EventBrokerOptions{})
+	RegisterBroker(b)
+	t.Cleanup(func() { UnregisterBroker(b) })
+	root := t.TempDir()
+	// Other tests' brokers and events share the registry, so count only
+	// this test's subject.
+	subject := "room:broker-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	mine := func() int {
+		n := 0
+		for _, env := range b.RingReplay(EventFilter{EventTypePattern: StageOwnershipEventType}, time.Time{}) {
+			if env.HashedPayload.Data["subject"] == subject {
+				n++
+			}
+		}
+		return n
+	}
+	env := &EventEnvelope{HashedPayload: EventPayload{
+		Type: StageOwnershipEventType, Timestamp: nowISO(), SessionID: StageOwnershipLedgerBucket,
+		Data: map[string]any{"subject": subject},
+	}}
+	if err := appendReservedLedgerEvent(t.TempDir(), StageOwnershipLedgerBucket, env); err != nil {
+		t.Fatalf("appendReservedLedgerEvent: %v", err)
+	}
+	if n := mine(); n != 0 {
+		t.Fatalf("the reserved-bucket append published %d events itself", n)
+	}
+	st := openTestOwnershipStore(t, root)
+	if _, err := st.Set(subject, StageOwnerKernel, 0, "test", "flip"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if n := mine(); n != 1 {
+		t.Errorf("broker saw %d events for the flip; want 1", n)
+	}
+}
+
+// Nothing but the store writes the reserved bucket: AppendEvent refuses it,
+// in any spelling that lands on the same directory.
+func TestLedger_StageOwnershipBucketReserved(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, id := range []string{StageOwnershipLedgerBucket, "Stage-Ownership", "STAGE-OWNERSHIP"} {
+		env := &EventEnvelope{HashedPayload: EventPayload{Type: "session.event", Timestamp: nowISO(), SessionID: id}}
+		if err := AppendEvent(root, id, env); !errors.Is(err, ErrLedgerBucketReserved) {
+			t.Errorf("AppendEvent(%q): err = %v; want reserved", id, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, ".cog", "ledger")); !os.IsNotExist(err) {
+		t.Errorf("a refused append touched the ledger: %v", err)
+	}
+	// A neighbouring name is an ordinary session.
+	env := &EventEnvelope{HashedPayload: EventPayload{Type: "session.event", Timestamp: nowISO(), SessionID: "stage-ownership-x"}}
+	if err := AppendEvent(root, "stage-ownership-x", env); err != nil {
+		t.Errorf("AppendEvent(stage-ownership-x): %v", err)
+	}
+}
+
+// An unterminated final fragment that does not parse is a torn append: it is
+// logged, cut off the file and ignored, and the next append and replay work.
+func TestStageOwnership_TornFinalFragmentIgnored(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	st := openTestOwnershipStore(t, root)
+	if _, err := st.Set("room:abc", StageOwnerKernel, 0, "test", "flip"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	path := stageOwnershipLogPath(root)
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	torn := string(good) + string(good[:len(good)/2])
+	if err := os.WriteFile(path, []byte(torn), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	re, err := OpenStageOwnershipStore(root)
+	if err != nil {
+		t.Fatalf("OpenStageOwnershipStore refused a torn final fragment: %v", err)
+	}
+	if got, err := re.Get("room:abc"); err != nil || got.Owner != StageOwnerKernel || got.Fence != 1 {
+		t.Fatalf("after replay = %+v, %v; want kernel at fence 1", got, err)
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != string(good) {
+		t.Errorf("the torn fragment was not cut off the log:\n%q", after)
+	}
+	// The next change appends cleanly and the log still replays.
+	if _, err := re.Set("room:abc", StageOwnerPython, 1, "test", "after torn tail"); err != nil {
+		t.Fatalf("Set after a torn tail: %v", err)
+	}
+	again := openTestOwnershipStore(t, root)
+	if got, _ := again.Get("room:abc"); got.Owner != StageOwnerPython || got.Fence != 2 {
+		t.Errorf("after a second replay = %+v; want python at fence 2", got)
+	}
+	// A torn file with no newline at all holds no change.
+	root2 := t.TempDir()
+	path2 := stageOwnershipLogPath(root2)
+	if err := os.MkdirAll(filepath.Dir(path2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path2, good[:len(good)/3], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	only, err := OpenStageOwnershipStore(root2)
+	if err != nil {
+		t.Fatalf("OpenStageOwnershipStore on a lone torn fragment: %v", err)
+	}
+	if got := mustListOwnership(t, only); len(got) != 0 {
+		t.Errorf("List() = %+v; want empty", got)
+	}
+}
+
+// Replay takes a change only from the subject's current owner to the other.
+func TestStageOwnership_ReplayRequiresOwnerTransition(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	st := openTestOwnershipStore(t, root)
+	if _, err := st.Set("room:abc", StageOwnerKernel, 0, "test", "flip"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if _, err := st.Set("room:abc", StageOwnerPython, 1, "test", "back"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	path := stageOwnershipLogPath(root)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(raw), "\n")
+	first, second := lines[0], lines[1]
+	for name, log := range map[string]string{
+		// fence 2 records kernel -> kernel.
+		"same owner": first + strings.Replace(second, `"owner":"python"`, `"owner":"kernel"`, 1),
+		// fence 1 claims to come from the kernel, but a new subject is python's.
+		"mismatched previous_owner": strings.Replace(first, `"previous_owner":"python"`, `"previous_owner":"kernel"`, 1),
+		"missing previous_owner":    strings.Replace(first, `"previous_owner"`, `"previous_ownerx"`, 1),
+		// fence 1 python -> python.
+		"no-op from default": strings.Replace(first, `"owner":"kernel"`, `"owner":"python"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			p := stageOwnershipLogPath(root)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(log), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if re, err := OpenStageOwnershipStore(root); err == nil || re != nil {
+				t.Fatalf("replay accepted a bad transition (%s)", name)
+			} else {
+				t.Logf("refused: %v", err)
+			}
+		})
+	}
+	// The real log still replays.
+	if _, err := OpenStageOwnershipStore(root); err != nil {
+		t.Fatalf("the untouched log no longer replays: %v", err)
+	}
+}
+
+// Room ids are lowercase only, so one room cannot be two subjects.
+func TestStageOwnership_RoomIDsLowercaseOnly(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	st := openTestOwnershipStore(t, root)
+	if _, err := st.Set("room:abc", StageOwnerKernel, 0, "test", "flip"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	for _, subject := range []string{"room:ABC", "room:Abc"} {
+		if _, err := st.Set(subject, StageOwnerPython, 0, "test", "alias"); !errors.Is(err, ErrStageOwnershipInvalid) {
+			t.Errorf("Set(%s): err = %v; want invalid", subject, err)
+		}
+		if _, err := st.Get(subject); !errors.Is(err, ErrStageOwnershipInvalid) {
+			t.Errorf("Get(%s): err = %v; want invalid", subject, err)
+		}
+		if st.KernelMayWrite(subject) {
+			t.Errorf("KernelMayWrite(%s) = true", subject)
+		}
+	}
+	if got := mustListOwnership(t, st); len(got) != 1 || got[0].Subject != "room:abc" {
+		t.Errorf("List() = %+v; want only room:abc", got)
+	}
+	// A log line naming an uppercase room does not replay.
+	raw, _ := os.ReadFile(stageOwnershipLogPath(root))
+	if err := os.WriteFile(stageOwnershipLogPath(root), []byte(strings.Replace(string(raw), `"room:abc"`, `"room:ABC"`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStageOwnershipStore(root); err == nil {
+		t.Error("replay accepted an uppercase room id")
 	}
 }
