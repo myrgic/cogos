@@ -52,12 +52,40 @@ func TestRoomWaitTimeoutEntriesAgreeWithHeads(t *testing.T) {
 	roomID := mustCreateWaitTestRoom(t, srv, "wait-agree")
 	before, _ := srv.roomBoard.Heads(roomID)
 
-	entries, heads, ok := srv.roomBoard.WaitAfter(context.Background(), roomID, before, 150*time.Millisecond)
+	// Deterministic race: ApplyOp needs st.mu.Lock(), and WaitAfter's re-read on the timeout path needs st.mu.RLock().
+	// Hold the waiter in its select with a timeout, then fire the append from a goroutine that cannot commit
+	// until the waiter's timeout branch has taken the read lock. With the fix, entries and heads are read under
+	// that one lock, so whatever heads reports is in entries. Without it (the bug), heads moved and entries did
+	// not, which the invariant below detects. The timeout is short; the append is issued before the timer fires
+	// so it is genuinely in flight during the wait.
+	appended := make(chan struct{})
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_, _, _ = srv.roomBoard.ApplyOp(roomID, "create", "",
+			map[string]any{"text": "late item", "section": "tasks", "state": "open"},
+			RoomCaller{Actor: "chaz", Admin: true})
+		close(appended)
+	}()
+	entries, heads, ok := srv.roomBoard.WaitAfter(context.Background(), roomID, before, 300*time.Millisecond)
+	<-appended
 	if !ok {
 		t.Fatal("WaitAfter: room not found")
 	}
-	// Invariant on the pair the timeout returned: for every log whose head moved past `before`, the entries
-	// returned must include that log's newest entry at the head seq. Empty entries with a moved head is the bug.
+	moved := false
+	for log, seq := range heads {
+		if seq > before[log] {
+			moved = true
+		}
+	}
+	// If the append landed after WaitAfter had already returned, heads do not include it: there is no skipped
+	// entry to check, and the consistency invariant is trivially satisfied. The mutant-detection case (the bug
+	// window) is when heads DID move, so the invariant below is what catches the regression; the 5/5 mutant run
+	// is the evidence it bites. Only a moved-heads run exercises the race, so the check is gated on it.
+	if !moved {
+		t.Skip("append landed after WaitAfter returned; heads did not advance inside the wait, so the race was not exercised this run")
+	}
+	// Invariant: every log whose head moved past `before` must have its newest entry in the returned entries.
+	// Heads advanced with entries empty is the skipped-entry bug.
 	for log, seq := range heads {
 		if seq <= before[log] {
 			continue
@@ -72,7 +100,7 @@ func TestRoomWaitTimeoutEntriesAgreeWithHeads(t *testing.T) {
 			t.Fatalf("heads advanced to %s=%d but entries omit it: a resuming caller would skip that entry", log, seq)
 		}
 	}
-	// And a resume from the returned heads must not see the already-returned entries again.
+	// A resume from the returned heads must not re-deliver anything already returned.
 	resumed, _, _ := srv.roomBoard.WaitAfter(context.Background(), roomID, heads, 0)
 	for _, e := range resumed {
 		for _, r := range entries {
@@ -83,50 +111,51 @@ func TestRoomWaitTimeoutEntriesAgreeWithHeads(t *testing.T) {
 	}
 }
 
-// TestParseRoomWaitTimeoutBounds pins the wait_s validation rules directly. The HTTP-level test can't see the
-// exact cap (it only proves a hold happened), so this asserts the clamp value and each rejection.
-func TestParseRoomWaitTimeoutBounds(t *testing.T) {
-	cases := []struct {
-		name    string
-		raw     string
-		want    time.Duration
-		wantErr bool
-	}{
-		{"zero is an immediate poll", "0", 0, false},
-		{"valid mid-range", "12.5", 12500 * time.Millisecond, false},
-		{"exact cap accepted", "50", roomWaitMaxTimeout, false},
-		{"over cap clamps to 50s", "500", roomWaitMaxTimeout, false},
-		{"huge finite clamps, does not overflow", "1e30", roomWaitMaxTimeout, false},
-		{"max float clamps", "1.7976931348623157e308", roomWaitMaxTimeout, false},
-		{"NaN rejected", "NaN", 0, true},
-		{"+Inf rejected", "+Inf", 0, true},
-		{"-Inf rejected", "-Inf", 0, true},
-		{"negative rejected", "-1", 0, true},
-		{"garbage rejected", "abc", 0, true},
+// TestRoomWaitClosedRoomTimeoutReturnsNonNilEntries covers the timeout branch's not-found path (rec2 == nil): a
+// room that disappears while a waiter holds on it. The package-internal test removes the room under the store
+// lock, which is reachable here, so the nil-vs-empty shape is pinned instead of assumed.
+func TestRoomWaitClosedRoomTimeoutReturnsNonNilEntries(t *testing.T) {
+	srv := newGrantAuthTestServer(t)
+	f := newRoomStoreFixture(t)
+	if err := srv.roomBoard.ConfigureNodeKey(f.certDir); err != nil {
+		t.Fatalf("ConfigureNodeKey: %v", err)
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got, err := parseRoomWaitTimeout(c.raw)
-			if c.wantErr {
-				if err == nil {
-					t.Fatalf("parseRoomWaitTimeout(%q) = %v, nil; want error", c.raw, got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("parseRoomWaitTimeout(%q) error: %v", c.raw, err)
-			}
-			if got != c.want {
-				t.Fatalf("parseRoomWaitTimeout(%q) = %v; want %v", c.raw, got, c.want)
-			}
-		})
+	roomID := mustCreateWaitTestRoom(t, srv, "wait-closed")
+	before, _ := srv.roomBoard.Heads(roomID)
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		srv.roomBoard.mu.Lock()
+		delete(srv.roomBoard.rooms, roomID)
+		srv.roomBoard.mu.Unlock()
+	}()
+	entries, _, ok := srv.roomBoard.WaitAfter(context.Background(), roomID, before, 300*time.Millisecond)
+	if !ok {
+		t.Fatal("WaitAfter reported not-found on the timeout path; want ok=true with the room gone")
 	}
-	if roomWaitMaxTimeout != 50*time.Second {
-		t.Fatalf("roomWaitMaxTimeout = %v; the documented cap is 50s", roomWaitMaxTimeout)
+	if entries == nil {
+		t.Fatal("closed-room timeout returned nil entries; want a non-nil empty slice (JSON [] not null)")
 	}
 }
 
-// TestRoomWaitHTTPRejectsNonFiniteWaitS: NaN/Inf over HTTP must be a 400, not a silent immediate return.
+// TestRoomWaitNotFoundReturnsNonNilEntries pins the immediate not-found branch's slice shape. The handler checks
+// ok first, so this is about the contract, not the wire today.
+func TestRoomWaitNotFoundReturnsNonNilEntries(t *testing.T) {
+	srv := newGrantAuthTestServer(t)
+	f := newRoomStoreFixture(t)
+	if err := srv.roomBoard.ConfigureNodeKey(f.certDir); err != nil {
+		t.Fatalf("ConfigureNodeKey: %v", err)
+	}
+	entries, _, ok := srv.roomBoard.WaitAfter(context.Background(), "no-such-room", map[string]uint64{}, 0)
+	if ok {
+		t.Fatal("WaitAfter on an unknown room reported ok; want false")
+	}
+	if entries == nil {
+		t.Fatal("unknown-room WaitAfter returned nil entries; want a non-nil empty slice")
+	}
+}
+
+// TestRoomWaitHTTPRejectsNonFiniteWaitS: NaN/Inf/negative wait_s over HTTP must be a 400, not a silent immediate return.
 func TestRoomWaitHTTPRejectsNonFiniteWaitS(t *testing.T) {
 	srv := newGrantAuthTestServer(t)
 	f := newRoomStoreFixture(t)

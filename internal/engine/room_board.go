@@ -779,7 +779,7 @@ func (st *RoomBoardStore) WaitAfter(ctx context.Context, roomID string, after ma
 	rec := st.rooms[roomID]
 	if rec == nil {
 		st.mu.RUnlock()
-		return nil, nil, false
+		return []RoomEntryView{}, nil, false
 	}
 	heads := headsLocked(rec)
 	if !headsAtOrBeyond(heads, after) {
