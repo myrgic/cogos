@@ -60,7 +60,7 @@
 //     A refused request never reaches static serving or the upstream.
 //  1. GET /v1/stage-ui/stats is answered by the listener itself (see below).
 //     It is never proxied and counts nothing. Only a loopback caller that did
-//     not come through the tunnel gets the counters; anyone else gets 404.
+//     not come through a tunnel or proxy gets the counters; anyone else 404.
 //  2. GET /v1/stage-ui/supervisor is answered by the listener itself, reporting
 //     the upstream supervisor's state (enabled=false when none is configured).
 //     Also never proxied; see stage_ui_supervisor.go.
@@ -539,9 +539,11 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		clean := path.Clean(r.URL.Path)
 		if clean == stageUIStatsPath {
 			// Operators only: a loopback caller that did not come through the
-			// tunnel (the guard's "self"). Anyone else gets the Stage's own
-			// plain 404, the same answer an unknown path would give.
-			if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info == nil || !info.self {
+			// tunnel (the guard's "self") and carries no proxy or tunnel
+			// header at all (uiForwardingHeaders: tailscale serve/funnel dials
+			// from loopback too, without Cf-Connecting-Ip). Anyone else gets
+			// the Stage's own plain 404, the same answer an unknown path gives.
+			if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info == nil || !info.self || stageUIForwarded(r) {
 				writeStageKeyRefusal(w, false)
 				return
 			}
@@ -665,6 +667,17 @@ func stageUIRouteGroup(clean string) string {
 		return "/" + segs[0] + "/…"
 	}
 	return "/" + segs[0] + "/" + segs[1]
+}
+
+// stageUIForwarded reports whether r carries any header a reverse proxy or
+// tunnel adds (uiForwardingHeaders, serve_ui_artifacts.go).
+func stageUIForwarded(r *http.Request) bool {
+	for _, h := range uiForwardingHeaders {
+		if len(r.Header.Values(h)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // stageUIKeyedGroup lists the first path segments whose second segment is a

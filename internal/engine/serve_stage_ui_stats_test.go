@@ -76,6 +76,8 @@ func TestStageUIStatsLoopbackOnly(t *testing.T) {
 		"tunnel":           req("127.0.0.1:5000", "stage.example.com", map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}),
 		"remote":           req("203.0.113.9:5000", "stage.example.com", nil),
 		"tunnel-localhost": req("127.0.0.1:5000", "localhost", map[string]string{"Cf-Connecting-Ip": "203.0.113.9"}),
+		"funnel":           req("127.0.0.1:5000", "stage.example.com", map[string]string{"Tailscale-Funnel-Request": "?1"}),
+		"proxy-xff":        req("127.0.0.1:5000", "localhost", map[string]string{"X-Forwarded-For": "203.0.113.9"}),
 	} {
 		if rec.Code != http.StatusNotFound || rec.Body.String() != "not found" {
 			t.Errorf("%s: got %d %q, want 404 \"not found\"", name, rec.Code, rec.Body.String())
