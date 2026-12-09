@@ -174,15 +174,20 @@ const tokenSpendOtherModel = "other"
 // map and the /metrics output stay bounded.
 const tokenSpendMaxSeries = 256
 
-// tokenSpendModelLabel returns the bounded metric label for a model id: the id itself when the live router
-// knows it, tokenSpendOtherModel otherwise. An empty model (provider-default routing) stays empty so it is
-// not metered as a fabricated model name.
+// tokenSpendModelLabel returns the bounded metric label for a model id. The label must come from a FINITE set:
+// the ids the kernel advertises (AvailableModelIDs: the static intent/local alias tables plus the registered
+// provider names). IsKnownModel is NOT used here: it admits open patterns (any "claude-*" id when a frontier
+// provider is registered, any "<provider>/<anything>" composite), so a client could mint unbounded series by
+// varying the suffix. Anything outside the advertised set folds to tokenSpendOtherModel. An empty model
+// (provider-default routing) stays empty so it is not metered as a fabricated model name.
 func tokenSpendModelLabel(router Router, model string) string {
 	if model == "" {
 		return ""
 	}
-	if IsKnownModel(router, model) {
-		return model
+	for _, id := range AvailableModelIDs(router) {
+		if id == model {
+			return model
+		}
 	}
 	return tokenSpendOtherModel
 }

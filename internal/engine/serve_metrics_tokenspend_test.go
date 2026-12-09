@@ -212,6 +212,51 @@ func TestRenderDeterministicOrder(t *testing.T) {
 	}
 }
 
+// TestTokenSpendLabelBoundedOnLiveRouter is the regression test for the review's cardinality finding, on a LIVE
+// router (the path the HTTP handlers use), not the nil-router shortcut. IsKnownModel admits open patterns
+// (any "claude-*" id once a frontier provider is registered, any "<provider>/<anything>" composite), so a
+// bound built on it still lets a client mint series by varying the suffix. This test sends many distinct
+// suffixes through the label function and asserts they all fold to "other".
+func TestTokenSpendLabelBoundedOnLiveRouter(t *testing.T) {
+	t.Cleanup(func() { resetTokenSpendForTests() })
+	resetTokenSpendForTests()
+
+	router := NewSimpleRouter(RoutingConfig{Default: "stub"})
+	router.RegisterProvider(NewStubProvider("stub", "ok"))
+
+	// Open-pattern attacks: every one of these is "admitted" by IsKnownModel on a live router, and must still
+	// fold to the single "other" bucket for the metric.
+	attacks := []string{}
+	for i := 0; i < 40; i++ {
+		attacks = append(attacks, "claude-attacker-"+itoaForTest(i)) // frontier prefix pattern
+		attacks = append(attacks, "stub/attacker-"+itoaForTest(i))   // registered-provider composite pattern
+		attacks = append(attacks, "unknown-model-"+itoaForTest(i))   // plain junk
+	}
+	for _, model := range attacks {
+		recordTokenSpend("stub", tokenSpendModelLabel(router, model), newTurnUsage(1, 0, 0, 0))
+	}
+	out := renderTokenSpendMetrics()
+	if got := strings.Count(out, `kind="input"`); got > 2 {
+		// At most the "other" bucket plus at most one legitimately advertised id; never one series per attacker.
+		t.Fatalf("%d attacker model ids produced %d input series on a live router; want <= 2\n%s", len(attacks), got, out)
+	}
+	if strings.Contains(out, "attacker") {
+		t.Fatalf("a raw client model suffix leaked into /metrics\n%s", out)
+	}
+}
+
+// TestTokenSpendLabelKeepsAdvertisedIDs: a model the kernel advertises keeps its own label on a live router.
+func TestTokenSpendLabelKeepsAdvertisedIDs(t *testing.T) {
+	router := NewSimpleRouter(RoutingConfig{Default: "stub"})
+	router.RegisterProvider(NewStubProvider("stub", "ok"))
+	if got := tokenSpendModelLabel(router, "foreground"); got != "foreground" {
+		t.Fatalf("advertised intent alias labelled %q; want foreground", got)
+	}
+	if got := tokenSpendModelLabel(router, "stub"); got != "stub" {
+		t.Fatalf("registered provider name labelled %q; want stub", got)
+	}
+}
+
 // resetTokenSpendForTests clears the process-global accumulator so tests are isolated and order-independent.
 func resetTokenSpendForTests() {
 	tokenSpendMu.Lock()
