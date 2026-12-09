@@ -89,6 +89,7 @@ type Server struct {
 	// stageUIKernelMux its own Stage mux (serve_stage_ui_kernel_routes.go).
 	stageUIOwned     *stageUIOwnedSet
 	stageUIKernelMux *http.ServeMux
+	stageUIReloadMu  sync.Mutex // serialises POST /v1/stage-ui/reload
 	// stageUISup is the Stage upstream supervisor (stage_ui_supervisor.go);
 	// nil unless stage_ui.supervise is configured.
 	stageUISup      *stageUISupervisor

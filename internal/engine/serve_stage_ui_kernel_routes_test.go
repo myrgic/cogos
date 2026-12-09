@@ -327,7 +327,7 @@ func TestStageUIKernelRouteUncleanPaths502(t *testing.T) {
 		OwnedPrefixes: []string{"/v1/rooms"},
 		kernelRoutes:  kernelRoutesMux(),
 	})
-	for _, target := range []string{"/v1//rooms/abc/entries", "/v1/rooms/abc/entries/", "/v1/rooms/./abc/entries", "/x/../v1/rooms/abc/entries", "/v1/rooms/%2E/abc/entries"} {
+	for _, target := range []string{"/v1//rooms/abc/entries", "/v1/rooms/abc/entries/", "/v1/rooms/./abc/entries", "/x/../v1/rooms/abc/entries", "/v1/rooms/%2E/abc/entries", "/v1/rooms/a%2Fb/entries", "/v1/rooms%2Fabc/entries"} {
 		rec := ownedRequest(t, h, http.MethodGet, target, nil)
 		if rec.Code != http.StatusBadGateway {
 			t.Fatalf("%s: got %d %q, want 502", target, rec.Code, rec.Body.String())

@@ -125,9 +125,10 @@ type StageUIRouteAuthorizer func(w http.ResponseWriter, r *http.Request) bool
 // The route is served only while its path is under one of
 // stage_ui.owned_prefixes; see the file header. authorize is required: a nil
 // authorizer panics, because the listener does not authorize API paths on its
-// own. Safe to call at any time: http.ServeMux registration is
-// concurrency-safe. Like ServeMux.Handle, a duplicate or conflicting pattern
-// panics, so call it from wiring code, not per request.
+// own. Call it from wiring code before the listener serves: registration is
+// concurrency-safe, but a route added while requests are in flight could win
+// the second of serveStageUIKernelRoute's two mux matches. Like
+// ServeMux.Handle, a duplicate or conflicting pattern panics.
 func (s *Server) RegisterStageUIRoute(pattern string, authorize StageUIRouteAuthorizer, h http.Handler) {
 	if authorize == nil {
 		panic("stage-ui: RegisterStageUIRoute " + pattern + " without an authorizer")
@@ -188,18 +189,23 @@ func (a stageUIAuthedRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // method included: an owned path the kernel does not serve stays loud.
 //
 // clean is the cleaned, decoded path the owned-prefix check used. A kernel
-// route is served only when the request's own decoded path already equals
-// clean: the listener's key and connector checks read the raw path, so an
-// unclean spelling ("//r/...", "/x/../r/...", "%2E%2E", a trailing slash)
-// could slip past them while cleaning to a kernel route. Such a request gets
-// the owned 502 instead. Register patterns without a trailing slash
-// ({rest...} covers a subtree). The mux is then matched against a copy of r
-// whose path is exactly clean (http.ServeMux matches the escaped path).
+// route is served only when the request's decoded path (r.URL.Path) already
+// equals clean: the listener's key and connector checks read the uncleaned
+// decoded path, so an unclean spelling ("//r/...", "/x/../r/...", "%2E%2E", a
+// trailing slash) could slip past them while cleaning to a kernel route. Such
+// a request gets the owned 502 instead, and so does a path with an encoded
+// slash (%2F), which the main mux and the Python Stage treat as part of one
+// segment. Register patterns without a trailing slash ({rest...} covers a
+// subtree). The mux is then matched against a copy of r with RawPath dropped,
+// so it sees exactly clean.
 //
 // owned is the list the caller checked; the matched route's own literal
 // prefix must also be under it (see stageUIPatternPrefix).
 func serveStageUIKernelRoute(mux *http.ServeMux, w http.ResponseWriter, r *http.Request, clean string, owned []string) bool {
 	if mux == nil || r.URL.Path != clean {
+		return false
+	}
+	if strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
 		return false
 	}
 	u := *r.URL
@@ -261,6 +267,10 @@ type stageUIReloadResult struct {
 // reloadStageUIOwnedPrefixes re-reads the owned prefixes from kernel.yaml and
 // swaps them into the running listener.
 func (s *Server) reloadStageUIOwnedPrefixes() (stageUIReloadResult, error) {
+	// One reload at a time, from file read to store, so two overlapping
+	// reloads cannot leave an older read of kernel.yaml in place.
+	s.stageUIReloadMu.Lock()
+	defer s.stageUIReloadMu.Unlock()
 	s.stageUIMu.Lock()
 	set := s.stageUIOwned
 	s.stageUIMu.Unlock()
