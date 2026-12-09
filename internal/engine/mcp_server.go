@@ -41,7 +41,14 @@ import (
 // MCPServer wraps the MCP server and its dependencies.
 type MCPServer struct {
 	server          *mcp.Server
-	handler         http.Handler
+	handler         http.Handler // /mcp entry point: dispatches by caller tool set (mcp_tool_sets.go)
+	operatorHandler http.Handler // streamable-HTTP handler for server (the operator set)
+
+	// scopes holds the per-caller tool sets other than operator: their
+	// allow-lists, the tools registered for them via addScopedTool, and the
+	// cached server and handler of each. See mcp_tool_sets.go.
+	scopes *mcpToolScopes
+
 	cfg             *Config
 	nucleus         *Nucleus
 	process         *Process
@@ -205,6 +212,7 @@ func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Pro
 		agentController:  ctrl,
 		deferredHandlers: make(map[string]deferredToolHandler),
 		dispatchJobs:     NewDispatchJobRegistry(),
+		scopes:           newMCPToolScopes(),
 	}
 
 	m.registerTools()
@@ -224,10 +232,14 @@ func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Pro
 	// back to the previous behavior (no tools advertised) without breaking.
 	m.toolDefs = snapshotToolDefinitions(server)
 
-	m.handler = mcp.NewStreamableHTTPHandler(
+	m.operatorHandler = mcp.NewStreamableHTTPHandler(
 		func(r *http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{SessionTimeout: mcpSessionTimeout(cfg)},
 	)
+	// Every /mcp request picks its tool set from its context (operator when
+	// none is named, as on the main listener) and goes to that set's
+	// handler. See mcp_tool_sets.go.
+	m.handler = http.HandlerFunc(m.serveByToolSet)
 
 	return m
 }
@@ -286,7 +298,9 @@ func (m *MCPServer) SetConstellationIndexer(c ConstellationIndexer) {
 	pkgFTSRepairIndexer = c
 }
 
-// Handler returns the http.Handler for mounting at /mcp.
+// Handler returns the http.Handler for mounting at /mcp. It serves each
+// request from the tool set its context names (WithMCPToolSet), and the full
+// operator catalog when none is named. See mcp_tool_sets.go.
 func (m *MCPServer) Handler() http.Handler {
 	return m.handler
 }

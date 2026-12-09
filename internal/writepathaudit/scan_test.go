@@ -669,22 +669,22 @@ func TestRound4GateFindings_NeverElsewhere(t *testing.T) {
 			},
 		},
 		{
-			name: "mcp_server.go:1632 (WriteCogDoc's os.MkdirAll) — REGRESSION GUARD: this exact site was the round-4 gate's headline finding (stamped elsewhere under a MORE specific, MORE false heading) and must never relapse",
+			name: "mcp_server.go:1646 (WriteCogDoc's os.MkdirAll) — REGRESSION GUARD: this exact site was the round-4 gate's headline finding (stamped elsewhere under a MORE specific, MORE false heading) and must never relapse",
 			gate: `internal/engine/mcp_server.go:1600 (os.MkdirAll, pattern "dirname()") ... Both stamped resolved:true, category:"elsewhere". REGRESSION: the prior gate had these in the DYNAMIC honesty margin.`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1632)
+				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1646)
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/mem") {
-					t.Errorf("mcp_server.go:1632 = category %q pattern %q, want cog / .cog/mem (containedJoin's filepath.Clean(full) branch, not its own \"\", err guard)", s.Category, s.Pattern)
+					t.Errorf("mcp_server.go:1646 = category %q pattern %q, want cog / .cog/mem (containedJoin's filepath.Clean(full) branch, not its own \"\", err guard)", s.Category, s.Pattern)
 				}
 			},
 		},
 		{
-			name: "mcp_server.go:1684 (WriteCogDoc's os.WriteFile) — REGRESSION GUARD, same call chain as :1632",
+			name: "mcp_server.go:1698 (WriteCogDoc's os.WriteFile) — REGRESSION GUARD, same call chain as :1646",
 			gate: `internal/engine/mcp_server.go:1652 (os.WriteFile, pattern "") ... Both stamped resolved:true, category:"elsewhere".`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1684)
+				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1698)
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/mem") {
-					t.Errorf("mcp_server.go:1684 = category %q pattern %q, want cog / .cog/mem", s.Category, s.Pattern)
+					t.Errorf("mcp_server.go:1698 = category %q pattern %q, want cog / .cog/mem", s.Category, s.Pattern)
 				}
 			},
 		},
