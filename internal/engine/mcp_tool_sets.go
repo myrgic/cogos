@@ -3,15 +3,17 @@
 // The kernel serves one MCP endpoint, but not every caller may see every
 // tool. A caller's tool set is chosen from its request context:
 //
-//   - MCPToolSetOperator: the full catalog (every tool registered on
-//     m.server, eager and deferred, plus extensions and resources). This is
-//     the default when the request context names no set, so every caller on
-//     the main listener keeps today's behaviour byte for byte.
+//   - No set named: the caller is an operator and gets the full catalog
+//     (every tool registered on m.server, eager and deferred, plus
+//     extensions and resources). Every caller on the main listener is one,
+//     so it keeps today's behaviour byte for byte. Operator is not a set
+//     name: only the absence of a name makes a caller an operator.
 //   - MCPToolSetStage: a named allow-list for external seats (the Stage
 //     connector). Empty for now: the Stage tools are not in the kernel yet.
-//   - Any other name: no tools and no resources (fail closed).
+//   - Any other name, "operator" included: no tools and no resources (fail
+//     closed).
 //
-// Each non-operator set gets its own *mcp.Server and its own streamable-HTTP
+// Each named set gets its own *mcp.Server and its own streamable-HTTP
 // handler, built once on first use and cached. A scoped server holds only
 // the tools registered through addScopedTool whose names are on its
 // allow-list; a tool registered the ordinary way (mcp.AddTool on m.server,
@@ -39,15 +41,14 @@ import (
 // and call.
 type MCPToolSet string
 
-const (
-	// MCPToolSetOperator is the full catalog. Default for callers whose
-	// request context names no set (the kernel's main listener).
-	MCPToolSetOperator MCPToolSet = "operator"
-	// MCPToolSetStage is the allow-listed catalog for external Stage seats.
-	MCPToolSetStage MCPToolSet = "stage"
-)
+// MCPToolSetStage is the allow-listed catalog for external Stage seats.
+//
+// There is deliberately no operator set name: a caller is an operator only
+// when its request context names no set at all, so no name a caller could
+// supply or influence ever reaches the full catalog.
+const MCPToolSetStage MCPToolSet = "stage"
 
-// defaultMCPToolSetAllow returns the allow-list of each non-operator set.
+// defaultMCPToolSetAllow returns the allow-list of each named set.
 // A name listed here is served only if it was registered through
 // addScopedTool; an unrecognised set name is not a key here and gets no
 // tools.
@@ -64,7 +65,13 @@ type mcpToolSetCtxKey struct{}
 // WithMCPToolSet returns a context that marks the caller as belonging to the
 // given tool set. A listener route that serves external callers sets this
 // before invoking MCPServer.Handler(); requests without it are operators.
-// An empty or unrecognised name gets no tools.
+// Any name, including an empty one, "operator" or an unrecognised one, is
+// never the operator catalog: a name that is not a known set gets no tools.
+//
+// The set name must never be derived from caller input (a header, query
+// parameter, token claim or other request field the caller controls). The
+// listener route chooses it from its own configuration and the principal it
+// has already authenticated; a caller must not be able to pick its own set.
 func WithMCPToolSet(ctx context.Context, set MCPToolSet) context.Context {
 	return context.WithValue(ctx, mcpToolSetCtxKey{}, set)
 }
@@ -74,15 +81,6 @@ func WithMCPToolSet(ctx context.Context, set MCPToolSet) context.Context {
 func MCPToolSetFromContext(ctx context.Context) (MCPToolSet, bool) {
 	set, ok := ctx.Value(mcpToolSetCtxKey{}).(MCPToolSet)
 	return set, ok
-}
-
-// mcpToolSetForRequest resolves the caller's tool set: the context's set if
-// it names one, otherwise operator.
-func mcpToolSetForRequest(r *http.Request) MCPToolSet {
-	if set, ok := MCPToolSetFromContext(r.Context()); ok {
-		return set
-	}
-	return MCPToolSetOperator
 }
 
 // mcpToolScopes holds the per-set servers and handlers. The zero value is
@@ -107,10 +105,16 @@ func newMCPToolScopes() *mcpToolScopes {
 }
 
 // addScopedTool registers a tool on the operator server, like mcp.AddTool
-// with trackTool, and also records it so that any non-operator set whose
+// with trackTool, and also records it so that any named set whose
 // allow-list names it gets the same tool and handler. Use it for tools that
-// external seats may be offered (the Stage tools, when they land). Safe to
-// call after a scoped server was built: the tool is added to it too.
+// external seats may be offered (the Stage tools, when they land).
+//
+// Call it only at wiring time, from registerTools or an extension hook,
+// before the handler serves its first request. Like trackTool it appends to
+// m.toolMeta without a lock, and a tool added after construction is missing
+// from m.toolDefs and from backfillEagerSchemas, so it is not safe to call
+// concurrently with serving. A scoped server that was already built (in
+// practice only by a test) gets the tool too.
 func addScopedTool[In, Out any](m *MCPServer, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out]) {
 	mcp.AddTool(m.server, m.trackTool(t), h)
 	reg := func(s *mcp.Server) { mcp.AddTool(s, t, h) }
@@ -156,14 +160,12 @@ func (m *MCPServer) newScopedHandler(srv *mcp.Server) http.Handler {
 	)
 }
 
-// serverForToolSet returns the *mcp.Server that serves the given set:
-// m.server for operator, a cached allow-listed server for a known set, and
-// a shared empty server for anything else. Callers must not register tools
-// on a returned scoped server directly; use addScopedTool.
+// serverForToolSet returns the *mcp.Server that serves a named set: a
+// cached allow-listed server for a known set, and a shared empty server for
+// anything else. It never returns the operator server, which serves only
+// callers that name no set. Callers must not register tools on a returned
+// server directly; use addScopedTool.
 func (m *MCPServer) serverForToolSet(set MCPToolSet) *mcp.Server {
-	if set == MCPToolSetOperator {
-		return m.server
-	}
 	sc := m.scopes
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -171,11 +173,9 @@ func (m *MCPServer) serverForToolSet(set MCPToolSet) *mcp.Server {
 	return srv
 }
 
-// handlerForToolSet returns the streamable-HTTP handler for the given set.
+// handlerForToolSet returns the streamable-HTTP handler for a named set.
+// Like serverForToolSet it never returns the operator handler.
 func (m *MCPServer) handlerForToolSet(set MCPToolSet) http.Handler {
-	if set == MCPToolSetOperator {
-		return m.operatorHandler
-	}
 	sc := m.scopes
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -184,7 +184,7 @@ func (m *MCPServer) handlerForToolSet(set MCPToolSet) http.Handler {
 }
 
 // scopedLocked builds (once) and returns the server and handler for a
-// non-operator set. sc.mu must be held.
+// named set. sc.mu must be held.
 func (m *MCPServer) scopedLocked(set MCPToolSet) (*mcp.Server, http.Handler) {
 	sc := m.scopes
 	allow, known := sc.allow[set]
@@ -214,8 +214,14 @@ func (m *MCPServer) scopedLocked(set MCPToolSet) (*mcp.Server, http.Handler) {
 	return srv, h
 }
 
-// serveByToolSet is the /mcp entry point: it picks the caller's tool set
-// from the request context and hands the request to that set's handler.
+// serveByToolSet is the /mcp entry point. A request whose context names no
+// set is an operator's and goes to the operator handler; a request that
+// names any set, whatever the name, goes to that set's scoped handler.
 func (m *MCPServer) serveByToolSet(w http.ResponseWriter, r *http.Request) {
-	m.handlerForToolSet(mcpToolSetForRequest(r)).ServeHTTP(w, r)
+	set, named := MCPToolSetFromContext(r.Context())
+	if !named {
+		m.operatorHandler.ServeHTTP(w, r)
+		return
+	}
+	m.handlerForToolSet(set).ServeHTTP(w, r)
 }

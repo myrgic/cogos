@@ -23,15 +23,52 @@ import (
 // a future public-listener route that marks its callers with WithMCPToolSet.
 const testToolSetHeader = "X-Test-MCP-Tool-Set"
 
-// operatorOnlyTools are tools no external caller may ever list or call.
-var operatorOnlyTools = []string{
-	"cog_write_config",
-	"cog_rollback_config",
-	"cog_read_file",
-	"cog_write_cogdoc",
-	"cog_dispatch_to_harness",
-	"cog_tool_invoke",
-	"cog_tool_search",
+// operatorProbe is a tool no external caller may ever list or call, with
+// arguments that make an operator's call reach its handler cheaply and
+// without side effects outside the test workspace.
+type operatorProbe struct {
+	name     string
+	deferred bool // plumbing tool: an operator reaches it via cog_tool_invoke
+	args     map[string]any
+}
+
+func operatorProbes(root string) []operatorProbe {
+	return []operatorProbe{
+		// Deferred: the config gate is off in tests, so an operator gets the
+		// handler's "disabled" error, which proves the call reached it.
+		{name: "cog_write_config", deferred: true, args: map[string]any{"patch": map[string]any{}, "dry_run": true}},
+		{name: "cog_rollback_config", deferred: true, args: map[string]any{"list_only": true}},
+		{name: "cog_read_file", deferred: true, args: map[string]any{"path": filepath.Join(root, ".cog", "probe.txt")}},
+		// Eager.
+		{name: "cog_write_cogdoc", args: map[string]any{"path": "semantic/scoping-probe.cog.md", "title": "probe", "content": "probe"}},
+		{name: "cog_dispatch_to_harness", args: map[string]any{"task": "probe", "scope": "no-such-scope"}},
+		{name: "cog_tool_invoke", args: map[string]any{"name": "cog_read_config", "args": map[string]any{}}},
+		{name: "cog_tool_search", args: map[string]any{"query": "config"}},
+	}
+}
+
+// callProbe calls p as the given session: directly for an eager tool, and
+// through cog_tool_invoke for a deferred one.
+func callProbe(t *testing.T, session *mcp.ClientSession, p operatorProbe) (*mcp.CallToolResult, error) {
+	t.Helper()
+	params := &mcp.CallToolParams{Name: p.name, Arguments: p.args}
+	if p.deferred {
+		params = &mcp.CallToolParams{Name: "cog_tool_invoke", Arguments: map[string]any{"name": p.name, "args": p.args}}
+	}
+	return session.CallTool(t.Context(), params)
+}
+
+func probeResultText(res *mcp.CallToolResult) string {
+	var b strings.Builder
+	if res == nil {
+		return ""
+	}
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			b.WriteString(tc.Text)
+		}
+	}
+	return b.String()
 }
 
 func newToolSetTestServer(t *testing.T) (*MCPServer, string) {
@@ -147,7 +184,6 @@ func TestMCPToolSetOperatorSeesFullCatalog(t *testing.T) {
 		set  *string
 	}{
 		{"no set named (main listener default)", nil},
-		{"operator named explicitly", strp(string(MCPToolSetOperator))},
 	} {
 		tools := listToolsAs(t, srv.URL, tc.set)
 		got, err := json.Marshal(tools)
@@ -177,14 +213,18 @@ func TestMCPToolSetExternalSeesNoOperatorTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list as stage: %v", err)
 	}
-	for _, name := range sortedToolNames(res.Tools) {
-		if slices.Contains(operator, name) && !m.scopes.allow[MCPToolSetStage][name] {
-			t.Errorf("stage caller sees operator tool %s", name)
-		}
-	}
 	// The stage allow-list is empty today, so the stage catalog is empty.
-	if len(res.Tools) != 0 {
-		t.Errorf("stage catalog = %v, want empty until Stage tools land", sortedToolNames(res.Tools))
+	// Once Stage tools land, it must still hold no operator tool.
+	if len(m.scopes.allow[MCPToolSetStage]) == 0 {
+		if len(res.Tools) != 0 {
+			t.Errorf("stage catalog = %v, want empty until Stage tools land", sortedToolNames(res.Tools))
+		}
+	} else {
+		for _, name := range sortedToolNames(res.Tools) {
+			if slices.Contains(operator, name) {
+				t.Errorf("stage caller sees operator tool %s", name)
+			}
+		}
 	}
 	// Resources (kernel state, nucleus, field) are operator-only too.
 	if session.InitializeResult().Capabilities.Resources != nil {
@@ -196,7 +236,7 @@ func TestMCPToolSetUnknownSeesNothing(t *testing.T) {
 	m, _ := newToolSetTestServer(t)
 	srv := serveWithToolSets(t, m)
 
-	for _, set := range []string{"bogus", "", "Operator", "none"} {
+	for _, set := range []string{"bogus", "", "Operator", "none", "operator"} {
 		tools := listToolsAs(t, srv.URL, strp(set))
 		if len(tools) != 0 {
 			t.Errorf("set %q sees %v, want nothing", set, sortedToolNames(tools))
@@ -204,29 +244,79 @@ func TestMCPToolSetUnknownSeesNothing(t *testing.T) {
 	}
 }
 
-func TestMCPToolSetExternalCannotCallOperatorTool(t *testing.T) {
-	m, root := newToolSetTestServer(t)
+// Naming "operator" is not being an operator: only a request that names no
+// set gets the full catalog.
+func TestMCPToolSetOperatorNamedExplicitlyGetsNothing(t *testing.T) {
+	m, _ := newToolSetTestServer(t)
 	srv := serveWithToolSets(t, m)
 
-	target := filepath.Join(root, ".cog", "mem", "semantic", "scoping-probe.cog.md")
-	args := map[string]map[string]any{
-		"cog_write_cogdoc": {"path": "semantic/scoping-probe.cog.md", "title": "probe", "content": "should not be written"},
-		"cog_tool_invoke":  {"name": "cog_read_config", "arguments": map[string]any{}},
+	session := connectAs(t, srv.URL, strp("operator"))
+	res, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("tools/list as named operator: %v", err)
 	}
-	for _, set := range []string{string(MCPToolSetStage), "bogus"} {
-		session := connectAs(t, srv.URL, strp(set))
-		for _, name := range operatorOnlyTools {
-			a := args[name]
-			if a == nil {
-				a = map[string]any{}
-			}
-			res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: a})
-			if err == nil {
-				t.Errorf("set %q: tools/call %s succeeded (isError=%v), want an unknown-tool error", set, name, res.IsError)
+	if len(res.Tools) != 0 {
+		t.Errorf("named operator sees %v, want nothing", sortedToolNames(res.Tools))
+	}
+	if session.InitializeResult().Capabilities.Resources != nil {
+		t.Errorf("named operator server advertises resources")
+	}
+	_, err = session.CallTool(t.Context(), &mcp.CallToolParams{Name: "cog_tool_search", Arguments: map[string]any{"query": "config"}})
+	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Errorf("named operator: tools/call cog_tool_search error = %v, want unknown tool", err)
+	}
+}
+
+func TestMCPToolSetExternalCannotCallOperatorTool(t *testing.T) {
+	m, root := newToolSetTestServer(t)
+	if err := os.WriteFile(filepath.Join(root, ".cog", "probe.txt"), []byte("probe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	probes := operatorProbes(root)
+	target := filepath.Join(root, ".cog", "mem", "semantic", "scoping-probe.cog.md")
+
+	// Each probe is reachable for an operator, so a refusal below means
+	// scoping refused it, not that the probe could never be called.
+	{
+		srv := serveWithToolSets(t, m)
+		op := connectAs(t, srv.URL, nil)
+		for _, p := range probes {
+			res, err := callProbe(t, op, p)
+			if err != nil {
+				t.Errorf("operator: %s (deferred=%v): %v, want it reachable", p.name, p.deferred, err)
 				continue
 			}
-			if !strings.Contains(err.Error(), "unknown tool") {
-				t.Errorf("set %q: tools/call %s error = %v, want unknown tool", set, name, err)
+			if txt := probeResultText(res); strings.Contains(txt, "unknown tool") || strings.Contains(txt, "is eager") {
+				t.Errorf("operator: %s (deferred=%v) not reached: %s", p.name, p.deferred, txt)
+			}
+		}
+		if _, err := os.Stat(target); err != nil {
+			t.Fatalf("operator cog_write_cogdoc did not write %s: %v", target, err)
+		}
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := serveWithToolSets(t, m)
+	for _, set := range []string{string(MCPToolSetStage), "bogus"} {
+		session := connectAs(t, srv.URL, strp(set))
+		for _, p := range probes {
+			// Both routes: the tool by its own name, and (for a deferred tool)
+			// through cog_tool_invoke, as an operator would reach it.
+			routes := []operatorProbe{{name: p.name, args: p.args}}
+			if p.deferred {
+				routes = append(routes, p)
+			}
+			for _, r := range routes {
+				res, err := callProbe(t, session, r)
+				if err == nil {
+					t.Errorf("set %q: %s (via invoke=%v) succeeded (isError=%v), want an unknown-tool error", set, p.name, r.deferred, res.IsError)
+					continue
+				}
+				if !strings.Contains(err.Error(), "unknown tool") {
+					t.Errorf("set %q: %s (via invoke=%v) error = %v, want unknown tool", set, p.name, r.deferred, err)
+				}
 			}
 		}
 	}
@@ -261,6 +351,33 @@ func TestMCPToolSetSessionNotSharedAcrossSets(t *testing.T) {
 	}
 }
 
+// The reverse: a session opened as stage, or as an unrecognised set, cannot
+// be reused by a caller that names no set (an operator request).
+func TestMCPToolSetScopedSessionNotUsableAsOperator(t *testing.T) {
+	m, _ := newToolSetTestServer(t)
+	srv := serveWithToolSets(t, m)
+
+	for _, set := range []string{string(MCPToolSetStage), "bogus"} {
+		scoped := connectAs(t, srv.URL, strp(set))
+		body := `{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}`
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Session-Id", scoped.ID())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("operator request reusing a %q session: status %d, want 404", set, resp.StatusCode)
+		}
+	}
+}
+
 type scopedEchoIn struct {
 	Text string `json:"text"`
 }
@@ -285,7 +402,8 @@ func TestMCPToolSetScopedRegistration(t *testing.T) {
 	if got := sortedToolNames(listToolsAs(t, srv.URL, strp(string(set)))); !slices.Equal(got, []string{"scoped_echo"}) {
 		t.Fatalf("test set catalog = %v, want [scoped_echo]", got)
 	}
-	// Registered after the set's server was built: added to it as well.
+	// Registered after the set's server was built (single goroutine, before
+	// any concurrent serving): added to it as well.
 	addScopedTool(m, &mcp.Tool{Name: "scoped_late", Description: "test"}, echo)
 	session := connectAs(t, srv.URL, strp(string(set)))
 	res, err := session.ListTools(t.Context(), nil)
