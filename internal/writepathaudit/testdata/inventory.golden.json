@@ -342,6 +342,56 @@
       "raw": "manifestPath"
     },
     {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "io.Copy",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs/.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmp"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "os.CreateTemp",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs/.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmpDir"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs/.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmpDir"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "dirname(\u003ccall:bs.blobPath\u003e)",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(blobPath)"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "os.Rename",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "\u003ccall:bs.blobPath\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "blobPath"
+    },
+    {
       "file": "internal/engine/boot_node_root_grant.go",
       "primitive": "os.MkdirAll",
       "func": "persistNodeRootGrant",
@@ -1440,26 +1490,6 @@
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "dir"
-    },
-    {
-      "file": "internal/engine/serve_blocks.go",
-      "primitive": "io.Copy",
-      "func": "(*Server).handleBlockPut",
-      "pattern": "\u003cTempDir\u003e",
-      "category": "elsewhere",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "tmpFile"
-    },
-    {
-      "file": "internal/engine/serve_blocks.go",
-      "primitive": "os.CreateTemp",
-      "func": "(*Server).handleBlockPut",
-      "pattern": "\u003cTempDir\u003e",
-      "category": "elsewhere",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "\"\""
     },
     {
       "file": "internal/engine/serve_claude_code.go",
@@ -2663,21 +2693,21 @@
     }
   ],
   "summary": {
-    "total": 266,
-    "cog": 110,
+    "total": 269,
+    "cog": 113,
     "home": 2,
-    "elsewhere": 13,
+    "elsewhere": 11,
     "unanchored": 99,
-    "dynamic": 42,
+    "dynamic": 44,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 12,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 9,
-      "os.MkdirAll": 82,
+      "os.MkdirAll": 84,
       "os.MkdirTemp": 2,
       "os.OpenFile": 32,
-      "os.Rename": 38,
+      "os.Rename": 39,
       "os.Symlink": 1,
       "os.WriteFile": 69,
       "sql.Open(sqlite3)": 8
