@@ -10,7 +10,8 @@
 // its own (the Stage mux). A request whose cleaned path is under an owned
 // prefix is served from the Stage mux when a pattern there matches it, and
 // still answers 502 when none does, so a migration gap stays loud. The Stage
-// mux is consulted only after the listener's own checks have passed: the
+// mux is consulted only after the listener's own checks have passed, and is
+// matched against the same cleaned path the owned check saw: the
 // guard (host, origin, lockouts, /local rules) and, for the paths they cover,
 // key enforcement (keyed /r/ /k/ /h/ paths only), local auth and connector
 // auth. It is NOT behind the main listener's grant middleware or CORS.
@@ -132,35 +133,63 @@ func (s *Server) RegisterStageUIRoute(pattern string, authorize StageUIRouteAuth
 	if h == nil {
 		panic("stage-ui: RegisterStageUIRoute " + pattern + " without a handler")
 	}
-	s.stageUIKernelRoutes().Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !authorize(w, r) {
-			return
-		}
-		h.ServeHTTP(w, r)
-	}))
+	s.stageUIKernelRoutes().Handle(pattern, stageUIAuthedRoute{authorize: authorize, h: h})
 }
 
-// serveStageUIKernelRoute serves r from mux when a pattern there matches it
-// and reports whether it did. A nil mux, or no match, leaves the response
-// untouched so the caller can answer 502.
-func serveStageUIKernelRoute(mux *http.ServeMux, w http.ResponseWriter, r *http.Request) bool {
+// stageUIAuthedRoute is every handler RegisterStageUIRoute puts on the Stage
+// mux. serveStageUIKernelRoute serves only these, so a redirect or 405 that
+// http.ServeMux synthesises itself is never served as a kernel route.
+type stageUIAuthedRoute struct {
+	authorize StageUIRouteAuthorizer
+	h         http.Handler
+}
+
+func (a stageUIAuthedRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !a.authorize(w, r) {
+		return
+	}
+	a.h.ServeHTTP(w, r)
+}
+
+// serveStageUIKernelRoute serves r from mux when a route registered with
+// RegisterStageUIRoute matches it and reports whether it did. A nil mux, or no
+// match, leaves the response untouched so the caller can answer 502 — a wrong
+// method included: an owned path the kernel does not serve stays loud.
+//
+// clean is the cleaned, decoded path the owned-prefix check used. The mux is
+// matched against exactly that path, not r's own (http.ServeMux matches the
+// escaped path, where "%2E%2E" is a literal segment), so a request can only
+// reach a route through the prefix the owned check saw. Paths the listener
+// cleans lose a trailing slash, so register patterns without one ({rest...}
+// covers a subtree).
+func serveStageUIKernelRoute(mux *http.ServeMux, w http.ResponseWriter, r *http.Request, clean string) bool {
 	if mux == nil {
 		return false
 	}
-	if _, pattern := mux.Handler(r); pattern == "" {
+	u := *r.URL
+	u.Path = clean
+	u.RawPath = ""
+	r2 := r.Clone(r.Context())
+	r2.URL = &u
+	h, pattern := mux.Handler(r2)
+	if pattern == "" {
+		return false
+	}
+	if _, ok := h.(stageUIAuthedRoute); !ok {
 		return false
 	}
 	// Serve through the mux itself (not the handler Handler returned) so
-	// r.PathValue is populated for the route.
-	mux.ServeHTTP(w, r)
+	// r2.PathValue is populated for the route.
+	mux.ServeHTTP(w, r2)
 	return true
 }
 
 // stageUIOwnedFromFile reads stage_ui.owned_prefixes from kernel.yaml with the
-// same precedence as LoadConfig (a v3: block overrides the top level). Unlike
-// startup, an absent or empty list here means "own nothing": that is how the
-// last group is handed back to the Python Stage. present reports whether any
-// stage_ui block was found at all.
+// same precedence as startup (LoadConfig, applyStageUISection): a non-empty
+// v3: list overrides the top level, and an empty one does not. So a reload
+// and a later restart always agree. When neither level lists any prefix the
+// result is "own nothing": that is how the last group is handed back to the
+// Python Stage. present reports whether any stage_ui block was found at all.
 func stageUIOwnedFromFile(cogDir string) (owned []string, present bool, err error) {
 	kf := filepath.Join(cogDir, "config", "kernel.yaml")
 	data, err := os.ReadFile(kf)
@@ -176,13 +205,14 @@ func stageUIOwnedFromFile(cogDir string) (owned []string, present bool, err erro
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, false, fmt.Errorf("parse kernel.yaml: %w", err)
 	}
-	if doc.V3.StageUI != nil && doc.V3.StageUI.OwnedPrefixes != nil {
-		return doc.V3.StageUI.OwnedPrefixes, true, nil
+	present = doc.StageUI != nil || doc.V3.StageUI != nil
+	if doc.V3.StageUI != nil && len(doc.V3.StageUI.OwnedPrefixes) > 0 {
+		return doc.V3.StageUI.OwnedPrefixes, present, nil
 	}
 	if doc.StageUI != nil {
-		return doc.StageUI.OwnedPrefixes, true, nil
+		return doc.StageUI.OwnedPrefixes, present, nil
 	}
-	return nil, doc.V3.StageUI != nil, nil
+	return nil, present, nil
 }
 
 // stageUIReloadResult is the JSON body of POST /v1/stage-ui/reload.

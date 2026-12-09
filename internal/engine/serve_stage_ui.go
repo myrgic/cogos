@@ -548,7 +548,7 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			return
 		}
 		if hasAnyOwnedPrefix(clean, ownedSet.load()) {
-			if serveStageUIKernelRoute(kernelRoutes, w, r) {
+			if serveStageUIKernelRoute(kernelRoutes, w, r, clean) {
 				tally.noteKernel(clean)
 				return
 			}
@@ -752,10 +752,8 @@ func (s *Server) startStageUI() {
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()
-	if err := validateStageUIOwnedPrefixes(c.OwnedPrefixes); err != nil {
-		slog.Error("stage-ui: disabled", "err", err)
-		return
-	}
+	// newStageUIHandlerG validates OwnedPrefixes and refuses to start on a
+	// bad list, so the set is only used when the list is valid.
 	c.ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
 	h, g, err := newStageUIHandlerG(c)
 	if err != nil {

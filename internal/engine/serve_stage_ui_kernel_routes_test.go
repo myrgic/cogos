@@ -8,17 +8,28 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // kernelRouteBody is what the stub kernel Stage route answers with.
 const kernelRouteBody = "kernel-stage"
 
+func allowAll(http.ResponseWriter, *http.Request) bool { return true }
+
 func kernelRoutesMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/rooms/{room}/entries", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(kernelRouteBody + ":" + r.PathValue("room")))
-	})
+	mux.Handle("GET /v1/rooms/{room}/entries", stageUIAuthedRoute{authorize: allowAll,
+		h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(kernelRouteBody + ":" + r.PathValue("room")))
+		})})
+	mux.Handle("GET /v1/groups/{rest...}", stageUIAuthedRoute{authorize: allowAll,
+		h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("groups:" + r.PathValue("rest")))
+		})})
 	return mux
 }
 
@@ -210,7 +221,19 @@ func TestStageUIReloadReadsKernelYAML(t *testing.T) {
 		t.Fatalf("reload result %+v", res)
 	}
 
-	// v3 wins over the top level, as in LoadConfig.
+	// A non-empty v3 list wins over the top level, as at startup; an empty
+	// one does not, so a reload and a restart agree.
+	writeKernelYAML(t, s, "stage_ui:\n  owned_prefixes: [\"/v1/rooms\"]\nv3:\n  stage_ui:\n    owned_prefixes: []\n")
+	if res, err = s.reloadStageUIOwnedPrefixes(); err != nil || len(res.After) != 1 || res.After[0] != "/v1/rooms" {
+		t.Fatalf("empty v3 list: %+v %v", res, err)
+	}
+	cfg, err := LoadConfig(s.cfg.WorkspaceRoot, 0)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !slices.Equal(cfg.StageUI.OwnedPrefixes, res.After) {
+		t.Fatalf("startup reads %v, reload %v", cfg.StageUI.OwnedPrefixes, res.After)
+	}
 	writeKernelYAML(t, s, "stage_ui:\n  owned_prefixes: [\"/v1/rooms\"]\nv3:\n  stage_ui:\n    owned_prefixes: [\"/v1/groups\"]\n")
 	if res, err = s.reloadStageUIOwnedPrefixes(); err != nil || res.After[0] != "/v1/groups" {
 		t.Fatalf("v3 precedence: %+v %v", res, err)
@@ -262,5 +285,144 @@ func TestStageUIReloadHandler(t *testing.T) {
 	var res stageUIReloadResult
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &res) != nil || !res.Change {
 		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// The owned check and the mux must see the same path: an encoded dot segment
+// must not carry a request from an owned prefix into a route whose prefix is
+// not owned.
+func TestStageUIKernelRouteEncodedPathCannotEscape(t *testing.T) {
+	up, _ := ownedUpstream(t)
+	h := ownedHandler(t, up.URL, StageUIConfig{
+		OwnedPrefixes: []string{"/v1/rooms"},
+		kernelRoutes:  kernelRoutesMux(),
+	})
+	for _, target := range []string{
+		"/v1/groups/%2E%2E/rooms/x",
+		"/v1/rooms/%2E%2E/groups/x",
+		"/v1/rooms/..%2Fgroups/x",
+	} {
+		rec := ownedRequest(t, h, http.MethodGet, target, nil)
+		if strings.HasPrefix(rec.Body.String(), "groups:") {
+			t.Fatalf("%s reached the unowned groups route (%d %q)", target, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// Unclean and trailing-slash paths are matched in their cleaned form: served
+// by the route after its authorizer, never answered with a mux redirect.
+func TestStageUIKernelRouteCleanPaths(t *testing.T) {
+	up, hits := ownedUpstream(t)
+	h := ownedHandler(t, up.URL, StageUIConfig{
+		OwnedPrefixes: []string{"/v1/rooms"},
+		kernelRoutes:  kernelRoutesMux(),
+	})
+	for _, target := range []string{"/v1//rooms/abc/entries", "/v1/rooms/abc/entries/", "/v1/rooms/./abc/entries"} {
+		rec := ownedRequest(t, h, http.MethodGet, target, nil)
+		if rec.Code != http.StatusOK || rec.Body.String() != kernelRouteBody+":abc" {
+			t.Fatalf("%s: got %d %q", target, rec.Code, rec.Body.String())
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("upstream hits %d", hits.Load())
+	}
+}
+
+// A handler the mux synthesises (redirect, 405) is not a kernel route.
+func TestStageUIKernelRouteOnlyRegisteredHandlers(t *testing.T) {
+	up, _ := ownedUpstream(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/rooms/raw", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("raw")) })
+	h := ownedHandler(t, up.URL, StageUIConfig{OwnedPrefixes: []string{"/v1/rooms"}, kernelRoutes: mux})
+	if rec := ownedRequest(t, h, http.MethodGet, "/v1/rooms/raw", nil); rec.Code != http.StatusBadGateway {
+		t.Fatalf("unwrapped handler served: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// Reloads racing with requests: every request sees one whole list.
+func TestStageUIOwnedSetReloadUnderLoad(t *testing.T) {
+	up, _ := ownedUpstream(t)
+	set := newStageUIOwnedSet(nil)
+	h := ownedHandler(t, up.URL, StageUIConfig{ownedSet: set, kernelRoutes: kernelRoutesMux()})
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				_, _ = set.store([]string{"/v1/rooms"})
+			} else {
+				_, _ = set.store(nil)
+			}
+		}
+	}()
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				rec := ownedRequest(t, h, http.MethodGet, "/v1/rooms/abc/entries", nil)
+				if b := rec.Body.String(); b != ownedUpstreamBody && b != kernelRouteBody+":abc" {
+					t.Errorf("unexpected body %d %q", rec.Code, b)
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+// Through the real main listener and grant middleware: only an admin grant
+// reaches the reload, on the exact path and method.
+func TestStageUIReloadThroughGrantMiddleware(t *testing.T) {
+	srv := newGrantAuthTestServer(t)
+	srv.stageUIOwned = newStageUIOwnedSet(nil)
+	writeKernelYAML(t, srv, "stage_ui:\n  owned_prefixes: [\"/v1/rooms\"]\n")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	admin := mintScopedTestGrant(t, srv, "admin-surface", ScopeAdmin)
+	writer := mintScopedTestGrant(t, srv, "write-surface", ScopeWrite)
+	do := func(method, p, grant string) int {
+		req, err := http.NewRequest(method, ts.URL+p, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if grant != "" {
+			req.Header.Set(GrantHeaderName, grant)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if c := do(http.MethodPost, stageUIReloadPath, ""); c != http.StatusUnauthorized && c != http.StatusForbidden {
+		t.Fatalf("no grant: %d", c)
+	}
+	if c := do(http.MethodPost, stageUIReloadPath, writer); c != http.StatusForbidden {
+		t.Fatalf("write grant: %d, want 403", c)
+	}
+	if got := srv.stageUIOwned.load(); len(got) != 0 {
+		t.Fatalf("a refused caller changed the owned list: %v", got)
+	}
+	for _, p := range []string{stageUIReloadPath + "/", "/v1/stage-ui/relo%61d"} {
+		if c := do(http.MethodPost, p, writer); c == http.StatusOK {
+			t.Fatalf("POST %s with a write grant reached the reload", p)
+		}
+	}
+	if c := do(http.MethodPost, stageUIReloadPath, admin); c != http.StatusOK {
+		t.Fatalf("admin grant: %d, want 200", c)
+	}
+	if got := srv.stageUIOwned.load(); len(got) != 1 || got[0] != "/v1/rooms" {
+		t.Fatalf("after admin reload: %v", got)
 	}
 }
