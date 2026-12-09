@@ -213,7 +213,7 @@ Only one side writes each kind of state at any time; the other side reads it or 
 | Pad events | `pad-events.jsonl`, 97.7 MB | Kernel room log, or archived | Per event kind: replay what clients need, archive the rest | Whoever owns that room's pad socket |
 | Presence and heartbeats | `heartbeats.json` (961 KB) and memory | Kernel, in memory, not logged | No migration; rebuilt from the next heartbeat | Owner of that room's pad socket |
 | Sessions | Already in the kernel (59 managed) | Stays | Nothing to move | Kernel |
-| Share keys and people | Kernel key store, synced (`STAGE_KEYS_SYNC=1`); 102 connector bindings in Python | Kernel | Confirm counts match, then import the bindings | Kernel |
+| Share keys and people | Kernel key store, synced (`STAGE_KEYS_SYNC=1`); about 140 connector bindings in Python (138 top-level entries counted 2026-12-09) | Kernel | Confirm counts match, then import the bindings | Kernel |
 | Approvals | `approvals.jsonl`, 262 lines | Kernel ledger | One import, then append through the kernel | Python until the approvals group flips |
 | OAuth grants and clients | Kernel AS | Stays | Nothing | Kernel |
 | Uploads and media | uploads 696 MB, artifacts 38 MB, decks 26 MB, canvases 19 MB, oracles 48 MB, shots 13 MB | Kernel-served blob store or the UI repo | Copy by hash, compare checksum lists, serve the same paths | Read only during the window |
@@ -242,7 +242,7 @@ That endpoint today sits on the kernel's main port behind the grant middleware (
 
 ## 10. Cutover phases and gates
 
-Every flip is a change to the owned-prefix list or the ownership record, reloaded without a restart (§5.1), with its rollback written down before it starts. Every kernel PR goes through the blind review before merge. Nothing unreviewed goes live.
+Once the phase 0 seam changes land (§5.1), every flip is a change to the owned-prefix list or the ownership record, reloaded without a restart, with its rollback written down before it starts. Until they land, a flip or a rollback is a kernel restart, so nothing flips before phase 0 exits. Every kernel PR goes through the blind review before merge. Nothing unreviewed goes live.
 
 | Phase | Work | Exit gate |
 |---|---|---|
@@ -265,7 +265,7 @@ The second hostname is provisionally `stage-next.myrgic.com`; it needs a DNS ent
 | Two writers on one store | Python writes a room or store the kernel already owns | The ownership record with fencing (§8); Python refuses writes it does not own |
 | Pad socket drops on flip | Every open browser in that room disconnects | One room at a time, at a quiet hour; phase 1 checks that the client reconnects rather than assuming it |
 | History import loses lines | A room's record is short | Count and last-id check per room before its socket flips; Python keeps its copy until retirement |
-| Three restarters (a watchdog timer, a supervisor unit, the kernel's supervisor) | Both restart Python, or fight over the pidfile | Pick one before cutover; the kernel supervisor is the declared owner (L5) |
+| Two restarters today (a watchdog timer that runs a restart script, and a supervisor unit; the kernel's own supervisor is built but not configured) | Both restart Python, or fight over the pidfile | Pick one before cutover; the kernel supervisor is the declared owner (L5) |
 | Wrong kernel hosts the Stage (the node runs a WSL kernel and a Windows one) | Work lands on the wrong kernel | Settled 2026-12-08: the WSL kernel fronts and serves the Stage; pin it in the node declaration |
 | Stage settings point at Darkstar (TTS and upstream, Nov 4 review) | Eclipse's Stage depends on Darkstar, against the 2026-12-06 ruling | Recheck in phase 0; move to Eclipse-local or make optional |
 | MCP tool drift | Saved prompts on ChatGPT and Claude seats break | Replay test on the second hostname; names and shapes frozen |
