@@ -311,3 +311,22 @@ func boardMisses(g *stageGuard, ip string) int {
 	_, misses := g.snapshot()
 	return misses[ip]
 }
+
+// A revoked key stops opening the board at once.
+func TestStageBoardJSONRevokedKey(t *testing.T) {
+	fx := newBoardJSONFixture(t, boardJSONOwned)
+	p := "/r/" + boardMemberKey + "/board.json"
+	if rec := ownedRequest(t, fx.h, http.MethodGet, p, nil); rec.Code != http.StatusOK {
+		t.Fatalf("before revoke: got %d", rec.Code)
+	}
+	l, ok := fx.srv.shareLinks.Resolve(boardMemberKey)
+	if !ok {
+		t.Fatal("member key not held")
+	}
+	if _, err := fx.srv.shareLinks.Revoke(l.LinkID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if rec := ownedRequest(t, fx.h, http.MethodGet, p, nil); rec.Code != http.StatusNotFound || rec.Body.String() != "not found" {
+		t.Fatalf("after revoke: got %d %q; want the Stage's 404", rec.Code, rec.Body.String())
+	}
+}

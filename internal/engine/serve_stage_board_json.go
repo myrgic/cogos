@@ -53,12 +53,30 @@
 // Parity is on the parsed JSON, not the bytes: Starlette keeps each item's
 // keys in insertion order and Go sorts map keys.
 //
-// When this is right. Only once the kernel holds the truth: with
-// STAGE_BOARD_KERNEL=1 every Stage board write goes to the kernel first, and
-// keys_sync.py has imported the keys. Until then the kernel's board can lag
-// the cache, so the flip (owning "/r/*/board.json" and "/k/*/board.json" in
-// stage_ui.owned_prefixes, then POST /v1/stage-ui/reload) waits for both.
-// Registering the routes changes nothing on its own.
+// When this is right. Registering the routes changes nothing on its own; the
+// flip is owning "/r/*/board.json" and "/k/*/board.json" in
+// stage_ui.owned_prefixes, then POST /v1/stage-ui/reload. The flip waits for
+// all of these, because until then the kernel's board or key store can
+// differ from what the Python Stage answers:
+//   - STAGE_BOARD_KERNEL=1, and board_sync.py's writes accepted by the
+//     kernel. As of this file they are not all: a set is one item.set entry
+//     per field (field, value) and an archive needs a closure, so board_sync's
+//     multi-field set and empty archive are refused (body_bad,
+//     closure_missing), and its author field is dropped on create.
+//   - Every write to a cache item going through board_op, so the kernel gets
+//     it. Some do not today (pending.py, workerstage.py, board_answer.py
+//     change items after board_op returns). `stage-cli board check` showing
+//     zero diffs for every room is the test.
+//   - keys_sync.py has imported the keys, and every remove, rekey and room
+//     close revokes in the kernel first (revoke-first), not on the mirror's
+//     next pass. This route grants access on the kernel's word, so a key the
+//     mirror has not yet revoked would still open the board.
+//
+// Open hardening (not needed for parity): BoardByAlias trusts whichever
+// kernel room carries the alias, and any caller allowed to create rooms can
+// claim an alias first; and a share-link store that failed to load at boot is
+// empty, so every key would read as a guess. Both are worth closing before
+// the kernel is the only Stage.
 package engine
 
 import (
@@ -91,7 +109,11 @@ const stageBoardAuthorField = "stage_author"
 // are loaded back as JSON. The first group is board_sync.py's JSON_FIELDS; the
 // second is the rest of the Stage's non-string item fields (board.py: unread,
 // collected, acked_at; pending.py: parked, answer, relay, action_done;
-// board_answer.py: answered_to; board.py add: truncated).
+// board_answer.py: answered_to; board.py add: truncated; pending.py: action;
+// workerstage.py: reported). A list by name drifts as the Stage adds fields:
+// the lasting fix is one list both sides read, or a type marker on each
+// encoded value (board_sync.py). "report" is left a string: workers send
+// text, and a field that is sometimes text cannot be decoded by name.
 var stageBoardJSONFields = map[string]bool{
 	"ts": true, "created": true, "turn": true, "set_turn": true, "dispatched": true,
 	"options": true, "by": true, "set_by": true, "sparse": true, "pending": true,
@@ -99,7 +121,7 @@ var stageBoardJSONFields = map[string]bool{
 
 	"unread": true, "collected": true, "acked_at": true, "parked": true,
 	"truncated": true, "action_done": true, "answer": true, "answered_to": true,
-	"relay": true,
+	"relay": true, "action": true, "reported": true,
 }
 
 // stageBoardTaskStates are board.py STATES["tasks"], in its order.
