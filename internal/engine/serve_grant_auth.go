@@ -374,6 +374,14 @@ func requiredScopeForRequest(r *http.Request) string {
 		return ScopeAdmin
 	}
 
+	// Stage UI listener control on the main listener
+	// (serve_stage_ui_kernel_routes.go): reloading the owned prefixes moves
+	// Stage route groups between the kernel and the Python Stage, so it is
+	// admin-shaped.
+	if path == stageUIReloadPath {
+		return ScopeAdmin
+	}
+
 	// Internal OAuth routes (serve_oauth.go): consent, introspect, admin.
 	if isOAuthInternalPath(path) {
 		return oauthRequiredScope(path)

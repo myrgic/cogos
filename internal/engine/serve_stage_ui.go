@@ -68,6 +68,8 @@
 //     served from disk. The files live on disk, not in the binary, so a UI edit
 //     needs no kernel release.
 //  4. A cleaned path that matches an owned prefix (stage_ui.owned_prefixes) is
+//     served by the listener's own Stage mux when a kernel route there matches
+//     it (serve_stage_ui_kernel_routes.go); otherwise it is
 //     refused with 502 Bad Gateway instead of being proxied: a route group the
 //     kernel claims to own must never quietly fall through to the Python Stage,
 //     because that is what hides a migration gap. The match is on the cleaned
@@ -196,6 +198,17 @@ type StageUIConfig struct {
 	// leaves the /mcp door undecided (the key door needs only shareLinks).
 	oauth         func() *OAuthStore
 	oauthResource func() string
+
+	// kernelRoutes is the listener's own Stage mux: an owned path that a
+	// pattern there matches is served by the kernel instead of answering 502
+	// (serve_stage_ui_kernel_routes.go). Set by startStageUI; nil in
+	// handler-only tests, where every owned path answers 502 as before.
+	kernelRoutes *http.ServeMux
+
+	// ownedSet, when set, is the reloadable owned-prefix list the handler
+	// reads per request. Set by startStageUI; nil means the handler builds a
+	// fixed set from OwnedPrefixes.
+	ownedSet *stageUIOwnedSet
 }
 
 // StageUISupervisorConfig is the resolved stage_ui.supervise block: the command
@@ -444,7 +457,11 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 	if len(prefixes) == 0 {
 		prefixes = DefaultStageUIStaticPrefixes
 	}
-	owned := c.OwnedPrefixes
+	ownedSet := c.ownedSet
+	if ownedSet == nil {
+		ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
+	}
+	kernelRoutes := c.kernelRoutes
 	tally := newStageUITally()
 	var oauthPublic http.Handler
 	if c.oauthPublic != nil {
@@ -530,7 +547,12 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			serveStageUIStatic(w, r, c.StaticDir) {
 			return
 		}
-		if hasAnyOwnedPrefix(clean, owned) {
+		ownedNow := ownedSet.load()
+		if hasAnyOwnedPrefix(clean, ownedNow) {
+			if serveStageUIKernelRoute(kernelRoutes, w, r, clean, ownedNow) {
+				tally.noteKernel(clean)
+				return
+			}
 			tally.noteOwned(clean)
 			// Path and method only: no query, headers, cookies or body.
 			slog.Warn("stage-ui: owned-fallthrough", "path", stageGuardLogPath(clean), "method", r.Method)
@@ -560,6 +582,7 @@ const stageUIStatsPath = "/v1/stage-ui/stats"
 type stageUIRouteStats struct {
 	Upstream         map[string]int64 `json:"upstream"`
 	OwnedFallthrough map[string]int64 `json:"owned_fallthrough"`
+	Kernel           map[string]int64 `json:"kernel"`
 }
 
 // stageUITally counts the listener's traffic by route group: what was proxied
@@ -569,17 +592,20 @@ type stageUITally struct {
 	mu               sync.Mutex
 	upstream         map[string]int64
 	ownedFallthrough map[string]int64
+	kernel           map[string]int64
 }
 
 func newStageUITally() *stageUITally {
 	return &stageUITally{
 		upstream:         map[string]int64{},
 		ownedFallthrough: map[string]int64{},
+		kernel:           map[string]int64{},
 	}
 }
 
 func (t *stageUITally) noteUpstream(clean string) { t.note(t.upstream, clean) }
 func (t *stageUITally) noteOwned(clean string)    { t.note(t.ownedFallthrough, clean) }
+func (t *stageUITally) noteKernel(clean string)   { t.note(t.kernel, clean) }
 
 func (t *stageUITally) note(m map[string]int64, clean string) {
 	k := stageUIRouteGroup(clean)
@@ -595,12 +621,16 @@ func (t *stageUITally) snapshot() stageUIRouteStats {
 	s := stageUIRouteStats{
 		Upstream:         make(map[string]int64, len(t.upstream)),
 		OwnedFallthrough: make(map[string]int64, len(t.ownedFallthrough)),
+		Kernel:           make(map[string]int64, len(t.kernel)),
 	}
 	for k, v := range t.upstream {
 		s.Upstream[k] = v
 	}
 	for k, v := range t.ownedFallthrough {
 		s.OwnedFallthrough[k] = v
+	}
+	for k, v := range t.kernel {
+		s.Kernel[k] = v
 	}
 	return s
 }
@@ -722,6 +752,10 @@ func (s *Server) startStageUI() {
 	c.oauthPublic = s.oauthPublicHandler
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
+	c.kernelRoutes = s.stageUIKernelRoutes()
+	// newStageUIHandlerG validates OwnedPrefixes and refuses to start on a
+	// bad list, so the set is only used when the list is valid.
+	c.ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
 	h, g, err := newStageUIHandlerG(c)
 	if err != nil {
 		slog.Error("stage-ui: disabled", "err", err)
@@ -737,6 +771,7 @@ func (s *Server) startStageUI() {
 	s.stageUIMu.Lock()
 	s.stageUISrv = srv
 	s.stageUIGuard = g
+	s.stageUIOwned = c.ownedSet
 	s.stageUIAddr = ln.Addr().String()
 	s.stageUIMu.Unlock()
 	slog.Info("stage-ui: listening", "addr", ln.Addr().String(), "upstream", c.Upstream,
@@ -767,6 +802,7 @@ func (s *Server) stopStageUI() {
 	sup := s.stageUISup
 	s.stageUISrv = nil
 	s.stageUIGuard = nil
+	s.stageUIOwned = nil
 	s.stageUISup = nil
 	s.stageUIMu.Unlock()
 	if srv != nil {
