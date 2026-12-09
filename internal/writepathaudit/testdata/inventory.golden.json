@@ -1851,7 +1851,7 @@
     },
     {
       "file": "internal/engine/turn_storage.go",
-      "line": 250,
+      "line": 254,
       "column": 14,
       "primitive": "os.Create",
       "func": "PatchTurnSpeculative",
@@ -1863,7 +1863,7 @@
     },
     {
       "file": "internal/engine/turn_storage.go",
-      "line": 263,
+      "line": 267,
       "column": 12,
       "primitive": "os.Rename",
       "func": "PatchTurnSpeculative",
@@ -1875,7 +1875,7 @@
     },
     {
       "file": "internal/engine/turn_storage.go",
-      "line": 352,
+      "line": 356,
       "column": 12,
       "primitive": "os.MkdirAll",
       "func": "appendTurnSidecar",
@@ -1887,7 +1887,7 @@
     },
     {
       "file": "internal/engine/turn_storage.go",
-      "line": 361,
+      "line": 365,
       "column": 12,
       "primitive": "os.OpenFile",
       "func": "appendTurnSidecar",

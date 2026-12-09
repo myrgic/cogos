@@ -213,10 +213,10 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{s.LogFile}` | (*stageUISupervisor).startChild (`os.OpenFile`) | internal/engine/stage_ui_supervisor.go:552 | internal:engine |
 | `dirname({s.PidFile})` | writePidFile (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:981 | internal:engine |
 | `{s.PidFile}` | writePidFile (`os.WriteFile`) | internal/engine/stage_ui_supervisor.go:985 | internal:engine |
-| `<call:turnSidecarPath>.tmp` | PatchTurnSpeculative (`os.Create`) | internal/engine/turn_storage.go:250 | internal:engine |
-| `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:263 | internal:engine |
-| `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:352 | internal:engine |
-| `<call:turnSidecarPath>` | appendTurnSidecar (`os.OpenFile`) | internal/engine/turn_storage.go:361 | internal:engine |
+| `<call:turnSidecarPath>.tmp` | PatchTurnSpeculative (`os.Create`) | internal/engine/turn_storage.go:254 | internal:engine |
+| `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:267 | internal:engine |
+| `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:356 | internal:engine |
+| `<call:turnSidecarPath>` | appendTurnSidecar (`os.OpenFile`) | internal/engine/turn_storage.go:365 | internal:engine |
 | `{path}.tmp` | writeFileAtomic (`os.WriteFile`) | internal/eval/mcp_tools.go:450 | internal:eval |
 | `{path}` | writeFileAtomic (`os.Rename`) | internal/eval/mcp_tools.go:453 | internal:eval |
 | `{path}` | bumpPinFile (`os.WriteFile`) | internal/providers/pin/pin.go:717 | provider:pin |
