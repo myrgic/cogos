@@ -231,6 +231,9 @@
 //	                              moment it is wired — this placement
 //	                              anticipates that; do not treat today's
 //	                              payload as the ceiling
+//	LOOP  /v1/assets              every digest in the blob store, with content
+//	                              types and refs (same exposure as
+//	                              /v1/blocks/manifest)
 //	LOOP  /v1/sessions/*          {id}[/context] embeds SessionBlock.Content
 //	                              (raw context-block text); presence rides
 //	LOOP  /v1/skills/*            exec returns skill output; list rides
@@ -449,6 +452,7 @@ var loopbackOnlyPrefixes = []string{
 	"/memory",
 	"/v1/agent",
 	"/v1/agents",
+	"/v1/assets",
 	"/v1/blobs",
 	"/v1/blocks",
 	"/v1/bus",

@@ -288,8 +288,9 @@ const (
 	ScopeLedgerRead = "ledger:read"
 
 	// ScopeBlocksRead authorizes the content-addressed store reads:
-	// GET /v1/blobs/{digest}, GET /v1/blocks/{hash}, GET /v1/blocks/manifest
-	// and POST /v1/blocks/verify. Stored Responses API items and every other
+	// GET /v1/blobs/{digest}, GET /v1/blocks/{hash}, GET /v1/blocks/manifest,
+	// POST /v1/blocks/verify, and the asset observatory's GET /v1/assets and
+	// GET /v1/assets/{hash}. Stored Responses API items and every other
 	// blob are content-addressed here, so holding a digest used to be the
 	// only thing between an unauthenticated local caller and the content;
 	// the manifest listed every digest. Block sync between nodes and
@@ -879,12 +880,15 @@ func isLedgerContentRead(path string) bool {
 
 // isBlockStoreReadRequest reports whether r reads the content-addressed store:
 // any GET or HEAD under /v1/blobs/ or /v1/blocks/ (a blob by digest, a block
-// by hash, the manifest), and POST /v1/blocks/verify, which answers which of a
+// by hash, the manifest) or of /v1/assets[/{hash}] (the asset observatory's
+// listing of every digest), and POST /v1/blocks/verify, which answers which of a
 // list of hashes this node holds. PUT /v1/blocks/{hash} is a write and keeps
 // the ordinary write-route rule (any live grant).
 func isBlockStoreReadRequest(r *http.Request) bool {
 	p := r.URL.Path
-	under := strings.HasPrefix(p, "/v1/blobs/") || strings.HasPrefix(p, "/v1/blocks/")
+	// /v1/assets lists every digest in the store, like /v1/blocks/manifest.
+	under := strings.HasPrefix(p, "/v1/blobs/") || strings.HasPrefix(p, "/v1/blocks/") ||
+		p == "/v1/assets" || strings.HasPrefix(p, "/v1/assets/")
 	if !under {
 		return false
 	}

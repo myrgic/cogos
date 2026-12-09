@@ -30,6 +30,8 @@ var contentReadCases = []struct {
 	{"blob head", http.MethodHead, "/v1/blobs/sha256-0000", ScopeBlocksRead},
 	{"block head", http.MethodHead, "/v1/blocks/0000000000000000000000000000000000000000000000000000000000000000", ScopeBlocksRead},
 	{"block verify", http.MethodPost, "/v1/blocks/verify", ScopeBlocksRead},
+	{"asset list", http.MethodGet, "/v1/assets", ScopeBlocksRead},
+	{"asset by hash", http.MethodGet, "/v1/assets/0000000000000000000000000000000000000000000000000000000000000000", ScopeBlocksRead},
 }
 
 func doContentRead(t *testing.T, ts *httptest.Server, method, path, token string) int {

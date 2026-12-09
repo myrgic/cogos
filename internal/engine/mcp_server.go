@@ -424,6 +424,16 @@ func (m *MCPServer) registerTools() {
 	}, m.toolVitalsWindow)
 
 	trackToolDeferred(m, &mcp.Tool{
+		Name:        "cog_assets_list",
+		Description: "List what this node's content-addressed blob store holds, from the asset observatory: one row per content hash with size, content type, whether the payload is present, its verify state (ok, mismatch, unverified, missing) and store drift (no-payload, no-manifest-line, hash-mismatch), plus totals. Read-only; never returns blob bytes. Filters: drift (a kind or 'any'), verify, present ('true'/'false'), limit (default 200). Fallback: GET /v1/assets (local port 6931; needs a grant with blocks:read)",
+	}, m.toolAssetsList)
+
+	trackToolDeferred(m, &mcp.Tool{
+		Name:        "cog_assets_get",
+		Description: "One asset from the asset observatory by content hash (bare hex or sha256:<hex>): size, content type, refs, presence, verify state and drift on this node. Read-only; never returns blob bytes. Fallback: GET /v1/assets/{hash} (local port 6931; needs a grant with blocks:read)",
+	}, m.toolAssetsGet)
+
+	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_ingest",
 		Description: "Ingest external material into CogOS knowledge. Deterministic decomposition — no LLM calls. Supports URLs, conversations, documents. Applies membrane policy (accept/quarantine/defer/discard).",
 	}, withToolObserver(m, "cog_ingest", m.toolIngest))
