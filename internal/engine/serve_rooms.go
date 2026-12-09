@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -285,6 +286,24 @@ func writeStreamError(w http.ResponseWriter, status int, code, msg, fallback str
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": msg, "code": code, "fallback": fallback})
 }
 
+// parseRoomWaitTimeout turns the wait_s query value into a hold duration. NaN, +/-Inf and negatives are
+// rejected outright. The clamp to roomWaitMaxTimeout happens in float seconds BEFORE the time.Duration
+// conversion: a huge finite value (1e30) converted first overflows Duration to a negative number and would
+// silently skip the hold instead of capping it.
+func parseRoomWaitTimeout(raw string) (time.Duration, error) {
+	secs, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 {
+		return 0, fmt.Errorf("wait_s %q is not a finite non-negative number", raw)
+	}
+	if max := roomWaitMaxTimeout.Seconds(); secs > max {
+		secs = max
+	}
+	return time.Duration(secs * float64(time.Second)), nil
+}
+
 // roomHeadsVector parses a heads-vector query parameter ({"log":seq,...}, the exact RoomHeads cursor
 // shape) from its JSON-encoded string form. An empty string is the empty vector (give everything).
 func roomHeadsVector(raw string) (map[string]uint64, error) {
@@ -351,15 +370,12 @@ func (s *Server) handleRoomWait(w http.ResponseWriter, r *http.Request) {
 	}
 	timeout := roomWaitDefaultTimeout
 	if raw := r.URL.Query().Get("wait_s"); raw != "" {
-		secs, perr := strconv.ParseFloat(raw, 64)
-		if perr != nil || secs < 0 {
-			writeJSONError(w, http.StatusBadRequest, "invalid_request", "wait_s must be a non-negative number")
+		t, perr := parseRoomWaitTimeout(raw)
+		if perr != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request", "wait_s must be a finite non-negative number")
 			return
 		}
-		timeout = time.Duration(secs * float64(time.Second))
-	}
-	if timeout > roomWaitMaxTimeout {
-		timeout = roomWaitMaxTimeout
+		timeout = t
 	}
 	entries, heads, ok := st.WaitAfter(r.Context(), roomID, after, timeout)
 	if !ok {

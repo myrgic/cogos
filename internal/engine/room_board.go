@@ -798,15 +798,19 @@ func (st *RoomBoardStore) WaitAfter(ctx context.Context, roomID string, after ma
 		case <-wctx.Done():
 			// Timeout or caller disconnect either way: re-read current heads so the response is never an
 			// empty success with a stale cursor -- the caller can always resume from what comes back here.
+			// Entries and heads are read under the same lock, so an append that lands between the timer
+			// and this RLock is returned in entries AND reflected in heads -- the caller's cursor never
+			// skips an entry it was not handed. entriesAfterLocked always yields a non-nil slice.
 			st.mu.RLock()
 			rec2 := st.rooms[roomID]
 			if rec2 == nil {
 				st.mu.RUnlock()
-				return nil, heads, true
+				return []RoomEntryView{}, heads, true
 			}
 			heads = headsLocked(rec2)
+			entries := entriesAfterLocked(rec2, after)
 			st.mu.RUnlock()
-			return nil, heads, true
+			return entries, heads, true
 		}
 	}
 
@@ -814,7 +818,7 @@ func (st *RoomBoardStore) WaitAfter(ctx context.Context, roomID string, after ma
 	rec = st.rooms[roomID]
 	if rec == nil {
 		st.mu.RUnlock()
-		return nil, heads, true
+		return []RoomEntryView{}, heads, true
 	}
 	heads = headsLocked(rec)
 	entries := entriesAfterLocked(rec, after)
