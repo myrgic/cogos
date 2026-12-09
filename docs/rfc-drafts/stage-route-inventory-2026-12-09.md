@@ -14,7 +14,7 @@
 - **HTTP routes served: 169.** WebSocket routes: 6. Total route rows: 175. The full table is below.
 - **`/local/*` (darkstar-only, Stage's internal API): 54 rows.** This is the surface a kernel must absorb or replace.
 - **MCP tools: 28 on the connector** (`mcp_connector.py`, `@mcp.tool()`), **9 on the voice server** (`stage_voice_mcp.py`). Total 37. These are not HTTP route rows. The connector is a `Mount` at `/mcp-connector` (`stage.py:2593`). The only MCP-related HTTP row is `/mcp`, the OAuth gate.
-- Keyed `/r/`, `/k/` and `/h/` routes: 104 rows. Each route appears under both `/r/` and `/k/`, so the count is roughly double the distinct handler count.
+- Keyed `/r/`, `/k/` and `/h/` routes: 104 rows. Each `/r/` route has a `/k/` twin (`/k/` is a legacy alias kept for the first link sent 2026-10-04), so the keyed count is roughly double the distinct handler count. Measured in the table: 51 `/r/`, 51 `/k/`, 2 `/h/` (the home key).
 
 ## Tagging (inferred; see Ambiguity)
 
