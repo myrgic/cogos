@@ -164,6 +164,11 @@ type Server struct {
 	// at /v1/rooms. Non-nil after NewServer.
 	roomBoard *RoomBoardStore
 
+	// stageOwnership is the record of which side (python or kernel) writes
+	// each Stage room and stateful group (stage_ownership.go), served at
+	// /v1/stage/ownership. Nil when its log failed to replay (fail closed).
+	stageOwnership *StageOwnershipStore
+
 	// pairing holds open pairing requests (serve_pairing.go): in-memory, with
 	// hash-only ledger events. pairingLimiter bounds unauthenticated creation;
 	// pairingPollWait overrides the long-poll length when non-zero (tests).
@@ -325,6 +330,16 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 			"cert_dir", nodeIDCertDir(), "err", keyErr)
 	}
 	s.roomBoard = roomBoard
+	// The Stage ownership record (stage_ownership.go) replays strictly: a
+	// corrupt log leaves s.stageOwnership nil rather than defaulting every
+	// subject back to python, so its routes answer 503 and the kernel owns
+	// nothing until the log is repaired.
+	stageOwnership, err := OpenStageOwnershipStore(cfg.WorkspaceRoot)
+	if err != nil {
+		slog.Error("serve: stage ownership log failed to replay; the ownership record is unavailable and the kernel owns no stage state", "err", err)
+		stageOwnership = nil
+	}
+	s.stageOwnership = stageOwnership
 	s.pairing = newPairingStore(cfg.WorkspaceRoot)
 	s.pairingLimiter = newGrantMintLimiter(pairingCreateLimit, pairingCreateWindow)
 	s.grantMintLimiter = newGrantMintLimiter(defaultGrantMintRateLimit, defaultGrantMintRateWindow)
@@ -425,6 +440,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.registerRunRoutes(mux)
 	s.registerRoomRoutes(mux)
 	s.registerStageUIRoutes(mux)
+	s.registerStageOwnershipRoutes(mux)
 	s.registerPairingRoutes(mux)
 	s.registerOAuthRoutes(mux)
 

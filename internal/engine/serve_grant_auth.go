@@ -392,6 +392,16 @@ func requiredScopeForRequest(r *http.Request) string {
 		return ScopeStageKeys
 	}
 
+	// Stage ownership record (serve_stage_ownership.go). A read needs any
+	// live grant (the family is carved out of the blanket GET exemption); a
+	// flip decides which side writes a room or group, so it needs ScopeAdmin.
+	if isStageOwnershipRoutePath(path) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			return ""
+		}
+		return ScopeAdmin
+	}
+
 	// Managed-session writes (create/fork/resume/prompt/cancel/mode/model/
 	// permission/detach). Before this mapping the function returned "" for
 	// the whole family, and grantHasScope(g, "") passes, so any live grant
@@ -767,6 +777,11 @@ func isGrantExemptRequest(r *http.Request) bool {
 	}
 	// The share-link store is gated on every method too.
 	if r.URL.Path == shareLinkRoutePrefix || strings.HasPrefix(r.URL.Path, shareLinkRoutePrefix+"/") {
+		return false
+	}
+	// The Stage ownership record is gated on every method too: a read needs
+	// a live grant, a flip needs ScopeAdmin.
+	if isStageOwnershipRoutePath(r.URL.Path) {
 		return false
 	}
 	// The run board is gated on every method too (like /v1/identity): GET is
