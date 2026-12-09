@@ -12,7 +12,7 @@
 ## Headline
 
 - **HTTP routes served: 169.** WebSocket routes: 6. Total route rows: 175. The full table is below.
-- **`/local/*` (darkstar-only, Stage's internal API): 54 rows.** This is the surface a kernel must absorb or replace.
+- **`/local/*` (laptop-node-only, Stage's internal API): 54 rows.** This is the surface a kernel must absorb or replace.
 - **MCP tools: 28 on the connector** (`mcp_connector.py`, `@mcp.tool()`), **9 on the voice server** (`stage_voice_mcp.py`). Total 37. These are not HTTP route rows. The connector is a `Mount` at `/mcp-connector` (`stage.py:2593`). The only MCP-related HTTP row is `/mcp`, the OAuth gate.
 - Keyed `/r/`, `/k/` and `/h/` routes: 104 rows. Each `/r/` route has a `/k/` twin (`/k/` is a legacy alias kept for the first link sent 2026-10-04), so the keyed count is roughly double the distinct handler count. Measured in the table: 51 `/r/`, 51 `/k/`, 2 `/h/` (the home key).
 
@@ -20,7 +20,7 @@
 
 Each row gets one **surface tag**:
 
-- `LOCAL`: `/local/*`, darkstar-only, gated by `guard.py` loopback checks.
+- `LOCAL`: `/local/*`, laptop-node-only, gated by `guard.py` loopback checks.
 - `KEYED`: `/r/`, `/k/`, `/h/` with a room, owner, or guest key.
 - `PUBLIC`: unkeyed through the tunnel (manifest, start, share, service worker, push, pair codes, OAuth-free bits).
 - `MCP`: `/mcp`, the OAuth Bearer gate.
@@ -33,7 +33,7 @@ The migration map's dispositions (KA / PP / BUNDLE / EXT, from `.cog/mem/working
 
 | Tag | Rows | Meaning |
 |---|---|---|
-| LOCAL | 54 | darkstar-only /local/* (guard.py loopback gate) |
+| LOCAL | 54 | laptop-node-only /local/* (guard.py loopback gate) |
 | KEYED | 104 | room/owner/guest key (/r, /k, /h) |
 | PUBLIC | 11 | unkeyed through the tunnel |
 | MCP | 1 | /mcp OAuth-bearer gate |

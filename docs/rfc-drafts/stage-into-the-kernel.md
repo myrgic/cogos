@@ -10,7 +10,7 @@ relates:
   - "RFC: Consolidated MCP Transport on Kernel Daemon"
   - "RFC: Rooms as declared resources"   # cog workspace, widgets-in-slots vocabulary
   - "Stage into the kernel campaign (2026-10-15)"   # cogdoc; rulings R4, R5, R11, R14, R16, R17, R18; observable O13
-  - "Stage kernel constellation review (2026-11-04)"   # cogdoc; topology, supervisors, Darkstar settings
+  - "Stage kernel constellation review (2026-11-04)"   # cogdoc; topology, supervisors, laptop-node settings
 sections:
   - "1. Summary"
   - "2. Motivation and definition of done"
@@ -151,7 +151,7 @@ Chaz, 2026-12-08: pull all Discord functionality into one CogOS Discord plugin w
 To settle inside the plugin before phase 5:
 
 - **One token, declared.** The plugin names its bot token in the node's HCL declaration and reads it by name. Today the skill reads it from a profile file.
-- **A second bot on Darkstar.** The skill can switch to a Darkstar admin bot for permissions the Cog bot lacks. Eclipse must not depend on Darkstar (Chaz, 2026-12-06), so either the Cog bot gets those permissions or the admin bot is optional.
+- **A second bot on the laptop node.** The skill can switch to an admin bot on the laptop node for permissions the Cog bot lacks. The main node must not depend on the laptop node (Chaz, 2026-12-06), so either the Cog bot gets those permissions or the admin bot is optional.
 - **How it hears messages.** Nothing reads Discord by gateway today; the Stage polls. The observer picks poll or gateway once, inside the plugin.
 - **Snapshots.** The skill snapshots before every write. With the declarative half holding server state, whether a write still needs its own snapshot is a plugin design point.
 - **Into git.** The skill lives only in a profile and two worktrees, so its behaviour is pinned from that copy before it is ported.
@@ -246,7 +246,7 @@ Once the phase 0 seam changes land (§5.1), every flip is a change to the owned-
 
 | Phase | Work | Exit gate |
 |---|---|---|
-| 0. Get ready | Route inventory (done, 0a); loop fates (done, 0b plus Chaz's 2026-12-09 ruling); SDK MCP Apps check (done, §5.2); the three seam changes in §5.1 (owned prefixes dispatch to kernel handlers, reload without restart, `stage_ui` declared in HCL); the ownership record (§8); settle the Stage access inventory and import every key the Stage honours into the kernel store, retiring keys sync (row 20); one restarter; pin the WSL kernel as the Stage host in the node declaration; MCP tool contract frozen; mod3 runs on Eclipse; Stage settings no longer point at Darkstar | One test group flips to a kernel handler and back with no restart; keys imported and counted; one restarter left; RFC reviewed in Commons |
+| 0. Get ready | Route inventory (done, 0a); loop fates (done, 0b plus Chaz's 2026-12-09 ruling); SDK MCP Apps check (done, §5.2); the three seam changes in §5.1 (owned prefixes dispatch to kernel handlers, reload without restart, `stage_ui` declared in HCL); the ownership record (§8); settle the Stage access inventory and import every key the Stage honours into the kernel store, retiring keys sync (row 20); one restarter; pin the WSL kernel as the Stage host in the node declaration; MCP tool contract frozen; mod3 runs on the main node; Stage settings no longer point at the laptop node | One test group flips to a kernel handler and back with no restart; keys imported and counted; one restarter left; RFC reviewed in Commons |
 | 1. Shadow on a second hostname | Per-caller MCP tool scoping (§9) and a multi-host guard land first; kernel Stage module serves on the second hostname beside production; replay tests; a pad-socket conformance test (recorded client frames replayed against both servers, plus a forced reconnect from the real client) | Static, MCP and pad replay match; the client is seen reconnecting |
 | 2. Stateless groups | Static UI, avatar packs, MonEngine, energy (as a UI artifact), oracles, inference proxy (with JevLab's calls), boards with board boot import (row 21, ending the dual write), keys and pairing, OAuth pages; loops that touch none of the room state: model catalog (rows 15, 16), usage warnings (13), repo board view (19), studio proxy and Oscine bridge (23, 24) | Each group owned with no 502s for a quiet stretch |
 | 3. Rooms, one at a time | History import, pad socket hub, presence, work threads as runs (rows 6, 7, 8), heartbeat and pointer check with the pad socket (row 11), approvals with hold expiry and YOLO expiry (rows 3, 4), session lifecycle (rows 9, 17), push, needs-you inbox; Home last | Every room on the kernel; count and last-id checks pass; fail-safe tests for rows 3, 4, 9, 17 pass; reverse export rehearsed on a test room before the first real room |
@@ -267,9 +267,9 @@ The second hostname is provisionally `stage-next.myrgic.com`; it needs a DNS ent
 | History import loses lines | A room's record is short | Count and last-id check per room before its socket flips; Python keeps its copy until retirement |
 | Two restarters today (a watchdog timer that runs a restart script, and a supervisor unit; the kernel's own supervisor is built but not configured) | Both restart Python, or fight over the pidfile | Pick one before cutover; the kernel supervisor is the declared owner (L5) |
 | Wrong kernel hosts the Stage (the node runs a WSL kernel and a Windows one) | Work lands on the wrong kernel | Settled 2026-12-08: the WSL kernel fronts and serves the Stage; pin it in the node declaration |
-| Stage settings point at Darkstar (TTS and upstream, Nov 4 review) | Eclipse's Stage depends on Darkstar, against the 2026-12-06 ruling | Recheck in phase 0; move to Eclipse-local or make optional |
+| Stage settings point at the laptop node (TTS and upstream, Nov 4 review) | The main node's Stage depends on the laptop node, against the 2026-12-06 ruling | Recheck in phase 0; move to a main-node-local service or make optional |
 | MCP tool drift | Saved prompts on ChatGPT and Claude seats break | Replay test on the second hostname; names and shapes frozen |
-| Tunnel run on both machines | The "stage" tunnel splits traffic | Unchanged rule: never run it while Darkstar's runs |
+| Tunnel run on both machines | The "stage" tunnel splits traffic | Unchanged rule: never run it on the laptop node while the main node runs it |
 | Live line diverged from main | stage-python's live branch and `main` differ (2026-12-09: a reconciliation merge holds on a real test-contract conflict) | The Python side being strangled must be one known line; reconcile before phase 1 so the replay tests compare against what actually runs |
 | Long tail never finishes | Two Stages forever | Each phase has an exit check; the retirement date is set once phases 1 to 4 are done |
 
@@ -305,5 +305,5 @@ Seats reading this in Commons: these are the places most likely to be wrong.
 | cogos at `aaec704` / `144eaf0`: `serve_stage_ui*.go`, `stage_ui_supervisor.go`, `serve_rooms.go`, `serve_oauth*.go`, `serve_mcp.go`, `serve_runs.go`, `serve_ui_artifacts.go` | What the kernel already serves |
 | `internal/providers/discord`, `internal/conversations`, `engine/ingest.go` | Discord provider and observatory ingest |
 | `github.com/modelcontextprotocol/go-sdk` v1.5.0 `mcp/protocol.go`, `mcp/content.go` | The MCP Apps metadata check |
-| Cogdoc "Stage kernel constellation review" (2026-11-04) | Topology, supervisors, Darkstar settings |
+| Cogdoc "Stage kernel constellation review" (2026-11-04) | Topology, supervisors, laptop-node settings |
 | Cogdoc "Stage into the kernel campaign" (2026-10-15) and its rulings | R4, R5, R11, R14, R16 to R18, O13 |
