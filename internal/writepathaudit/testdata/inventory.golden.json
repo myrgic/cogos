@@ -1782,6 +1782,36 @@
       "raw": "path"
     },
     {
+      "file": "internal/providers/assets/assets.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeProjection",
+      "pattern": "dirname({root}/.cog/state/assets/index.jsonl)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "provider:assets",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/providers/assets/assets.go",
+      "primitive": "os.MkdirAll",
+      "func": "writeProjection",
+      "pattern": "dirname({root}/.cog/state/assets/index.jsonl)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "provider:assets",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/providers/assets/assets.go",
+      "primitive": "os.Rename",
+      "func": "writeProjection",
+      "pattern": "{root}/.cog/state/assets/index.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "provider:assets",
+      "raw": "path"
+    },
+    {
       "file": "internal/providers/discord/discord_provider.go",
       "primitive": "os.MkdirAll",
       "func": "writeDiscordServerYAML",
@@ -2693,8 +2723,8 @@
     }
   ],
   "summary": {
-    "total": 269,
-    "cog": 113,
+    "total": 272,
+    "cog": 116,
     "home": 2,
     "elsewhere": 11,
     "unanchored": 99,
@@ -2703,11 +2733,11 @@
       "engine.AppendEvent(bucket)": 12,
       "io.Copy": 7,
       "os.Create": 6,
-      "os.CreateTemp": 9,
-      "os.MkdirAll": 84,
+      "os.CreateTemp": 10,
+      "os.MkdirAll": 85,
       "os.MkdirTemp": 2,
       "os.OpenFile": 32,
-      "os.Rename": 39,
+      "os.Rename": 40,
       "os.Symlink": 1,
       "os.WriteFile": 69,
       "sql.Open(sqlite3)": 8

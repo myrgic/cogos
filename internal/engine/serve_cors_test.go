@@ -257,6 +257,8 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/v1/responses/resp_x", true},
 		{"/v1/context/foveated", true},
 		{"/v1/peer-awareness", true},
+		{"/v1/assets", true},
+		{"/v1/assets/abc", true},
 		// Round 6: run-log surfaces whose rows carry model-emitted content
 		// (ToolArgs in proprioceptive.jsonl, prompt/query previews in the
 		// kernel slog; /v1/traces includes the proprioceptive source via

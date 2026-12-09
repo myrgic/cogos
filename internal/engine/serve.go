@@ -402,6 +402,12 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// (window(metric, since, resolution) — N2) over /v1/vitals. See
 	// serve_vitals.go.
 	s.route(mux, "GET /v1/vitals", s.handleVitals)
+
+	// Asset observatory (RFC asset-observatory-and-kernel-managed-stores
+	// A2): read-only listing of the content-addressed store. See
+	// serve_assets.go.
+	s.route(mux, "GET /v1/assets", s.handleAssetsList)
+	s.route(mux, "GET /v1/assets/{hash}", s.handleAssetGet)
 	s.registerAgentRoutes(mux)
 	s.registerSkillRoutes(mux)
 
