@@ -87,10 +87,7 @@ func TestRoomWaitAppendWakeReturnsConsistentEntriesAndHeads(t *testing.T) {
 		}
 	}
 }
-//
-// The race is made deterministic: the cursor is taken, the wait is started with a very short timeout, and the
-// append is issued from a goroutine that blocks on a channel the test closes only once WaitAfter has returned.
-// Whichever side of the timer the append lands on, the returned (entries, heads) pair must be self-consistent.
+
 func TestRoomWaitTimeoutEntriesAgreeWithHeads(t *testing.T) {
 	srv := newGrantAuthTestServer(t)
 	f := newRoomStoreFixture(t)
