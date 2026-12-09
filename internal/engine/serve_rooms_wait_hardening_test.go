@@ -100,12 +100,10 @@ func TestRoomWaitTimeoutEntriesAgreeWithHeads(t *testing.T) {
 	roomID := mustCreateWaitTestRoom(t, srv, "wait-agree")
 	before, _ := srv.roomBoard.Heads(roomID)
 
-	// Deterministic race: ApplyOp needs st.mu.Lock(), and WaitAfter's re-read on the timeout path needs st.mu.RLock().
-	// Hold the waiter in its select with a timeout, then fire the append from a goroutine that cannot commit
-	// until the waiter's timeout branch has taken the read lock. With the fix, entries and heads are read under
-	// that one lock, so whatever heads reports is in entries. Without it (the bug), heads moved and entries did
-	// not, which the invariant below detects. The timeout is short; the append is issued before the timer fires
-	// so it is genuinely in flight during the wait.
+	// NOT a deterministic guard for the timeout branch. An append closes notify, so this 20ms append wakes the
+	// waiter through <-ch and normally never reaches the wctx.Done() timeout branch. The timeout-branch consistency
+	// (heads and entries read under one RLock) is guarded by code review and the reintroduced-bug mutant only. This
+	// test still checks the entries/heads invariant on whichever path returns.
 	appended := make(chan struct{})
 	go func() {
 		time.Sleep(20 * time.Millisecond)
