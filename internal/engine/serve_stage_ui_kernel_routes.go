@@ -143,11 +143,13 @@ func (s *Server) RegisterStageUIRoute(pattern string, authorize StageUIRouteAuth
 	})
 }
 
-// stageUIPatternPrefix is the literal path a pattern starts with: its path
-// segments up to the first wildcard ("GET /v1/rooms/{room}/entries" gives
-// "/v1/rooms"). A route is served only while this prefix is itself under an
-// owned prefix, so "GET /v1/{group}/x" (prefix "/v1") is not served just
-// because "/v1/rooms" is owned.
+// stageUIPatternPrefix is the path a pattern covers, with each one-segment
+// wildcard written as "*" ("GET /v1/rooms/{room}/entries" gives
+// "/v1/rooms/*/entries"). It stops at a multi-segment wildcard ({rest...}) or
+// {$}. A route is served only while this prefix is itself under an owned
+// prefix (ownedPrefixMatch), so "GET /v1/{group}/x" ("/v1/*/x") is not served
+// just because "/v1/rooms" is owned, while "GET /r/{key}/board.json" is
+// served once "/r/*/board.json" (or all of "/r") is owned.
 func stageUIPatternPrefix(pattern string) string {
 	p := pattern
 	if i := strings.IndexByte(p, ' '); i >= 0 {
@@ -159,8 +161,15 @@ func stageUIPatternPrefix(pattern string) string {
 	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	var lit []string
 	for _, seg := range segs {
-		if seg == "" || strings.Contains(seg, "{") {
+		if seg == "" {
 			break
+		}
+		if strings.Contains(seg, "{") {
+			if !strings.HasPrefix(seg, "{") || !strings.HasSuffix(seg, "}") ||
+				strings.HasSuffix(seg, "...}") || seg == "{$}" {
+				break
+			}
+			seg = "*"
 		}
 		lit = append(lit, seg)
 	}

@@ -339,6 +339,26 @@ func validateStageUIOwnedPrefixes(prefixes []string) error {
 		if !strings.HasPrefix(p, "/") {
 			return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: must start with /", i, p)
 		}
+		if strings.ContainsAny(p, "{}") {
+			return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: write a wildcard segment as *, not {name}", i, p)
+		}
+		if p == "/" {
+			continue
+		}
+		for j, seg := range strings.Split(strings.TrimSuffix(strings.TrimPrefix(p, "/"), "/"), "/") {
+			// A cleaned request path never holds an empty, "." or ".."
+			// segment, so such an entry would own nothing and let the group
+			// it names proxy again.
+			if seg == "" || seg == "." || seg == ".." {
+				return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: empty, . or .. segment (write the cleaned path)", i, p)
+			}
+			if strings.Contains(seg, "*") && seg != "*" {
+				return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: * must be a whole segment", i, p)
+			}
+			if seg == "*" && j == 0 {
+				return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: the first segment must be literal", i, p)
+			}
+		}
 	}
 	return nil
 }
@@ -348,12 +368,37 @@ func validateStageUIOwnedPrefixes(prefixes []string) error {
 // "/v1/rooms/a", but not "/v1/roomsx", which is a different route group. A
 // trailing slash on the entry is not significant ("/v1/rooms/" is the same
 // entry); "/" owns everything.
+//
+// A "*" segment in the entry stands for exactly one non-empty path segment,
+// so one route under a keyed prefix can be owned without the rest:
+// "/r/*/board.json" owns "/r/<key>/board.json" and leaves "/r/<key>/" and
+// every other room page with the Python Stage. A literal entry segment never
+// matches a "*" in p (route prefixes use "*" for a pattern wildcard, see
+// stageUIPatternPrefix), so "/r/abc" does not own the route "/r/{key}".
 func ownedPrefixMatch(p, prefix string) bool {
 	pre := strings.TrimRight(prefix, "/")
 	if pre == "" {
 		return true
 	}
-	return p == pre || strings.HasPrefix(p, pre+"/")
+	if !strings.Contains(pre, "*") {
+		return p == pre || strings.HasPrefix(p, pre+"/")
+	}
+	ps := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	es := strings.Split(strings.TrimPrefix(pre, "/"), "/")
+	if len(ps) < len(es) {
+		return false
+	}
+	for i, e := range es {
+		switch {
+		case e == "*":
+			if ps[i] == "" {
+				return false
+			}
+		case e != ps[i]:
+			return false
+		}
+	}
+	return true
 }
 
 // validateStageUIAddr requires a loopback host:port (see the file header).

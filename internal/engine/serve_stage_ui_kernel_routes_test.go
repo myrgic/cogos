@@ -375,10 +375,12 @@ func TestStageUIKernelRouteOwnPrefixMustBeOwned(t *testing.T) {
 
 func TestStageUIPatternPrefix(t *testing.T) {
 	for in, want := range map[string]string{
-		"GET /v1/rooms/{room}/entries": "/v1/rooms",
+		"GET /v1/rooms/{room}/entries": "/v1/rooms/*/entries",
 		"/v1/rooms/{rest...}":          "/v1/rooms",
-		"POST example.com/r/{key}":     "/r",
-		"GET /v1/{group}/x":            "/v1",
+		"POST example.com/r/{key}":     "/r/*",
+		"GET /v1/{group}/x":            "/v1/*/x",
+		"GET /r/{key}/board.json":      "/r/*/board.json",
+		"GET /r/{key}/{$}":             "/r/*",
 		"GET /mcp":                     "/mcp",
 	} {
 		if got := stageUIPatternPrefix(in); got != want {
