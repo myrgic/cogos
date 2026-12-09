@@ -889,6 +889,45 @@ func (st *RoomBoardStore) Archive(roomID string) []*room.Item {
 	return out
 }
 
+// BoardByAlias returns the folded board and display name of the live room
+// that carries alias. The Stage mirrors each of its rooms into the kernel with
+// its own room id as the alias (board_sync.py ensure_room), so a Stage key's
+// room (ShareLink.Room) names its kernel room this way. name is the newest
+// spec's display label, or the genesis label when a later spec carries none
+// (Spec.Name is set at genesis only). ok is false when no live room carries
+// alias.
+func (st *RoomBoardStore) BoardByAlias(alias string) (board *room.Board, name string, ok bool) {
+	if alias == "" {
+		return nil, "", false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	id, found := st.aliases[alias]
+	if !found {
+		return nil, "", false
+	}
+	rec := st.rooms[id]
+	if rec == nil {
+		return nil, "", false
+	}
+	st.ensureFoldedLocked(rec)
+	if rec.board == nil {
+		return nil, "", false
+	}
+	if rec.spec != nil {
+		name = rec.spec.Name
+	}
+	if name == "" {
+		for _, e := range rec.entries {
+			if e.Kind == room.KindGenesis {
+				name, _ = e.Body["name"].(string)
+				break
+			}
+		}
+	}
+	return rec.board, name, true
+}
+
 // Spec returns the room's latest accepted spec.
 func (st *RoomBoardStore) Spec(roomID string) (*room.Spec, bool) {
 	st.mu.RLock()
