@@ -35,10 +35,58 @@ func TestRoomWaitTimeoutReturnsNonNilEntries(t *testing.T) {
 	}
 }
 
-// TestRoomWaitTimeoutEntriesAgreeWithHeads: heads and entries returned from the timeout branch must agree. An
-// append that lands after the timer fires but before the post-timeout re-read must be returned in entries AND
-// reflected in heads. Before the fix the timeout branch returned the new heads with nil entries, so a
-// resuming caller (after=heads) skipped that entry permanently.
+// TestRoomWaitAppendWakeReturnsConsistentEntriesAndHeads: a waiter woken by a real append (the <-ch case) must return
+// every entry the returned heads cover. This is the consistency guarantee the timeout branch also relies on.
+//
+// Honest limit: an append always closes the notify channel, so a timed append wakes the waiter through <-ch and never
+// reaches the wctx.Done() timeout branch. The timeout-branch race (an append landing between the timer firing and the
+// RLock re-read) cannot be forced from a test without a production seam. That branch's lock discipline is guarded by
+// code review and by the reintroduced-bug mutant, not by this test.
+func TestRoomWaitAppendWakeReturnsConsistentEntriesAndHeads(t *testing.T) {
+	srv := newGrantAuthTestServer(t)
+	f := newRoomStoreFixture(t)
+	if err := srv.roomBoard.ConfigureNodeKey(f.certDir); err != nil {
+		t.Fatalf("ConfigureNodeKey: %v", err)
+	}
+	roomID := mustCreateWaitTestRoom(t, srv, "wait-wake")
+	before, _ := srv.roomBoard.Heads(roomID)
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_, _, _ = srv.roomBoard.ApplyOp(roomID, "create", "",
+			map[string]any{"text": "late item", "section": "tasks", "state": "open"},
+			RoomCaller{Actor: "chaz", Admin: true})
+	}()
+	entries, heads, ok := srv.roomBoard.WaitAfter(context.Background(), roomID, before, 5*time.Second)
+	if !ok {
+		t.Fatal("WaitAfter: room not found")
+	}
+	if len(entries) == 0 {
+		t.Fatal("append-woken wait returned no entries; the append should have been delivered")
+	}
+	for log, seq := range heads {
+		if seq <= before[log] {
+			continue
+		}
+		found := false
+		for _, e := range entries {
+			if e.Log == log && e.Seq == seq {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("heads advanced to %s=%d but entries omit it: a resuming caller would skip that entry", log, seq)
+		}
+	}
+	resumed, _, _ := srv.roomBoard.WaitAfter(context.Background(), roomID, heads, 0)
+	for _, e := range resumed {
+		for _, r := range entries {
+			if e.Log == r.Log && e.Seq == r.Seq {
+				t.Fatalf("resume from heads re-delivered %s/%d already returned on wake", e.Log, e.Seq)
+			}
+		}
+	}
+}
 //
 // The race is made deterministic: the cursor is taken, the wait is started with a very short timeout, and the
 // append is issued from a goroutine that blocks on a channel the test closes only once WaitAfter has returned.
@@ -177,5 +225,49 @@ func TestRoomWaitHTTPRejectsNonFiniteWaitS(t *testing.T) {
 		if status != http.StatusBadRequest {
 			t.Errorf("wait_s=%s: status %d; want 400", v, status)
 		}
+	}
+}
+
+// TestParseRoomWaitTimeoutBounds pins the wait_s rules directly. The HTTP tests can only prove a hold happened, so
+// this asserts the exact clamp value for huge finite input (the float-space clamp is what stops 1e30 overflowing
+// time.Duration negative and skipping the hold) and each rejection.
+func TestParseRoomWaitTimeoutBounds(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"zero is an immediate poll", "0", 0, false},
+		{"valid mid-range", "12.5", 12500 * time.Millisecond, false},
+		{"exact cap accepted", "50", roomWaitMaxTimeout, false},
+		{"over cap clamps to 50s", "500", roomWaitMaxTimeout, false},
+		{"huge finite clamps, does not overflow", "1e30", roomWaitMaxTimeout, false},
+		{"max float clamps", "1.7976931348623157e308", roomWaitMaxTimeout, false},
+		{"NaN rejected", "NaN", 0, true},
+		{"+Inf rejected", "+Inf", 0, true},
+		{"-Inf rejected", "-Inf", 0, true},
+		{"negative rejected", "-1", 0, true},
+		{"garbage rejected", "abc", 0, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseRoomWaitTimeout(c.raw)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("parseRoomWaitTimeout(%q) = %v, nil; want error", c.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseRoomWaitTimeout(%q) error: %v", c.raw, err)
+			}
+			if got != c.want {
+				t.Fatalf("parseRoomWaitTimeout(%q) = %v; want %v", c.raw, got, c.want)
+			}
+		})
+	}
+	if roomWaitMaxTimeout != 50*time.Second {
+		t.Fatalf("roomWaitMaxTimeout = %v; the documented cap is 50s", roomWaitMaxTimeout)
 	}
 }
