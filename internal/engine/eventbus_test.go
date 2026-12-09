@@ -557,3 +557,38 @@ func TestParseSinceDuration(t *testing.T) {
 		t.Errorf("ParseSinceDuration accepted garbage")
 	}
 }
+
+// A subscriber cancelled while events are being published must never see its
+// channel closed under a send (a send on a closed channel panics; under -race
+// the close/send pair is also reported). Publish and removeSub now order
+// themselves on the broker lock.
+func TestEventBroker_CancelDuringPublish_NoSendOnClosed(t *testing.T) {
+	b := newBrokerForTest(t, 64, 1)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for p := 0; p < 4; p++ {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				b.Publish(mkEnv("s", fmt.Sprintf("t.%d", p), "test", time.Now().Add(time.Duration(i))))
+			}
+		}(p)
+	}
+	for i := 0; i < 200; i++ {
+		sub, err := b.Subscribe(context.Background(), EventFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub.Cancel()
+		for range sub.Events { // drains until removeSub closes it
+		}
+	}
+	close(stop)
+	wg.Wait()
+}

@@ -167,6 +167,12 @@ type CompletionRequest struct {
 	// Stop sequences that terminate generation.
 	Stop []string `json:"stop,omitempty"`
 
+	// ReasoningEffort is an OpenAI-compatible reasoning-model knob, forwarded verbatim from the
+	// HTTP request's oaiChatRequest.ReasoningEffort with no default and no validation (serve.go).
+	// nil means the caller didn't ask, and no provider should behave differently than before this
+	// field existed.
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
+
 	// Tools defines MCP tool definitions the model can invoke. For OpenAI /
 	// Anthropic HTTP providers these are forwarded to the upstream API so
 	// the model can emit tool_use events. The full list includes both

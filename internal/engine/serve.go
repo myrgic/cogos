@@ -39,6 +39,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/myrgic/cogos/internal/providers/vitalsretention"
 	"log/slog"
 	"net"
 	"net/http"
@@ -69,6 +70,16 @@ type Server struct {
 	// reaperStop ends the session reaper started by Start (nil until then).
 	reaperMu   sync.Mutex
 	reaperStop context.CancelFunc
+	// bgWG is a PER-GENERATION WaitGroup (k4-delta-review4: a single shared sync.WaitGroup reused across
+	// restarts panics -- "WaitGroup is reused before previous Wait has returned" -- if a startBackground
+	// races a stopBackground still waiting on the prior generation's loops). startBackground allocates a
+	// fresh *sync.WaitGroup under reaperMu each time it (re)starts the background loops; stopBackground
+	// reads it under the lock, releases the lock, then Waits on THAT instance only -- never on whatever a
+	// concurrent restart might allocate next. Joined so a shutdown waits for the OAuth journal flusher's
+	// final flush before returning (k4-followups-review S1) -- NOT every background loop: the session
+	// reaper, run executor and managed-session reaper only get their context cancelled (k4-delta-review6
+	// nit) and are not waited on, since none of them has a final write that must land before exit.
+	bgWG *sync.WaitGroup
 	// Stage UI listener (serve_stage_ui.go); nil unless stage_ui.addr is set.
 	stageUIMu    sync.Mutex
 	stageUISrv   *http.Server
@@ -123,6 +134,22 @@ type Server struct {
 	// (Stage room/home keys, device cookies). Never consulted as a grant; see
 	// serve_share_links.go.
 	shareLinks *ShareLinkStore
+
+	// responses is the /v1/responses conversation index over the
+	// content-addressed log (serve_responses_store.go), built on first use.
+	responses     *responseLog
+	responsesOnce sync.Once
+
+	// oauth is the ledger-backed OAuth grant/token store (serve_oauth_store.go),
+	// bucket identity-oauth. Separate from identityGrants on purpose: an OAuth
+	// token must never satisfy the :6932 grant gate. Non-nil after NewServer;
+	// the routes that use it are opt-in (oauth.enabled, serve_oauth.go).
+	oauth *OAuthStore
+	// oauthAS holds the in-memory authorization-endpoint state (pending
+	// consent requests, CIMD fetcher; serve_oauth_authorize.go). Built lazily
+	// via asState(); oauthASOnce guards that.
+	oauthAS     *oauthASState
+	oauthASOnce sync.Once
 
 	// runBoard is the ledger-backed kernel run board (run_board.go), served at
 	// /v1/runs. Non-nil after NewServer.
@@ -200,6 +227,14 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// handlers don't need nil-safety for the common case; tests can
 	// override via the exported fields if they want an isolated fixture.
 	s.busSessions = NewBusSessionManager(cfg.WorkspaceRoot)
+	setProcessVitalsBus(s.busSessions)
+	// RFC-040: key vitals files by this machine's node_id instead of the
+	// hostname, which a laptop changes with the network (nodemarker.go in
+	// vitalsretention folds the old hostname directories in at read time).
+	if process != nil && process.NodeID != "" {
+		nodeID := process.NodeID
+		vitalsretention.SetNodeKeySource(vitalsretention.NodeKeyFunc(func() string { return nodeID }))
+	}
 	s.spanEmitter = &serverSpanEmitter{bus: s.busSessions}
 
 	// Piece 1: install the dashboard chat inlet handler on the engine's bus
@@ -258,6 +293,12 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 		shareLinks = NewShareLinkStoreWithLedger(cfg.WorkspaceRoot)
 	}
 	s.shareLinks = shareLinks
+	oauthStore, err := RebuildOAuthStoreFromLedger(cfg.WorkspaceRoot)
+	if err != nil {
+		slog.Warn("serve: oauth ledger rebuild failed; starting with an empty oauth store", "err", err)
+		oauthStore = NewOAuthStoreWithLedger(cfg.WorkspaceRoot)
+	}
+	s.oauth = oauthStore
 	// The run board folds from the `runs` ledger bucket; a partial store from
 	// a failed replay is kept (dropping it would hide recorded runs).
 	runBoard, err := RebuildRunBoardStoreFromLedger(cfg.WorkspaceRoot)
@@ -311,9 +352,14 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.route(mux, "PATCH /v1/settings/context", s.handlePatchContextSettings)
 	s.route(mux, "POST /v1/chat/completions", s.handleChat)
 	s.route(mux, "POST /v1/messages", s.handleAnthropicMessages)
+	s.route(mux, "POST /v1/responses", s.handleResponses)
+	s.route(mux, "GET /v1/responses/{id}", s.handleGetResponse)
+	s.route(mux, "DELETE /v1/responses/{id}", s.handleDeleteResponse)
 	s.route(mux, "GET /v1/hud/state", s.handleHUDState)
 	s.route(mux, "GET /v1/proprioceptive", s.handleProprioceptive)
 	s.route(mux, "GET /v1/ledger", s.handleLedger)
+	s.route(mux, "POST /v1/ledger/append", s.handleLedgerAppend)
+	s.route(mux, "GET /v1/ledger/entry", s.handleLedgerEntry)
 	s.route(mux, "GET /v1/traces", s.handleTraces)
 	s.route(mux, "GET /v1/lightcone", s.handleLightCone)
 	s.route(mux, "POST /v1/context/foveated", s.handleFoveatedContext)
@@ -374,6 +420,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.registerRunRoutes(mux)
 	s.registerRoomRoutes(mux)
 	s.registerPairingRoutes(mux)
+	s.registerOAuthRoutes(mux)
 
 	// Phase 1B: peer-awareness packet endpoint (READ side of the 4E
 	// ambient-awareness loop; Phase 1A populates channel.<sid>.activity).
@@ -669,8 +716,11 @@ func (s *Server) startBackground() {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	s.reaperStop = stop
+	wg := new(sync.WaitGroup) // this generation's WaitGroup; see bgWG's doc comment
+	s.bgWG = wg
 	s.startSessionReaper(ctx, defaultSessionReapTTL, defaultSessionReapInterval)
 	s.startRunExecutorLocked(ctx)
+	s.startOAuthJournalFlusher(ctx, wg, oauthJournalFlushInterval)
 	// ADR-093 §4: the managed-session reaper (idle_timeout + client leases),
 	// the kernel's backstop for session end-of-life (managed_session_reaper.go).
 	if s.managedSessions != nil {
@@ -733,13 +783,22 @@ func (s *Server) backgroundRunning() bool {
 
 // stopBackground stops what startBackground started (idempotent): cancelling
 // reaperStop ends the serving-lifetime context, so both the session reaper and
-// every run host loop stop.
+// every run host loop stop. It then WAITS for the OAuth journal flusher's final
+// flush specifically (k4-delta-review S1) -- so a revocation queued right
+// before shutdown reaches the ledger before this call returns, instead of
+// racing process exit. The other background loops (session reaper, run
+// executor, managed-session reaper) are only cancelled, not joined (k4-delta-
+// review6 nit): none of them has a final write that needs to land before exit.
 func (s *Server) stopBackground() {
 	s.reaperMu.Lock()
-	defer s.reaperMu.Unlock()
+	wg := s.bgWG
 	if s.reaperStop != nil {
 		s.reaperStop()
 		s.reaperStop = nil
+	}
+	s.reaperMu.Unlock()
+	if wg != nil {
+		wg.Wait() // waits on THIS generation only -- a concurrent restart's new WaitGroup is untouched
 	}
 }
 
@@ -1022,6 +1081,16 @@ type oaiChatRequest struct {
 	User                string              `json:"user,omitempty"`
 	N                   *int                `json:"n,omitempty"`
 	StreamOptions       *oaiStreamOpts      `json:"stream_options,omitempty"`
+	// ReasoningEffort is an OpenAI-compatible reasoning-model knob ("none", "minimal", "low",
+	// "medium", "high", ...; accepted values vary by backend). Forwarded verbatim to the provider
+	// with NO default and NO validation here: an absent field changes nothing for any existing
+	// caller, and a caller that sends "none" gets exactly that through to the backend (see
+	// buildOpenAIRequest and OpenAICompatProvider.marshalRequest's defaultOptions merge, which
+	// still applies when this field is absent). Added 2026-12-07: a per-request reasoning toggle
+	// was previously only available as a provider-level default_options.reasoning_effort override
+	// (provider_openai.go), which is all-callers-or-none; this lets one caller ask for it without
+	// changing every other caller's behavior.
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 }
 
 // oaiStreamOpts carries OpenAI stream_options (e.g. include_usage).
@@ -1301,17 +1370,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	creq := &CompletionRequest{
-		MaxTokens:     maxToks,
-		Temperature:   req.Temperature,
-		TopP:          req.TopP,
-		Stop:          req.Stop,
-		InteractionID: block.ID,
+		MaxTokens:       maxToks,
+		Temperature:     req.Temperature,
+		TopP:            req.TopP,
+		Stop:            req.Stop,
+		ReasoningEffort: req.ReasoningEffort,
+		InteractionID:   block.ID,
 		Metadata: RequestMetadata{
 			RequestID:    uuid.New().String(),
 			ProcessState: "active", // chat requests are always active interactions
 			Priority:     PriorityNormal,
 			Source:       "http",
 		},
+	}
+	if isResponsesSurface(r.Context()) {
+		creq.Metadata.Source = "http-responses"
 	}
 
 	// Convert OpenAI-format tool definitions to internal ToolDefinition and
@@ -1802,6 +1875,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		turn.Usage.RequestID = creq.Metadata.RequestID
 		turn.Usage.WallMS = turn.DurationMs
 	}
+	// Bound the metric label to the live router's known ids (anything else folds into "other"). Set
+	// before RecordTurn; the raw client model stays on turn.Model for the sidecar and ledger only.
+	turn.TokenSpendModel = tokenSpendModelLabel(s.router, turn.Model)
 	if err := s.process.RecordTurn(turn); err != nil {
 		slog.Warn("chat: RecordTurn failed", "err", err, "session", turn.SessionID)
 	}

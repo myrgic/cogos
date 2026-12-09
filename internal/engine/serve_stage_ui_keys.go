@@ -112,6 +112,9 @@ type KeyShadowStats struct {
 	Disagreements      int64  `json:"disagreements"`
 	SkippedPair        int64  `json:"skipped_pair"`
 	SkippedNoStore     int64  `json:"skipped_no_store"`
+
+	// Connector is stage_ui.connector_auth's counters; absent when it is off.
+	Connector *ConnectorAuthStats `json:"connector,omitempty"`
 }
 
 func (k *keyShadow) stats(mode string) KeyShadowStats {
@@ -231,11 +234,15 @@ func (s *Server) handleKeyShadowStats(w http.ResponseWriter, r *http.Request) {
 	s.stageUIMu.Lock()
 	g := s.stageUIGuard
 	s.stageUIMu.Unlock()
-	if g == nil || g.shadow == nil {
-		writeJSONResp(w, http.StatusOK, KeyShadowStats{Mode: StageUIKeysOff})
-		return
+	out := KeyShadowStats{Mode: StageUIKeysOff}
+	if g != nil && g.shadow != nil {
+		out = g.shadow.stats(g.keysMode)
 	}
-	writeJSONResp(w, http.StatusOK, g.shadow.stats(g.keysMode))
+	if g != nil && g.connector != nil {
+		cs := g.connector.stats()
+		out.Connector = &cs
+	}
+	writeJSONResp(w, http.StatusOK, out)
 }
 
 // stageHomeSurfacePrefix is the surface namespace of home keys (keys_sync.py:

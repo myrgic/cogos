@@ -32,6 +32,9 @@
 //
 //	local_auth: enforce           # off (default) | enforce
 //	local_actor: <operator>       # the actor a /local grant must name (enforce)
+//	connector_auth: shadow        # off (default) | shadow | enforce: the kernel checks
+//	                              # /mcp tokens and /mcp-connector/<key> keys at the edge
+//	connector_actor: claude-web   # the principal the key door admits (default claude-web)
 //
 // keys (P3b S4): "off" does nothing. "shadow" resolves the key segment of each
 // /r/ /k/ /h/ request against the share-link store and compares the kernel's
@@ -163,6 +166,8 @@ type StageUIConfig struct {
 	Keys           string   // key resolution mode: off (default) | shadow | enforce (S5)
 	LocalAuth      string   // /local grant mode: off (default) | enforce
 	LocalActor     string   // the actor a /local grant must name under enforce (empty refuses all)
+	ConnectorAuth  string   // connector door checks: off (default) | shadow | enforce (serve_stage_ui_connector.go)
+	ConnectorActor string   // the principal the /mcp-connector/<key> door admits; empty = claude-web
 
 	// Supervise, when enabled, makes the kernel start and keep the Python
 	// Stage upstream alive (stage_ui_supervisor.go). An absent block leaves the
@@ -180,6 +185,17 @@ type StageUIConfig struct {
 	// grants supplies the identity-grant registry for LocalAuth=enforce. Set
 	// by startStageUI; nil means no grant can verify (the guard fails closed).
 	grants func() *IdentityGrantRegistry
+
+	// oauthPublic supplies the handler for the four public OAuth AS paths
+	// (serve_oauth_public.go). Set by startStageUI; nil (or a nil handler,
+	// when oauth.enabled is off) means those paths are proxied like any other.
+	oauthPublic func() http.Handler
+
+	// oauth and oauthResource supply the OAuth store and the resource (token
+	// audience) for ConnectorAuth's /mcp check. Set by startStageUI; nil
+	// leaves the /mcp door undecided (the key door needs only shareLinks).
+	oauth         func() *OAuthStore
+	oauthResource func() string
 }
 
 // StageUISupervisorConfig is the resolved stage_ui.supervise block: the command
@@ -213,6 +229,8 @@ type stageUISection struct {
 	Keys           string                    `yaml:"keys"`
 	LocalAuth      string                    `yaml:"local_auth"`
 	LocalActor     string                    `yaml:"local_actor"`
+	ConnectorAuth  string                    `yaml:"connector_auth"`
+	ConnectorActor string                    `yaml:"connector_actor"`
 	Supervise      *stageUISupervisorSection `yaml:"supervise"`
 }
 
@@ -253,6 +271,12 @@ func applyStageUISection(cfg *Config, s *stageUISection) {
 	}
 	if s.LocalActor != "" {
 		cfg.StageUI.LocalActor = s.LocalActor
+	}
+	if s.ConnectorAuth != "" {
+		cfg.StageUI.ConnectorAuth = s.ConnectorAuth
+	}
+	if s.ConnectorActor != "" {
+		cfg.StageUI.ConnectorActor = s.ConnectorActor
 	}
 	if len(s.StaticPrefixes) > 0 {
 		cfg.StageUI.StaticPrefixes = s.StaticPrefixes
@@ -405,12 +429,27 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			slog.Warn("stage-ui: local_auth=enforce without a grant registry; every /local request will be refused")
 		}
 	}
+	connMode, connOK := normalizeStageUIConnectorAuthMode(c.ConnectorAuth)
+	if !connOK {
+		slog.Warn("stage-ui: unknown connector_auth mode, running as off", "connector_auth", c.ConnectorAuth)
+	}
+	if connMode != StageUIConnectorAuthOff {
+		links := c.shareLinks
+		if links == nil {
+			links = func() *ShareLinkStore { return nil }
+		}
+		guard.connector = newConnectorAuth(connMode, c.ConnectorActor, links, c.oauth, c.oauthResource)
+	}
 	prefixes := c.StaticPrefixes
 	if len(prefixes) == 0 {
 		prefixes = DefaultStageUIStaticPrefixes
 	}
 	owned := c.OwnedPrefixes
 	tally := newStageUITally()
+	var oauthPublic http.Handler
+	if c.oauthPublic != nil {
+		oauthPublic = c.oauthPublic()
+	}
 
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -457,6 +496,25 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 					return
 				}
 			}
+		}
+		if guard.connector != nil {
+			if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info != nil {
+				if v, decided := guard.connector.verdict(r, info); decided {
+					if !v.known && guard.connector.mode == StageUIConnectorAuthEnforce {
+						guard.connector.writeRefusal(w, r, v)
+						return
+					}
+					info.conn = &v
+				}
+			}
+		}
+		// The public OAuth AS paths (K5): answered by the kernel, after the
+		// guard (host/lockout) and before static and the proxy. Exact
+		// allowlist on the raw path; see serve_oauth_public.go. Never the
+		// prefix helper, never /v1/oauth/*.
+		if oauthPublic != nil && isOAuthListenerPath(r.URL.Path) {
+			oauthPublic.ServeHTTP(w, r)
+			return
 		}
 		clean := path.Clean(r.URL.Path)
 		if clean == stageUIStatsPath {
@@ -661,6 +719,9 @@ func (s *Server) startStageUI() {
 		return
 	}
 	c.grants = func() *IdentityGrantRegistry { return s.identityGrants }
+	c.oauthPublic = s.oauthPublicHandler
+	c.oauth = func() *OAuthStore { return s.oauth }
+	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	h, g, err := newStageUIHandlerG(c)
 	if err != nil {
 		slog.Error("stage-ui: disabled", "err", err)

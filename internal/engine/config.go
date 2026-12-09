@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -34,6 +35,12 @@ const (
 	// hardcoded limit — agentic workflows push dispatch budgets past any
 	// fixed number.
 	DefaultDispatchTimeoutCapSeconds = 600
+	// DefaultMCPSessionTimeoutSeconds is how long an MCP streamable-HTTP
+	// session may sit with no client request before the kernel closes it,
+	// when kernel.yaml sets no mcp_session_timeout_seconds. Without a bound,
+	// every client that went away without a DELETE kept its session and read
+	// goroutine for the life of the kernel (myrgic/cogos#755).
+	DefaultMCPSessionTimeoutSeconds = 1800
 )
 
 // hasUsableCogConfig reports whether dir looks like a real workspace root for
@@ -254,6 +261,15 @@ type Config struct {
 	// Configurable via max_tool_output_bytes in kernel.yaml.
 	MaxToolOutputBytes int
 
+	// MCPSessionTimeoutSeconds closes an MCP streamable-HTTP session after
+	// this many seconds with no client request. 0 means use
+	// DefaultMCPSessionTimeoutSeconds (30 min); a negative value disables
+	// the timeout (the pre-#755 behaviour: idle sessions are never closed).
+	// A client whose session expired gets 404 on its next request and must
+	// re-initialize, as the MCP spec requires. Configurable via
+	// mcp_session_timeout_seconds in kernel.yaml.
+	MCPSessionTimeoutSeconds int
+
 	// CoreInference is the node's declared N-tier inference contract.
 	// Loaded from .cog/config/core-inference.yaml; falls back to
 	// inference.DefaultCoreInferenceConfig() if the file is absent.
@@ -271,6 +287,35 @@ type Config struct {
 	// StageUI configures the opt-in Stage UI listener (serve_stage_ui.go).
 	// Zero value (empty Addr) means no listener.
 	StageUI StageUIConfig
+
+	// UIRoots is the optional `ui.roots:` list of artifact directories
+	// (serve_ui_artifacts.go). Empty means the single root $WORKSPACE/ui.
+	UIRoots []UIRootConfig
+
+	// OAuth configures the OAuth Authorization Server surface (serve_oauth.go).
+	// Zero value (Enabled false) registers none of it.
+	OAuth OAuthConfig
+}
+
+// UIRootConfig is one directory of workspace-hosted UI artifacts.
+type UIRootConfig struct {
+	// Path is the absolute directory (a relative path is resolved against the
+	// workspace root).
+	Path string
+	// Only limits this root to the named artifacts. Empty means every one.
+	Only []string
+	// LocalOnly pins every artifact in this root to local exposure, whatever
+	// its artifact.json says.
+	LocalOnly bool
+}
+
+// uiConfigSection is the optional `ui:` block of kernel.yaml.
+type uiConfigSection struct {
+	Roots []struct {
+		Path      string   `yaml:"path"`
+		Only      []string `yaml:"only"`
+		LocalOnly bool     `yaml:"local_only"`
+	} `yaml:"roots"`
 }
 
 // kernelConfigSection holds settings that can appear at the top level or inside v3:.
@@ -317,6 +362,10 @@ type kernelConfigSection struct {
 	// Floor: MinToolOutputBytes (4 KiB).
 	MaxToolOutputBytes int `yaml:"max_tool_output_bytes,omitempty"`
 
+	// MCPSessionTimeoutSeconds bounds idle MCP sessions. 0 means use
+	// DefaultMCPSessionTimeoutSeconds; negative disables the timeout.
+	MCPSessionTimeoutSeconds int `yaml:"mcp_session_timeout_seconds,omitempty"`
+
 	// Routing holds optional routing knobs from kernel.yaml. Currently only
 	// the per-provider model deny table.
 	Routing *routingConfig `yaml:"routing"`
@@ -327,6 +376,12 @@ type kernelConfigSection struct {
 
 	// StageUI is the optional `stage_ui:` block (serve_stage_ui.go).
 	StageUI *stageUISection `yaml:"stage_ui"`
+
+	// UI is the optional `ui:` block (serve_ui_artifacts.go).
+	UI *uiConfigSection `yaml:"ui"`
+
+	// OAuth is the optional `oauth:` block (serve_oauth.go).
+	OAuth *oauthConfigSection `yaml:"oauth"`
 }
 
 // routingConfig holds the optional `routing:` section of kernel.yaml.
@@ -510,14 +565,41 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 		cfg.Mod3URL = s.Mod3URL
 	}
 	applyStageUISection(cfg, s.StageUI)
+	applyUISection(cfg, s.UI)
+	applyOAuthSection(cfg, s.OAuth)
 	if s.MaxToolOutputBytes != 0 {
 		cfg.MaxToolOutputBytes = s.MaxToolOutputBytes
+	}
+	if s.MCPSessionTimeoutSeconds != 0 {
+		cfg.MCPSessionTimeoutSeconds = s.MCPSessionTimeoutSeconds
 	}
 	if s.ManagedSessions != nil {
 		cfg.ManagedSessions = s.ManagedSessions
 	}
 	if s.Routing != nil && len(s.Routing.Deny) > 0 {
 		cfg.RoutingDeny = s.Routing.Deny
+	}
+}
+
+// applyUISection overlays a kernel.yaml ui block onto cfg. Roots with an empty
+// path are skipped; relative paths resolve against the workspace root.
+func applyUISection(cfg *Config, s *uiConfigSection) {
+	if s == nil || len(s.Roots) == 0 {
+		return
+	}
+	var roots []UIRootConfig
+	for _, r := range s.Roots {
+		if strings.TrimSpace(r.Path) == "" {
+			continue
+		}
+		p := r.Path
+		if !filepath.IsAbs(p) && !strings.HasPrefix(p, `\\`) {
+			p = filepath.Join(cfg.WorkspaceRoot, p)
+		}
+		roots = append(roots, UIRootConfig{Path: p, Only: r.Only, LocalOnly: r.LocalOnly})
+	}
+	if len(roots) > 0 {
+		cfg.UIRoots = roots
 	}
 }
 
