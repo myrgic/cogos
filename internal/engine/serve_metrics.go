@@ -19,8 +19,10 @@ package engine
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // prometheusContentType is the exact Content-Type the Prometheus text
@@ -34,7 +36,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	snap := buildKernelHealthSnapshotPeek(r.Context())
 
 	w.Header().Set("Content-Type", prometheusContentType)
-	_, _ = w.Write([]byte(renderPrometheusMetrics(snap)))
+	_, _ = w.Write([]byte(renderPrometheusMetrics(snap) + renderTokenSpendMetrics()))
 }
 
 // promMetric describes one exposition-format metric block: HELP + TYPE
@@ -209,6 +211,128 @@ func renderPrometheusMetrics(snap KernelHealthSnapshot) string {
 		fmt.Fprintf(&b, "# HELP %s %s\n", m.name, m.help)
 		fmt.Fprintf(&b, "# TYPE %s %s\n", m.name, m.mtype)
 		fmt.Fprintf(&b, "%s %s\n", m.name, m.value)
+	}
+	return b.String()
+}
+
+// tokenSpendKey identifies one cogos_tokens_spent_total label set.
+type tokenSpendKey struct {
+	provider string
+	model    string
+}
+
+// tokenSpendOtherModel is the single bucket every unrecognised model id is metered under. A client-supplied
+// model string that the live router does not know must never become its own metric series.
+const tokenSpendOtherModel = "other"
+
+// tokenSpendMaxSeries is a hard ceiling on distinct (provider, model) keys the accumulator will hold. Past it,
+// new keys fold into the "other" model bucket for their provider. It is defense in depth behind the
+// router-bounded label: even if a caller ever reaches recordTokenSpend with an unbounded model string, the
+// map and the /metrics output stay bounded.
+const tokenSpendMaxSeries = 256
+
+// tokenSpendModelLabel returns the bounded metric label for a model id. The label must come from a FINITE set:
+// the ids the kernel advertises (AvailableModelIDs: the static intent/local alias tables plus the registered
+// provider names). IsKnownModel is NOT used here: it admits open patterns (any "claude-*" id when a frontier
+// provider is registered, any "<provider>/<anything>" composite), so a client could mint unbounded series by
+// varying the suffix. Anything outside the advertised set folds to tokenSpendOtherModel. An empty model
+// (provider-default routing) stays empty so it is not metered as a fabricated model name.
+func tokenSpendModelLabel(router Router, model string) string {
+	if model == "" {
+		return ""
+	}
+	for _, id := range AvailableModelIDs(router) {
+		if id == model {
+			return model
+		}
+	}
+	return tokenSpendOtherModel
+}
+
+// tokenSpend is the process-lifetime token accumulator fed by RecordTurn.
+// Guarded by tokenSpendMu: RecordTurn and the /metrics renderer run
+// concurrently. Counts reset on kernel restart (Prometheus counter
+// semantics: a reset is a normal counter discontinuity).
+var (
+	tokenSpendMu sync.Mutex
+	tokenSpend   = map[tokenSpendKey]*TurnUsage{}
+)
+
+// recordTokenSpend adds one turn's usage to the per-(provider, model)
+// accumulator. A zero usage (errored turn, no provider usage) is a no-op,
+// so nothing is fabricated.
+func recordTokenSpend(provider, model string, u TurnUsage) {
+	if u == (TurnUsage{}) {
+		return
+	}
+	tokenSpendMu.Lock()
+	defer tokenSpendMu.Unlock()
+	k := tokenSpendKey{provider: provider, model: model}
+	acc := tokenSpend[k]
+	if acc == nil {
+		if len(tokenSpend) >= tokenSpendMaxSeries {
+			// Over the ceiling: fold into the provider's "other" bucket rather than mint a new series.
+			k = tokenSpendKey{provider: provider, model: tokenSpendOtherModel}
+			acc = tokenSpend[k]
+		}
+		if acc == nil {
+			acc = &TurnUsage{}
+			tokenSpend[k] = acc
+		}
+	}
+	acc.InputTokens += u.InputTokens
+	acc.OutputTokens += u.OutputTokens
+	acc.CacheReadTokens += u.CacheReadTokens
+	acc.CacheWriteTokens += u.CacheWriteTokens
+}
+
+// promLabelEscaper escapes a Prometheus label value per the text exposition format: backslash, double quote
+// and newline are the only escapes defined. Go's %q emits \x.. and \u.... sequences that strict scrapers reject,
+// which would fail the whole scrape over one control character in a model string.
+var promLabelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+
+// renderTokenSpendMetrics renders the cogos_tokens_spent_total counter
+// family, one series per (provider, model, kind). Kept separate from
+// renderPrometheusMetrics because it is a labeled family, not the
+// one-sample-per-block shape that renderPrometheusMetrics enforces.
+// Empty when no turn has recorded usage yet (no fabricated zero series).
+func renderTokenSpendMetrics() string {
+	tokenSpendMu.Lock()
+	keys := make([]tokenSpendKey, 0, len(tokenSpend))
+	snap := make(map[tokenSpendKey]TurnUsage, len(tokenSpend))
+	for k, v := range tokenSpend {
+		keys = append(keys, k)
+		snap[k] = *v
+	}
+	tokenSpendMu.Unlock()
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].provider != keys[j].provider {
+			return keys[i].provider < keys[j].provider
+		}
+		return keys[i].model < keys[j].model
+	})
+
+	var b strings.Builder
+	const name = "cogos_tokens_spent_total"
+	fmt.Fprintf(&b, "# HELP %s Cumulative provider tokens spent per provider, model, and kind, since kernel process start (rolled up from turn usage in RecordTurn).\n", name)
+	fmt.Fprintf(&b, "# TYPE %s counter\n", name)
+	for _, k := range keys {
+		u := snap[k]
+		for _, kv := range []struct {
+			kind string
+			n    int
+		}{
+			{"input", u.InputTokens},
+			{"output", u.OutputTokens},
+			{"cache_read", u.CacheReadTokens},
+			{"cache_write", u.CacheWriteTokens},
+		} {
+			fmt.Fprintf(&b, "%s{provider=\"%s\",model=\"%s\",kind=\"%s\"} %d\n", name,
+				promLabelEscaper.Replace(k.provider), promLabelEscaper.Replace(k.model), kv.kind, kv.n)
+		}
 	}
 	return b.String()
 }

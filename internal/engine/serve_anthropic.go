@@ -606,6 +606,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		turn.Usage.RequestID = creq.Metadata.RequestID
 		turn.Usage.WallMS = turn.DurationMs
 	}
+	turn.TokenSpendModel = tokenSpendModelLabel(s.router, turn.Model)
 	if err := s.process.RecordTurn(turn); err != nil {
 		slog.Warn("anthropic: RecordTurn failed", "err", err, "session", turn.SessionID)
 	}

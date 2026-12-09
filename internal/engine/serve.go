@@ -1875,6 +1875,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		turn.Usage.RequestID = creq.Metadata.RequestID
 		turn.Usage.WallMS = turn.DurationMs
 	}
+	// Bound the metric label to the live router's known ids (anything else folds into "other"). Set
+	// before RecordTurn; the raw client model stays on turn.Model for the sidecar and ledger only.
+	turn.TokenSpendModel = tokenSpendModelLabel(s.router, turn.Model)
 	if err := s.process.RecordTurn(turn); err != nil {
 		slog.Warn("chat: RecordTurn failed", "err", err, "session", turn.SessionID)
 	}

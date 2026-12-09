@@ -151,7 +151,7 @@ Total sites: 265  (cog: 110, home: 2, elsewhere: 13, unanchored: 98, dynamic: 42
 | `<TempDir>` | (*modalityProxy).playAudio (`os.CreateTemp`) | internal/engine/mcp_modality_proxy.go:853 | internal:engine |
 | `<TempDir>` | streamFetch (`os.CreateTemp`) | internal/engine/remote_hydrate_spike.go:195 | internal:engine |
 | `<TempDir>` | streamFetch (`io.Copy`) | internal/engine/remote_hydrate_spike.go:204 | internal:engine |
-| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1629 | internal:engine |
+| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1640 | internal:engine |
 | `<TempDir>` | (*Server).handleBlockPut (`os.CreateTemp`) | internal/engine/serve_blocks.go:184 | internal:engine |
 | `<TempDir>` | (*Server).handleBlockPut (`io.Copy`) | internal/engine/serve_blocks.go:195 | internal:engine |
 | `<TempDir>` | writeTempMCPConfig (`os.CreateTemp`) | internal/engine/serve_claude_code.go:460 | internal:engine |
@@ -166,10 +166,10 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 
 | pattern | writer func | file:line | subsystem |
 |---|---|---|---|
-| `dirname({p.OriginalPath})` | runBlobsCmd (`os.MkdirAll`) | internal/engine/blobs_cmd.go:251 | internal:engine |
-| `{p.OriginalPath}` | runBlobsCmd (`os.WriteFile`) | internal/engine/blobs_cmd.go:255 | internal:engine |
-| `dirname({path})` | func literal (line 432) (`os.MkdirAll`) | internal/engine/blobs_cmd.go:433 | internal:engine |
-| `{path}` | func literal (line 432) (`os.WriteFile`) | internal/engine/blobs_cmd.go:436 | internal:engine |
+| `dirname({p.OriginalPath})` | runBlobsCmd (`os.MkdirAll`) | internal/engine/blobs_cmd.go:252 | internal:engine |
+| `{p.OriginalPath}` | runBlobsCmd (`os.WriteFile`) | internal/engine/blobs_cmd.go:256 | internal:engine |
+| `dirname({path})` | func literal (line 449) (`os.MkdirAll`) | internal/engine/blobs_cmd.go:450 | internal:engine |
+| `{path}` | func literal (line 449) (`os.WriteFile`) | internal/engine/blobs_cmd.go:453 | internal:engine |
 | `{path}` | (*BlobStore).WritePointer (`os.WriteFile`) | internal/engine/blobstore.go:273 | internal:engine |
 | `:memory:` | func literal (line 49) (`sql.Open(sqlite3)`) | internal/engine/build_tags.go:50 | internal:engine |
 | `dirname({eventsFile})/events.rotate.lock` | acquireRotateLock (`os.OpenFile`) | internal/engine/bus_snapshot_crash.go:44 | internal:engine |
@@ -219,10 +219,10 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{s.LogFile}` | (*stageUISupervisor).startChild (`os.OpenFile`) | internal/engine/stage_ui_supervisor.go:552 | internal:engine |
 | `dirname({s.PidFile})` | writePidFile (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:981 | internal:engine |
 | `{s.PidFile}` | writePidFile (`os.WriteFile`) | internal/engine/stage_ui_supervisor.go:985 | internal:engine |
-| `<call:turnSidecarPath>.tmp` | PatchTurnSpeculative (`os.Create`) | internal/engine/turn_storage.go:250 | internal:engine |
-| `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:263 | internal:engine |
-| `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:352 | internal:engine |
-| `<call:turnSidecarPath>` | appendTurnSidecar (`os.OpenFile`) | internal/engine/turn_storage.go:361 | internal:engine |
+| `<call:turnSidecarPath>.tmp` | PatchTurnSpeculative (`os.Create`) | internal/engine/turn_storage.go:254 | internal:engine |
+| `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:267 | internal:engine |
+| `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:356 | internal:engine |
+| `<call:turnSidecarPath>` | appendTurnSidecar (`os.OpenFile`) | internal/engine/turn_storage.go:365 | internal:engine |
 | `{path}.tmp` | writeFileAtomic (`os.WriteFile`) | internal/eval/mcp_tools.go:450 | internal:eval |
 | `{path}` | writeFileAtomic (`os.Rename`) | internal/eval/mcp_tools.go:453 | internal:eval |
 | `{path}` | bumpPinFile (`os.WriteFile`) | internal/providers/pin/pin.go:717 | provider:pin |
@@ -278,7 +278,7 @@ These sites write to disk but this tool could not structurally resolve their pat
 | `<call:idx.metaPath>` | (*Index).writeMetaFileLocked (`os.Rename`) | internal/conversations/index.go:1127 | internal:conversations |
 | `<call:idx.turnsPath><call:fmt.Sprintf>` | (*Index).writeTurnsFileLocked (`os.WriteFile`) | internal/conversations/index.go:1259 | internal:conversations |
 | `<call:idx.turnsPath>` | (*Index).writeTurnsFileLocked (`os.Rename`) | internal/conversations/index.go:1262 | internal:conversations |
-| `<expr>` | runBlobsCmd (`os.WriteFile`) | internal/engine/blobs_cmd.go:168 | internal:engine |
+| `<expr>` | runBlobsCmd (`os.WriteFile`) | internal/engine/blobs_cmd.go:169 | internal:engine |
 | `dirname(<call:bs.blobPath>)` | (*BlobStore).Store (`os.MkdirAll`) | internal/engine/blobstore.go:89 | internal:engine |
 | `<call:bs.blobPath>.tmp` | (*BlobStore).Store (`os.WriteFile`) | internal/engine/blobstore.go:95 | internal:engine |
 | `<call:bs.blobPath>` | (*BlobStore).Store (`os.Rename`) | internal/engine/blobstore.go:98 | internal:engine |
