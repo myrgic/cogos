@@ -282,15 +282,17 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 			name: "blobstore.go bs.root — chased through NewBlobStore's constructor to <WorkspaceRoot>/.cog/blobs",
 			gate: `internal/engine/blobstore.go:66,72,273,290 — ".cog/blobs/**" binned 'elsewhere' as {bs.root}`,
 			check: func(t *testing.T) {
-				s, ok := find("internal/engine/blobstore.go", 66)
+				// Lines moved when streaming ingest was added (myrgic/cogos#773):
+				// Init's MkdirAll 66 -> 68, appendManifest's OpenFile 290 -> 429.
+				s, ok := find("internal/engine/blobstore.go", 68)
 				if !ok {
-					t.Fatal("blobstore.go:66 (os.MkdirAll ensureDirs) not found in inventory")
+					t.Fatal("blobstore.go:68 (os.MkdirAll in Init) not found in inventory")
 				}
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/blobs") {
-					t.Errorf("blobstore.go:66 = category %q pattern %q, want cog / .cog/blobs", s.Category, s.Pattern)
+					t.Errorf("blobstore.go:68 = category %q pattern %q, want cog / .cog/blobs", s.Category, s.Pattern)
 				}
-				if got, _ := find("internal/engine/blobstore.go", 290); got.Category != "cog" {
-					t.Errorf("blobstore.go:290 (manifest.jsonl) = category %q, want cog", got.Category)
+				if got, _ := find("internal/engine/blobstore.go", 429); got.Category != "cog" || !strings.Contains(got.Pattern, "manifest.jsonl") {
+					t.Errorf("blobstore.go:429 (manifest.jsonl) = category %q pattern %q, want cog / manifest.jsonl", got.Category, got.Pattern)
 				}
 			},
 		},
@@ -401,25 +403,29 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 			},
 		},
 		{
-			name: "serve_blocks.go os.CreateTemp — the PUT /v1/blocks/{hash} ingress is no longer absent from the inventory",
+			name: "PUT /v1/blocks/{hash} ingress — its write path is in the inventory, now under .cog/blobs",
 			gate: `internal/engine/serve_blocks.go — the PUT /v1/blocks/{hash} machine-plane ingress. Its only write primitive is os.CreateTemp at :184, which is not in the tool's recognized set. File is wholly absent`,
 			check: func(t *testing.T) {
-				s, ok := find("internal/engine/serve_blocks.go", 184)
+				// Since myrgic/cogos#773 the handler streams through
+				// BlobStore.StoreReaderVerified, so the CreateTemp + io.Copy
+				// moved from serve_blocks.go (into os.TempDir) to
+				// blobstore.go storeStream (into <WorkspaceRoot>/.cog/blobs/.tmp).
+				// The gate still holds: the ingress write path is inventoried,
+				// and it now resolves to cog rather than elsewhere.
+				for _, s := range report.Sites {
+					if s.File == "internal/engine/serve_blocks.go" && s.Primitive == "os.CreateTemp" {
+						t.Errorf("serve_blocks.go:%d still writes a system temp file; ingest should go through BlobStore", s.Line)
+					}
+				}
+				s, ok := find("internal/engine/blobstore.go", 202)
 				if !ok {
-					t.Fatal("serve_blocks.go:184 (os.CreateTemp) still absent from the inventory")
+					t.Fatal("blobstore.go:202 (os.CreateTemp in storeStream) not found in inventory")
 				}
-				if s.Primitive != "os.CreateTemp" {
-					t.Errorf("serve_blocks.go:184 primitive = %q, want os.CreateTemp", s.Primitive)
+				if s.Primitive != "os.CreateTemp" || s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/blobs/.tmp") {
+					t.Errorf("blobstore.go:202 = primitive %q category %q pattern %q, want os.CreateTemp / cog / .cog/blobs/.tmp", s.Primitive, s.Category, s.Pattern)
 				}
-				// It streams into os.TempDir() (dir arg is ""), NOT under
-				// .cog/ — "elsewhere" is the honest, positively-resolved
-				// answer here (root "" is a concrete, known-non-opaque
-				// root), not an over-claim.
-				if s.Category != "elsewhere" {
-					t.Errorf("serve_blocks.go:184 category = %q, want elsewhere (root is the literal \"\" = os.TempDir)", s.Category)
-				}
-				if s, ok := find("internal/engine/serve_blocks.go", 195); !ok || s.Primitive != "io.Copy" {
-					t.Errorf("serve_blocks.go:195 (io.Copy into the CreateTemp'd file) = %+v, want io.Copy present", s)
+				if s, ok := find("internal/engine/blobstore.go", 210); !ok || s.Primitive != "io.Copy" || s.Category != "cog" {
+					t.Errorf("blobstore.go:210 (io.Copy into the ingest temp file) = %+v, want io.Copy / cog", s)
 				}
 			},
 		},

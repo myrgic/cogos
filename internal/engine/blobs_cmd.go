@@ -275,8 +275,17 @@ func runBlobsCmd(args []string, workspace string) {
 		}
 
 		dehydrated := 0
+		storeRoot, _ := filepath.Abs(bs.root)
 		_ = filepath.WalkDir(target, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				// Never dehydrate the blob store itself, including blobs
+				// and in-flight ingest temp files under .cog/blobs/.tmp.
+				if abs, absErr := filepath.Abs(path); absErr == nil && abs == storeRoot {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			info, err := d.Info()

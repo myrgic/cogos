@@ -24,7 +24,6 @@
 package engine
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -170,48 +169,13 @@ func parseSHA256Digest(digest string) (string, bool) {
 //	PUT /v1/blocks/{hash}
 //	Body: raw blob content
 //	201 → stored successfully
-//	400 → hash mismatch
+//	400 → invalid hash or the request body could not be read
+//	409 → hash mismatch
+//	500 → the store failed
 func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 	hash := r.PathValue("hash")
 	if hash == "" || len(hash) != 64 {
 		http.Error(w, "invalid hash", http.StatusBadRequest)
-		return
-	}
-
-	// Storage is content-addressed; the URL-provided hash is the expected
-	// hash. We stream the body into a temp file while computing SHA-256,
-	// then atomically move into the BlobStore on hash match.
-	tmpFile, err := os.CreateTemp("", "blob-put-*")
-	if err != nil {
-		http.Error(w, "temp file: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
-
-	hasher := sha256.New()
-	tee := io.TeeReader(r.Body, hasher)
-
-	if _, err := io.Copy(tmpFile, tee); err != nil {
-		tmpFile.Close()
-		http.Error(w, "write error: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	if err := tmpFile.Close(); err != nil {
-		http.Error(w, "close temp: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	actual := hex.EncodeToString(hasher.Sum(nil))
-	if !strings.EqualFold(actual, hash) {
-		slog.Warn("blocks: hash mismatch on PUT", "expected", hash[:12], "actual", actual[:12])
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusConflict)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":    "hash mismatch",
-			"expected": hash,
-			"actual":   actual,
-		})
 		return
 	}
 
@@ -225,18 +189,32 @@ func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "init blob store: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// StoreFile does a content-addressed atomic rename; if another concurrent
-	// PUT already stored this hash, it returns the existing hash. The content
-	// is verified by the rolling hasher above, so we trust the bytes.
-	if _, err := bs.StoreFile(tmpPath, ct); err != nil {
-		http.Error(w, "store failed: "+err.Error(), http.StatusInternalServerError)
+
+	// Storage is content-addressed; the URL-provided hash is the expected
+	// hash. StoreReaderVerified streams the body to a temp file under the
+	// store while hashing, and renames it into place only on a hash match,
+	// so memory use does not grow with the blob size. Concurrent PUTs of the
+	// same hash are serialised at the final rename by the store's ingest
+	// lock, so the blob is stored and listed once.
+	actual, size, err := bs.StoreReaderVerified(r.Body, hash, ct)
+	if errors.Is(err, ErrBlobHashMismatch) {
+		slog.Warn("blocks: hash mismatch on PUT", "expected", hash[:12], "actual", actual[:12])
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":    "hash mismatch",
+			"expected": hash,
+			"actual":   actual,
+		})
 		return
 	}
-
-	info, statErr := os.Stat(tmpPath)
-	size := int64(0)
-	if statErr == nil {
-		size = info.Size()
+	if errors.Is(err, ErrBlobRead) {
+		http.Error(w, "write error: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		http.Error(w, "store failed: "+err.Error(), http.StatusInternalServerError)
+		return
 	}
 
 	slog.Info("blocks: stored", "hash", hash[:12], "size", size)
