@@ -37,7 +37,8 @@ sections:
 Build on the kernel, finish the strangler that the October campaign half built, and flip `stage.myrgic.com` last. No fresh Go module and no single hot swap.
 
 - The kernel already owns keys, rooms, boards, OAuth, runs and an MCP endpoint, and its `stage_ui` listener (`internal/engine/serve_stage_ui.go`) already fronts `stage.myrgic.com`, proxying what it does not own to `stage.py`.
-- The remaining Stage moves into the kernel one route group at a time, then one room at a time, by adding prefixes to `owned_prefixes` in the node's HCL declaration. Rolling back is removing the prefix again: no deploy.
+- The remaining Stage moves into the kernel one route group at a time, then one room at a time. A group moves by adding it to the listener's owned prefixes; a room moves by an ownership record the kernel keeps (§8). Rolling back a stateless group is removing the prefix again; rolling back a stateful one also exports its state back (§10).
+- Two pieces of the seam are missing today and are phase 0 work (§5.1): the listener answers every owned prefix with a 502 and cannot yet hand it to a kernel handler, and its config is read once at kernel start, so every flip would be a restart.
 - stage-python stays warm behind the listener as the fallback until nothing routes to it, then retires.
 
 ## 2. Motivation and definition of done
@@ -64,8 +65,8 @@ The October "Stage into the kernel" campaign put a strangler seam in the kernel 
 
 | Piece | Where | State (cogos `aaec704`, re-read 2026-12-09 at `144eaf0`) |
 |---|---|---|
-| `stage_ui` listener | `serve_stage_ui.go` (campaign O4) | Built. Listens on :7873, proxies to `stage.py` on :7872, serves static prefixes from disk. An owned prefix with no handler returns 502 instead of falling through. |
-| Share keys | `/v1/stage/keys/*`, `serve_stage_ui_keys.go` | Built: import, mint, resolve, list, revoke, shadow. The listener runs `keys: enforce`. |
+| `stage_ui` listener | `serve_stage_ui.go` (campaign O4) | Built. Configured by a `stage_ui:` block in `kernel.yaml`, read once at start. Listens on :7873, proxies to `stage.py` on :7872, serves static prefixes from disk. Every path under an owned prefix that is not a static file returns 502: the listener has no route to kernel handlers, which live on the main listener. |
+| Share keys | `/v1/stage/keys/*` (`serve_share_links.go`), key resolution in `serve_stage_ui_keys.go` | Built: import, mint, resolve, list, revoke, shadow. The listener runs `keys: enforce`. |
 | Local auth | `stage:local` grant naming actor chaz (lean-plan L2) | Built. `/local/*` needs a grant. |
 | Rooms and boards | `/v1/rooms` (P4 plan, R4) | Built and kernel-signed. Python writes kernel-first only behind `STAGE_BOARD_KERNEL=1`, off by default. |
 | Work threads as runs | `/v1/runs` (P5 plan, O10) | Built. Python's use is behind `STAGE_RUNS_KERNEL`, off on the node. |
@@ -86,7 +87,13 @@ The October "Stage into the kernel" campaign put a strangler seam in the kernel 
 
 ### 5.1 One authority, in process
 
-New Stage code lives inside the kernel and calls rooms, keys, runs and OAuth in process rather than over the network. The seam fails loudly (an owned prefix without a handler is a 502, never a silent fall-through to Python). The second listener, the owned prefixes and the supervisor are declared in the node's HCL and reconciled, per the standing rule "declare, commit, reconcile"; nothing is hand-wired.
+New Stage code lives inside the kernel and calls rooms, keys, runs and OAuth in process rather than over the network. The seam fails loudly (an owned path with no kernel handler is a 502, never a silent fall-through to Python).
+
+Three changes to the seam come first, in phase 0, because the strangler cannot flip anything without them:
+
+1. **Owned prefixes dispatch to kernel handlers.** Today `serve_stage_ui.go` answers every owned path with 502; kernel handlers are mounted only on the main mux (`serve.go`). The listener gets its own mux for Stage handlers, and an owned prefix is served from it, with the 502 kept for an owned path that mux does not match.
+2. **Flips without a restart.** `stage_ui` is read once at `startStageUI`, so today a flip or a rollback means a kernel restart, which drops every websocket tunnelled through :7873. The owned-prefix list and the room ownership record (§8) become reloadable at run time, swapped atomically, so a flip touches only the group or room it names.
+3. **Declared, not hand-written.** `stage_ui` lives in `kernel.yaml` today and nothing declares it in HCL. It moves into the node's HCL declaration and is reconciled, per the standing rule "declare, commit, reconcile". Room ownership is not config: it is kernel state with its own audit log (§8), so share keys never land in a committed file.
 
 ### 5.2 The kernel's UI server is the base; the Stage is a module beside it
 
@@ -113,13 +120,13 @@ Counts come from the phase 0a inventory (`stage-route-inventory-2026-12-09.md`, 
 | Keys and pairing: `/pair`, `/pair/{code}`, `/local/pair`, `/local/devices`, `/device/*` | `/v1/stage/keys/*`, identity grants | Medium: pairing codes and device labels have no kernel verb yet |
 | OAuth and CIMD: client metadata docs, `/local/oauth-consent` | Kernel AS | Medium: CIMD documents and the consent page still render in Python |
 | Boards: `board.json`, `/local/rooms/{rid}/board`, `checklist` | `/v1/rooms/{room}/board` | Small: turn on kernel-first, then serve reads from the kernel |
-| Rooms list and lifecycle: `/local/rooms`, close, members, rename | `/v1/rooms` list, create, archive | Small to medium: members and rename need kernel ops |
+| Rooms list and lifecycle: `/local/rooms`, close, members, rename | `/v1/rooms` list, create; `archive` is a read | Small to medium: close, members and rename need kernel ops |
 | Work threads: `/local/rooms/{rid}/work`, worker end, notes, workers | `/v1/runs` plus events, steer, cancel | Medium: flip `STAGE_RUNS_KERNEL`, map worker notes to run events |
 | History and presence: post, say, heartbeat, bubble, people/presence | `/v1/rooms/{room}/entries` | Large: one rooms file holds every room today (42.6 MB, 135 rooms), plus a 97.7 MB pad event log; presence has no kernel home |
 | Pad websocket `/r/{key}/ws/pad` | None (P4 plan's O8, not built) | Large: the socket every browser holds; needs a Go hub over the room log |
 | MCP: `/mcp`, `/mcp-connector/{key}`, tools, `ui://stage/view/v1`, events/subscribe | Kernel `/mcp` with its own catalog | Large: port the tools and app resources, keep path and issuer |
 | Inference proxy `/connector/inference/v1/*` | `/v1/chat/completions` | Small: route through, map per-caller keys to grants |
-| Voice and ear | `/v1/audio/speech`, `/v1/voices` | Moves to mod3, not the kernel |
+| Voice and ear | `/v1/audio/speech`, `/v1/voices` | Moves to mod3, not the kernel. The voice server's other MCP tools (`board`, `deck`, `artifact`, `show`, `agents`, `room_prefs`) are Stage tools, not voice: they join the kernel's Stage tools in phase 4 |
 | Canvases, decks, layouts, surfaces, art, artifacts, settings | `/v1/ui/artifacts` | Medium: fold into the UI artifacts redesign rather than port one by one |
 | Studio, Oscine bridge, MonEngine, oracles, JevLab, energy | Bus `/v1/bus/studio/*` for studio | All move into the kernel (Chaz, 2026-12-09); energy becomes a UI artifact |
 | Push `/push/*`, `/local/push` | None | Medium: web push subscriptions, VAPID key by name |
@@ -136,7 +143,7 @@ Chaz, 2026-12-08: pull all Discord functionality into one CogOS Discord plugin w
 
 | Today | Goes to |
 |---|---|
-| Kernel `internal/providers/discord`: HCL config, fetch, plan, apply for channels, roles and forums; no message reading; the live WSL kernel holds no Discord token | The declarative half: observe and reconcile the server's state, and feed what it observes into the observatory's ingest (`cogos.observatory.conversations/v0.1`, `SourceDiscord` already exists in `engine/ingest.go`) |
+| Kernel `internal/providers/discord`: HCL config, fetch, plan, apply for channels, roles and forums; no message reading; the live WSL kernel holds no Discord token | The declarative half: observe and reconcile the server's state, and feed what it observes into the observatory's ingest. `SourceDiscord` exists in `internal/engine/ingest.go`; the conversations pipeline (`internal/conversations`, `cogos.observatory.conversations/v0.1`) has no Discord source yet, so the plugin adds one |
 | Cog's discord-rest-direct skill (a Hermes profile skill, not in any repo): `read()` by REST GET, `mutate()` for posts, edits, threads and pins, a guild planner for structural changes | The imperative half: the same verbs as kernel calls and tools, one place for every send |
 | `stage.py`'s Discord bridge and poll loop, which import the skill | The plugin's observer and sender; no Discord code left in the Stage |
 | `approval_hold.py` treats a Discord post as a mutating action | The approval gate moves with the imperative half |
@@ -183,7 +190,7 @@ Phase 0b (`stage-loop-fate-table-2026-12-09.md`) listed 28 loops and subsystems:
 | 20 | Keys sync | Move | Already ruled: Stage credentials go to the kernel |
 | 21 | Board boot import | Move | Already ruled: boards live on the kernel |
 | 2 | Workspace field mirror | Retire | Rooms read the observatory instead |
-| 5 | Cog elsewhere panel | Retire | Reads the observatory instead |
+| 5 | Cog elsewhere panel | Retire | Reads the observatory instead. The 0b table read this loop's code only partly, so confirm it holds no other duty before it is switched off |
 | 12 | Cog status widget push | Retire | The widget reads the kernel |
 | 10 | Delegation delivery | Retire | Already ruled: private readers retire |
 | 18 | Front door watch | Retire | Already ruled (campaign Q9), on its replacement |
@@ -192,7 +199,12 @@ Phase 0b (`stage-loop-fate-table-2026-12-09.md`) listed 28 loops and subsystems:
 
 ## 8. State during the overlap
 
-Only one side writes each kind of state at any time; the other side reads it or proxies to it. That rule keeps the overlap safe without a sync job.
+Only one side writes each kind of state at any time; the other side reads it or proxies to it. That rule keeps the overlap safe without a sync job, but only if it is enforced rather than agreed:
+
+- **An ownership record.** The kernel keeps one record of which side owns each room and each stateful group (approvals, push, boards), with a fencing number that rises on every flip. Python reads it (cached, short TTL) and refuses a write to anything the kernel owns; the kernel refuses a write to anything it does not own. Flips and rollbacks are writes to this record, logged with who and why.
+- **A state moves with the code that writes it.** Approval hold expiry (loop row 4) moves in the same step as the approvals store, and YOLO expiry and session lifecycle (rows 3, 9, 17) move with the state they touch, so no store has a writer on each side.
+- **Boards are the one exception today.** Kernel-first board writes are a dual write (Python writes after the kernel accepts). The boards step ends the dual write by making Python a reader of the kernel board.
+- **Rollback after a stateful flip exports back.** Once the kernel has written a room, approvals or push data, removing ownership would leave Python stale. Each stateful flip ships with a reverse export (kernel log tail back into Python's store, checked by count and last id) that runs before ownership returns to Python.
 
 | State | Lives today (2026-12-08 inventory) | Moves to | How | Writer during overlap |
 |---|---|---|---|---|
@@ -209,7 +221,7 @@ Only one side writes each kind of state at any time; the other side reads it or 
 | Push subscriptions | Python store | Kernel | One import; VAPID key named in the vault, never copied by value | Python until the push group flips |
 | Secrets and tokens | Vault entries named in the node declaration | Same names | Referenced by name and fingerprint only | Not written during cutover |
 
-A room moves as a unit: freeze its writes for a few seconds, import its tail into the kernel log, flip its pad socket, reopen. Rooms already on the kernel and rooms still on Python run side by side, since each room has exactly one writer.
+A room moves as a unit: freeze its writes for a few seconds, import its tail into the kernel log, set the room's owner to the kernel in the ownership record, which moves its pad socket and its `/r/{key}` and `/k/{key}` paths, then reopen. Rooms already on the kernel and rooms still on Python run side by side, since each room has exactly one writer.
 
 ## 9. MCP connector continuity
 
@@ -222,20 +234,24 @@ ChatGPT and Claude clients keep working without being re-added as long as four t
 
 **Proof before the flip:** run the kernel's MCP on the second hostname, point a test seat at it, and replay a recorded session of each tool against both. Results must match field for field. MCP events subscriptions are empty today, so there are no subscribers to carry over.
 
-**One endpoint.** The Stage tools join the kernel's own `/mcp` next to the UI tools (`ui_list`, `ui_open`, `ui_data`, `a2ui_action`, `ui_refresh`) and the app resource `ui://cogos/app/v1`. In phase 4, `stage.myrgic.com`'s `/mcp` and `/mcp-connector/{key}` become owned prefixes the listener hands to that endpoint. `ui://stage/view/v1` stays served as an alias until no seat asks for it, because tool results saved in old conversations still point at it.
+The second hostname cannot prove token continuity on its own: the listener takes one `public_host`, and the issuer is derived from it (`serve_oauth.go`), so tokens minted on `stage-next` are not the tokens seats hold for `stage.myrgic.com`. Token continuity gets its own check: the listener accepts a list of public hosts with the issuer pinned to `stage.myrgic.com`, and a token held by a real seat today is introspected by the kernel before the flip.
+
+**One endpoint, scoped by caller.** The Stage tools join the kernel's own `/mcp`. The UI tools and the app resource that the UI artifacts redesign plans for the same endpoint (`ui_list`, `ui_open`, `ui_data`, `a2ui_action`, `ui_refresh`, `ui://cogos/app/v1`) are not in the kernel yet; today its MCP server has only `cogos://` and `cog://` resources. In phase 4, `stage.myrgic.com`'s `/mcp` and `/mcp-connector/{key}` become owned prefixes the listener hands to that endpoint. `ui://stage/view/v1` stays served as an alias until no seat asks for it, because tool results saved in old conversations still point at it.
+
+That endpoint today is mounted on the kernel's main port with no per-request auth (`serve_mcp.go`) and carries operator tools such as `cog_write_config`, `cog_rollback_config`, `cog_read_file`, `cog_write_cogdoc` and `cog_dispatch_to_harness`. Handing `stage.myrgic.com`'s `/mcp` to it as is would put those tools in front of every external seat. So before phase 4, the kernel's MCP catalog is filtered per caller: the OAuth or share-key principal resolved by the listener picks a tool set, external seats see only the Stage and UI tools their grant names, and an operator tool is never listed for a caller that came in through the public listener. This is a phase 4 gate, with a test that lists the catalog as each kind of caller.
 
 ## 10. Cutover phases and gates
 
-Every flip is a change to `owned_prefixes` in the node's HCL declaration, with its rollback written down before it starts. Every kernel PR goes through the blind review before merge. Nothing unreviewed goes live.
+Every flip is a change to the owned-prefix list or the ownership record, reloaded without a restart (§5.1), with its rollback written down before it starts. Every kernel PR goes through the blind review before merge. Nothing unreviewed goes live.
 
 | Phase | Work | Exit gate |
 |---|---|---|
-| 0. Get ready | Route inventory (done, 0a); loop fates (done, 0b plus Chaz's 2026-12-09 ruling); SDK MCP Apps check (done, §5.2); settle the Stage access inventory and import every key the Stage honours into the kernel store; one restarter; pin the WSL kernel as the Stage host in the node declaration; MCP tool contract frozen; mod3 runs on Eclipse; Stage settings no longer point at Darkstar | Keys imported and counted, one restarter left, RFC reviewed in Commons |
-| 1. Shadow on a second hostname | Kernel Stage module serves on the second hostname beside production; replay tests | Static and MCP replay match |
-| 2. Stateless groups | Static UI, avatar packs, MonEngine, energy (as a UI artifact), inference proxy, boards kernel-first, keys and pairing, OAuth pages | Each group owned with no 502s for a quiet stretch |
-| 3. Rooms, one at a time | History import, pad socket hub, presence, work threads as runs, needs-you inbox; Home last | Every room on the kernel; count and last-id checks pass |
-| 4. MCP, then flip | `/mcp` and `/mcp-connector/{key}` owned by the kernel's one endpoint; then the production route list flips | Every seat's connector works unchanged |
-| 5. Retire Python | Voice and ear to mod3, Discord into the plugin, the remaining groups per the fate table; stage-python stopped after a quiet week | Nothing routes to :7872 |
+| 0. Get ready | Route inventory (done, 0a); loop fates (done, 0b plus Chaz's 2026-12-09 ruling); SDK MCP Apps check (done, §5.2); the three seam changes in §5.1 (owned prefixes dispatch to kernel handlers, reload without restart, `stage_ui` declared in HCL); the ownership record (§8); settle the Stage access inventory and import every key the Stage honours into the kernel store; one restarter; pin the WSL kernel as the Stage host in the node declaration; MCP tool contract frozen; mod3 runs on Eclipse; Stage settings no longer point at Darkstar | One test group flips to a kernel handler and back with no restart; keys imported and counted; one restarter left; RFC reviewed in Commons |
+| 1. Shadow on a second hostname | Kernel Stage module serves on the second hostname beside production; replay tests; a pad-socket conformance test (recorded client frames replayed against both servers, plus a forced reconnect from the real client) | Static, MCP and pad replay match; the client is seen reconnecting |
+| 2. Stateless groups | Static UI, avatar packs, MonEngine, energy (as a UI artifact), oracles, inference proxy (with JevLab's calls), boards (ending the dual write), keys and pairing, OAuth pages; loops that touch none of the room state: model catalog (rows 15, 16), usage warnings (13), repo board view (19), studio proxy and Oscine bridge (23, 24), heartbeat check (11) | Each group owned with no 502s for a quiet stretch |
+| 3. Rooms, one at a time | History import, pad socket hub, presence, work threads as runs (rows 6, 7, 8), approvals with hold expiry and YOLO expiry (rows 3, 4), session lifecycle (rows 9, 17), push, needs-you inbox; Home last | Every room on the kernel; count and last-id checks pass; fail-safe tests for rows 3, 4, 9, 17 pass |
+| 4. MCP, then flip | Per-caller tool scoping on the kernel's `/mcp` (§9); token continuity check; `/mcp` and `/mcp-connector/{key}` owned by that endpoint with the Stage connector (row 22); then the production route list flips | Every seat's connector works unchanged; no external caller sees an operator tool |
+| 5. Retire Python | Voice and ear to mod3; Discord poll and pending items into the plugin (rows 1, 14); retire rows 2, 5, 10, 12, 18; stage-python stopped after a quiet week | Nothing routes to :7872 |
 
 The second hostname is provisionally `stage-next.myrgic.com`; it needs a DNS entry on Chaz's Cloudflare account, not created yet. Dot's own MCP door (`cogdot.myrgic.com`, :7880) is provisionally folded in after the main move, not during it.
 
@@ -244,7 +260,10 @@ The second hostname is provisionally `stage-next.myrgic.com`; it needs a DNS ent
 | Risk | What it would do | Gate or fallback |
 |---|---|---|
 | Access inventory not settled | Carry an unexplained or stale key into the kernel's store as if sanctioned | Settle it in phase 0; every imported key is on the reviewed list |
-| Pad socket drops on flip | Every open browser in that room disconnects | One room at a time, at a quiet hour; the client already reconnects |
+| Kernel MCP exposed to external seats | Operator tools (config writes, file reads, harness dispatch) reachable through `stage.myrgic.com` | Per-caller tool scoping is a phase 4 gate (§9) |
+| A flip restarts the kernel | Every tunnelled websocket drops, on every room, for each flip | Reload without restart is phase 0 work (§5.1); until it lands, nothing flips |
+| Two writers on one store | Python writes a room or store the kernel already owns | The ownership record with fencing (§8); Python refuses writes it does not own |
+| Pad socket drops on flip | Every open browser in that room disconnects | One room at a time, at a quiet hour; phase 1 checks that the client reconnects rather than assuming it |
 | History import loses lines | A room's record is short | Count and last-id check per room before its socket flips; Python keeps its copy until retirement |
 | Three restarters (a watchdog timer, a supervisor unit, the kernel's supervisor) | Both restart Python, or fight over the pidfile | Pick one before cutover; the kernel supervisor is the declared owner (L5) |
 | Wrong kernel hosts the Stage (WSL :6932 vs Windows :6931) | Work lands on the wrong kernel | Settled 2026-12-08: the WSL kernel fronts and serves the Stage; pin it in the node declaration |
@@ -271,7 +290,9 @@ Seats reading this in Commons: these are the places most likely to be wrong.
 5. **Needs-you inbox source of truth.** Approvals ledger plus a FOR CHAZ marker, or a dedicated kernel queue that the push plan also reads?
 6. **Discord observer.** Poll or gateway, and does the plugin live in this repo or as a separate provider module?
 7. **Second hostname and one connector.** `stage-next.myrgic.com` and one kernel `/mcp` for Stage and UI tools are the provisional picks; both are Chaz's to confirm.
-8. **Live-line reconciliation.** Should phase 1 wait for stage-python's live branch and `main` to be one line again, or replay against the live branch as it stands?
+8. **Ownership record.** Where does it live (a kernel table beside rooms, or a field on each room), and how long may Python cache it before a flip is safe?
+9. **Per-caller tool scoping.** Filter the existing catalog by grant, or run the Stage and UI tools as a second MCP server instance with its own catalog behind the same path?
+10. **Live-line reconciliation.** Should phase 1 wait for stage-python's live branch and `main` to be one line again, or replay against the live branch as it stands?
 
 ## 14. Sources
 
