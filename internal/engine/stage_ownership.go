@@ -231,6 +231,8 @@ func OpenStageOwnershipStore(workspaceRoot string) (*StageOwnershipStore, error)
 				return nil, fmt.Errorf("stage ownership log line %d: %w", lineNo, err)
 			}
 		} else {
+			// Only one kernel may use a workspace: the read above and this
+			// truncate are not locked against a second process appending.
 			slog.Warn("stage ownership: ignoring a torn final line (no trailing newline, not JSON); "+
 				"cutting it off the log", "path", path, "line", lineNo, "bytes", len(tail))
 			if err := os.Truncate(path, int64(len(body))); err != nil {

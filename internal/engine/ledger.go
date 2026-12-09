@@ -176,7 +176,15 @@ var reservedLedgerBuckets = map[string]bool{
 // isReservedLedgerBucket reports whether sessionID resolves to a reserved
 // bucket directory.
 func isReservedLedgerBucket(sessionID string) bool {
-	return reservedLedgerBuckets[strings.ToLower(pathsafe.SanitizeComponent(sessionID))]
+	// EqualFold rather than ToLower: it also folds characters such as U+017F
+	// (long s) that a case-insensitive filesystem may treat as the same name.
+	name := pathsafe.SanitizeComponent(sessionID)
+	for reserved := range reservedLedgerBuckets {
+		if strings.EqualFold(name, reserved) {
+			return true
+		}
+	}
+	return false
 }
 
 // AppendEvent appends an event to the process ledger with hash chaining.
