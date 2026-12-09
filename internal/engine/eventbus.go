@@ -276,16 +276,14 @@ func (b *EventBroker) Publish(env *EventEnvelope) {
 	// Ring first; cheap enough to do unconditionally.
 	b.ring.Push(env)
 
-	// Snapshot subscribers under RLock, then release before sending to avoid
-	// holding the lock across a channel send (even a non-blocking one).
+	// Send while holding the read lock. removeSub closes a subscriber's
+	// channel under the write lock, so it cannot close a channel between our
+	// reading the subscriber and sending to it (a send on a closed channel
+	// panics). The sends are non-blocking, so the lock is never held across
+	// a wait.
 	b.mu.RLock()
-	snap := make([]*subscriber, 0, len(b.subs))
+	defer b.mu.RUnlock()
 	for _, s := range b.subs {
-		snap = append(snap, s)
-	}
-	b.mu.RUnlock()
-
-	for _, s := range snap {
 		if !subscriberMatches(s, env) {
 			continue
 		}
@@ -388,15 +386,11 @@ func (b *EventBroker) Subscribe(ctx context.Context, filter EventFilter) (*Subsc
 
 func (b *EventBroker) removeSub(id int) {
 	b.mu.Lock()
-	s, ok := b.subs[id]
-	if ok {
+	defer b.mu.Unlock()
+	if s, ok := b.subs[id]; ok {
 		delete(b.subs, id)
-	}
-	b.mu.Unlock()
-	if ok {
-		// close under the sub's own cancel guarantee — no more sends
-		// will race because Publish snapshots subs under RLock before
-		// sending.
+		// Closed under the write lock: Publish sends only while holding the
+		// read lock, so no send can be in flight on this channel.
 		close(s.ch)
 	}
 }

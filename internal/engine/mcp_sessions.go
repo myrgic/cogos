@@ -436,7 +436,7 @@ func (m *MCPServer) toolOfferHandoff(ctx context.Context, req *mcp.CallToolReque
 		HandoffID: handoffID, FromSession: in.FromSession,
 		ToSession: in.ToSession, Reason: in.Reason,
 		TTLSeconds: in.TTLSeconds, CreatedAt: now,
-		ExpiresAt: now.Add(time.Duration(in.TTLSeconds) * time.Second),
+		ExpiresAt: handoffExpiry(now, in.TTLSeconds),
 	}
 	payload := map[string]interface{}{
 		"handoff_id":       handoffID,

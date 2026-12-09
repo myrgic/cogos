@@ -863,7 +863,10 @@ func TestGrantAuth_NonIdentityGetRoutes_StillExempt(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	for _, path := range []string{"/health", "/v1/manifest", "/v1/context", "/v1/ledger", "/v1/vitals"} {
+	// /v1/ledger left this list deliberately: it is now gated by ledger:read
+	// (see TestGrantAuth_ContentReads_*), because it returns every session's
+	// stored chats and Responses items.
+	for _, path := range []string{"/health", "/v1/manifest", "/v1/context", "/v1/vitals"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -943,6 +946,9 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 	routes := []routeCase{
 		{"chat-completions", http.MethodPost, "/v1/chat/completions", ScopeInference},
 		{"anthropic-messages", http.MethodPost, "/v1/messages", ScopeInference},
+		{"openai-responses", http.MethodPost, "/v1/responses", ScopeInference},
+		{"openai-responses-get", http.MethodGet, "/v1/responses/resp_x", ScopeInference},
+		{"openai-responses-delete", http.MethodDelete, "/v1/responses/resp_x", ScopeInference},
 		{"config-patch", http.MethodPatch, "/v1/config", ScopeWrite},
 		{"config-rollback", http.MethodPost, "/v1/config/rollback", ScopeWrite},
 		{"mcp", http.MethodPost, "/mcp", ScopeWrite},

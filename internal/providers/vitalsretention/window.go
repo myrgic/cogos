@@ -116,33 +116,41 @@ func (r *Recorder) Window(metric string, since time.Time, resolution string) ([]
 	if err != nil {
 		return nil, err
 	}
-	nodeKey := currentNodeKey()
+	// This node's history may live under more than one directory: the
+	// canonical node key plus legacy hostname-keyed directories written
+	// before the key moved to node_id (see nodeKeysForRead). They are read
+	// as one series; nothing is moved or rewritten.
+	keys := nodeKeysForRead(base, currentNodeKey())
 
 	since = since.UTC()
 	now := time.Now().UTC()
 
 	var points []Point
-	for d := since.Truncate(24 * time.Hour); !d.After(now); d = d.AddDate(0, 0, 1) {
-		path := dayFilePath(base, nodeKey, resolution, metric, d)
-		rows, err := readDayFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", path, err)
-		}
-		for _, rw := range rows {
-			ts, err := rw.parseTs()
+	seen := map[time.Time]bool{}
+	for _, nodeKey := range keys {
+		for d := since.Truncate(24 * time.Hour); !d.After(now); d = d.AddDate(0, 0, 1) {
+			path := dayFilePath(base, nodeKey, resolution, metric, d)
+			rows, err := readDayFile(path)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("read %s: %w", path, err)
 			}
-			if ts.Before(since) {
-				continue
+			for _, rw := range rows {
+				ts, err := rw.parseTs()
+				if err != nil {
+					continue
+				}
+				if ts.Before(since) || seen[ts] {
+					continue
+				}
+				seen[ts] = true
+				points = append(points, Point{
+					Ts:    ts,
+					Value: rw.V,
+					Min:   rw.Min,
+					Max:   rw.Max,
+					Count: rw.N,
+				})
 			}
-			points = append(points, Point{
-				Ts:    ts,
-				Value: rw.V,
-				Min:   rw.Min,
-				Max:   rw.Max,
-				Count: rw.N,
-			})
 		}
 	}
 

@@ -173,12 +173,30 @@ func NewMCPServer(cfg *Config, nucleus *Nucleus, process *Process) *MCPServer {
 // the tools remain registered and return a "not configured" response in
 // that case so clients get a consistent error shape.
 func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Process, ctrl AgentController) *MCPServer {
+	// m is assigned below; the InitializedHandler closure only runs once a
+	// client initializes, long after construction returns.
+	var m *MCPServer
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "cogos",
 		Version: BuildTime,
-	}, nil)
+	}, &mcp.ServerOptions{
+		// When a session closes (client DELETE, idle timeout, or transport
+		// error), drop its transport↔harness correlation so the map is
+		// bounded by live sessions rather than by every session ever opened
+		// (myrgic/cogos#755). One goroutine per live session, gone on close.
+		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
+			if req == nil || req.Session == nil {
+				return
+			}
+			ss := req.Session
+			go func() {
+				_ = ss.Wait()
+				m.correlation.forget(ss.ID())
+			}()
+		},
+	})
 
-	m := &MCPServer{
+	m = &MCPServer{
 		server:           server,
 		cfg:              cfg,
 		nucleus:          nucleus,
@@ -208,10 +226,24 @@ func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Pro
 
 	m.handler = mcp.NewStreamableHTTPHandler(
 		func(r *http.Request) *mcp.Server { return server },
-		nil,
+		&mcp.StreamableHTTPOptions{SessionTimeout: mcpSessionTimeout(cfg)},
 	)
 
 	return m
+}
+
+// mcpSessionTimeout resolves the idle-session bound for the streamable-HTTP
+// handler: cfg.MCPSessionTimeoutSeconds when positive, the default when 0 or
+// cfg is nil, and 0 (never close) when negative. See myrgic/cogos#755.
+func mcpSessionTimeout(cfg *Config) time.Duration {
+	secs := DefaultMCPSessionTimeoutSeconds
+	if cfg != nil && cfg.MCPSessionTimeoutSeconds != 0 {
+		secs = cfg.MCPSessionTimeoutSeconds
+	}
+	if secs < 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // SetAgentController wires a live AgentController into an already-built
@@ -369,7 +401,7 @@ func (m *MCPServer) registerTools() {
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_events",
-		Description: "Tail kernel events as they are appended to the ledger, like 'tail -f'. Blocks until max_events or max_duration reached. Same filters as cog_read_events plus since= for replay before going live. Bounded by max_events (default 100, max 1000) and max_duration (default 60s, max 10m). Fallback: kernel API streaming endpoint /v1/events/stream (local port 6931)",
+		Description: "Tail kernel events as they are appended to the ledger, like 'tail -f'. Blocks until max_events or max_duration reached. Same filters as cog_read_events plus since= for replay before going live. Bounded by max_events (default 100, max 1000) and max_duration (default 60s, max 10m). Fallback: kernel API streaming endpoint /v1/events/stream (local port 6931; needs a grant with ledger:read)",
 	}, m.toolTailEvents)
 
 	trackToolDeferred(m, &mcp.Tool{
@@ -1830,12 +1862,12 @@ func (m *MCPServer) toolReadEvents(ctx context.Context, req *mcp.CallToolRequest
 func (m *MCPServer) toolTailEvents(ctx context.Context, req *mcp.CallToolRequest, input tailEventsInput) (*mcp.CallToolResult, any, error) {
 	if m.process == nil {
 		return fallbackResult("process not initialised",
-			"curl -N http://localhost:6931/v1/events/stream")
+			"curl -N -H \"X-Cogos-Grant: <grant with ledger:read>\" http://localhost:6931/v1/events/stream")
 	}
 	broker := m.process.Broker()
 	if broker == nil {
 		return fallbackResult("event broker not available",
-			"curl -N http://localhost:6931/v1/events/stream")
+			"curl -N -H \"X-Cogos-Grant: <grant with ledger:read>\" http://localhost:6931/v1/events/stream")
 	}
 
 	// Parse bounds.
@@ -1886,7 +1918,7 @@ func (m *MCPServer) toolTailEvents(ctx context.Context, req *mcp.CallToolRequest
 	sub, err := broker.Subscribe(tailCtx, filter)
 	if err != nil {
 		return fallbackResult(fmt.Sprintf("subscribe failed: %v", err),
-			"curl -N http://localhost:6931/v1/events/stream")
+			"curl -N -H \"X-Cogos-Grant: <grant with ledger:read>\" http://localhost:6931/v1/events/stream")
 	}
 	defer sub.Cancel()
 

@@ -144,6 +144,63 @@ func renderPrometheusMetrics(snap KernelHealthSnapshot) string {
 			present: snap.HostVitals.InferenceQueue != nil,
 			value:   formatIntPtr(snap.HostVitals.InferenceQueue),
 		},
+		// Kernel process vitals (process_vitals.go), same tick.
+		{
+			name:    "cogos_process_cpu_pct",
+			help:    "Kernel process CPU, percent of one core, from the CPU-time delta between autonomic ticks. Absent until two ticks have run.",
+			mtype:   "gauge",
+			present: snap.ProcessVitals.CPUPct != nil,
+			value:   formatFloat64Ptr(snap.ProcessVitals.CPUPct),
+		},
+		{
+			name:    "cogos_process_cpu_seconds_total",
+			help:    "Cumulative user+system CPU seconds of the kernel process (getrusage).",
+			mtype:   "counter",
+			present: snap.ProcessVitals.CPUSecondsTotal != nil,
+			value:   formatFloat64Ptr(snap.ProcessVitals.CPUSecondsTotal),
+		},
+		{
+			name:    "cogos_process_rss_bytes",
+			help:    "Kernel process resident set size, in bytes. Omitted where the platform has no cheap reading.",
+			mtype:   "gauge",
+			present: snap.ProcessVitals.RSSBytes != nil,
+			value:   formatUint64Ptr(snap.ProcessVitals.RSSBytes),
+		},
+		{
+			name:    "cogos_go_heap_bytes",
+			help:    "Bytes in live and not-yet-swept Go heap objects (runtime/metrics /memory/classes/heap/objects:bytes).",
+			mtype:   "gauge",
+			present: snap.ProcessVitals.GoHeapBytes != nil,
+			value:   formatUint64Ptr(snap.ProcessVitals.GoHeapBytes),
+		},
+		{
+			name:    "cogos_go_alloc_bytes_per_sec",
+			help:    "Go heap allocation rate, bytes per second, between autonomic ticks.",
+			mtype:   "gauge",
+			present: snap.ProcessVitals.GoAllocBytesPerSec != nil,
+			value:   formatFloat64Ptr(snap.ProcessVitals.GoAllocBytesPerSec),
+		},
+		{
+			name:    "cogos_go_gc_per_min",
+			help:    "Completed Go GC cycles per minute between autonomic ticks.",
+			mtype:   "gauge",
+			present: snap.ProcessVitals.GoGCPerMin != nil,
+			value:   formatFloat64Ptr(snap.ProcessVitals.GoGCPerMin),
+		},
+		{
+			name:    "cogos_goroutines",
+			help:    "Live goroutines in the kernel process.",
+			mtype:   "gauge",
+			present: snap.ProcessVitals.Goroutines != nil,
+			value:   formatInt64Ptr(snap.ProcessVitals.Goroutines),
+		},
+		{
+			name:    "cogos_bus_read_cache_resets_total",
+			help:    "Bus read-cache per-bus cap resets since process start; healthy steady state is 0.",
+			mtype:   "counter",
+			present: snap.ProcessVitals.BusReadCacheResetsTotal != nil,
+			value:   formatInt64Ptr(snap.ProcessVitals.BusReadCacheResetsTotal),
+		},
 	}
 
 	var b strings.Builder
@@ -299,4 +356,11 @@ func formatIntPtr(v *int) string {
 		return ""
 	}
 	return strconv.Itoa(*v)
+}
+
+func formatInt64Ptr(p *int64) string {
+	if p == nil {
+		return ""
+	}
+	return strconv.FormatInt(*p, 10)
 }
