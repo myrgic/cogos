@@ -164,6 +164,29 @@ type tokenSpendKey struct {
 	model    string
 }
 
+// tokenSpendOtherModel is the single bucket every unrecognised model id is metered under. A client-supplied
+// model string that the live router does not know must never become its own metric series.
+const tokenSpendOtherModel = "other"
+
+// tokenSpendMaxSeries is a hard ceiling on distinct (provider, model) keys the accumulator will hold. Past it,
+// new keys fold into the "other" model bucket for their provider. It is defense in depth behind the
+// router-bounded label: even if a caller ever reaches recordTokenSpend with an unbounded model string, the
+// map and the /metrics output stay bounded.
+const tokenSpendMaxSeries = 256
+
+// tokenSpendModelLabel returns the bounded metric label for a model id: the id itself when the live router
+// knows it, tokenSpendOtherModel otherwise. An empty model (provider-default routing) stays empty so it is
+// not metered as a fabricated model name.
+func tokenSpendModelLabel(router Router, model string) string {
+	if model == "" {
+		return ""
+	}
+	if IsKnownModel(router, model) {
+		return model
+	}
+	return tokenSpendOtherModel
+}
+
 // tokenSpend is the process-lifetime token accumulator fed by RecordTurn.
 // Guarded by tokenSpendMu: RecordTurn and the /metrics renderer run
 // concurrently. Counts reset on kernel restart (Prometheus counter
@@ -185,14 +208,26 @@ func recordTokenSpend(provider, model string, u TurnUsage) {
 	k := tokenSpendKey{provider: provider, model: model}
 	acc := tokenSpend[k]
 	if acc == nil {
-		acc = &TurnUsage{}
-		tokenSpend[k] = acc
+		if len(tokenSpend) >= tokenSpendMaxSeries {
+			// Over the ceiling: fold into the provider's "other" bucket rather than mint a new series.
+			k = tokenSpendKey{provider: provider, model: tokenSpendOtherModel}
+			acc = tokenSpend[k]
+		}
+		if acc == nil {
+			acc = &TurnUsage{}
+			tokenSpend[k] = acc
+		}
 	}
 	acc.InputTokens += u.InputTokens
 	acc.OutputTokens += u.OutputTokens
 	acc.CacheReadTokens += u.CacheReadTokens
 	acc.CacheWriteTokens += u.CacheWriteTokens
 }
+
+// promLabelEscaper escapes a Prometheus label value per the text exposition format: backslash, double quote
+// and newline are the only escapes defined. Go's %q emits \x.. and \u.... sequences that strict scrapers reject,
+// which would fail the whole scrape over one control character in a model string.
+var promLabelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
 // renderTokenSpendMetrics renders the cogos_tokens_spent_total counter
 // family, one series per (provider, model, kind). Kept separate from
@@ -233,7 +268,8 @@ func renderTokenSpendMetrics() string {
 			{"cache_read", u.CacheReadTokens},
 			{"cache_write", u.CacheWriteTokens},
 		} {
-			fmt.Fprintf(&b, "%s{provider=%q,model=%q,kind=%q} %d\n", name, k.provider, k.model, kv.kind, kv.n)
+			fmt.Fprintf(&b, "%s{provider=\"%s\",model=\"%s\",kind=\"%s\"} %d\n", name,
+				promLabelEscaper.Replace(k.provider), promLabelEscaper.Replace(k.model), kv.kind, kv.n)
 		}
 	}
 	return b.String()

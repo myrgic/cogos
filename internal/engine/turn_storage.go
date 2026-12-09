@@ -52,11 +52,15 @@ type TurnRecord struct {
 	ToolCalls  []ToolCallRecord `json:"tool_calls,omitempty"`  // kernel-tool transcript
 	Provider   string           `json:"provider,omitempty"`
 	Model      string           `json:"model,omitempty"`
-	Usage      TurnUsage        `json:"usage,omitempty"`
-	BlockID    string           `json:"block_id,omitempty"`    // links to cogblock.ingest
-	Status     string           `json:"status,omitempty"`      // "ok" | "error"
-	Error      string           `json:"error,omitempty"`       // on status="error"
-	LedgerHash string           `json:"ledger_hash,omitempty"` // turn.completed hash, filled after append
+	// TokenSpendModel is the bounded model label the token-spend metric is keyed by. The client-supplied
+	// Model string is never a metric label: the HTTP call sites set this to the canonical id, or to
+	// tokenSpendOtherModel for anything the live router does not recognise. Empty = not metered by model.
+	TokenSpendModel string    `json:"-"`
+	Usage           TurnUsage `json:"usage,omitempty"`
+	BlockID         string    `json:"block_id,omitempty"`    // links to cogblock.ingest
+	Status          string    `json:"status,omitempty"`      // "ok" | "error"
+	Error           string    `json:"error,omitempty"`       // on status="error"
+	LedgerHash      string    `json:"ledger_hash,omitempty"` // turn.completed hash, filled after append
 
 	// Speculative-output fields — populated when barge-in interrupted playback
 	// mid-utterance (Slice 4). Response contains what was actually delivered to
@@ -418,9 +422,10 @@ func (p *Process) RecordTurn(turn *TurnRecord) error {
 		slog.Warn("RecordTurn: sidecar append failed", "err", fmt.Sprintf("%v", err), "session", turn.SessionID)
 	}
 
-	// 1b. Roll the turn's usage into the in-process token-spend counters
-	// surfaced on /metrics as cogos_tokens_spent_total (see serve_metrics.go).
-	recordTokenSpend(turn.Provider, turn.Model, turn.Usage)
+	// 1b. Roll the turn's usage into the in-process token-spend counters surfaced on /metrics as
+	// cogos_tokens_spent_total (see serve_metrics.go). Keyed by the bounded TokenSpendModel, never the raw
+	// client-supplied Model string, so a caller cannot mint metric series by varying the model id.
+	recordTokenSpend(turn.Provider, turn.TokenSpendModel, turn.Usage)
 
 	// 2. Build the ledger preview payload.
 	promptCap := DefaultPromptPreviewCap
