@@ -85,6 +85,10 @@ type Server struct {
 	stageUISrv   *http.Server
 	stageUIGuard *stageGuard
 	stageUIAddr  string
+	// stageUIOwned is the running listener's reloadable owned-prefix list and
+	// stageUIKernelMux its own Stage mux (serve_stage_ui_kernel_routes.go).
+	stageUIOwned     *stageUIOwnedSet
+	stageUIKernelMux *http.ServeMux
 	// stageUISup is the Stage upstream supervisor (stage_ui_supervisor.go);
 	// nil unless stage_ui.supervise is configured.
 	stageUISup      *stageUISupervisor
@@ -419,6 +423,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.registerShareLinkRoutes(mux)
 	s.registerRunRoutes(mux)
 	s.registerRoomRoutes(mux)
+	s.registerStageUIRoutes(mux)
 	s.registerPairingRoutes(mux)
 	s.registerOAuthRoutes(mux)
 
