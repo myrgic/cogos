@@ -3,108 +3,276 @@ type: rfc-draft
 slug: rfc-stage-into-the-kernel-amendment-two-tracks
 title: "Amendment 1 to Stage into the kernel: connector first, UI as its own later track"
 status: draft
-amends: "docs/rfc-drafts/stage-into-the-kernel.md"   # sections 2 and 10, plus new open questions
-scope: "Changes the definition of done and the phase order. No code or live config changes."
+amends: "docs/rfc-drafts/stage-into-the-kernel.md"   # every changed clause is listed in §2 "Supersedes"
+scope: "Changes the definition of done, the phase order, the overlap safety argument and the binding store. No code or live config changes."
 relates:
   - "docs/rfc-drafts/stage-connector-gap-list-2026-12-12.md"   # the evidence: Track 1 and Track 2 gap lists
   - "docs/migrations/stage-into-the-kernel-step-log.md"
-author: "Cog work thread b-497715 (Opus), 2026-12-12"
+author: "Cog work thread b-497715 (Opus), 2026-12-12; draft 2 by work thread b-fa1630 (Opus), 2026-12-12"
 ---
 
 # Amendment 1: connector first, UI as its own later track
 
-> Unreviewed draft. It changes §2 (definition of done) and §10 (phase order) of the RFC and adds open questions to §13. Where this amendment and the RFC disagree, this amendment is the one under review. The tool-by-tool evidence is in the companion file `stage-connector-gap-list-2026-12-12.md` and is not repeated here.
+> Draft 2, not yet re-reviewed. Draft 1 (`d95be5f`) failed a fresh review; §11 lists what changed. This amendment changes more of the RFC than its §2 and §10: §2 "Supersedes" lists every clause it changes. Where this amendment and the RFC disagree, this amendment is the one under review. The tool-by-tool evidence is in the companion file `stage-connector-gap-list-2026-12-12.md` and is not repeated here.
 
 ## 1. What Chaz said
 
-Both quotes are Chaz's words, relayed via Cog on Duet on 2026-12-12. They were relayed, not countersigned.
+These are Chaz's words, relayed via Cog on Duet on 2026-12-12. They were relayed, not countersigned, and the standing rulings file has no entry for them yet. Each pointer resolves in the cog workspace with `scripts/cog ctx resolve <pointer>`. They are internal conversation records, not public URLs.
 
 > 19:20Z: "I want to have the connector become the full-featured core of the whole apparatus, and the default UI to be only one way of configuring it."
+> (Quoted in the dispatch brief to work thread b-497715: `conv:hermes-cog/b0fd9ce4-5286-4e5a-905d-d3b20e7b04b7#m2308030`.)
 
 > 19:35Z: "I think it should probably move into the kernel's UI, but I think maybe that is a separate thing from moving the connector over there. ... the main thing is like to get rid of Stage Python, which currently is the UI and the connector. We need to replicate both the UI and the connector. And the first most important thing is the connector itself. And then we honestly don't even need a UI at first because we already can just use the existing interfaces that we already have the connector attached to."
+> (`conv:hermes-cog/de40ba1e-fc5e-4bed-8747-82bd0c0f3623#m2310608`.)
 
 > 19:42Z, on the earlier stage-python parity builds: "Fold it in."
+> (`conv:hermes-cog/de40ba1e-fc5e-4bed-8747-82bd0c0f3623#m2315526`.)
 
-## 2. Was this already written down?
+## 2. Supersedes
 
-The principle was not written down as a definition of done anywhere I searched: this RFC, the cogos ADRs (`docs/adrs/`), the cog workspace ADRs and RFCs (`architecture/`), the standing rulings (`.cog/mem/semantic/rulings/chaz-standing-rulings.cog.md`), the insights, and `cog memory search`. The closest precedents are:
+Each row is a clause of the merged RFC whose meaning this amendment changes. I swept the RFC section by section. The rows marked † were not on the review's list.
 
-| Where | What it says | Why it is not this principle |
-|---|---|---|
-| Cog workspace `architecture/adrs/ADR-identity-notary-and-connector-projection.cog.md` (ADR 122, draft, 2026-11-28), Context, last paragraph | "Chaz's steer (2026-11-28): the Stage connector protocol is the universal interface for the Stage, and everything is to be wired through it." | Same direction, but it is used only to put identity at the connector first. It sets no parity rule or definition of done. |
-| Chaz, 2026-11-29 ("design north star", in Cog's user profile): "any interface for everything" | every surface is a complete window onto the same Cog | A product principle. It sets no migration gate. |
-| Cog workspace `.cog/mem/semantic/projects/stage-v2-phase-zero-charter.cog.md` (2026-12-03), and its report `.cog/mem/working/2026-12-03-connector-first-class-phase-zero.md` §5 | the "connector as first-class" campaign | It recommended keeping the connector inside stage-python as a package. That was a recommendation, not adopted, and Chaz's words above supersede it. |
-| This RFC §2 and §9: "One connector. Stage tools and UI tools share the kernel's one `/mcp`." | one endpoint | One endpoint is not the same as parity. Nothing in the RFC says the UI may not keep paths the connector lacks. |
+| RFC clause | Change |
+|---|---|
+| §2, "Done means Python gone" and the "What leaves the Stage" row for Stage core ("The kernel, as a Stage module beside the kernel's UI server") | Done is reached through two tracks (§3). The UI's home is open (§9 A1). The rule that a UI never gets a path the connector lacks is new. |
+| §5.2 last paragraph, "so phase 4 needs no SDK fork" † | The `ui://` resources and `stage_view` land in phase 3 (native tools), not in the RFC's phase 4. The SDK finding itself is unchanged. |
+| §6, Voice row, "they join the kernel's Stage tools in phase 4" | They join in phase 3, merged into their families (gap list T1 #7, 21, 34, 46, 47). |
+| §6, needs-you inbox row, "Lands in phase 3, before Home moves" | Lands in phase 4. Home moves in U3b, last. |
+| §6.3, "It ships in phase 3, before the Home room moves" † | Same: phase 4, before U3b. |
+| §8, ownership-record bullet: "Python reads it (cached, short TTL) and refuses a write to anything the kernel owns" | Frozen stage-python has no code that reads the record, and none can be added. All fencing is kernel-side, and Python is fenced by parking the room (§5). |
+| §8, boards bullet: "The boards step ends the dual write by making Python a reader of the kernel board" † | Frozen Python cannot become a reader of the kernel board. Its board cache is `room.board`, and kernel-first writes also wait on a studio grant re-minted with the room scope (`board_sync.py:29-31`). The dual write instead ends per room, when the room parks (§5). |
+| §8, table row "Share keys and people": "import the bindings", writer "Kernel" | Connector bindings are not imported. Python's 16-bit bindings stay in Python's file, with Python as their only writer. New bindings to kernel-owned rooms go in a kernel store that satisfies the binding ADR (§6). |
+| §8, table row "History lines": "then Python appends through the kernel" † | Frozen Python cannot append through the kernel. After its room parks, Python does not write that room at all, and the import reads the park's archive envelope (§5). |
+| §8, table rows "Approvals" and "Push": "Python until the approvals (push) group flips" † | Approvals split by room, like history. Python writes approvals for the rooms it still owns, and the kernel writes them for the rooms it owns. The stores are disjoint per room. The push group still flips as a group in phase 4. |
+| §8, last paragraph: "A room moves as a unit: freeze its writes ..., set the room's owner to the kernel ..., which moves its pad socket" | Replaced by the five-step flip in §5. The pad socket still moves with the room, so phase 4 now depends on U2 (§4.2). |
+| §9, "In phase 4, `stage.myrgic.com`'s `/mcp` and `/mcp-connector/{key}` become owned prefixes" | They become owned in phase 2 if A2 is resolved toward forwarding (§4.1). The token continuity check moves from the RFC's phase 4 to phase 1. |
+| §9, "MCP events subscriptions are empty today, so there are no subscribers to carry over" † | No longer true. `STATE/mcp_events.json` held one live `room.cog_message` subscription when measured on 2026-12-12. A room's subscriptions move with that room in phase 4 (§4). |
+| §10, the intro ("every flip is a change to the owned-prefix list or the ownership record") and the phase table | Replaced by §4. A room flip also includes a park on the Python side. |
+| §11, "Two writers on one store", fallback "Python refuses writes it does not own" | The fallback is now the kernel-side fence plus the park (§5). |
+| §11, "Pad socket drops on flip", "phase 1 checks that the client reconnects" † | The pad-socket conformance test moves to U2, which comes before the first phase 4 flip. |
+| §11, "Live line diverged from main", "reconcile before phase 1" † | Overtaken by the freeze at `611027f`. The replay compares against what actually runs. |
+| §11, "the retirement date is set once phases 1 to 4 are done" | Now: once phases 1 to 4 and U1 to U3 are done. |
+| §11, rollback of a stateful flip (and §1's "also exports its state back") † | Rolling back a parked room needs a stage.py restart under the freeze (§5, "Rollback"). |
+| §13 Q1 to Q3, Q8 and Q10 | Q1 to Q3 now affect only U2. Q8's caching rule is moot because Python never reads the record. Q10 is overtaken by the freeze. See §9. |
 
-So this amendment adds the principle; it does not restate one.
+These clauses are unchanged, and stay binding: §5.1 (the three phase 0 seam changes), §7's fates and its fail-safe-first rule for rows 3, 4, 9 and 17, §9's continuity conditions (hostname, path, issuer, tool contract) and its per-caller scoping, and §12.
 
 ## 3. New definition of done (replaces the RFC's §2 headline)
 
 **Done means Python gone, reached through two tracks:**
 
-- **Track 1, the connector, comes first.** Everything a person or seat can do on the Stage today can be done through the kernel's `/mcp` stage tool set, through the same kernel API any UI will use. Nothing is left that only a UI path can do, except the Held list (§5). The existing connector clients (Claude, ChatGPT, the Duet seats, Hermes over ACP) are the interface during Track 1. No UI work blocks it.
-- **Track 2, the UI, comes later.** The Stage's screens move onto the kernel's UI server and consume the same API as the connector. Its shape is open (§7 A1).
-- **stage-python retires only when both tracks are done.** RFC phase 5 is unchanged in content.
+- **Track 1, the connector, comes first.** Everything a person or seat can do on the Stage today can be done through the kernel's `/mcp` stage tool set, through the same kernel API any UI will use. Nothing is left that only a UI path can do, except the Held list (§7). During Track 1 the interface is the connector clients that already exist (Claude, ChatGPT, the Duet seats, Hermes over ACP).
+- **Track 2, the UI, comes later.** The Stage's screens move onto the kernel's UI server and consume the same API as the connector. The shape of that move is open (§9 A1).
+- **stage-python retires only when both tracks are done.** RFC phase 5 keeps the same content.
 
-The rule behind both tracks: **a slice that adds a capability lands it in the kernel API and on the connector first. A UI consumes that API and never gets a parallel path.** Held items (§5) are the only capabilities a UI may have that the connector never gets.
+The rule behind both tracks: **a slice that adds a capability lands it in the kernel API and on the connector first. A UI consumes that API and never gets a parallel path.** Held items (§7) are the only capabilities a UI may have that the connector never gets.
 
-## 4. Phase order: separate tracks, not connector-first inside each phase
+**Where the tracks join.** Draft 1 said nothing in Track 1 waits on Track 2. That is true for phases 1 to 3, the connector itself. It is false for phase 4, where room state moves: the room's pad socket and its approval answers move with it, and both are Track 2 work (§4.2). Connector parity comes first. Room state moves only once screens can follow it.
 
-**The call: split the work into two tracks with their own phases, and pull the RFC's phase 4 connector flip ahead of the room moves.** Doing connector-equivalents before UI-equivalents *inside* each existing phase does not work, for three reasons I checked:
+## 4. Phase order
 
-1. **stage-python is frozen** (step log Entry 1, Chaz 17:48Z). During the overlap the Python UI cannot be changed to read a kernel API. Inside one phase there is no "UI half" that could follow the connector half; a UI port only exists once Track 2 exists. Kernel-first boards and runs are the exception, because they are flag flips (`STAGE_BOARD_KERNEL`, `STAGE_RUNS_KERNEL`) that already exist in the frozen code.
-2. **The pad socket hub is the largest port** (RFC §13 Q1). It is pure UI. In RFC phase 3 it sits in front of every room move, so leaving it there makes the connector wait on the UI, which is the reverse of what Chaz asked for.
-3. **The connector door can move before the room state does.** The listener already proxies to Python. A kernel `/mcp` that serves the tools it owns and forwards the rest to Python, by the room ownership record (built, `serve_stage_ownership.go`, #768), keeps one writer per room. Every seat is on the kernel from then on. The forwarded call carries the caller's own bearer token or key, so Python's gate still sees the real seat (ADR 122 attribution survives).
+**The call:** split the work into two tracks with their own phases, and put connector parity (phases 1 to 3) ahead of the room moves. Doing connector-equivalents before UI-equivalents *inside* each existing phase does not work, for these reasons:
 
-New order. "Was" names the RFC phase each piece comes from.
+1. **stage-python is frozen** (step log Entry 1, Chaz 17:48Z). During the overlap the Python UI cannot be changed to read a kernel API, so a phase has no "UI half" that could follow its connector half. A UI port only exists once Track 2 exists. Kernel-first boards and runs are not an exception either. The flags exist in frozen code (`STAGE_BOARD_KERNEL`, `STAGE_RUNS_KERNEL`), but kernel-first board writes are refused until the studio grant is re-minted with the room scope (`board_sync.py:29-31`). Turning boards on is a grant change plus a flag flip, not the flag flip alone.
+2. **The pad socket hub is the largest port** (RFC §13 Q1). It is pure UI. In RFC phase 3 it sat in front of every room move. Here it gates only phase 4, the room moves, and not the connector work.
+
+### 4.1 A2: forward Python-owned rooms through the kernel door, or not
+
+A2 is open. Chaz decides it. **This amendment proposes forwarding.** The phase table below is written for that answer, and the native-only order follows it.
+
+**Forwarding:** the kernel answers `/mcp` and `/mcp-connector/{key}`, serves natively what it owns, and forwards the rest to Python by the room ownership record (`serve_stage_ownership.go`, #768). The forwarded call carries the caller's own bearer token or key, so Python's gate still sees the real seat. The attribution rules of ADR `identity-notary-and-connector-projection` survive unchanged.
+
+Why I propose it:
+
+1. **Under the freeze it is the only incremental route.** A seat holds one connector, on `stage.myrgic.com` (RFC §9 continuity). Once a room moves to the kernel, something on that hostname must answer the seat for that room. Frozen Python cannot hand the call on: the RFC's "Python appends through the kernel" needed new Python code. So either the kernel door routes per room (forwarding), or every room moves in the same window as the door flip. The second is the one-cutover plan RFC §4 rejected, now at the scale of 102 open rooms (rooms.json, measured 2026-12-12).
+2. **Forwarding gives every native tool an oracle.** Phase 3's gate replays each native tool against its forwarded twin on the same door. Without forwarding, the replay can only run against Python on another hostname.
+3. **The flip is stateless.** In phase 2 the kernel writes no Stage state: every room-state call is forwarded, and bindings stay Python's (§6). Rolling back is removing the owned prefix.
+
+Its costs, which §5 and §6 take on: the kernel has to fence by itself, because Python never checks the record, and it has to route on bindings that only Python's file holds.
+
+**If A2 is resolved native-only instead,** kernel tools serve only kernel-owned rooms, and the door stays on Python until no room is left there. The order becomes:
+
+0 → 1 (shadow, with replay against Python's production `/mcp` from the second hostname) → 3 (native tools built and replayed on the second hostname only) → U2 and U3a → **one window: the door flip, plus every room's park, import and flip** → U1, U3b and 5.
+
+Phase 2 disappears as a separate step and merges into a single cutover after phase 3. Phase 4's one-room-at-a-time property is lost, because a room on the kernel is unreachable from a seat's connector until the door flips. U2 and U3a must finish before that window rather than before the first room.
+
+### 4.2 Phase table (assumes A2 is resolved toward forwarding)
+
+"Was" names the RFC phase each piece comes from.
 
 | Phase | Track | Work | Was | Exit gate |
 |---|---|---|---|---|
-| 0. Get ready | both | **Unchanged.** HCL declaration, one restarter, keys import and slice 0.1 stay exactly as in the RFC. | 0 | As in the RFC |
-| 1. Connector shadow | 1 | Wire per-caller scoping: a listener route that calls `WithMCPToolSet` with the set chosen from the *resolved principal*. No caller does this at `645b7e8`; the set exists (`mcp_tool_sets.go:55-61`) but nothing reaches it. Add the multi-host guard. Fill the stage set with a forwarding entry for every one of the 29 connector tools (not 28, see gap list T1 #15), plus the MCP Events methods. Run it on the second hostname. Do the token continuity check here rather than in phase 4. Replay every tool against both servers. | 1 (minus pad test), 4 (token check) | Replay matches field by field. The catalog listed as each kind of caller shows no operator tool. A token held by a real seat introspects. |
-| 2. Connector door flip | 1 | `/mcp` and `/mcp-connector/{key}` become kernel-owned. Each tool is answered natively for kernel-owned subjects and forwarded for Python-owned ones. Connector bindings (gap list T1 #3) move to a kernel store, because RFC §8 has no row for them. | 4 (flip), pulled ahead | Every seat's connector works unchanged. No external caller sees an operator tool. `events/subscribe` keeps working. |
-| 3. Native connector tools, by family | 1 | In order: memory and node (the Kernel-4 aliases plus shape adapters); inference proxy with JevLab's calls (row 27); boards kernel-first, then the kernel as reader, plus board boot import (row 21); work as runs (rows 6, 7, 8); then the Gap and New families from the gap list, each with its inherited constraints (gap list T1, "Inherited constraints"). Track-neutral loops ride here for scheduling only: model catalog (15, 16), usage warnings (13), repo board view (19). | 2 (inference, boards, loops), 3 (runs) | Each tool is native, and its replay against the forwarded version matches. |
-| 4. Room state onto the kernel, one at a time | 1 | History import; the ownership flip; **the room's front-turn runtime on kernel managed sessions** (new, see below); approvals with hold and YOLO expiry, *projected* to the connector but not granted (rows 3, 4); session lifecycle (9, 17); needs-you inbox as `list_pending`'s source. | 3 (minus screens) | Count and last-id checks pass. Fail-safe tests for rows 3, 4, 9 and 17 pass. Reverse export is rehearsed. |
-| U1. Static UI and apps | 2 | Static UI, avatar packs, MonEngine, energy (as a UI artifact), oracles, Oscine and studio bridges (rows 23, 24), OAuth consent page and CIMD documents, pairing and devices pages. | 2 (UI groups) | Each group is owned with no 502s for a quiet stretch. |
-| U2. Room screens | 2 | Pad socket hub, presence, heartbeat and pointer check (row 11), push, and the pad-socket conformance test with a forced reconnect. | 1 (pad test), 3 (screens) | The client is seen reconnecting. Every Track 1 tool the screen uses goes through the same kernel API. |
-| U3. Paired surfaces and Home | 2 | The paired-device answer surface for approvals and pending items (Held from the connector, so only a UI can carry it); Home last. | 3 (Home) | Every room, Home included, is on the kernel. |
-| 5. Retire Python | both | Unchanged: voice and ear to mod3, Discord into the plugin (rows 1, 14), retire rows 2, 5, 10, 12 and 18. | 5 | Nothing routes to :7872. |
+| 0. Get ready | both | **Unchanged.** HCL declaration, one restarter, keys import and slice 0.1, exactly as in the RFC. | 0 | As in the RFC |
+| 1. Connector shadow | 1 | Wire per-caller scoping: a listener route that calls `WithMCPToolSet` with the set chosen from the *resolved principal*. No caller does this at `645b7e8`. The set exists (`mcp_tool_sets.go:55-61`), but nothing reaches it. Add the multi-host guard. Fill the stage set with a forwarding entry for every one of the 29 connector tools (not 28, see gap list T1 #15) and the MCP Events methods. Build the door fence (§5, F1) and the binding resolver (§6) here. Run it on the second hostname. Do the token continuity check here rather than in the RFC's phase 4. Replay every tool against both servers. | 1 (minus pad test), 4 (token check) | Replay matches field by field. Listed as each kind of caller, the catalog shows no operator tool. A token held by a real seat introspects. **Fence test:** with a test subject set to kernel in the shadow's ownership record, a write-type call for it is never forwarded (Python's request count for it stays flat). |
+| 2. Connector door flip | 1 | `/mcp` and `/mcp-connector/{key}` become kernel-owned prefixes. No room is kernel-owned yet, so every room-state call is forwarded. Bindings stay in Python's file, with Python as their only writer (§6). `events/*` methods are forwarded. | 4 (flip), pulled ahead | Every seat's connector works unchanged. No external caller sees an operator tool. `events/subscribe` keeps working. **Cutover coordinated with Chaz** (RFC §7 row 22; standing ruling `coordinate-cutover`). Rollback, removing the prefix, is rehearsed once. |
+| 3. Native connector tools, by family | 1 | In order: memory and node (the Kernel-4 aliases plus shape adapters); the inference proxy with JevLab's calls (row 27); boards (studio grant re-minted with the room scope, then kernel-first, plus board boot import, row 21); work as runs (rows 6, 7, 8); then the Gap and New families from the gap list, each with its inherited constraints. **Rule for this phase:** a native tool may answer for a Python-owned room only when it is room-less, or when it *reads* state the kernel already holds as the authority. A write to a Python-owned room's state stays forwarded until that room flips. The native `stage_sync` follows the `automatic-connector-lifecycle` ruling (§8). Track-neutral loops ride here for scheduling only: model catalog (15, 16), usage warnings (13), repo board view (19). | 2 (inference, boards, loops), 3 (runs) | Each native tool's replay matches its forwarded twin. |
+| 4. Room state onto the kernel, one at a time | 1, joins 2 | **Needs U2 first. For a room that raises approvals, it also needs U3a** (see the dependency notes below the table). Per room, the five-step flip with park (§5). Also in this phase: **the room's front-turn runtime on kernel managed sessions** (new, see below; A4); approvals with hold and YOLO expiry, *projected* to the connector but never granted (rows 3, 4); session lifecycle (rows 9, 17); the needs-you inbox as `list_pending`'s source; kernel bindings for the room open (§6); its MCP Events subscriptions move with it (A6); push as a group. | 3 (minus screens) | Count and last-id checks against the park's archive envelope pass. Fail-safe tests for rows 3, 4, 9 and 17 pass. **Park test:** after the park, a direct write to the room on `127.0.0.1:7872` is refused as archived, and `pad-events.jsonl` shows no new line for that room over a quiet stretch. Reverse export is rehearsed on a test room before the first real room. |
+| U1. Static UI and apps | 2 | Static UI, avatar packs, MonEngine, energy (as a UI artifact), oracles, Oscine and studio bridges (rows 23, 24), the OAuth consent page and CIMD documents, the pairing and devices pages. | 2 (UI groups) | Each group is owned with no 502s for a quiet stretch. |
+| U2. Room screens | 2 | Pad socket hub, presence, heartbeat and pointer check (row 11), and the pad-socket conformance test with a forced reconnect. | 1 (pad test), 3 (screens) | The client is seen reconnecting. Every Track 1 tool the screen uses goes through the same kernel API. |
+| U3a. Paired answer surface | 2 | The paired-device answer surface for approvals and pending items. It is Held from the connector, so only a UI can carry it. Pulled ahead of the rest of Track 2 (A3). | 3 (Home), part | A held approval for a kernel-owned test room is answered from a paired screen, and an expired hold stays a deny. |
+| U3b. Home | 2 | Home last. | 3 (Home) | Every room, Home included, is on the kernel. |
+| 5. Retire Python | both | Unchanged: voice and ear to mod3, Discord into the plugin (rows 1, 14), retire rows 2, 5, 10, 12 and 18. Python's binding namespace closes (§6). | 5 | Nothing routes to :7872. |
 
-Track 2 can start any time after phase 0, and nothing in Track 1 waits on it. One known coupling is named in §7 A3: a room that needs paired-device approvals cannot flip in phase 4 until U3 exists, because the answer is Held off the connector.
+**Dependencies, stated once:**
 
-**Something the RFC is missing, which phase 4 needs:** the room's front turn. Today `post_message` calls `Room.submit` (`rooms.py:1123`), and Python then runs Cog's turn over ACP or kernel managed sessions and streams the reply into the room's history. That turn loop is neither UI nor a connector tool. For a kernel-owned room the kernel has to run it, or `post_message` writes a line that nobody answers. RFC §7's 28 loops do not list it, because it runs per request, not as a background loop.
+- Phases 0 → 1 → 2 → 3 run in order. U1 can start any time after phase 0.
+- U2 needs phase 1's second hostname for its conformance test.
+- **Phase 4 needs phase 3** for the native writes a kernel-owned room uses, **and U2**. RFC §8 moves the pad socket with the room. A kernel-owned room with no kernel pad socket would either 502 every browser, or keep Python writing it, which breaks the one-writer rule. A thin pad-socket forwarder ahead of U2 does not get around this. The socket's `chat`, `board`, `respond` and `answer` messages write room state (gap list T2.2), so forwarding them to Python is exactly the second writer the fence exists to stop.
+- **Phase 4 also needs U3a for any room that raises approvals.** That is about half the rooms, not an edge case. Of 102 open rooms, 62 have at least one `approval:` line in their history, and 51 have one that a person answered (not YOLO, not the judge, not a timeout). Measured in rooms.json on 2026-12-12. Every room with a running agent can raise one: both agent clients hand ACP `session/request_permission` to `Room.on_permission` (`acp_client.py:117`, `kernel_session.py:686`, `rooms.py:1731`).
+- Phase 4 needs A4 decided. U3b needs phase 4. Phase 5 needs phase 4 and U3b.
 
-## 5. Held: off the connector for every client, permanently
+**Something the RFC is missing, which phase 4 needs:** the room's front turn. Today `post_message` calls `Room.submit` (`rooms.py:1123`). Python then runs Cog's turn over ACP or kernel managed sessions and streams the reply into the room's history. That turn loop is neither UI nor a connector tool. For a kernel-owned room the kernel has to run it, or `post_message` writes a line that nobody answers. RFC §7's 28 loops do not list it, because it runs per request, not as a background loop.
 
-This is a deliberate exclusion, not a gap. Pairing and devices; approvals at the grant level; answering a pending item from elsewhere; edit mode; secret reveal; member add, role and rekey; the device-local surfaces (presence socket, heard band, push-subscribe, app rooms and app pages); and the operator `cog_*` tools, which live on a separate catalog. Over ACP, `session/request_permission` is relayed only to the already-paired surface. No agent approves another agent.
+## 5. Fencing under the freeze (replaces RFC §8's Python-side check)
 
-The set is chosen from the resolved principal and never from caller input. An unknown set gets zero tools. The fail-closed half is in code (`scopedLocked`, `mcp_tool_sets.go:188-200`). The "chosen from the principal" half is only documented until phase 1 adds the caller.
+The merged RFC's one-writer argument depends partly on Python: "Python reads it (cached, short TTL) and refuses a write to anything the kernel owns." Frozen stage-python at `611027f` has no code that reads the ownership record, and the freeze means none can be added. The kernel half is built: `StageKernelMayWrite` (`serve_stage_ownership.go:45`) fails closed when the store is unavailable (`stage_ownership.go`, header). **So every fence for every phase 2 and phase 4 flip is on the kernel side, plus one Python action that already exists in frozen code: closing the room.**
 
-**Forward pointer:** approvals may be *projected* (shown as having happened, with their state) without projecting the grant. Duet is bringing a design for this. Phase 4's approvals work waits for it, and this amendment does not reconstruct it.
+What the kernel checks, by layer:
 
-## 6. Connections flagged, not resolved
+- **F1, the door** (`/mcp`, `/mcp-connector/{key}`). Each tool call is resolved to its room: by its `binding_id` (§6), its `room_id` argument, or none for a room-less tool. Then it is checked against the ownership record. That check happens in-process, on every call, with no cache: the kernel holds the record, so RFC Q8's caching rule does not apply here.
+  - If the room is owned by python, the call is forwarded. If it is owned by kernel, it is answered natively, and a kernel-owned room's call is **never** forwarded.
+  - If the record store is unavailable, a write-type call is refused with 503 on both paths, and a read may still forward. While the store is in doubt, no write lands anywhere.
+  - Cross-room tools (`list_rooms`, `list_pending`, `boards_overview`) merge their reads from both sides. `create_room` creates a room on Python until the first room flips. After that, where new rooms are born is a reloadable setting that phase 4 turns to kernel.
+- **F2, the listener** (`/r/{key}/*`, `/k/{key}/*`, the socket, and `/local/rooms/{rid}/*` when it comes through :7873). The listener resolves the key to its room from the kernel key store (`serve_stage_ui_keys.go`). If the room is kernel-owned or draining, the listener serves the request from the kernel or answers 502. It never proxies it to Python.
+- **F3, the park.** F1 and F2 cover only traffic that passes through the kernel. Python also writes rooms from its own loops (heartbeat, YOLO expiry, work queue, Discord poll), and local tools reach it directly on `127.0.0.1:7872` (`stage.py:2585`; `stage-cli.py:221`, `stage_voice_mcp.py:32`, `console.py:30`). Neither path passes through the kernel. The only fence that frozen code offers for these is to make the room not exist in Python. Closing a room archives it (`stage.close_room`, `stage.py:1829`, then `rooms.archive_room`, `rooms.py:1938`). The room's state is appended to the kernel ledger as one envelope (`archive_envelope`, `rooms.py:1929`: declaration, full history, board and pad events) and read back and verified byte for byte. The room then leaves `ROOMS` and its keys leave `BY_KEY`. From then on every Python write path refuses it by construction: `room_or_404` (`common.py:262-287`), the connector's `_room` (`mcp_connector.py:644-663`) and the pad socket's key lookup. Python's loops find rooms through `ROOMS` (for example `yolo.py:46`), which the room has left. The park test in phase 4's gate checks this rather than assuming it.
 
-- **Declarations family and slice 0.1.** The target map's Declarations family (`read_declaration`, `declare`, `commit`, `reconcile`, plus a workflow subset whose shape is open) would make node declarations first-class kernel MCP tools. That is supporting evidence for the kernel reading its own node declaration natively in Go, which b-873cc4 is testing. Where slice 0.1 lives is b-873cc4's call.
-- **Prior parity builds.** Following "Fold it in", their findings are constraints on the kernel versions (gap list, "Inherited constraints"). None of their code is merged into frozen stage-python, and nothing there needs further action.
+**The flip, per room:**
 
-## 7. Open questions added to §13
+1. **Drain:** the room joins the kernel's reloadable draining set. F1 and F2 now refuse writes for it. Its open sockets stay connected to Python for the moment.
+2. **Park:** the kernel calls Python's `/local/rooms/{rid}/close` on loopback. Python archives the room, verifies the envelope, closes the room's sockets with 4410 (`stage.py:1853`) and ends its agent process.
+3. **Import:** the kernel imports the room from the archive envelope, which is already in its own ledger. Counts and the last rev are checked against the envelope.
+4. **Flip:** `room:<id>` is set to kernel in the ownership record, as a compare-and-set on its fence number.
+5. **Reopen:** F1 and F2 serve the room from the kernel, and the room leaves the draining set. Browsers reconnect by themselves: `pad.js` reconnects after any close (`pad.js:1664-1666`) and lands on the kernel hub.
+
+Writes are refused only between steps 1 and 5, a few seconds, as the RFC intended.
+
+**Costs of the park, named:**
+
+- `close_room` also posts "Room closed; the stage link no longer works." in a mirrored room's Discord thread and archives that thread (`discord_bridge.py:118-126`). For a room that is moving, that message is false, and its mirror stops until the Discord plugin lands in phase 5. 53 of the 102 open rooms have a thread. See A8.
+- Local tools that call `127.0.0.1:7872` directly are refused for a parked room. They fail closed rather than writing twice. Serving them for kernel-owned rooms needs a kernel `/local` surface or repointing them (`STAGE_URL`, `STAGE_LOCAL` are environment settings, not code). That is phase 4 work and is not designed here.
+- **Size.** The envelope goes to the kernel in one ledger append, which is capped at 8 MiB (`maxLedgerAppendBody`, `serve_ledger_append.go:66`). An archive that fails leaves the room exactly as it was (`rooms.py:1938-1970`), so an oversized room fails safe: it stays on Python. As measured on 2026-12-12, 1 of 102 open rooms is over the cap: `a1c4ef`, about 27 MiB, 22 MiB of it pad events. That room needs the cap raised for the `room-archive` bucket, or its pad events archived first (RFC Q3). The table's park test covers this.
+- **Rollback** of a parked room cannot happen without a restart under the freeze. `unarchive_room` (`rooms.py:1989`) has no HTTP route, and stage.py only imports it (`stage.py:86`). So a rollback goes: drain the room on the kernel, stop stage.py, reverse-export the kernel's tail into its rooms.json record and clear `archived`, then start stage.py. That restart drops every Python socket. The RFC's gate "reverse export rehearsed on a test room" now rehearses this. See A7.
+
+This assumes the freeze covers code and not operations. Closing a room through its existing route, changing environment settings and restarting stage.py for a rollback are all treated as allowed. A7 asks Chaz to confirm.
+
+## 6. Connector bindings: two namespaces, one writer each
+
+A forwarded tool (`stage_sync`, `post_message`, `write_board` and the rest) carries a `binding_id`. Python resolves it only from its own `BINDINGS`, loaded from `STATE/connector-bindings.json` (`mcp_connector.py:69-79`, `_room` at `:644-663`). Frozen Python cannot read a kernel store. So the move cannot be a cutover from one store to another. Bindings split into two namespaces, each with exactly one writer:
+
+- **`CW-` bindings, Python's.** Today's format: `CW-` plus 4 hex digits, which is 16 bits (`mcp_connector.py:1163`, `:1881`). Python stays their only writer for as long as it runs. Every tool that mints one is forwarded to Python until the first room flips: `attach_room`, `create_room`, `continue_conversation`. The kernel only *reads* the file, to route. Python writes it atomically (tmp then `os.replace`, `:181-191`) and saves new binds and drops at once, so a fresh binding is on disk before its first use. The kernel reloads the file when its mtime changes.
+- **`KB-` bindings, the kernel's.** Opened in phase 4, minted only by a native `attach_room` (or create) for a kernel-owned room, and written only by the kernel. **They satisfy ADR `identity-notary-and-connector-projection`, Decision 5:** 128 random bits, bound to `(seat, client_id)`, and checked on every use. The seat is `act.sub` from the caller's resolved principal. Until the kernel seat registry exists (that ADR's P1), the binding is bound to `client_id` and records the seat it saw, and a call whose seat differs is refused.
+
+**Routing** is by prefix, so no lookup is ambiguous:
+
+- A `KB-` binding resolves only in the kernel store.
+- A `CW-` binding resolves only from Python's file. The kernel then applies F1 to the room it names: forward if python owns it, answer natively if the kernel does.
+- For a `CW-` binding that names a kernel-owned room, the kernel checks the `client` field Python recorded against the caller's `client_id`. All but 2 of the 283 entries measured on 2026-12-12 carry one. An entry without one is refused (fail closed). A `guest` binding resolves only for that guest, as in `_room`.
+
+**Per-binding sync state** for both namespaces (the board hash Python keeps on each binding today, and the per-binding ack cursor of §8) lives in a kernel table keyed by binding id. The kernel never writes Python's file.
+
+**Rollback** of a room drops the room's `KB-` bindings. Python cannot read them, so those callers get "unknown binding, call attach_room first" and re-attach.
+
+**Phase 5 closes the `CW-` namespace.** Its entries are 16-bit and not seat-bound, so importing them would break Decision 5. After the last room flips, a `CW-` binding is honoured for at most 24 hours from that moment, with no sliding refresh, and then refused with "re-attach". This replaces the RFC §8 plan to "import the bindings".
+
+## 7. Held: off the connector for every client, permanently
+
+This is a deliberate exclusion, not a gap. The Held list:
+
+- pairing and devices;
+- approvals at the grant level;
+- answering a pending item from elsewhere;
+- edit mode;
+- secret reveal;
+- member add, role and rekey;
+- the device-local surfaces (presence socket, heard band, push-subscribe, app rooms and app pages);
+- the operator `cog_*` tools, which live on a separate catalog.
+
+Over ACP, `session/request_permission` is relayed only to the already-paired surface. No agent approves another agent.
+
+The tool set is chosen from the resolved principal, never from caller input, and an unknown set gets zero tools. The fail-closed half is in code (`scopedLocked`, `mcp_tool_sets.go:188-200`). The "chosen from the principal" half is only documented until phase 1 adds the caller.
+
+**Forward pointer:** approvals may be *projected*, shown as having happened along with their state, without projecting the grant. Duet is bringing a design for this. Phase 4's approval work waits for it, and this amendment does not reconstruct it.
+
+## 8. Prior art this amendment builds on
+
+- **Ruling `automatic-connector-lifecycle`** (cog workspace `.cog/mem/semantic/rulings/chaz-standing-rulings.cog.md`, 2026-12-06). It makes room sync and bidirectional wake one event-driven protocol. Required properties: stable event IDs, deduplication, ack/replay, a per-binding cursor that advances on ack, and loop prevention. The floor is a `room_delta` folded into every room tool's result. The ruling records this as a plan, not built, and `mcp_connector.py` at `611027f` has no `room_delta`. Bearing:
+  - **Phase 3, native `stage_sync`:** it first replays identically to the frozen tool, which keeps the rev-based cursor of `_digest_history` (`mcp_connector.py:773-794`: changes since a rev, so an edited line resurfaces). Only after that replay passes does it add the ruling's `room_delta` and ack cursor, as additive fields. The cursor is kept per binding in the kernel's sync-state table (§6).
+  - **A6, the Events family:** the ruling says proactive wake is a *detected* capability, not to be claimed until it is seen working. `subscribe_events` must keep the four event classes the ruling names distinct.
+- **ADR `identity-notary-and-connector-projection`** (cog workspace `architecture/adrs/`, draft). Decision 5 governs the `KB-` store (§6). The wire attribution in Decision 3 is why forwarding sends the caller's own credential (§4.1).
+- **Rulings `adr-by-slug`** (ADRs and RFCs are named by slug, not number) and **`coordinate-cutover`** (phase 2's gate).
+
+Was the two-track principle itself already written down? Not as a definition of done anywhere I searched. I searched this RFC, the cogos ADRs (`docs/adrs/`), the cog workspace ADRs and RFCs (`architecture/`), the standing rulings, the insights and `cog memory search`. The closest precedents:
+
+| Where | What it says | Why it is not this principle |
+|---|---|---|
+| ADR `identity-notary-and-connector-projection`, Context, last paragraph | "Chaz's steer (2026-11-28): the Stage connector protocol is the universal interface for the Stage, and everything is to be wired through it." | Same direction, but the ADR uses it only to put identity at the connector first. It sets no parity rule or definition of done. |
+| Chaz, 2026-11-29 ("design north star", in Cog's user profile): "any interface for everything" | Every surface is a complete window onto the same Cog. | A product principle. It sets no migration gate. |
+| Cog workspace `.cog/mem/semantic/projects/stage-v2-phase-zero-charter.cog.md` (2026-12-03), and its report `.cog/mem/working/2026-12-03-connector-first-class-phase-zero.md` §5 | The "connector as first-class" campaign. | It recommended keeping the connector inside stage-python as a package, marked "recommendation only, not adopted". Chaz's words in §1 supersede it, **pending a standing-ruling entry taken from his own words**. |
+| This RFC §2 and §9: "One connector. Stage tools and UI tools share the kernel's one `/mcp`." | One endpoint. | One endpoint is not the same as parity. Nothing in the RFC says the UI may not keep paths the connector lacks. |
+
+## 9. Open questions added to §13
 
 Chaz decides these. Where a slice waits on one, it is named.
 
-- **A1. Does stage-ui feed the kernel's UI server, or stay a separate client of the kernel API?** Open, and not decided here. It blocks the *shape* of U1 to U3, not their order, and no Track 1 slice waits on it.
-- **A2. Forward or native-only for Python-owned rooms.** Phase 2 as written forwards to Python. The alternative is that kernel tools serve only kernel-owned rooms, and the door flips once every room is on the kernel, which pushes phase 2 behind phase 4. Recommendation: forward. Blocks phase 2.
-- **A3. Approvals for a kernel-owned room before U3.** Answers are Held off the connector, so a room that raises approvals has no answer surface until U3. Options: keep those rooms on Python until U3, or build U3's paired answer surface early, ahead of the rest of Track 2. Blocks phase 4 for any room that needs approvals.
-- **A4. Who owns the room front-turn runtime on the kernel** (§4)? Close to RFC Q4. Blocks phase 4.
-- **A5. Conversations: which store is the truth?** Stage's `list_sessions` reads Hermes `state.db` (`stage.py:888`); the kernel's `cog_list_conversations` reads the observatory index. The target map aliases them, but they differ (gap list T1 #18). Blocks the native `list_conversations` and `read_conversation` in phase 3.
-- **A6. `subscribe_events` as a tool, the existing `events/*` methods, or both?** Survey: both, because the methods are part of the frozen contract (gap list T1 #51). Blocks the Events family in phase 3.
+- **A1. Does stage-ui feed the kernel's UI server, or stay a separate client of the kernel API?** Open, and not decided here. It blocks the *shape* of U1 to U3, not their order. No Track 1 slice waits on it.
+- **A2. Forward, or native-only, for Python-owned rooms?** Open. This amendment proposes forwarding (§4.1, with both orders). It blocks phase 2 and fixes the order of everything after phase 1.
+- **A3. Approvals for a kernel-owned room.** Answers are Held off the connector, and about half the open rooms raise approvals (§4.2). The options are to keep those rooms on Python until all of Track 2 is done, or to pull U3a, the paired answer surface, ahead of the rest of Track 2. The table assumes the second. It blocks phase 4 for any room that raises approvals.
+- **A4. Who owns the room front-turn runtime on the kernel** (§4.2)? It is related to RFC Q4 but separate from it. Q4 owns session leases and idle detach; A4 owns running Cog's turn for a room. It blocks phase 4.
+- **A5. Conversations: which store is the truth?** Stage's `list_sessions` reads Hermes `state.db` (`stage.py:888`), while the kernel's `cog_list_conversations` reads the observatory index. The target map aliases the two, but they differ (gap list T1 #18). It blocks the native `list_conversations` and `read_conversation` in phase 3.
+- **A6. `subscribe_events` as a tool, the existing `events/*` methods, or both?** The survey says both, because the methods are part of the frozen contract (gap list T1 #51). Shaped by the lifecycle ruling (§8). It blocks the Events family in phase 3, and the move of a room's subscriptions in phase 4.
+- **A7. What does the freeze cover?** This amendment assumes it covers code only, so these operational steps are allowed: closing a room through its existing route (the park), environment settings, and a stage.py restart for a rollback (§5). If Chaz would accept one exception to the code freeze, a loopback-only unarchive route would make rollback restart-free. It blocks phase 4.
+- **A8. The Discord mirror of a moved room.** Parking posts a false "Room closed" line in the room's thread and stops its mirror until phase 5 (§5). The options are to hold mirrored rooms (53 of 102) on Python until the Discord plugin, to pull the plugin's sender half ahead of phase 4, or to accept the gap with a corrected line. It blocks phase 4 for mirrored rooms.
 
-How the RFC's own §13 questions fall under this order: Q1 to Q3 (pad hub, presence, pad events) now affect only Track 2 (U2). Q4 (session lifecycle) blocks phase 4. Q5 (needs-you source) blocks the widening of `list_pending` and the inbox work in phase 4. Q6 (Discord) is phase 5. Q7 (second hostname and one connector) blocks phase 1. Q8 (ownership record) is built (#768); its caching rule blocks phase 2's per-room forwarding. Q9 (per-caller scoping) is answered by the code: one `*mcp.Server` per named set (`mcp_tool_sets.go`). Q10 (live-line reconciliation) is overtaken by the freeze at `611027f`.
+How the RFC's own §13 questions fall under this order:
 
-**Numbering caveat.** The relayed target map refers to its own open questions 1 to 8 and says question 7 ("the orphaned Python parity builds") is answered by "Fold it in". I have not seen that list. In this RFC's §13, question 7 is the second-hostname question, which is still open. The two numberings are different lists and should not be merged.
+- Q1 to Q3 (pad hub, presence, pad events) now affect U2, and through U2, phase 4.
+- Q4 (session lifecycle) blocks phase 4.
+- Q5 (needs-you source) blocks the widening of `list_pending` and the inbox work in phase 4.
+- Q6 (Discord) is phase 5, and touches A8.
+- Q7 (second hostname and one connector) blocks phase 1.
+- Q8 (ownership record) is built (#768). Its caching question is moot, because Python never reads the record (§5).
+- Q9 (per-caller scoping) is answered by the code: one `*mcp.Server` per named set (`mcp_tool_sets.go`).
+- Q10 (live-line reconciliation) is overtaken by the freeze at `611027f`.
 
-## 8. Evidence
+**Numbering caveat.** The relayed target map numbers its own open questions 1 to 8, and says its question 7 ("the orphaned Python parity builds") is answered by "Fold it in". I have not seen that list. In this RFC's §13, question 7 is the second-hostname question, which is still open. The two numberings are different lists and should not be merged.
+
+**Other connections, flagged and not resolved:**
+
+- **Declarations family and slice 0.1.** The target map's Declarations family (`read_declaration`, `declare`, `commit`, `reconcile`, plus a workflow subset whose shape is open) would make node declarations first-class kernel MCP tools. That supports the kernel reading its own node declaration natively in Go, which b-873cc4 is testing. Where slice 0.1 lives is b-873cc4's call.
+- **Prior parity builds.** Following "Fold it in", their findings become proposed constraints on the kernel versions (gap list, "Inherited constraints"). None of their code is merged into frozen stage-python, and nothing there needs further action.
+
+## 10. Evidence
 
 `docs/rfc-drafts/stage-connector-gap-list-2026-12-12.md`, measured at stage-python `611027f` and cogos `645b7e8`:
 
-- **Track 1:** 52 rows in 10 families, plus the Held list, the inherited review constraints, and a reconciliation table against the prior 30-name list. It marks 13 disagreements with the map and the prior list and 5 findings neither had.
-- **Track 2:** all 118 distinct routes (64 UI-only, 12 partial), 34 pad-socket message types and 13 home API values, each with `file:line` on both sides.
+- **Track 1:** 52 rows in 10 families, plus the Held list, the inherited review constraints, and a reconciliation table against the prior parity list (26 gap rows naming 30 tools). It marks 7 Track 1 disagreements with the target map or the prior list (T1 #7, 11, 15, 18, 22, 24, 51) and 5 findings neither had. Two of those findings, `fetch_attachment` and the MCP Events methods, are the same items as disagreements #15 and #51, seen from the other list, so Track 1 has 10 distinct differences.
+- **Track 2:** all 118 distinct routes (64 UI-only, 12 partial), 34 pad-socket message types and 13 home API values, each with `file:line` on both sides. It marks 1 Track 2 disagreement (T2.3 #9, `app-room`).
+
+Measurements added in draft 2, from live state files on 2026-12-12 (stage-python `STATE`):
+
+- rooms.json: 138 rooms, 102 open. 62 have an `approval:` line and 51 a person-answered one. 53 have a Discord thread.
+- connector-bindings.json: 283 entries, 178 used within 24 hours, all but 2 recording `client`.
+- mcp_events.json: 1 subscription.
+
+## 11. Review log
+
+- **Review 1 (fresh context, Opus, on `d95be5f`): FAIL.** `conv:hermes-cog/77d1182f-a87c-4c0a-a95e-59b73b40aece#m2316558`. Dispositions:
+
+| # | Finding | Disposition in draft 2 |
+|---|---|---|
+| 1 | A2 quietly decided | §4.1: forwarding is *proposed*, with reasons. The native-only order is written out. A2 stays open. |
+| 2 | Pad-socket coupling hidden | §3 "Where the tracks join", and §4.2: phase 4 depends on U2 and, for approval rooms, on U3a. The claim that most rooms raise approvals was checked against code and live state (51 to 62 of 102). A thin forwarder was rejected, with the reason given. |
+| 3 | Binding store contradiction | §6: two namespaces with one writer each, prefix routing, a kernel read-only view of Python's file, and the phase 5 close. |
+| 4 | Under-declared scope | §2 Supersedes, with 20 rows. The sweep added 11 the review did not list (†). |
+| 5 | Freeze breaks Python-side fencing | §5: fences F1, F2 and F3 (park), the five-step flip, and their costs. |
+| 6 | "13 disagreements" | Recounted: 7 Track 1 and 1 Track 2 disagreements, plus 5 findings, of which 2 overlap. Fixed here and in the gap list. |
+| 7 | Charter supersession stated as fact | §8: "pending a standing-ruling entry". The rulings file is not edited here (see the report). |
+| 8 | `automatic-connector-lifecycle` missed | §8, with its bearing on phase 3 and A6. |
+| 9 | 128-bit `(seat, client_id)` bindings | §6, `KB-` store. |
+| 10 | ADR by number | Slugs throughout. |
+| 11 | Cutover gate dropped | Phase 2 gate. |
+| 12 | Unpointed sources | §1 and the gap list header carry conversation pointers. The target map's Claude Doc has no URL available. |
+| 13 | Boards "only a flag flip" | §4 reason 1, and §2 (boards bullet). |
+| 14 to 17 (NIT) | | Applied in the gap list (14, 15, 17) and in §9 A4 (16). |
+
+- **Draft 2 has not been re-reviewed.** A fresh review is owed.
