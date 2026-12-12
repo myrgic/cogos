@@ -42,7 +42,7 @@ func liveWith(block string) string { return renderLiveHead + block + renderLiveT
 // declWith returns a node declaration whose stage_ui body is body, belonging
 // to a kernel whose workspace is ws.
 func declWith(ws, body string) string {
-	return `node "eclipse" {
+	return `node "node-a" {
   environment "wsl" {
     kernel "wsl" {
       workspace = "` + ws + `"
@@ -83,11 +83,11 @@ const declMatching = `
 
 func render(t *testing.T, live, decl string) (*stageUIRenderResult, error) {
 	t.Helper()
-	f, err := nodedecl.Parse([]byte(decl), "eclipse.node.hcl")
+	f, err := nodedecl.Parse([]byte(decl), "node-a.node.hcl")
 	if err != nil {
 		t.Fatalf("parse decl: %v", err)
 	}
-	return renderStageUI([]byte(live), f, "eclipse", "/ws")
+	return renderStageUI([]byte(live), f, "node-a", "/ws")
 }
 
 func mustRefuse(t *testing.T, live, decl, want string) {
@@ -181,7 +181,7 @@ func TestStageUIRender_AllFieldsRoundTrip(t *testing.T) {
 	// renderStageUI already verified the candidate through LoadConfig; check
 	// the fields here too so the test names what it holds.
 	f, _ := nodedecl.Parse([]byte(decl), "d")
-	sec, err := readStageUIDecl(f, "eclipse", "/ws")
+	sec, err := readStageUIDecl(f, "node-a", "/ws")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,6 +316,18 @@ func TestStageUIRender_EmptyOwnedPrefixesVsInherited(t *testing.T) {
 		t.Fatalf("candidate still owns %v", cfg.StageUI.OwnedPrefixes)
 	}
 
+	// Live with no owned_prefixes key at all against a declared []: both
+	// effective sets are empty, so it is in sync and the live bytes are kept
+	// (the candidate does not gain an owned_prefixes line).
+	bare := liveWith(renderLiveBlock)
+	if strings.Contains(renderLiveBlock, "owned_prefixes") {
+		t.Fatal("fixture: renderLiveBlock must not set owned_prefixes")
+	}
+	res, err = render(t, bare, declWith("/ws", declMatching))
+	if err != nil || !res.InSync || !bytes.Equal(res.Candidate, []byte(bare)) {
+		t.Fatalf("absent vs []: err=%v in_sync=%v diffs=%v", err, res != nil && res.InSync, res.Diffs)
+	}
+
 	// Inherited through v3: refused, never compared as "both empty".
 	inherited := liveWith(renderLiveBlock) + "v3:\n  stage_ui:\n    owned_prefixes: [/start]\n"
 	mustRefuse(t, inherited, declWith("/ws", declMatching), "v3.stage_ui")
@@ -390,14 +402,14 @@ func TestStageUIRender_FailClosedOnMarkersAndDecl(t *testing.T) {
 	mustRefuse(t, block+renderLiveBlock, decl, "")
 
 	// Declaration shape.
-	mustRefuse(t, block, strings.Replace(decl, `node "eclipse"`, `node "darkstar"`, 1), "no node")
+	mustRefuse(t, block, strings.Replace(decl, `node "node-a"`, `node "node-b"`, 1), "no node")
 	mustRefuse(t, block, decl+decl, "declared 2 times")
 	two := strings.Replace(decl, `    stage_ui "wsl" {`, `    stage_ui "other" {
       kernel = "wsl"
     }
     stage_ui "wsl" {`, 1)
 	mustRefuse(t, block, two, "2 stage_ui blocks")
-	none := `node "eclipse" {
+	none := `node "node-a" {
   environment "wsl" {
     kernel "wsl" { workspace = "/ws" }
   }
@@ -405,7 +417,7 @@ func TestStageUIRender_FailClosedOnMarkersAndDecl(t *testing.T) {
 	mustRefuse(t, block, none, "0 stage_ui blocks")
 	mustRefuse(t, block, strings.Replace(decl, `kernel = "wsl"`, `kernel = "windows"`, 1), "kernel blocks")
 	f, _ := nodedecl.Parse([]byte(decl), "d")
-	if _, err := renderStageUI([]byte(block), f, "eclipse", "/elsewhere"); err == nil || !strings.Contains(err.Error(), "not the workspace") {
+	if _, err := renderStageUI([]byte(block), f, "node-a", "/elsewhere"); err == nil || !strings.Contains(err.Error(), "not the workspace") {
 		t.Fatalf("other workspace: %v", err)
 	}
 }
@@ -423,14 +435,14 @@ func TestStageUIRender_CLIExitCodesAndWrites(t *testing.T) {
 	if err := os.WriteFile(kf, live, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	df := filepath.Join(ndir, "eclipse.node.hcl")
+	df := filepath.Join(ndir, "node-a.node.hcl")
 	out := filepath.Join(ws, ".cog", "run", "stage-ui-render", "kernel.yaml.candidate")
 	run := func(decl string) int {
 		if err := os.WriteFile(df, []byte(decl), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		os.Remove(out)
-		return runNodeRender([]string{"stage-ui", "--node", "eclipse", "--workspace", ws}, "")
+		return runNodeRender([]string{"stage-ui", "--node", "node-a", "--workspace", ws}, "")
 	}
 	if code := run(declWith(ws, declMatching)); code != stageUIRenderInSync {
 		t.Fatalf("in sync: exit %d", code)
@@ -450,7 +462,7 @@ func TestStageUIRender_CLIExitCodesAndWrites(t *testing.T) {
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatal("refusal wrote a candidate")
 	}
-	if code := runNodeRender([]string{"stage-ui", "--node", "eclipse", "--workspace", ws, "--out", kf}, ""); code != stageUIRenderRefuse {
+	if code := runNodeRender([]string{"stage-ui", "--node", "node-a", "--workspace", ws, "--out", kf}, ""); code != stageUIRenderRefuse {
 		t.Fatalf("--out kernel.yaml: exit %d", code)
 	}
 	if got, _ := os.ReadFile(kf); !bytes.Equal(got, live) {
@@ -458,22 +470,22 @@ func TestStageUIRender_CLIExitCodesAndWrites(t *testing.T) {
 	}
 }
 
-// A dry run against the real Eclipse files, when they are present (read-only;
-// the candidate goes to a temp dir). Skipped elsewhere.
-func TestStageUIRender_LiveEclipseDryRun(t *testing.T) {
-	ws := os.Getenv("COGOS_RENDER_LIVE_WS")
-	if ws == "" {
-		t.Skip("set COGOS_RENDER_LIVE_WS=/home/cog/workspaces/cog to dry-run against the live files")
+// A dry run against a real node's files, when they are present (read-only;
+// the candidate goes to a temp dir). Skipped unless both env vars are set.
+func TestStageUIRender_LiveDryRun(t *testing.T) {
+	ws, node := os.Getenv("COGOS_RENDER_LIVE_WS"), os.Getenv("COGOS_RENDER_LIVE_NODE")
+	if ws == "" || node == "" {
+		t.Skip("set COGOS_RENDER_LIVE_WS=<workspace> and COGOS_RENDER_LIVE_NODE=<node> to dry-run against the live files")
 	}
 	live, err := os.ReadFile(filepath.Join(ws, ".cog", "config", "kernel.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := nodedecl.Load(filepath.Join(ws, ".cog", "config", "node", "nodes", "eclipse.node.hcl"))
+	f, err := nodedecl.Load(filepath.Join(ws, ".cog", "config", "node", "nodes", node+".node.hcl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := renderStageUI(live, f, "eclipse", ws)
+	res, err := renderStageUI(live, f, node, ws)
 	if err != nil {
 		t.Fatal(err)
 	}
