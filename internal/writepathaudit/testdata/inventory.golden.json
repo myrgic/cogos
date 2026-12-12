@@ -1612,6 +1612,66 @@
       "raw": "path"
     },
     {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.MkdirAll",
+      "func": "verifyStageUICandidate",
+      "pattern": "\u003cTempDir\u003e/.cog/config",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Join(dir, \".cog\", \"config\")"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.MkdirTemp",
+      "func": "verifyStageUICandidate",
+      "pattern": "\u003cTempDir\u003e",
+      "category": "elsewhere",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "\"\""
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.WriteFile",
+      "func": "verifyStageUICandidate",
+      "pattern": "\u003cTempDir\u003e/.cog/config/kernel.yaml",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Join(dir, \".cog\", \"config\", \"kernel.yaml\")"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeFileAtomic",
+      "pattern": "dirname({path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.MkdirAll",
+      "func": "writeFileAtomic",
+      "pattern": "dirname({path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.Rename",
+      "func": "writeFileAtomic",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
       "file": "internal/engine/stage_ui_supervisor.go",
       "primitive": "os.MkdirAll",
       "func": "(*stageUISupervisor).startChild",
@@ -2723,23 +2783,23 @@
     }
   ],
   "summary": {
-    "total": 272,
-    "cog": 116,
+    "total": 278,
+    "cog": 118,
     "home": 2,
-    "elsewhere": 11,
-    "unanchored": 99,
+    "elsewhere": 12,
+    "unanchored": 102,
     "dynamic": 44,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 12,
       "io.Copy": 7,
       "os.Create": 6,
-      "os.CreateTemp": 10,
-      "os.MkdirAll": 85,
-      "os.MkdirTemp": 2,
+      "os.CreateTemp": 11,
+      "os.MkdirAll": 87,
+      "os.MkdirTemp": 3,
       "os.OpenFile": 32,
-      "os.Rename": 40,
+      "os.Rename": 41,
       "os.Symlink": 1,
-      "os.WriteFile": 69,
+      "os.WriteFile": 70,
       "sql.Open(sqlite3)": 8
     }
   },
