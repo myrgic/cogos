@@ -33,6 +33,8 @@ func runNodeCmd(args []string, defaultWorkspace string) {
 		runNodeSync(remaining[1:], *workspace)
 	case "check":
 		runNodeCheck(remaining[1:], *workspace)
+	case "render":
+		os.Exit(runNodeRender(remaining[1:], *workspace))
 	case "help", "-h", "--help":
 		printNodeHelp()
 	default:
@@ -49,7 +51,10 @@ COMMANDS:
     status          Show health, port, and PID for all services
     sync            Dry-run: show what consumer files would change
     sync --apply    Propagate port values to all consumer files
-    check           Detect port conflicts`)
+    check           Detect port conflicts
+    render stage-ui --node NAME
+                    Render kernel.yaml's stage_ui block from the node's .node.hcl
+                    declaration into a candidate file (never the live file)`)
 }
 
 // ── status ───────────────────────────────────────────���──────────────────────
