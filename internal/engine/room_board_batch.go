@@ -91,6 +91,12 @@ func (e *RoomBatchError) Unwrap() error { return e.Err }
 func (st *RoomBoardStore) AppendBatch(roomID string, batch []RoomBatchEntry, caller RoomCaller) ([]RoomEntryView, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	return st.appendBatchLocked(roomID, batch, caller)
+}
+
+// appendBatchLocked is AppendBatch under st.mu, shared with AppendLines
+// (room_board_import.go), which signs its batch under the same lock.
+func (st *RoomBoardStore) appendBatchLocked(roomID string, batch []RoomBatchEntry, caller RoomCaller) ([]RoomEntryView, error) {
 	views := make([]RoomEntryView, 0, len(batch))
 	for i := 0; i < len(batch); {
 		n, err := st.appendRunLocked(roomID, batch[i:], caller, &views)
