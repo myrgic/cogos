@@ -217,7 +217,7 @@ The production kernel is already running. "Empty" means that its stage tool set 
 | `front-door`, `front-door-published.json`, `front-door-repo/`, `url` (4) | IMPORT | Public-link base settings |
 | `key`, `home-key`, `gateway-grant.env`, `token.html` (4) | SECRET | Vault (names in the vaulting record) |
 | `stage.env`, `stage.env.*` (10) | SECRET (values); names IMPORT as config | Vault and kernel config |
-| `pad-events.jsonl` (1; 103 MB) | CARRY until U2 (RFC Q3) | Screen events. Not a connector state. |
+| `pad-events.jsonl` (1; 103 MB) | CARRY until U2 (RFC Q3) | Screen events. Not a connector state. **Confirmed by Chaz, 02:42Z: "Keep in snapshot."** No connector tool reads this file today (verified: zero references in mcp_connector.py; the only reader, rooms.py's `_room_pad_events`, serves the archive-bundling path, not any live connector tool), so CARRY doesn't affect parity. |
 | `avatar-packs/` (1) | CARRY until U1 | UI assets |
 | `usage-state.json`, `usage-log.jsonl` (2) | CARRY | Usage poller (its unit is failed and disabled at step 2) |
 | `pads-now.json`, `say.json`, `answer.json`, `oracles-pins.json.lock`, `index-lock-reported` (5) | CARRY | Process-runtime files |
