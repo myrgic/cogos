@@ -81,6 +81,10 @@
 //     reverse-proxied to the upstream. Falling through on a miss means the
 //     static layer can only ever replace a response with a byte-for-byte file,
 //     never turn a Stage 404/200 into a different status.
+//     Under stage_ui.upstream: none there is no upstream and no proxy is ever
+//     built: such a path answers the Stage's plain 404 and counts under
+//     no_upstream, never upstream. An empty upstream is NOT none: it still
+//     means DefaultStageUIUpstream (the Python Stage).
 //
 // Counters (P4-0b). The listener counts what it proxies by route group and what
 // it refused as owned fallthrough by route group, and serves the totals as JSON
@@ -132,6 +136,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -154,7 +159,43 @@ import (
 // the listener is opt-in.
 const (
 	DefaultStageUIUpstream = "http://127.0.0.1:7872"
+
+	// StageUIUpstreamNone is the stage_ui.upstream value that means "this
+	// listener has no upstream at all". An EMPTY upstream does not mean that:
+	// it defaults to DefaultStageUIUpstream, the Python Stage. Under none the
+	// reverse proxy and the key probe are never built, so nothing can dial an
+	// upstream, and every path the listener does not serve itself (static,
+	// stats, supervisor status, the OAuth public paths, kernel routes under
+	// an owned prefix) answers the Stage's plain 404. An owned prefix with no
+	// kernel route still answers 502, the loud migration-gap signal, and
+	// counts as owned_fallthrough. "none" was never a valid upstream (it has
+	// no scheme or host, so it was refused), so reserving it changes no
+	// config that worked before.
+	StageUIUpstreamNone = "none"
 )
+
+// resolveStageUIUpstream maps the configured upstream to its target. none
+// reports the explicit no-upstream mode (target is nil). Empty keeps its
+// historical meaning, DefaultStageUIUpstream.
+func resolveStageUIUpstream(raw string) (target *url.URL, none bool, err error) {
+	if isStageUIUpstreamNone(raw) {
+		return nil, true, nil
+	}
+	upstream := raw
+	if upstream == "" {
+		upstream = DefaultStageUIUpstream
+	}
+	target, err = url.Parse(upstream)
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		return nil, false, fmt.Errorf("stage_ui.upstream %q: want scheme://host:port or %q", upstream, StageUIUpstreamNone)
+	}
+	return target, false, nil
+}
+
+// isStageUIUpstreamNone reports whether raw is the explicit no-upstream mode.
+func isStageUIUpstreamNone(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), StageUIUpstreamNone)
+}
 
 // DefaultStageUIStaticPrefixes are the URL prefixes served from static_dir
 // when none are configured. See the file header for why only this one.
@@ -455,13 +496,9 @@ func newStageUIHandler(c StageUIConfig) (http.Handler, error) {
 
 // newStageUIHandlerG is newStageUIHandler that also returns the guard (tests).
 func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
-	upstream := c.Upstream
-	if upstream == "" {
-		upstream = DefaultStageUIUpstream
-	}
-	target, err := url.Parse(upstream)
-	if err != nil || target.Scheme == "" || target.Host == "" {
-		return nil, nil, fmt.Errorf("stage_ui.upstream %q: want scheme://host:port", upstream)
+	target, noUpstream, err := resolveStageUIUpstream(c.Upstream)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := validateStageUIOwnedPrefixes(c.OwnedPrefixes); err != nil {
 		return nil, nil, err
@@ -469,9 +506,17 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 	guard := newStageGuard(c.PublicHost)
 	upstreamCounter := c.upstreamCounter
 	if upstreamCounter == nil {
-		upstreamCounter = newStageUpstreamCounter(upstream)
+		upstreamCounter = newStageUpstreamCounter(c.Upstream)
 	}
-	guard.keyKnown = probeKeyKnown(target, upstreamCounter)
+	if noUpstream {
+		// No upstream: the probe is never built. keyKnown is only consulted
+		// on a proxied response (afterResponse), which cannot happen here;
+		// the stub answers like "upstream trouble" (known, no lockout) and
+		// dials nothing, so key_probe stays 0.
+		guard.keyKnown = func(context.Context, string) bool { return true }
+	} else {
+		guard.keyKnown = probeKeyKnown(target, upstreamCounter)
+	}
 	mode, ok := normalizeStageUIKeysMode(c.Keys)
 	if !ok {
 		slog.Warn("stage-ui: unknown keys mode, running as off", "keys", c.Keys)
@@ -526,36 +571,45 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		oauthPublic = c.oauthPublic()
 	}
 
-	proxy := &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(target)
-			// SetURL rewrites Host to the upstream's; the guard decides on the
-			// client's Host, so put it back.
-			r.Out.Host = r.In.Host
-			// The guard listing is merged in ModifyResponse, which needs the
-			// plain JSON body: drop the client's Accept-Encoding so the Stage
-			// answers uncompressed (a gzip body would skip the merge).
-			if r.In.Method == http.MethodGet && r.In.URL.Path == guardListPath {
-				r.Out.Header.Del("Accept-Encoding")
-			}
-		},
-		ModifyResponse: guard.afterResponse,
-		FlushInterval:  -1, // stream (SSE, long polls) without buffering
-		// Every forwarded request and websocket upgrade counts toward the
-		// G3-P upstream counter, before it is sent (a refused dial counts).
-		Transport: upstreamCounter.transport(stageUpstreamProxy, nil),
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			slog.Warn("stage-ui: upstream error", "upstream", upstream, "err", err)
-			if r.Method == http.MethodGet && r.URL.Path == guardListPath {
-				// Answer from the kernel's own lockouts.
-				writeJSONResp(w, http.StatusOK, json.RawMessage(guard.mergeGuardList(nil)))
-				return
-			}
-			http.Error(w, "stage upstream unavailable", http.StatusBadGateway)
-		},
+	// Under upstream: none the proxy is never constructed: there is no target,
+	// no transport and no connection pool, so no request can dial anything.
+	var proxy *httputil.ReverseProxy
+	if !noUpstream {
+		upstream := c.Upstream
+		if upstream == "" {
+			upstream = DefaultStageUIUpstream
+		}
+		proxy = &httputil.ReverseProxy{
+			Rewrite: func(r *httputil.ProxyRequest) {
+				r.SetURL(target)
+				// SetURL rewrites Host to the upstream's; the guard decides on the
+				// client's Host, so put it back.
+				r.Out.Host = r.In.Host
+				// The guard listing is merged in ModifyResponse, which needs the
+				// plain JSON body: drop the client's Accept-Encoding so the Stage
+				// answers uncompressed (a gzip body would skip the merge).
+				if r.In.Method == http.MethodGet && r.In.URL.Path == guardListPath {
+					r.Out.Header.Del("Accept-Encoding")
+				}
+			},
+			ModifyResponse: guard.afterResponse,
+			FlushInterval:  -1, // stream (SSE, long polls) without buffering
+			// Every forwarded request and websocket upgrade counts toward the
+			// G3-P upstream counter, before it is sent (a refused dial counts).
+			Transport: upstreamCounter.transport(stageUpstreamProxy, nil),
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				slog.Warn("stage-ui: upstream error", "upstream", upstream, "err", err)
+				if r.Method == http.MethodGet && r.URL.Path == guardListPath {
+					// Answer from the kernel's own lockouts.
+					writeJSONResp(w, http.StatusOK, json.RawMessage(guard.mergeGuardList(nil)))
+					return
+				}
+				http.Error(w, "stage upstream unavailable", http.StatusBadGateway)
+			},
+		}
 	}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ok bool
 		if r, ok = guard.handle(w, r); !ok {
 			return
@@ -629,10 +683,30 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			http.Error(w, "stage-ui: route is owned by the kernel but not served here", http.StatusBadGateway)
 			return
 		}
+		if proxy == nil {
+			// upstream: none. Not served here means not found; nothing is
+			// proxied, so the upstream tally never moves.
+			tally.noteNoUpstream(clean)
+			writeStageKeyRefusal(w, false)
+			return
+		}
 		tally.noteUpstream(clean)
 		proxy.ServeHTTP(w, r)
-	}), guard, nil
+	})
+	return &stageUIHandler{serve: serve, proxy: proxy, target: target, tally: tally}, guard, nil
 }
+
+// stageUIHandler is the listener's handler. The fields beyond serve are kept
+// so tests can see what was built: under upstream: none, proxy and target are
+// nil (no proxy was ever constructed, so nothing can dial an upstream).
+type stageUIHandler struct {
+	serve  http.HandlerFunc
+	proxy  *httputil.ReverseProxy // nil under upstream: none
+	target *url.URL               // nil under upstream: none
+	tally  *stageUITally
+}
+
+func (h *stageUIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.serve(w, r) }
 
 // hasAnyOwnedPrefix reports whether the cleaned path is the owned prefix itself
 // or a path under it. See ownedPrefixMatch for the boundary rule.
@@ -656,6 +730,10 @@ type stageUIRouteStats struct {
 	// StageUpstream is the G3-P counter: every request the kernel sent toward
 	// the Python Stage, by caller (serve_stage_ui_upstream_counter.go).
 	StageUpstream *stageUpstreamStats `json:"stage_upstream,omitempty"`
+	// NoUpstream counts the 404s a listener under upstream: none answered
+	// for paths it does not serve. omitempty: a listener with an upstream
+	// never notes one, so its stats body is unchanged.
+	NoUpstream map[string]int64 `json:"no_upstream,omitempty"`
 }
 
 // stageUITally counts the listener's traffic by route group: what was proxied
@@ -666,6 +744,7 @@ type stageUITally struct {
 	upstream         map[string]int64
 	ownedFallthrough map[string]int64
 	kernel           map[string]int64
+	noUpstream       map[string]int64
 }
 
 func newStageUITally() *stageUITally {
@@ -673,12 +752,16 @@ func newStageUITally() *stageUITally {
 		upstream:         map[string]int64{},
 		ownedFallthrough: map[string]int64{},
 		kernel:           map[string]int64{},
+		noUpstream:       map[string]int64{},
 	}
 }
 
 func (t *stageUITally) noteUpstream(clean string) { t.note(t.upstream, clean) }
 func (t *stageUITally) noteOwned(clean string)    { t.note(t.ownedFallthrough, clean) }
 func (t *stageUITally) noteKernel(clean string)   { t.note(t.kernel, clean) }
+func (t *stageUITally) noteNoUpstream(clean string) {
+	t.note(t.noUpstream, clean)
+}
 
 func (t *stageUITally) note(m map[string]int64, clean string) {
 	k := stageUIRouteGroup(clean)
@@ -704,6 +787,12 @@ func (t *stageUITally) snapshot() stageUIRouteStats {
 	}
 	for k, v := range t.kernel {
 		s.Kernel[k] = v
+	}
+	if len(t.noUpstream) > 0 {
+		s.NoUpstream = make(map[string]int64, len(t.noUpstream))
+		for k, v := range t.noUpstream {
+			s.NoUpstream[k] = v
+		}
 	}
 	return s
 }
