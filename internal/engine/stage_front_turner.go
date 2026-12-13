@@ -1,0 +1,900 @@
+// stage_front_turner.go — a StageFrontTurner on kernel managed sessions
+// (amendment A4 part 2, candidate only).
+//
+// Twin of stage-python's front loop, frozen at 611027f: rooms.Room.run
+// (:1395-1530), prompt_blocks (:1238), _speaker_label (:696), _unseen_catchup
+// (:733), _advance_ctx_mark (:777), _settle_turn (:1371), board.board_text
+// (:281) and board_block (:688), frontloop._fl_prioritize (:197) and
+// is_human / origin_label / MACHINE_SOURCES, and common.MEDIA_RE (:70).
+//
+// What it does: a queued front turn loads the room's front session on the
+// SAME harness and account Python's front uses (HermesACPDriver.Create with
+// Load: the room's acp_session, a fresh session when that load fails), builds
+// the prompt from the room's own history and board exactly as prompt_blocks
+// does, sends it with Prompt and waits for the session's turn_end (the
+// HermesRunExecutor pattern), then appends the reply to the same room.
+// FrontBusy is Python's front_busy: true from just before the prompt is sent
+// until the turn ends or fails.
+//
+// Settling (#284, carried exactly): a turn the session ACCEPTED carries its
+// notes into the session's history, so primed/caps advance. "Accepted" is
+// Python's _turn_accepted: the session sent at least one session/update for
+// this turn. A turn that fails AFTER it was accepted is still settled
+// (_settle_turn(accepted=self._turn_accepted) in run()'s except); a turn that
+// failed before any update is not, and the next turn re-sends the notes.
+//
+// Explicitly NOT here (deferred, named in the PR): mid-turn ack / forward /
+// owner interrupt and the long-turn alarm (frontloop._fl_watch), refusal
+// rewind, streaming edits and the reply bubble, media export (MEDIA: paths
+// are stripped from the reply text, nothing is exported), Discord mirroring,
+// session rotation (the seed is consumed, rotation never triggers),
+// the opencode seat's quota fallback, the stage-voice MCP server on the
+// session, and the prompt parts whose inputs the kernel does not hold yet
+// (discord_ctx, heard/voice/device tags, attachments, speech_note, dead_note,
+// heartbeat_note, guest/collab notes, presence line, app note, skill
+// prefilter, repo rooms).
+//
+// Inert by construction: nothing outside tests constructs one, and the
+// connector half (mcp_stage_post.go) is itself unwired. Room turn state goes
+// through StageFrontStateStore so this PR picks no permanent store.
+//
+// The note constants are generated into stage_front_notes.go from
+// stage-python 611027f's venv (json-quoted); regenerate the same way.
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"unicode"
+)
+
+// Python's constants, by name.
+const (
+	stageFrontCaps          = 9 // rooms.CAPS
+	stageFrontBubbleNoteMax = 5 // rooms.BUBBLE_NOTE_MAX
+	stageFrontUnknownAuthor = "unknown"
+	stageFrontCatchupBudget = 6000
+	stageFrontCatchupLine   = 1000
+	stageFrontBoardLimit    = 1500
+	stageFrontEventBuffer   = 1024
+)
+
+// stageFrontMachineSources is frontloop.MACHINE_SOURCES.
+var stageFrontMachineSources = map[string]bool{"work": true, "worker": true, "kanban": true, "heartbeat": true, "meeting": true}
+
+// stageFrontSeats is connector_seats.SEATS: actor id -> display name.
+var stageFrontSeats = map[string]string{"cog-dot": "Cog Dot", "cog-duet": "Cog Duet", "cog-codex": "Cog Codex"}
+
+// StageFrontTurnState is a room's front-turn state (Room attributes of the
+// same names). CtxLastMID "" is Python's None.
+type StageFrontTurnState struct {
+	ACPSession      string `json:"acp_session,omitempty"`
+	Primed          bool   `json:"primed"`
+	Caps            int    `json:"caps"`
+	BubbleUsed      bool   `json:"bubble_used"`
+	BubbleNoteTurns int    `json:"bubble_note_turns"`
+	CtxLastMID      string `json:"ctx_last_mid,omitempty"`
+	RotationSeed    string `json:"rotation_seed,omitempty"`
+}
+
+// StageFrontStateStore holds each room's front-turn state.
+type StageFrontStateStore interface {
+	LoadFrontState(roomID string) (StageFrontTurnState, error)
+	SaveFrontState(roomID string, st StageFrontTurnState) error
+}
+
+// StageFrontLine is one history line (a Room.history record).
+type StageFrontLine struct {
+	ID     string
+	Kind   string // me | cog | room | sys | ...
+	Text   string
+	By     string
+	Who    string
+	Origin map[string]any
+}
+
+// StageFrontBoardItem is one board item.
+type StageFrontBoardItem struct {
+	ID      string
+	Section string // "" reads as tasks, as in Python
+	State   string
+	Text    string
+	Author  string
+}
+
+// StageFrontRoomSource is the room the turn reads and answers in.
+type StageFrontRoomSource interface {
+	FrontHistory(roomID string) ([]StageFrontLine, error)
+	FrontBoard(roomID string) ([]StageFrontBoardItem, error)
+	FrontPrivate(roomID string) bool
+	// AppendFrontReply records Cog's reply (kind "cog") to the turn whose
+	// trigger line is trigger ("" for a machine turn).
+	AppendFrontReply(ctx context.Context, roomID, text, trigger string) error
+	// AppendFrontSys records a sys line (Python's "error: ..." after a failed turn).
+	AppendFrontSys(ctx context.Context, roomID, text string) error
+}
+
+// StageFrontPeople resolves person ids (people.py). Lookup returns the
+// display name and whether the id is registered (or the owner).
+type StageFrontPeople interface {
+	Lookup(id string) (name string, ok bool)
+}
+
+// StageFrontPeopleMap is a fixed StageFrontPeople.
+type StageFrontPeopleMap map[string]string
+
+// Lookup implements StageFrontPeople.
+func (m StageFrontPeopleMap) Lookup(id string) (string, bool) {
+	n, ok := m[id]
+	return n, ok
+}
+
+// stageFrontSession is the part of *HermesACPSession a front turn uses.
+type stageFrontSession interface {
+	ID() string
+	Events() *EventRing
+	Prompt(content json.RawMessage) (string, error)
+}
+
+type stageFrontSessions interface {
+	Create(ctx context.Context, opts HermesACPOpts) (stageFrontSession, error)
+}
+
+type hermesFrontSessions struct{ d *HermesACPDriver }
+
+func (h hermesFrontSessions) Create(ctx context.Context, opts HermesACPOpts) (stageFrontSession, error) {
+	s, err := h.d.Create(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// StageFrontTurnerConfig configures a KernelStageFrontTurner.
+type StageFrontTurnerConfig struct {
+	Driver    *HermesACPDriver
+	Rooms     StageFrontRoomSource
+	State     StageFrontStateStore
+	People    StageFrontPeople // nil: the owner only (chaz -> Chaz)
+	Here      string           // DEV_NOTE {here}: the Stage code checkout
+	Workspace string           // DEV_NOTE {workspace}; also the session cwd
+	Profile   string           // Hermes profile of the front session ("" = default)
+
+	sessions stageFrontSessions // test seam; defaults to Driver
+}
+
+// KernelStageFrontTurner implements StageFrontTurner on managed sessions.
+type KernelStageFrontTurner struct {
+	cfg    StageFrontTurnerConfig
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu     sync.Mutex
+	rooms  map[string]*stageFrontRoomQ
+	closed bool
+}
+
+type stageFrontRoomQ struct {
+	queue   []StageTurnItem
+	running bool
+	busy    bool
+}
+
+var _ StageFrontTurner = (*KernelStageFrontTurner)(nil)
+
+// NewKernelStageFrontTurner builds a turner. Nothing outside tests calls it yet.
+func NewKernelStageFrontTurner(cfg StageFrontTurnerConfig) (*KernelStageFrontTurner, error) {
+	if cfg.sessions == nil {
+		if cfg.Driver == nil {
+			return nil, errors.New("stage front turner: no driver")
+		}
+		cfg.sessions = hermesFrontSessions{cfg.Driver}
+	}
+	if cfg.Rooms == nil || cfg.State == nil {
+		return nil, errors.New("stage front turner: rooms and state are required")
+	}
+	if cfg.People == nil {
+		cfg.People = StageFrontPeopleMap{"chaz": "Chaz"}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &KernelStageFrontTurner{cfg: cfg, ctx: ctx, cancel: cancel, rooms: make(map[string]*stageFrontRoomQ)}, nil
+}
+
+// Close stops accepting turns, cancels the running ones' waits and returns
+// once every room loop has exited.
+func (t *KernelStageFrontTurner) Close() {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+	t.cancel()
+	t.wg.Wait()
+}
+
+// QueueFrontTurn queues a turn and returns at once. Per room the queue is
+// FIFO with human lines moved ahead of machine reports, stable within each
+// kind (_fl_prioritize, run on every arrival).
+func (t *KernelStageFrontTurner) QueueFrontTurn(_ context.Context, item StageTurnItem) error {
+	if item.RoomID == "" {
+		return errors.New("stage front turner: no room")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return errors.New("stage front turner: closed")
+	}
+	q := t.rooms[item.RoomID]
+	if q == nil {
+		q = &stageFrontRoomQ{}
+		t.rooms[item.RoomID] = q
+	}
+	q.queue = append(q.queue, item)
+	sort.SliceStable(q.queue, func(i, j int) bool {
+		return stageFrontIsHuman(q.queue[i]) && !stageFrontIsHuman(q.queue[j])
+	})
+	if !q.running {
+		q.running = true
+		t.wg.Add(1)
+		go t.loop(item.RoomID, q)
+	}
+	return nil
+}
+
+// FrontBusy is Python's front_busy for the room.
+func (t *KernelStageFrontTurner) FrontBusy(roomID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	q := t.rooms[roomID]
+	return q != nil && q.busy
+}
+
+func (t *KernelStageFrontTurner) setBusy(q *stageFrontRoomQ, on bool) {
+	t.mu.Lock()
+	q.busy = on
+	t.mu.Unlock()
+}
+
+func (t *KernelStageFrontTurner) loop(roomID string, q *stageFrontRoomQ) {
+	defer t.wg.Done()
+	for {
+		t.mu.Lock()
+		if len(q.queue) == 0 || t.ctx.Err() != nil {
+			q.running = false
+			t.mu.Unlock()
+			return
+		}
+		item := q.queue[0]
+		q.queue = q.queue[1:]
+		t.mu.Unlock()
+		t.runTurn(roomID, q, item)
+	}
+}
+
+// stageFrontTurnResult is what one prompt produced.
+type stageFrontTurnResult struct {
+	accepted bool
+	text     string
+}
+
+// runTurn is one pass of Room.run's loop body.
+func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item StageTurnItem) {
+	ctx := t.ctx
+	st, err := t.cfg.State.LoadFrontState(roomID)
+	if err != nil {
+		slog.Warn("stage front turner: load state", "room", roomID, "err", err)
+		_ = t.cfg.Rooms.AppendFrontSys(ctx, roomID, "error: "+err.Error())
+		return
+	}
+	var trigger string
+	var bp stageFrontPromptOut
+	accepted := false
+	defer func() {
+		// finally: advance the context mark to the trigger, even on error
+		// (the session still saw it), when the trigger is in the history.
+		if trigger != "" {
+			if hist, herr := t.cfg.Rooms.FrontHistory(roomID); herr == nil {
+				for _, h := range hist {
+					if h.ID == trigger {
+						st.CtxLastMID = trigger
+						break
+					}
+				}
+			}
+		}
+		if serr := t.cfg.State.SaveFrontState(roomID, st); serr != nil {
+			slog.Warn("stage front turner: save state", "room", roomID, "err", serr)
+		}
+	}()
+	fail := func(err error) {
+		// except: settle on what the session accepted (#284), then say so.
+		stageFrontSettle(&st, accepted, bp.Slash, bp.Reset)
+		slog.Warn("stage front turner: turn failed", "room", roomID, "err", err, "accepted", accepted)
+		if aerr := t.cfg.Rooms.AppendFrontSys(ctx, roomID, "error: "+stageFrontTrunc(err.Error(), 200)); aerr != nil {
+			slog.Warn("stage front turner: append sys", "room", roomID, "err", aerr)
+		}
+	}
+
+	sess, err := t.ensure(ctx, roomID, &st)
+	if err != nil {
+		fail(err)
+		return
+	}
+	hist, err := t.cfg.Rooms.FrontHistory(roomID)
+	if err != nil {
+		fail(err)
+		return
+	}
+	board, err := t.cfg.Rooms.FrontBoard(roomID)
+	if err != nil {
+		fail(err)
+		return
+	}
+	bp = stageFrontPrompt(stageFrontPromptIn{
+		RoomID: roomID, Item: item, History: hist, Board: board, Private: t.cfg.Rooms.FrontPrivate(roomID),
+		Here: t.cfg.Here, Workspace: t.cfg.Workspace, People: t.cfg.People,
+	}, &st)
+	trigger = bp.Trigger
+	blocks, _ := json.Marshal([]map[string]any{{"type": "text", "text": bp.Text}})
+
+	t.setBusy(q, true) // front_turn_begin: just before the prompt goes out
+	res, err := stageFrontPromptAndWait(ctx, sess, blocks)
+	t.setBusy(q, false) // front_turn_end: when it returns or raises
+	accepted = res.accepted
+	if err != nil {
+		fail(err)
+		return
+	}
+	stageFrontSettle(&st, true, bp.Slash, bp.Reset)
+	reply := stageFrontPyStrip(stageFrontMediaSub(res.text))
+	if reply != "" {
+		if err := t.cfg.Rooms.AppendFrontReply(ctx, roomID, reply, trigger); err != nil {
+			slog.Warn("stage front turner: append reply", "room", roomID, "err", err)
+			_ = t.cfg.Rooms.AppendFrontSys(ctx, roomID, "error: "+stageFrontTrunc(err.Error(), 200))
+		}
+	}
+}
+
+// ensure is Room.ensure's session half: load the room's front session, or
+// start a fresh one when there is none or the load fails.
+func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, st *StageFrontTurnState) (stageFrontSession, error) {
+	opts := HermesACPOpts{Profile: t.cfg.Profile, Cwd: t.cfg.Workspace}
+	if validRoomID(roomID) {
+		opts.Room = roomID
+	}
+	if st.ACPSession != "" {
+		lo := opts
+		lo.Load = st.ACPSession
+		s, err := t.cfg.sessions.Create(ctx, lo)
+		if err == nil {
+			if !st.Primed { // resumed and not primed -> primed
+				st.Primed = true
+			}
+			st.ACPSession = s.ID()
+			return s, nil
+		}
+		slog.Warn("stage front turner: load failed, starting fresh", "room", roomID, "session", st.ACPSession, "err", err)
+	}
+	s, err := t.cfg.sessions.Create(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	st.ACPSession, st.Primed = s.ID(), false
+	return s, nil
+}
+
+// stageFrontSettle is Room._settle_turn.
+func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {
+	switch {
+	case accepted && reset:
+		st.Primed, st.Caps = false, 0
+	case accepted && slash:
+	case accepted:
+		st.Primed, st.Caps = true, stageFrontCaps
+	}
+}
+
+// stageFrontPromptAndWait sends the prompt and waits for its turn_end. It
+// reports accepted once any session/update arrived for the turn. A turn_end
+// carrying an error, a refused Prompt, a session that ended without a
+// turn_end, or ctx done is an error.
+func stageFrontPromptAndWait(ctx context.Context, sess stageFrontSession, blocks json.RawMessage) (stageFrontTurnResult, error) {
+	ring := sess.Events()
+	baseline := ring.LastSeq()
+	sub := ring.Subscribe(baseline, stageFrontEventBuffer)
+	defer func() { ring.Unsubscribe(sub) }()
+	turnID, err := sess.Prompt(blocks)
+	if err != nil {
+		return stageFrontTurnResult{}, fmt.Errorf("prompt: %w", err)
+	}
+	var res stageFrontTurnResult
+	var text strings.Builder
+	seq := baseline
+	observe := func(ev ManagedSessionEvent) (runTurnEnd, bool) {
+		if ev.Seq <= seq {
+			return runTurnEnd{}, false
+		}
+		seq = ev.Seq
+		if ev.Kind == MSEventSessionUpdate {
+			res.accepted = true
+			text.WriteString(agentMessageText(ev.Data))
+		}
+		if isRunTurnEnd(ev, turnID) {
+			return parseTurnEnd(ev), true
+		}
+		return runTurnEnd{}, false
+	}
+	done := func(end runTurnEnd) (stageFrontTurnResult, error) {
+		res.text = text.String()
+		if end.Error != "" {
+			return res, errors.New(end.Error)
+		}
+		return res, nil
+	}
+	for {
+		for _, ev := range sub.Replay {
+			if end, ok := observe(ev); ok {
+				return done(end)
+			}
+		}
+		got := 0
+		for open := true; open; {
+			select {
+			case ev, ok := <-sub.Live:
+				if !ok {
+					open = false
+					continue
+				}
+				got++
+				if end, ok := observe(ev); ok {
+					return done(end)
+				}
+			case <-ctx.Done():
+				res.text = text.String()
+				return res, ctx.Err()
+			}
+		}
+		// The subscription ended: a dropped subscriber or a closed ring.
+		// Re-read what the ring kept, then re-attach; a ring that closes
+		// again with nothing new is a session that ended without a turn_end.
+		evs, _ := ring.Since(baseline)
+		before := seq
+		for _, ev := range evs {
+			if end, ok := observe(ev); ok {
+				return done(end)
+			}
+		}
+		if got == 0 && seq == before {
+			res.text = text.String()
+			return res, errors.New("session ended without a turn_end")
+		}
+		ring.Unsubscribe(sub)
+		sub = ring.Subscribe(seq, stageFrontEventBuffer)
+	}
+}
+
+// ---------------------------------------------------------------- prompt
+
+type stageFrontPromptIn struct {
+	RoomID    string
+	Item      StageTurnItem
+	History   []StageFrontLine
+	Board     []StageFrontBoardItem
+	Private   bool
+	Here      string
+	Workspace string
+	People    StageFrontPeople
+}
+
+type stageFrontPromptOut struct {
+	Text    string
+	Slash   bool
+	Reset   bool
+	Trigger string // _turn_trigger_mid; "" = None
+}
+
+// stageFrontPrompt is Room.prompt_blocks (one text block). It mutates st as
+// Python mutates the room: bubble_note_turns, the rotation seed.
+func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFrontPromptOut {
+	item := in.Item
+	text := item.Text
+	out := stageFrontPromptOut{}
+	out.Slash = strings.HasPrefix(stageFrontPyLStrip(text), "/")
+	if out.Slash {
+		s := strings.ToLower(stageFrontPyStrip(text))
+		out.Reset = s == "/reset" || s == "/new"
+		out.Text = stageFrontPyStrip(text)
+		return out
+	}
+	if item.Note != "" {
+		text = text + "\n" + item.Note
+	}
+	o := item.Origin
+	if label, ok := stageFrontGuestAgent(o); ok {
+		text = "[from " + label + "] " + stageFrontDefang(text)
+	} else if item.Who != "" {
+		text = "[from " + stageFrontPersonName(in.People, item.Who) + "] " + stageFrontDefang(text)
+	} else if o != nil {
+		if sl := stageFrontTurnByLabel(item); sl != "" && sl != "Cog" {
+			text = "[from " + sl + "] " + stageFrontDefang(text)
+		}
+	}
+	out.Trigger = item.MessageID
+	if out.Trigger != "" {
+		text = stageFrontCatchup(in, st.CtxLastMID) + text
+	}
+	pre := ""
+	if !st.Primed {
+		pre += stageFrontPreamble + stageFrontBoardBlock(in.Board)
+	}
+	pre += st.RotationSeed
+	st.RotationSeed = ""
+	if !st.Primed && in.Private {
+		pre = strings.ReplaceAll(pre, stageFrontMirrorLine, stageFrontPrivateLine)
+	}
+	fill := strings.NewReplacer("{room}", in.RoomID, "{here}", in.Here, "{workspace}", in.Workspace)
+	if st.Caps < 2 {
+		pre += stageFrontCapsNote
+	}
+	if st.Caps < 3 {
+		pre += fill.Replace(stageFrontDevNote)
+	}
+	if (st.Caps < 4 || !st.BubbleUsed) && st.BubbleNoteTurns < stageFrontBubbleNoteMax {
+		pre += fill.Replace(stageFrontBubbleNote)
+		st.BubbleNoteTurns++
+	}
+	if st.Caps < 5 {
+		pre += fill.Replace(stageFrontWorkNote)
+	}
+	if st.Caps < 7 {
+		pre += fill.Replace(stageFrontSpeakNote)
+	}
+	if st.Caps < 8 {
+		pre += fill.Replace(stageFrontBoardNote)
+	}
+	if st.Caps < 9 {
+		pre += fill.Replace(stageFrontArtNote)
+	}
+	out.Text = pre + text
+	return out
+}
+
+// stageFrontCatchup is Room._unseen_catchup.
+func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
+	if mark == "" {
+		return ""
+	}
+	idx := -1
+	for i, h := range in.History {
+		if h.ID == mark {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ""
+	}
+	trig := in.Item.MessageID
+	var lines []string
+	for _, h := range in.History[idx+1:] {
+		if trig != "" && h.ID == trig {
+			continue
+		}
+		if h.Kind != "me" {
+			continue
+		}
+		txt := stageFrontDefang(h.Text)
+		if txt == "" {
+			continue
+		}
+		lines = append(lines, "- ["+stageFrontSpeakerLabel(in.People, h)+"] "+stageFrontTrunc(txt, stageFrontCatchupLine))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	var kept []string
+	used := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		n := len([]rune(lines[i]))
+		if used+n+1 > stageFrontCatchupBudget && len(kept) > 0 {
+			break
+		}
+		kept = append(kept, lines[i])
+		used += n + 1
+	}
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+	}
+	body := ""
+	if omitted := len(lines) - len(kept); omitted > 0 {
+		body = fmt.Sprintf("- […%d earlier line(s) omitted]\n", omitted)
+	}
+	body += strings.Join(kept, "\n")
+	return "[Said in this room since your last turn — context, already recorded here, not necessarily " +
+		"addressed to you. Each line is prefixed with its speaker. ONLY lines labelled with a Cog seat " +
+		"(Cog, Cog Dot, Cog Duet, Cog Codex) are YOUR OWN earlier words from another seat; EVERY other " +
+		"label (a person, a collaborator, a guest agent like Rook) is a DIFFERENT speaker, not you:]\n" +
+		body + "\n\n"
+}
+
+// stageFrontSpeakerLabel is Room._speaker_label.
+func stageFrontSpeakerLabel(people StageFrontPeople, h StageFrontLine) string {
+	if h.Kind == "cog" || h.Kind == "room" {
+		return "Cog"
+	}
+	if o := h.Origin; o != nil {
+		if label, ok := stageFrontGuestAgent(o); ok {
+			return label
+		}
+		name := stageFrontFirst(stageFrontOStr(o, "person"), stageFrontOStr(o, "login"), stageFrontSeats[stageFrontOStr(o, "actor")],
+			stageFrontOStr(o, "label"), stageFrontSeats[h.By])
+		if name == "" && h.By != "" {
+			name = stageFrontPersonName(people, h.By)
+		}
+		if name != "" {
+			return name
+		}
+	}
+	who := stageFrontFirst(h.Who, h.By)
+	if who != "" {
+		if n, ok := people.Lookup(who); ok {
+			return n
+		}
+	}
+	return stageFrontUnknownAuthor
+}
+
+// stageFrontTurnByLabel is rooms._turn_by_label for an item with an origin.
+func stageFrontTurnByLabel(item StageTurnItem) string {
+	o := item.Origin
+	if o == nil {
+		return ""
+	}
+	return stageFrontFirst(stageFrontOStr(o, "person"), stageFrontOStr(o, "login"), stageFrontSeats[stageFrontOStr(o, "actor")],
+		stageFrontOriginLabel(o))
+}
+
+// stageFrontOriginLabel is frontloop.origin_label.
+func stageFrontOriginLabel(o map[string]any) string {
+	if l := stageFrontPyStrip(stageFrontOStr(o, "label")); l != "" {
+		return stageFrontTrunc(l, 60)
+	}
+	if cid := stageFrontOStr(o, "client_id"); strings.HasPrefix(cid, "https://") {
+		host := cid[len("https://"):]
+		if i := strings.IndexByte(host, '/'); i >= 0 {
+			host = host[:i]
+		}
+		if host = stageFrontTrunc(host, 60); host != "" {
+			return host
+		}
+	}
+	return "connector"
+}
+
+// stageFrontGuestAgent: a guest connector naming a distinct agent (Rook
+// under vroku) is labelled as the agent.
+func stageFrontGuestAgent(o map[string]any) (string, bool) {
+	if o == nil || o["kind"] != "guest-connector" {
+		return "", false
+	}
+	actor, ok := o["actor"].(string)
+	if !ok {
+		return "", false
+	}
+	if p, ok := o["principal"].(string); ok && p == actor {
+		return "", false
+	}
+	label, ok := o["label"].(string)
+	return label, ok
+}
+
+func stageFrontPersonName(people StageFrontPeople, id string) string {
+	if n, ok := people.Lookup(id); ok {
+		return n
+	}
+	return id // people.name echoes an unknown id
+}
+
+func stageFrontOStr(o map[string]any, k string) string {
+	s, _ := o[k].(string)
+	return s
+}
+
+func stageFrontFirst(vs ...string) string {
+	for _, v := range vs {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// stageFrontIsHuman is frontloop.is_human.
+func stageFrontIsHuman(item StageTurnItem) bool {
+	src := item.Source
+	if src == "" {
+		src = "pad"
+	}
+	return !stageFrontMachineSources[src]
+}
+
+// stageFrontBoardBlock is BoardMixin.board_block.
+func stageFrontBoardBlock(items []StageFrontBoardItem) string {
+	var open []StageFrontBoardItem
+	for _, it := range items {
+		if it.State != "done" && it.State != "answered" {
+			open = append(open, it)
+		}
+	}
+	if len(open) == 0 {
+		return ""
+	}
+	return "[room board] This room's shared board (what's in play; you and Chaz both write on it with the " +
+		"board tool):\n" + stageFrontBoardText(open, stageFrontBoardLimit) + "\n\n"
+}
+
+var stageFrontBoardMarks = map[string]string{"queued": "·", "running": "▶", "done": "✓", "blocked": "⛔", "open": "?", "answered": "✓",
+	"reported": "◉", "processed": "✓", "waiting": "⏸", "stalled": "⚠", "killed": "✗"}
+
+// stageFrontBoardText is board.board_text(markdown=False).
+func stageFrontBoardText(items []StageFrontBoardItem, limit int) string {
+	var out []string
+	for _, sec := range [][2]string{{"tasks", "Tasks"}, {"questions", "Open questions"}, {"decisions", "Decisions"}, {"pinned", "Pinned"}} {
+		var rows []StageFrontBoardItem
+		for _, it := range items {
+			s := it.Section
+			if s == "" {
+				s = "tasks"
+			}
+			if s == sec[0] {
+				rows = append(rows, it)
+			}
+		}
+		switch sec[0] {
+		case "tasks":
+			var live, done []StageFrontBoardItem
+			for _, it := range rows {
+				if it.State == "done" {
+					done = append(done, it)
+				} else {
+					live = append(live, it)
+				}
+			}
+			if len(done) > 5 {
+				done = done[len(done)-5:]
+			}
+			rows = append(live, done...)
+		case "questions":
+			var keep []StageFrontBoardItem
+			for _, it := range rows {
+				if it.State != "answered" {
+					keep = append(keep, it)
+				}
+			}
+			rows = keep
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		out = append(out, sec[1])
+		if len(rows) > 15 {
+			rows = rows[len(rows)-15:]
+		}
+		for _, it := range rows {
+			m, ok := stageFrontBoardMarks[it.State]
+			if !ok {
+				m = "–"
+			}
+			line := m + " " + it.Text
+			if it.Author != "" && sec[0] == "decisions" {
+				line += "  (" + it.Author + ")"
+			}
+			out = append(out, line)
+		}
+	}
+	s := strings.Join(out, "\n")
+	if s == "" {
+		s = "(empty)"
+	}
+	if r := []rune(s); len(r) > limit {
+		return string(r[:limit-1]) + "…"
+	}
+	return s
+}
+
+// ---------------------------------------------------------------- python string helpers
+
+// stageFrontPyIsSpace is str.isspace for one rune: Go's White_Space plus the
+// four ASCII separators Python also counts (\x1c-\x1f).
+func stageFrontPyIsSpace(r rune) bool {
+	return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
+}
+
+func stageFrontPyStrip(s string) string  { return strings.TrimFunc(s, stageFrontPyIsSpace) }
+func stageFrontPyLStrip(s string) string { return strings.TrimLeftFunc(s, stageFrontPyIsSpace) }
+
+func stageFrontTrunc(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+// stageFrontDefang is rooms._defang_replay_text.
+func stageFrontDefang(raw string) string {
+	txt := strings.Join(strings.FieldsFunc(raw, stageFrontPyIsSpace), " ")
+	prev := "\x00"
+	for txt != prev {
+		prev = txt
+		txt = strings.TrimLeft(txt, "-* \t\u200b\ufeff")
+		if strings.HasPrefix(txt, "[") {
+			txt = "(" + txt[1:]
+		} else if strings.HasPrefix(txt, "［") {
+			txt = "(" + txt[len("［"):]
+		}
+	}
+	return stageFrontPyStrip(txt)
+}
+
+// stageFrontMediaSub is common.MEDIA_RE.sub("", s):
+//
+//	MEDIA:(/[^\n`'"<>]+?\.[A-Za-z0-9]{1,5})(?=[\s`'"<>)\],.;:!?]|$)
+//
+// hand-matched because RE2 has no lookahead; the backtracking order (lazy
+// path, greedy extension) is Python's.
+func stageFrontMediaSub(s string) string {
+	r := []rune(s)
+	var b strings.Builder
+	for i := 0; i < len(r); {
+		if end := stageFrontMediaAt(r, i); end > 0 {
+			i = end
+			continue
+		}
+		b.WriteRune(r[i])
+		i++
+	}
+	return b.String()
+}
+
+// stageFrontMediaAt returns the end of a MEDIA_RE match at i, or -1.
+func stageFrontMediaAt(r []rune, i int) int {
+	const lit = "MEDIA:/"
+	if i+len(lit) > len(r) || string(r[i:i+len(lit)]) != lit {
+		return -1
+	}
+	pathOK := func(c rune) bool { return c != '\n' && c != '`' && c != '\'' && c != '"' && c != '<' && c != '>' }
+	alnum := func(c rune) bool { return c < 128 && (c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') }
+	look := func(j int) bool {
+		if j == len(r) {
+			return true
+		}
+		c := r[j]
+		return stageFrontPyIsSpace(c) || strings.ContainsRune("`'\"<>)],.;:!?", c)
+	}
+	start := i + len(lit)
+	// lazy part r[start:p], at least one rune, every rune pathOK; then '.' at p.
+	for p := start + 1; p < len(r); p++ {
+		if !pathOK(r[p-1]) {
+			return -1
+		}
+		if r[p] != '.' {
+			continue
+		}
+		n := 0
+		for n < 5 && p+1+n < len(r) && alnum(r[p+1+n]) {
+			n++
+		}
+		for ; n >= 1; n-- {
+			if look(p + 1 + n) {
+				return p + 1 + n
+			}
+		}
+	}
+	return -1
+}
