@@ -90,7 +90,7 @@ Total sites: 278  (cog: 118, home: 2, elsewhere: 12, unanchored: 102, dynamic: 4
 | `<WorkspaceRoot>/.cog/ledger/identity-oauth/events.jsonl` | (*OAuthStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_oauth_store.go:813 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/identity-pairing/events.jsonl` | (*pairingStore).append (`engine.AppendEvent(bucket)`) | internal/engine/serve_pairing.go:147 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/responses/events.jsonl` | (*responseLog).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_responses_store.go:390 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:475 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:477 | internal:engine |
 | `<TempDir>/.cog/config` | verifyStageUICandidate (`os.MkdirAll`) | internal/engine/stage_ui_render.go:710 | internal:engine |
 | `<TempDir>/.cog/config/kernel.yaml` | verifyStageUICandidate (`os.WriteFile`) | internal/engine/stage_ui_render.go:713 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/worktree-reconciler/events.jsonl` | (*FilesystemLedgerWriter).EmitWorktreeEvent (`engine.AppendEvent(bucket)`) | internal/engine/worktree_spawn.go:273 | internal:engine |

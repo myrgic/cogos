@@ -25,18 +25,18 @@
 // layer therefore calls Resolve, runs its room checks, and then Touch. Touch
 // re-checks expiry under the lock, so an expired binding cannot be revived.
 //
-// Seat scope (§6): each binding records the seat that made it, and Resolve
-// takes the caller's seat. Every refusal, whether the id is missing, expired
-// or held by another seat, is the same ErrConnectorBindingUnknown, so a
-// caller learns nothing about bindings that are not its own (Python answers
-// all of these "unknown binding ...; call attach_room first").
-//
-//	door      admits a binding when
-//	oauth     it records a client and that client is the caller's client_id
-//	          (an entry with no client is refused: fail closed)
-//	guest     it records that guest person id
-//	key       it records no client and no guest
-//	enroll    it records no client and no guest
+// Seat check (§6, draft 6): Python's, and only Python's (_room,
+// mcp_connector.py:644-675). A caller on a guest connector resolves only the
+// bindings that guest minted (b.guest == its person id); any other caller
+// resolves any binding. The recorded client is NOT compared: Python's room
+// tools never compare it (only the events subscription path reads it,
+// mcp_events.py:242), so it is carried as data. Draft 5 proposed refusing an
+// OAuth caller whose client differs or is missing; draft 6 withdrew that as
+// an untested tightening that could strand a seat. The (seat, client_id)
+// binding belongs to new KB- bindings, not to imported CW- ones. Every
+// refusal, whether the id is missing, expired or another guest's, is the same
+// ErrConnectorBindingUnknown (Python: "unknown binding ...; call attach_room
+// first").
 //
 // Ids are secrets of 16 bits ("CW-" plus 4 hex digits), cheap to brute-force
 // from a plain sha256, so the table never holds or logs one. It is keyed by
@@ -88,14 +88,6 @@ const connectorBindingTouchPersistEvery = 5 * time.Minute
 // maxConnectorBindings bounds the table. The live Stage holds about 220.
 const maxConnectorBindings = 10000
 
-// Connector doors, as a binding's seat check sees them.
-const (
-	ConnectorDoorOAuth  = "oauth"
-	ConnectorDoorKey    = "key"
-	ConnectorDoorEnroll = "enroll"
-	ConnectorDoorGuest  = "guest"
-)
-
 var (
 	// ErrConnectorBindingUnknown is every refusal of a binding: missing,
 	// expired, or recorded for another seat.
@@ -120,7 +112,7 @@ var (
 type ConnectorBinding struct {
 	IDHash     string
 	Room       string
-	Client     string // OAuth client_id of the seat that attached; "" = none (key or enroll door)
+	Client     string // OAuth client_id of the seat that attached, as data; "" = none. Not compared (§6).
 	Guest      string // guest person id when a guest connector attached; "" otherwise
 	Session    string // the attach call's optional session label
 	BoardHash  string // last board digest sent to this binding (stage_sync), carried as data
@@ -141,22 +133,17 @@ func (b *ConnectorBinding) expired(now time.Time) bool {
 
 // ConnectorBindingCaller is the seat presenting a binding.
 type ConnectorBindingCaller struct {
-	Door     string // ConnectorDoor*
-	ClientID string // the OAuth client_id, oauth door only
-	GuestPID string // the guest person id, guest door only
+	// GuestPID is the person id when the request came in on a guest
+	// connector (Python's _guest_pid()), "" for every other door.
+	GuestPID string
 }
 
-// admits is the §6 seat check.
+// admits is Python's seat check: `if g and b.get("guest") != g: unknown`.
 func (b *ConnectorBinding) admits(c ConnectorBindingCaller) bool {
-	switch c.Door {
-	case ConnectorDoorOAuth:
-		return b.Guest == "" && b.Client != "" && c.ClientID != "" && b.Client == c.ClientID
-	case ConnectorDoorGuest:
-		return b.Guest != "" && c.GuestPID != "" && b.Guest == c.GuestPID && b.Client == ""
-	case ConnectorDoorKey, ConnectorDoorEnroll:
-		return b.Client == "" && b.Guest == ""
+	if c.GuestPID != "" {
+		return b.Guest == c.GuestPID
 	}
-	return false
+	return true
 }
 
 // ConnectorBindingImport is one row of the importer's input: a Python
@@ -181,9 +168,6 @@ func (in *ConnectorBindingImport) validate() error {
 	// live snapshot matches it.
 	if !stageOwnershipRoomRe.MatchString(in.Room) {
 		return fmt.Errorf("room_id must match %s", stageOwnershipRoomRe)
-	}
-	if in.Client != "" && in.Guest != "" {
-		return fmt.Errorf("a binding records a client or a guest, not both")
 	}
 	if len(in.Client) > 512 || len(in.Guest) > 128 || len(in.Session) > 256 || len(in.BoardHash) > 64 {
 		return fmt.Errorf("client, guest, session or board_hash is too long")
@@ -245,8 +229,14 @@ func (st *ConnectorBindingStore) Import(in ConnectorBindingImport) (*ConnectorBi
 		return nil, err
 	}
 	now := st.now()
-	if now.Sub(in.LastUsedAt.UTC()) > ConnectorBindingTTL {
+	lastUsed := in.LastUsedAt.UTC()
+	if now.Sub(lastUsed) > ConnectorBindingTTL {
 		return nil, ErrConnectorBindingExpired
+	}
+	// A last use in the future (clock skew, a bad export) is clamped to now,
+	// so no binding is ever carried in with more than a full TTL left.
+	if lastUsed.After(now) {
+		lastUsed = now
 	}
 
 	st.mu.Lock()
@@ -263,7 +253,7 @@ func (st *ConnectorBindingStore) Import(in ConnectorBindingImport) (*ConnectorBi
 	b := &ConnectorBinding{
 		IDHash: in.IDHash, Room: in.Room, Client: in.Client, Guest: in.Guest,
 		Session: in.Session, BoardHash: in.BoardHash,
-		CreatedAt: now, LastUsedAt: in.LastUsedAt.UTC(),
+		CreatedAt: now, LastUsedAt: lastUsed,
 	}
 	b.persistedAt = b.LastUsedAt
 	if err := st.appendLocked("connector.binding.imported", bindingData(b), now); err != nil {
@@ -381,7 +371,7 @@ func parseRFC3339NanoLenient(v interface{}) time.Time {
 
 // RebuildConnectorBindingStoreFromLedger replays the bindings ledger. A
 // missing file is an empty table; malformed lines are skipped. Rows already
-// expired are dropped as they replay.
+// expired are dropped, and a last use later than now is clamped to now.
 func RebuildConnectorBindingStoreFromLedger(workspaceRoot string, hmacKey []byte) (*ConnectorBindingStore, error) {
 	st, err := NewConnectorBindingStore(workspaceRoot, hmacKey)
 	if err != nil || workspaceRoot == "" {
@@ -412,7 +402,15 @@ func RebuildConnectorBindingStoreFromLedger(workspaceRoot string, hmacKey []byte
 	if err := sc.Err(); err != nil {
 		return st, fmt.Errorf("scan connector-bindings ledger: %w", err)
 	}
-	st.evictExpiredLocked(st.now())
+	now := st.now()
+	for h, b := range st.byHash {
+		if b.LastUsedAt.After(now) {
+			next := *b
+			next.LastUsedAt, next.persistedAt = now, now
+			st.byHash[h] = &next
+		}
+	}
+	st.evictExpiredLocked(now)
 	return st, nil
 }
 

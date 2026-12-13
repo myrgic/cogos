@@ -48,7 +48,7 @@ const (
 	tbClient = "https://claude.ai/oauth/claude-code-client-metadata"
 )
 
-var tbOAuth = ConnectorBindingCaller{Door: ConnectorDoorOAuth, ClientID: tbClient}
+var tbOAuth = ConnectorBindingCaller{} // any non-guest door
 
 func importBinding(t *testing.T, st *ConnectorBindingStore, id string, lastUsed time.Time) *ConnectorBinding {
 	t.Helper()
@@ -198,10 +198,10 @@ func TestConnectorBindings_ResolveValid(t *testing.T) {
 	}
 }
 
-// §6 seat check: OAuth bindings resolve only for their own client_id, an
-// entry without a client is refused there (fail closed), a guest binding only
-// for that guest, and key/enroll-door bindings (client null) only on those
-// doors. Every refusal is the same unknown.
+// §6 draft 6 seat check, Python's only: a guest caller resolves only the
+// bindings that guest minted; every other caller resolves any binding, and
+// the recorded client is carried as data, never compared (so the 2 live
+// entries with no client keep resolving). Every refusal is the same unknown.
 func TestConnectorBindings_SeatScope(t *testing.T) {
 	st, clk := newTestBindingStore(t, "")
 	now := clk.now()
@@ -212,32 +212,23 @@ func TestConnectorBindings_SeatScope(t *testing.T) {
 		}
 	}
 	mk("CW-0001", tbClient, "")
-	mk("CW-0002", "", "")      // key or enroll door (client null)
-	mk("CW-0003", "", "vroku") // guest connector
-	other := ConnectorBindingCaller{Door: ConnectorDoorOAuth, ClientID: "https://chatgpt.com/oauth/x/client.json"}
-	key := ConnectorBindingCaller{Door: ConnectorDoorKey}
-	enroll := ConnectorBindingCaller{Door: ConnectorDoorEnroll}
-	rook := ConnectorBindingCaller{Door: ConnectorDoorGuest, GuestPID: "vroku"}
-	stranger := ConnectorBindingCaller{Door: ConnectorDoorGuest, GuestPID: "someone"}
+	mk("CW-0002", "", "")      // no client recorded
+	mk("CW-0003", "", "vroku") // minted by a guest connector
+	nonGuest := ConnectorBindingCaller{}
+	rook := ConnectorBindingCaller{GuestPID: "vroku"}
+	stranger := ConnectorBindingCaller{GuestPID: "someone"}
 	for _, c := range []struct {
 		id     string
 		caller ConnectorBindingCaller
 		ok     bool
 	}{
-		{"CW-0001", tbOAuth, true},
-		{"CW-0001", other, false},
-		{"CW-0001", ConnectorBindingCaller{Door: ConnectorDoorOAuth}, false},
-		{"CW-0001", key, false},
-		{"CW-0001", rook, false},
-		{"CW-0002", tbOAuth, false}, // no client on the OAuth door: fail closed
-		{"CW-0002", key, true},
-		{"CW-0002", enroll, true},
+		{"CW-0001", nonGuest, true}, // any client, any non-guest door: client not compared
+		{"CW-0002", nonGuest, true}, // no client: resolves as it does on Python
+		{"CW-0003", nonGuest, true}, // Python: a non-guest caller is not restricted by b.guest
+		{"CW-0001", rook, false},    // a guest only reaches its own bindings
 		{"CW-0002", rook, false},
 		{"CW-0003", rook, true},
 		{"CW-0003", stranger, false},
-		{"CW-0003", key, false},
-		{"CW-0003", tbOAuth, false},
-		{"CW-0001", ConnectorBindingCaller{Door: "web", ClientID: tbClient}, false},
 	} {
 		_, err := st.Resolve(c.id, c.caller)
 		if (err == nil) != c.ok {
@@ -246,12 +237,31 @@ func TestConnectorBindings_SeatScope(t *testing.T) {
 		if err != nil && !errors.Is(err, ErrConnectorBindingUnknown) {
 			t.Errorf("%s as %+v: refusal %v is not the uniform unknown", c.id, c.caller, err)
 		}
-		// Another seat's touch must not slide someone else's binding.
 		if !c.ok {
 			if _, err := st.Touch(c.id, c.caller); err == nil {
 				t.Errorf("%s as %+v: touch admitted", c.id, c.caller)
 			}
 		}
+	}
+}
+
+// A last use in the future is clamped to now on import and on replay: no
+// binding enters with more than a full TTL.
+func TestConnectorBindings_FutureLastUseClamped(t *testing.T) {
+	root := t.TempDir()
+	st, clk := newTestBindingStore(t, root)
+	b := importBinding(t, st, tbID, clk.now().Add(10*time.Hour))
+	if left := b.ExpiresAt().Sub(clk.now()); left != ConnectorBindingTTL {
+		t.Fatalf("future last use: %v left, want exactly %v", left, ConnectorBindingTTL)
+	}
+	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.now = clk.now
+	clk.advance(ConnectorBindingTTL + time.Second)
+	if _, err := re.Resolve(tbID, tbOAuth); !errors.Is(err, ErrConnectorBindingUnknown) {
+		t.Fatalf("rebuilt binding outlived a full TTL: %v", err)
 	}
 }
 
@@ -271,10 +281,10 @@ func TestConnectorBindings_ImportIdempotentAndValidated(t *testing.T) {
 	}
 	h := st.IDHash("CW-9999")
 	for name, in := range map[string]ConnectorBindingImport{
-		"raw id not hmac":  {IDHash: "CW-9999", Room: "a1b2c3", LastUsedAt: clk.now()},
-		"bad room":         {IDHash: h, Room: "../etc", LastUsedAt: clk.now()},
-		"client and guest": {IDHash: h, Room: "a1b2c3", Client: tbClient, Guest: "vroku", LastUsedAt: clk.now()},
-		"no last use":      {IDHash: h, Room: "a1b2c3"},
+		"raw id not hmac": {IDHash: "CW-9999", Room: "a1b2c3", LastUsedAt: clk.now()},
+		"bad room":        {IDHash: h, Room: "../etc", LastUsedAt: clk.now()},
+		"bad guest":       {IDHash: h, Room: "a1b2c3", Guest: "Not An Actor!", LastUsedAt: clk.now()},
+		"no last use":     {IDHash: h, Room: "a1b2c3"},
 	} {
 		if _, err := st.Import(in); err == nil {
 			t.Errorf("%s: imported", name)

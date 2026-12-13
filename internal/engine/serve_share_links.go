@@ -74,8 +74,10 @@ const shareLinkTokenBytes = pairingTokenBytes
 
 // Link kinds. "share" is a room/home key, "device" a trusted-device cookie,
 // "connector" the credential of a connector door that opens no web page: a
-// guest connector key (surface stage/guest/<person>) or a connector enroll
-// token (stage/enroll/<id>). Amendment 1 §6 to rfc-stage-into-the-kernel.
+// guest connector key (surface stage/guest/<person>). Amendment 1 §6 to
+// rfc-stage-into-the-kernel. Enroll tokens are deliberately NOT a connector
+// surface (§6 draft 6: they are dead in Python, single-use is not
+// expressible here, and a link imported without ttl_hours never expires).
 //
 // The kinds do not cross. Every web door (/r/, /k/, /h/, board.json, the
 // role gate) and the key door /mcp-connector/<key> admit only "share"; the
@@ -92,7 +94,7 @@ const (
 
 // connectorLinkSurfacePrefixes are the only surfaces a connector link may
 // hold, and no other kind may hold them.
-var connectorLinkSurfacePrefixes = []string{"stage/guest/", "stage/enroll/"}
+var connectorLinkSurfacePrefixes = []string{"stage/guest/"}
 
 func isConnectorLinkSurface(surface string) bool {
 	for _, p := range connectorLinkSurfacePrefixes {

@@ -8,13 +8,12 @@ import (
 	"testing"
 )
 
-// Amendment 1 §6: a "connector" link (the guest connector key, the connector
-// enroll token) resolves on its own door and nowhere else, and no share or
+// Amendment 1 §6: a "connector" link (the guest connector key) resolves on its own door and nowhere else, and no share or
 // device key resolves on that door.
 
 const (
 	ckConnGuest  = "gk_GUESTCONNECTORKEY00000001" // Rook's guest connector key (synthetic)
-	ckConnEnroll = "ENROLLTOKEN0000000000000001"  // a pending enroll token (synthetic)
+	ckConnGuest2 = "GUESTCONNKEYTWO00000000001"   // a second guest connector key, the worst-case record (synthetic)
 	ckConnRoom   = "ROOMOWNERKEY000000000000001"  // a room owner key
 	ckConnHome   = "GUESTHOMECONNKEY0000000001"   // a home key (stageStub treats GUESTHOME* as home keys)
 	ckConnDevice = "DEVICECOOKIE00000000000001"   // a trusted-device cookie
@@ -30,8 +29,8 @@ func connectorKindStore(t *testing.T) *ShareLinkStore {
 		// The worst case for isolation: a connector link that also names a
 		// room and carries the pairing scope. It must still open no web page
 		// and approve nothing.
-		{Kind: ShareLinkKindConnector, Surface: "stage/enroll/e1", Actor: "claude-web", Role: "owner",
-			Room: "a1b2c3", Scope: []string{"stage:connector", ScopePairingApprove}, IntegrityHash: sha256Hex(ckConnEnroll)},
+		{Kind: ShareLinkKindConnector, Surface: "stage/guest/claude-web", Actor: "claude-web", Role: "owner",
+			Room: "a1b2c3", Scope: []string{"stage:connector", ScopePairingApprove}, IntegrityHash: sha256Hex(ckConnGuest2)},
 		{Kind: ShareLinkKindShare, Surface: "stage/room/a1b2c3/owner", Actor: "chaz", Role: "owner",
 			Room: "a1b2c3", Scope: []string{"stage:room:a1b2c3"}, IntegrityHash: sha256Hex(ckConnRoom)},
 		{Kind: ShareLinkKindShare, Surface: "stage/home/claude-web", Actor: "claude-web", Role: "owner",
@@ -55,13 +54,13 @@ func TestShareLinkConnectorKind_Validation(t *testing.T) {
 		ok            bool
 	}{
 		{ShareLinkKindConnector, "stage/guest/vroku", true},
-		{ShareLinkKindConnector, "stage/enroll/e1", true},
+		{ShareLinkKindConnector, "stage/enroll/e1", false}, // §6 draft 6: enroll tokens are not imported as links
 		{ShareLinkKindConnector, "stage/room/a1b2c3/owner", false},
 		{ShareLinkKindConnector, "stage/home/vroku", false},
 		{ShareLinkKindConnector, "stage/device/d1", false},
 		{ShareLinkKindConnector, "stage/guestbook", false}, // prefix is the segment, not a substring
 		{ShareLinkKindShare, "stage/guest/vroku", false},
-		{ShareLinkKindDevice, "stage/enroll/e1", false},
+		{ShareLinkKindDevice, "stage/guest/e1", false},
 		{ShareLinkKindShare, "stage/room/a1b2c3/owner", true},
 		{ShareLinkKindDevice, "stage/device/d1", true},
 		{"guest", "stage/guest/vroku", false},
@@ -80,7 +79,7 @@ func TestShareLinkConnectorKind_Validation(t *testing.T) {
 // kind (it is the raw lookup every door filters by kind).
 func TestShareLinkConnectorKind_ResolveConnectorOnlyConnector(t *testing.T) {
 	st := connectorKindStore(t)
-	for _, tok := range []string{ckConnGuest, ckConnEnroll} {
+	for _, tok := range []string{ckConnGuest, ckConnGuest2} {
 		l, ok := st.ResolveConnector(tok)
 		if !ok || l.Kind != ShareLinkKindConnector {
 			t.Fatalf("connector key %s: ResolveConnector = %v %v, want the connector link", tok[:6], l, ok)
@@ -109,11 +108,11 @@ func TestShareLinkConnectorKind_ResolveConnectorOnlyConnector(t *testing.T) {
 // still work there (the control).
 func TestShareLinkConnectorKind_WebDoorsRefuseConnectorKey(t *testing.T) {
 	st := connectorKindStore(t)
-	up := newRecordingStage(ckConnRoom, ckConnHome, ckConnGuest, ckConnEnroll)
+	up := newRecordingStage(ckConnRoom, ckConnHome, ckConnGuest, ckConnGuest2)
 	t.Cleanup(up.Close)
 	h, _ := shadowHandler(t, StageUIKeysEnforce, up.URL, st)
 
-	for _, tok := range []string{ckConnGuest, ckConnEnroll} {
+	for _, tok := range []string{ckConnGuest, ckConnGuest2} {
 		for _, pre := range []string{"/r/", "/k/", "/h/"} {
 			for _, ws := range []bool{false, true} {
 				up.reset()
@@ -145,7 +144,7 @@ func TestShareLinkConnectorKind_WebDoorsRefuseConnectorKey(t *testing.T) {
 // exact 403, and claude-web's home key still passes (the control).
 func TestShareLinkConnectorKind_KeyDoorRefusesConnectorKey(t *testing.T) {
 	st := connectorKindStore(t)
-	stub := newConnStub([]string{ckConnHome, ckConnEnroll}, nil)
+	stub := newConnStub([]string{ckConnHome, ckConnGuest2}, nil)
 	t.Cleanup(stub.srv.Close)
 	cfg := StageUIConfig{Upstream: stub.srv.URL, PublicHost: guardTH, ConnectorAuth: StageUIConnectorAuthEnforce}
 	cfg.shareLinks = func() *ShareLinkStore { return st }
@@ -154,7 +153,7 @@ func TestShareLinkConnectorKind_KeyDoorRefusesConnectorKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := stub.hits.Load()
-	rec := shadowDo(h, "POST", "/mcp-connector/"+ckConnEnroll+"/mcp", "", false)
+	rec := shadowDo(h, "POST", "/mcp-connector/"+ckConnGuest2+"/mcp", "", false)
 	if rec.Code != http.StatusForbidden || rec.Body.String() != string(stageConnectorKeyRefusal) {
 		t.Fatalf("connector key on the key door: %d %q, want the Stage's 403", rec.Code, rec.Body.String())
 	}
@@ -169,7 +168,7 @@ func TestShareLinkConnectorKind_KeyDoorRefusesConnectorKey(t *testing.T) {
 // board.json, the kernel-served room read, admits only a room share key.
 func TestShareLinkConnectorKind_BoardJSONRefusesConnectorKey(t *testing.T) {
 	s := &Server{shareLinks: connectorKindStore(t)}
-	for _, tok := range []string{ckConnGuest, ckConnEnroll} {
+	for _, tok := range []string{ckConnGuest, ckConnGuest2} {
 		if _, home, ok := s.stageRoomKeyLink(tok); ok || home {
 			t.Fatalf("connector key %s… opened a room (home=%v ok=%v)", tok[:6], home, ok)
 		}
@@ -184,18 +183,18 @@ func TestShareLinkConnectorKind_BoardJSONRefusesConnectorKey(t *testing.T) {
 func TestShareLinkConnectorKind_NotADeviceNotAnApprover(t *testing.T) {
 	st := connectorKindStore(t)
 	g := &OAuthGrant{Actor: "claude-web"}
-	g.Consent.ApproverDevice = sha256Hex(ckConnEnroll)
+	g.Consent.ApproverDevice = sha256Hex(ckConnGuest2)
 	if g.ApproverDeviceLive(st) {
 		t.Fatal("a connector key counted as a live approver device")
 	}
 
 	h := newPairingHarness(t)
-	in := ShareLinkImport{Kind: ShareLinkKindConnector, Surface: "stage/enroll/e9", Actor: "chaz", Role: "owner",
-		Scope: []string{ScopePairingApprove, "stage:device"}, IntegrityHash: sha256Hex(ckConnEnroll)}
+	in := ShareLinkImport{Kind: ShareLinkKindConnector, Surface: "stage/guest/e9", Actor: "chaz", Role: "owner",
+		Scope: []string{ScopePairingApprove, "stage:device"}, IntegrityHash: sha256Hex(ckConnGuest2)}
 	if _, err := h.srv.shareLinks.Import(in, ""); err != nil {
 		t.Fatal(err)
 	}
-	h.tokens["conn"] = ckConnEnroll
+	h.tokens["conn"] = ckConnGuest2
 	_, code, _ := h.newRequest(map[string]any{"kind": "device"})
 	if s, _, raw := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "conn", map[string]any{}); s != http.StatusForbidden {
 		t.Fatalf("connector key approving a pairing = %d %s, want 403", s, raw)
