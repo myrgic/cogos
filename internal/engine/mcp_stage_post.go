@@ -636,13 +636,10 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 		relay = false // relay authority is claude-web's alone
 	}
 	// The write fence: nothing below writes unless the kernel owns stage
-	// writes. Checked before the rate cap so a refused write spends nothing.
+	// writes. It and the two refusals after it come before the rate cap, so
+	// a call that cannot write spends nothing.
 	if !b.KernelMayWrite(StageWritesSubject) {
 		return stageErr(stageImportInProcess, true)
-	}
-	if !w.posts.allow(a.stageRateKey(), a.stageRateCap()) {
-		return stageErr(fmt.Sprintf("rate limit: at most %d posts per %ds from this client; try again shortly",
-			a.stageRateCap(), int(stagePostRateWindow/time.Second)), true)
 	}
 	noTurn := in.Turn == "none"
 	if a.Guest == "" && !strings.Contains(text, "\n") && stageRelayLine.MatchString(text) {
@@ -655,6 +652,10 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 		// Refused before the write: a line that asks for a turn no turner
 		// will run would sit unanswered in the room.
 		return stageErr("the kernel cannot run this room's front turn yet; nothing was recorded (post with turn=\"none\" to leave a note)", false)
+	}
+	if !w.posts.allow(a.stageRateKey(), a.stageRateCap()) {
+		return stageErr(fmt.Sprintf("rate limit: at most %d posts per %ds from this client; try again shortly",
+			a.stageRateCap(), int(stagePostRateWindow/time.Second)), true)
 	}
 
 	mid := "m-" + stageRandHex(4)

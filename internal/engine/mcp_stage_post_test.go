@@ -170,24 +170,56 @@ func TestStagePostUnwiredIsInert(t *testing.T) {
 }
 
 // No production code wires the backend: the tools stay inert until a later
-// change wires them on purpose (and that change is the one to review).
+// change wires them on purpose (and that change is the one to review). The
+// scan covers every non-test .go file in the repository, and any use of the
+// name other than its definition (a call, a method value) counts.
 func TestStageBackendHasNoProductionCaller(t *testing.T) {
-	files, err := filepath.Glob("*.go")
+	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := regexp.MustCompile(`\.SetStageBackend\(`)
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
-		}
-		src, err := os.ReadFile(f)
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Fatalf("repo root %s has no go.mod: %v", root, err)
+	}
+	use := regexp.MustCompile(`\bSetStageBackend\b`)
+	def := regexp.MustCompile(`^func \(m \*MCPServer\) SetStageBackend\(`)
+	scanned, defs := 0, 0
+	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
-		if call.Match(src) {
-			t.Errorf("%s calls SetStageBackend: wiring the native connector tools is its own reviewed change", f)
+		if d.IsDir() {
+			if n := d.Name(); n != "." && (strings.HasPrefix(n, ".") || n == "vendor" || n == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
 		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		scanned++
+		for i, line := range strings.Split(string(src), "\n") {
+			code, _, _ := strings.Cut(line, "//")
+			if !use.MatchString(code) {
+				continue
+			}
+			if def.MatchString(line) {
+				defs++
+				continue
+			}
+			t.Errorf("%s:%d uses SetStageBackend: wiring the native connector tools is its own reviewed change", path, i+1)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scanned < 100 || defs != 1 {
+		t.Fatalf("scanned %d files and found %d definitions: the guard is not looking at the repository", scanned, defs)
 	}
 }
 
@@ -309,6 +341,19 @@ func TestStagePostReplyWithoutTurnerWritesNothing(t *testing.T) {
 	}
 	if out := f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "a note", "turn": "none"}); out["message_id"] == nil {
 		t.Fatalf("turn=none without a turner = %v", out)
+	}
+}
+
+// Refusals that write nothing spend nothing: retrying a refused
+// turn="reply" (no turner) or an approval line never eats the client's cap.
+func TestStagePostRefusalsDoNotSpendTheCap(t *testing.T) {
+	f := newStagePostFixture(t, false)
+	for i := 0; i < stagePostRateMax+5; i++ {
+		f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "hello?"})
+		f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "approve ap-0a1b2c", "turn": "none"})
+	}
+	if out := f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "a note", "turn": "none"}); out["message_id"] == nil {
+		t.Fatalf("after refused calls, a real post = %v (the refusals spent the cap)", out)
 	}
 }
 
