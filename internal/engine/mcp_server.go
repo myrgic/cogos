@@ -575,6 +575,10 @@ func (m *MCPServer) registerTools() {
 			"/v1/peer-awareness?sid=<sid> (local port 6931)",
 	}, withToolObserver(m, "cog_render_peer_awareness_packet", m.toolRenderPeerAwarenessPacket))
 
+	// Native twins of the Python Stage connector's tools, served to external
+	// seats on the scoped stage set (mcp_stage_tools.go, mcp_tool_sets.go).
+	m.registerStageTools()
+
 	// The porcelain/plumbing catalog itself: cog_tool_search (discover) and
 	// cog_tool_invoke (dispatch) are the two new eager tools that front the
 	// deferred plumbing set registered above.

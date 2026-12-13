@@ -9,7 +9,8 @@
 //     so it keeps today's behaviour byte for byte. Operator is not a set
 //     name: only the absence of a name makes a caller an operator.
 //   - MCPToolSetStage: a named allow-list for external seats (the Stage
-//     connector). Empty for now: the Stage tools are not in the kernel yet.
+//     connector). It lists the Stage tools the kernel implements natively
+//     (mcp_stage_tools.go); the rest are still only on the Python Stage.
 //   - Any other name, "operator" included: no tools and no resources (fail
 //     closed).
 //
@@ -53,10 +54,15 @@ const MCPToolSetStage MCPToolSet = "stage"
 // addScopedTool; an unrecognised set name is not a key here and gets no
 // tools.
 func defaultMCPToolSetAllow() map[MCPToolSet]map[string]bool {
+	// The stage set lists exactly the Stage connector tools that have a
+	// native implementation (stageToolNames, mcp_stage_tools.go). The rest
+	// of the Python connector's tools land one by one.
+	stage := make(map[string]bool, len(stageToolNames))
+	for _, name := range stageToolNames {
+		stage[name] = true
+	}
 	return map[MCPToolSet]map[string]bool{
-		// Stage tools are not in the kernel yet; the set exists so the
-		// public listener can name it, and it lists nothing until they land.
-		MCPToolSetStage: {},
+		MCPToolSetStage: stage,
 	}
 }
 
@@ -117,14 +123,27 @@ func newMCPToolScopes() *mcpToolScopes {
 // practice only by a test) gets the tool too.
 func addScopedTool[In, Out any](m *MCPServer, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out]) {
 	mcp.AddTool(m.server, m.trackTool(t), h)
-	reg := func(s *mcp.Server) { mcp.AddTool(s, t, h) }
+	m.scopes.record(t.Name, func(s *mcp.Server) { mcp.AddTool(s, t, h) })
+}
 
-	sc := m.scopes
+// addScopedRawTool is addScopedTool for an untyped handler: the SDK neither
+// validates the arguments against t.InputSchema nor decodes them, so the
+// handler reads req.Params.Arguments itself. Use it when a tool must
+// advertise one schema but accept more than the SDK's validator would (the
+// Stage tools match FastMCP, which coerces where JSON Schema refuses).
+func addScopedRawTool(m *MCPServer, t *mcp.Tool, h mcp.ToolHandler) {
+	m.server.AddTool(m.trackTool(t), h)
+	m.scopes.record(t.Name, func(s *mcp.Server) { s.AddTool(t, h) })
+}
+
+// record keeps a scoped tool's registration and applies it to every
+// already-built server whose allow-list names it.
+func (sc *mcpToolScopes) record(name string, reg func(*mcp.Server)) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	sc.scoped[t.Name] = reg
+	sc.scoped[name] = reg
 	for set, srv := range sc.servers {
-		if sc.allow[set][t.Name] {
+		if sc.allow[set][name] {
 			reg(srv)
 		}
 	}
