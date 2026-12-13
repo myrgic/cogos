@@ -72,11 +72,38 @@ const maxShareLinkImportBatch = 2000
 // pairing flow issues for a link token (pairingTokenBytes, serve_pairing.go).
 const shareLinkTokenBytes = pairingTokenBytes
 
-// Link kinds. "share" is a room/home key, "device" a trusted-device cookie.
+// Link kinds. "share" is a room/home key, "device" a trusted-device cookie,
+// "connector" the credential of a connector door that opens no web page: a
+// guest connector key (surface stage/guest/<person>). Amendment 1 §6 to
+// rfc-stage-into-the-kernel. Enroll tokens are deliberately NOT a connector
+// surface (§6 draft 6: they are dead in Python, single-use is not
+// expressible here, and a link imported without ttl_hours never expires).
+//
+// The kinds do not cross. Every web door (/r/, /k/, /h/, board.json, the
+// role gate) and the key door /mcp-connector/<key> admit only "share"; the
+// OAuth approver check admits only "device"; a pairing approver must be
+// "share" or "device". So a connector key resolves only where a caller asks
+// for it by kind (ResolveConnector), and a share or device key never resolves
+// there. Surfaces enforce the same split: a connector link lives only under
+// connectorLinkSurfacePrefixes, and nothing else may.
 const (
-	ShareLinkKindShare  = "share"
-	ShareLinkKindDevice = "device"
+	ShareLinkKindShare     = "share"
+	ShareLinkKindDevice    = "device"
+	ShareLinkKindConnector = "connector"
 )
+
+// connectorLinkSurfacePrefixes are the only surfaces a connector link may
+// hold, and no other kind may hold them.
+var connectorLinkSurfacePrefixes = []string{"stage/guest/"}
+
+func isConnectorLinkSurface(surface string) bool {
+	for _, p := range connectorLinkSurfacePrefixes {
+		if strings.HasPrefix(surface, p) {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	// ErrShareLinkStoreAtCapacity maps to 429.
@@ -133,11 +160,17 @@ type ShareLinkImport struct {
 }
 
 func (in *ShareLinkImport) validate() error {
-	if in.Kind != ShareLinkKindShare && in.Kind != ShareLinkKindDevice {
-		return fmt.Errorf("kind must be %q or %q", ShareLinkKindShare, ShareLinkKindDevice)
+	switch in.Kind {
+	case ShareLinkKindShare, ShareLinkKindDevice, ShareLinkKindConnector:
+	default:
+		return fmt.Errorf("kind must be %q, %q or %q", ShareLinkKindShare, ShareLinkKindDevice, ShareLinkKindConnector)
 	}
 	if !shareLinkSurfaceRe.MatchString(in.Surface) {
 		return fmt.Errorf("surface must match %s", shareLinkSurfaceRe)
+	}
+	if (in.Kind == ShareLinkKindConnector) != isConnectorLinkSurface(in.Surface) {
+		return fmt.Errorf("a %q link lives only under %s, and only a %q link may",
+			ShareLinkKindConnector, strings.Join(connectorLinkSurfacePrefixes, " or "), ShareLinkKindConnector)
 	}
 	if !validActorID(in.Actor) {
 		return fmt.Errorf("actor must match %s", actorIDPattern)
@@ -301,6 +334,20 @@ func (st *ShareLinkStore) ResolveHash(hash string) (*ShareLink, bool) {
 	defer st.mu.RUnlock()
 	l, ok := st.byHash[hash]
 	if !ok || l.expired(time.Now().UTC()) {
+		return nil, false
+	}
+	return l, true
+}
+
+// ResolveConnector is the connector doors' lookup: the live link for token
+// only when it is a "connector" link on a connector surface. Any other kind
+// (a room, home or device key) answers not-found here, exactly as a connector
+// key answers not-found on every share and device door, which each check
+// Kind themselves. The door's own rules (the guest allowlist, the gk_ prefix,
+// rate limits) belong to the caller.
+func (st *ShareLinkStore) ResolveConnector(token string) (*ShareLink, bool) {
+	l, ok := st.Resolve(token)
+	if !ok || l.Kind != ShareLinkKindConnector || !isConnectorLinkSurface(l.Surface) {
 		return nil, false
 	}
 	return l, true

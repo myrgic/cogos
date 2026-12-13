@@ -64,10 +64,10 @@ Total sites: 278  (cog: 118, home: 2, elsewhere: 12, unanchored: 102, dynamic: 4
 | `{dir}/.cog/docs/generated/CATALOG.md` | generateSkillCatalog (`os.WriteFile`) | internal/engine/docs_generate.go:285 | internal:engine |
 | `{dir}/.cog/docs/generated/INBOX-MANIFEST.md` | generateInboxManifest (`os.WriteFile`) | internal/engine/docs_generate.go:351 | internal:engine |
 | `<WorkspaceRoot>/.cog/VERSION` | RunInit (`os.WriteFile`) | internal/engine/init.go:101 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>` | appendEventLocked (`os.MkdirAll`) | internal/engine/ledger.go:237 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>/events.jsonl` | appendEventLocked (`os.OpenFile`) | internal/engine/ledger.go:279 | internal:engine |
-| `dirname(<WorkspaceRoot>/.cog/mem/{path})` | WriteCogDoc (`os.MkdirAll`) | internal/engine/mcp_server.go:1656 | internal:engine |
-| `<WorkspaceRoot>/.cog/mem/{path}` | WriteCogDoc (`os.WriteFile`) | internal/engine/mcp_server.go:1708 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>` | appendEventLocked (`os.MkdirAll`) | internal/engine/ledger.go:238 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>/events.jsonl` | appendEventLocked (`os.OpenFile`) | internal/engine/ledger.go:280 | internal:engine |
+| `dirname(<WorkspaceRoot>/.cog/mem/{path})` | WriteCogDoc (`os.MkdirAll`) | internal/engine/mcp_server.go:1660 | internal:engine |
+| `<WorkspaceRoot>/.cog/mem/{path}` | WriteCogDoc (`os.WriteFile`) | internal/engine/mcp_server.go:1712 | internal:engine |
 | `<WorkspaceRoot>/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | searchMemoryFTSDriftRepair (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:124 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/mcp-client/events.jsonl` | EmitLedgerEvent (`engine.AppendEvent(bucket)`) | internal/engine/mcp_stubs.go:702 | internal:engine |
 | `<WorkspaceRoot>/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | buildMemoryIndexFromDB (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:725 | internal:engine |
@@ -90,7 +90,7 @@ Total sites: 278  (cog: 118, home: 2, elsewhere: 12, unanchored: 102, dynamic: 4
 | `<WorkspaceRoot>/.cog/ledger/identity-oauth/events.jsonl` | (*OAuthStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_oauth_store.go:813 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/identity-pairing/events.jsonl` | (*pairingStore).append (`engine.AppendEvent(bucket)`) | internal/engine/serve_pairing.go:147 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/responses/events.jsonl` | (*responseLog).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_responses_store.go:390 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:430 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:477 | internal:engine |
 | `<TempDir>/.cog/config` | verifyStageUICandidate (`os.MkdirAll`) | internal/engine/stage_ui_render.go:710 | internal:engine |
 | `<TempDir>/.cog/config/kernel.yaml` | verifyStageUICandidate (`os.WriteFile`) | internal/engine/stage_ui_render.go:713 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/worktree-reconciler/events.jsonl` | (*FilesystemLedgerWriter).EmitWorktreeEvent (`engine.AppendEvent(bucket)`) | internal/engine/worktree_spawn.go:273 | internal:engine |
@@ -223,9 +223,9 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `<call:DefaultSessionJournalDir>` | NewSessionJournal (`os.MkdirAll`) | internal/engine/session_journal.go:145 | internal:engine |
 | `<call:DefaultSessionJournalDir>/<call:journalFileName>.jsonl` | NewSessionJournal (`os.OpenFile`) | internal/engine/session_journal.go:148 | internal:engine |
 | `{path}` | syncStageOwnershipFile (`os.OpenFile`) | internal/engine/stage_ownership.go:166 | internal:engine |
-| `dirname({path})` | writeFileAtomic (`os.MkdirAll`) | internal/engine/stage_ui_render.go:833 | internal:engine |
-| `dirname({path})` | writeFileAtomic (`os.CreateTemp`) | internal/engine/stage_ui_render.go:836 | internal:engine |
-| `{path}` | writeFileAtomic (`os.Rename`) | internal/engine/stage_ui_render.go:852 | internal:engine |
+| `dirname({path})` | writeFileAtomic (`os.MkdirAll`) | internal/engine/stage_ui_render.go:847 | internal:engine |
+| `dirname({path})` | writeFileAtomic (`os.CreateTemp`) | internal/engine/stage_ui_render.go:850 | internal:engine |
+| `{path}` | writeFileAtomic (`os.Rename`) | internal/engine/stage_ui_render.go:866 | internal:engine |
 | `dirname({s.LogFile})` | (*stageUISupervisor).startChild (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:548 | internal:engine |
 | `{s.LogFile}` | (*stageUISupervisor).startChild (`os.OpenFile`) | internal/engine/stage_ui_supervisor.go:552 | internal:engine |
 | `dirname({s.PidFile})` | writePidFile (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:981 | internal:engine |
@@ -369,7 +369,7 @@ Total subprocess sites: 91
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,ppid=,rss=")` | internal/engine/managed_session_procs.go:46 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "python3", cmdArgs...)` | internal/engine/mcp_architecture.go:156 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(player, args...)` | internal/engine/mcp_modality_proxy.go:879 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, rgPath, args...)` | internal/engine/mcp_server.go:3324 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, rgPath, args...)` | internal/engine/mcp_server.go:3328 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(cogScript, "memory", "search", query)` | internal/engine/memory.go:21 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("lsof", "-ti", fmt.Sprintf(":%d", port))` | internal/engine/node_cmd.go:129 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("ps", "-o", "etime=", "-p", pid)` | internal/engine/node_cmd.go:141 | internal:engine |

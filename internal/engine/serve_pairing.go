@@ -455,6 +455,13 @@ func (s *Server) authorizePairingApprover(w http.ResponseWriter, r *http.Request
 		return pairingApprover{}, false
 	}
 	if l, ok := s.shareLinks.Resolve(token); ok {
+		// A connector key is the credential of a connector door only: it
+		// never approves a pairing, whatever scope it was imported with.
+		if l.Kind == ShareLinkKindConnector {
+			writeJSONError(w, http.StatusForbidden, "insufficient_scope",
+				"this share link does not carry the '"+ScopePairingApprove+"' scope")
+			return pairingApprover{}, false
+		}
 		for _, sc := range l.Scope {
 			if sc == ScopePairingApprove {
 				return pairingApprover{id: l.LinkID, link: l}, true
