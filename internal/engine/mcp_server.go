@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -156,6 +157,11 @@ type MCPServer struct {
 	// toolDispatchToHarness and the HTTP poll handler don't need a nil check
 	// before every use. See dispatch_jobs.go.
 	dispatchJobs *DispatchJobRegistry
+
+	// stage is the native connector tools' backend (mcp_stage_post.go,
+	// SetStageBackend). Nil until wired; every such tool then answers
+	// "stage not ready" and writes nothing.
+	stage atomic.Pointer[stageWiring]
 }
 
 // channelSessionBackend is the narrow surface the mod3 session-family MCP
