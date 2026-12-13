@@ -715,6 +715,15 @@ func BuildRouter(cfg *Config, opts ...BuildRouterOption) (Router, error) {
 		})
 	}
 
+	// Zero-provider state: say so at boot rather than failing silently on the
+	// first inference request (the shipped providers.yaml enables nothing).
+	if n := countRegisteredProviders(router); n == 0 {
+		slog.Warn("router: zero providers registered — inference will fail until one is enabled; "+
+			"enable a provider in .cog/config/providers.local.yaml (see providers.example.yaml) "+
+			"or set ANTHROPIC_API_KEY and enable anthropic in providers.yaml",
+			"providers_config", filepath.Join(cfg.CogDir, "config", "providers.yaml"))
+	}
+
 	// Start the background availability maintainer when a lifecycle context is
 	// provided (the long-running daemon). Short-lived callers omit it and rely
 	// on available()'s inline-probe fallback.
@@ -723,6 +732,14 @@ func BuildRouter(cfg *Config, opts ...BuildRouterOption) (Router, error) {
 	}
 
 	return router, nil
+}
+
+// countRegisteredProviders returns how many providers the router holds after
+// boot-time registration. Used to detect the zero-provider startup state.
+func countRegisteredProviders(r *SimpleRouter) int {
+	n := 0
+	r.RangeProviders(func(Provider) { n++ })
+	return n
 }
 
 type buildRouterOpts struct {

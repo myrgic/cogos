@@ -147,7 +147,6 @@ content_guards:
     probe: "ornith-1.0-35b"
   - pattern: '192\.168\.10\.'
     description: "Operator LAN subnet (use 192.0.2.0/24, RFC 5737, in examples)"
-    probe: "http://192.168.10.191:1234"
 
 # Paths the content scan skips.
 #

@@ -1,0 +1,54 @@
+# providers.example.yaml — worked example for node-local provider overrides.
+#
+# HOW TO USE
+#   cp .cog/config/providers.example.yaml .cog/config/providers.local.yaml
+#   then edit providers.local.yaml for this machine.
+#
+# providers.local.yaml is merged on top of providers.yaml at startup
+# (see internal/engine/router.go loadProvidersConfig). It is node-local and
+# gitignored by `cogos init` — keep endpoints, API-key env-var names and
+# model IDs for THIS machine here, never in providers.yaml.
+#
+# This file is an example only. Nothing in it is enabled by default, and the
+# kernel does not read this file. Copy it, then turn on what you actually run.
+
+providers:
+  # ── Local: LM Studio (OpenAI-compatible, app default port 1234) ──────────
+  # Start LM Studio, load a model, enable its local server, then set `model`
+  # to the id of the loaded model.
+  lmstudio-local:
+    type: lmstudio
+    enabled: true
+    endpoint: "http://127.0.0.1:1234"
+    model: "your-loaded-model-id"
+    timeout: 300
+    context_window: 8192
+
+  # ── Local: vLLM (OpenAI-compatible, Linux/CUDA) ──────────────────────────
+  # You run `vllm serve <model>` yourself; the kernel does not supervise it.
+  # See docs/inference/vllm.md.
+  # vllm-local:
+  #   type: vllm
+  #   enabled: true
+  #   endpoint: "http://localhost:8000"
+  #   model: "google/gemma-2-9b-it"
+  #   timeout: 300
+  #   context_window: 32768
+
+  # ── Cloud: Anthropic API (needs a key in the environment) ────────────────
+  # Export the key in the shell that starts the kernel:
+  #   export ANTHROPIC_API_KEY=...
+  # anthropic:
+  #   type: anthropic
+  #   enabled: true
+  #   api_key_env: ANTHROPIC_API_KEY
+  #   model: "claude-sonnet-5"
+  #   timeout: 120
+  #   context_window: 200000
+
+# Routing decides which enabled provider serves a request. Names must match
+# keys under `providers:` (here or in providers.yaml).
+routing:
+  prefer_local: true
+  fallback_chain:
+    - lmstudio-local
