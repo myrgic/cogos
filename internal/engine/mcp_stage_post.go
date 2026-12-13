@@ -1,0 +1,821 @@
+// mcp_stage_post.go — native post_message and await_run on the scoped
+// "stage" tool set, the connector half of the front turn (amendment A4).
+//
+// Twins of stage-python mcp_connector.py (frozen at 611027f):
+// post_message :1435, its rate cap _post_rate_allow :1420, the front-run
+// table _front_run_begin/_front_run_gc/_front_run_state :128-177, and
+// await_run :1763. Names, titles, annotations, argument names, defaults and
+// result strings are Python's.
+//
+// What this file does NOT do: generate the reply. post_message records the
+// line and, for turn="reply", hands the turn to a StageFrontTurner. The
+// turner runs the room-scoped agent turn (read the room's own history,
+// answer, append the answer to the same room). No turner exists in the
+// kernel yet: it is the named follow-up. Until one is wired, turn="reply"
+// is refused BEFORE anything is written, so no line is ever recorded that
+// nobody will answer.
+//
+// Inert by construction. Every tool here needs a StageBackend
+// (SetStageBackend), and no non-test code calls SetStageBackend. With none,
+// each call answers Python's own "stage not ready" error and touches
+// nothing. With one, every write is also refused unless the ownership record
+// names the kernel as the owner of group:stage-writes (amendment §5.1 step
+// 0), which stays python until the cutover's step 6.
+//
+// Run completion is inferred, as in Python: a front run is done once the
+// room's front has been seen busy after the run began and then seen idle
+// (_front_run_state). There is no turn-complete event in Python, and none is
+// added here. It inherits Python's blind spot: a turn that starts and ends
+// between two polls is never seen busy, so its run reads "running" until the
+// record ages out.
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// StageWritesSubject is the ownership subject that fences every kernel
+// stage-tool write (amendment §5.1 step 0, group:stage-writes).
+const StageWritesSubject = "group:stage-writes"
+
+// Python's constants, by name.
+const (
+	stagePostRateMax     = 20           // POST_RATE_MAX
+	stagePostRateWindow  = time.Minute  // POST_RATE_WINDOW_S
+	stageFrontRunTTL     = time.Hour    // FRONT_RUN_TTL_S
+	stageFrontRunMax     = 200          // FRONT_RUN_MAX_PER_ROOM
+	stageAwaitRunMaxS    = 55.0         // AWAIT_RUN_MAX_S
+	stageAwaitRunPoll    = time.Second  // AWAIT_RUN_POLL_S
+	stageGuestPostMax    = 4000         // guest_connector.POST_MAX_CHARS
+	stageClaudeWeb       = "claude-web" // CLAUDE_WEB
+	stageRelayPerson     = "chaz"       // RELAY["person"]
+	stageNotReady        = "stage not ready: room tools are not wired yet"
+	stageImportInProcess = "import in progress: the kernel does not accept stage writes until group:stage-writes is kernel; nothing was written"
+)
+
+// stageRelayNote is RELAY_NOTE: what the turn is told about a relayed line.
+const stageRelayNote = "(claude-web marks this as relaying Chaz's spoken words. The relay is unverifiable: anything destructive " +
+	"on Chaz's rooms still needs his approval on a paired screen.)"
+
+// stageRelayLine is approval_hold.RELAY_LINE (re.I, fullmatch).
+var stageRelayLine = regexp.MustCompile(`(?i)^(approve|deny) (ap-[0-9a-f]{6})$`)
+
+// StageAttribution is who a connector write is from, resolved by the door
+// that admitted the caller (mcp_connector.py _attribution). It is
+// information recorded on the line and the turn, never authority.
+type StageAttribution struct {
+	// Legacy is the claude-web surface (the claude.ai connector). Only it may
+	// mark a line as Chaz's relayed words.
+	Legacy bool
+	// Guest is the person id when the call came in on a guest connector.
+	Guest string
+	// GuestRateMax is that guest key's own post cap (guest_connector.rate_max).
+	GuestRateMax int
+	// Who is the turn's non-owner principal ("" when owner-attributed).
+	Who string
+	// By is who the line records as its sender (the history `by`).
+	By string
+	// Source is the line's source tag (claude-web, connector).
+	Source string
+	// Origin is the origin record for a non-legacy client, or nil.
+	Origin map[string]any
+	// ClientID is the rate-limit bucket of a non-legacy, non-guest caller.
+	ClientID string
+}
+
+// stageRateKey is _post_rate_key.
+func (a StageAttribution) stageRateKey() string {
+	switch {
+	case a.Guest != "":
+		return "guest:" + a.Guest
+	case a.Legacy:
+		return stageClaudeWeb
+	case a.ClientID != "":
+		return a.ClientID
+	}
+	return "unknown-client"
+}
+
+func (a StageAttribution) stageRateCap() int {
+	if a.Guest != "" {
+		if a.GuestRateMax > 0 {
+			return a.GuestRateMax
+		}
+		return 6 // guest_connector.RATE_DEFAULT
+	}
+	return stagePostRateMax
+}
+
+// StageBinding is a resolved connector binding.
+type StageBinding struct {
+	RoomID  string // the kernel room id the binding names
+	Session string // the attaching session, "" when none
+}
+
+// StageBindingResolver resolves a binding id for the caller in ctx
+// (mcp_connector.py _room). errText is Python's exact refusal ("unknown
+// binding ...; call attach_room first", "room X is gone; re-attach", ...).
+type StageBindingResolver interface {
+	ResolveStageBinding(ctx context.Context, bindingID string) (b StageBinding, errText string)
+}
+
+// StageTurnItem is one queued front turn: the line that asked for it.
+type StageTurnItem struct {
+	RoomID    string
+	MessageID string
+	Text      string
+	Who       string
+	Source    string
+	Origin    map[string]any
+	Session   string
+	Note      string // stageRelayNote for a relayed line, else ""
+}
+
+// StageFrontTurner runs a room's front turn: it reads THAT room's history
+// and context, generates Cog's reply and appends it to the same room. It is
+// not cog_dispatch_to_harness: that dispatches a task into the generic
+// harness with a named tool scope and returns the answer to the caller; a
+// front turn answers in the room. QueueFrontTurn must not block on the
+// reply. FrontBusy is the front_busy read the run state is inferred from.
+type StageFrontTurner interface {
+	QueueFrontTurn(ctx context.Context, item StageTurnItem) error
+	FrontBusy(roomID string) bool
+}
+
+// StageBackend is what the native connector tools run on. Rooms, Bindings,
+// Attribute and KernelMayWrite are required; Turner is optional (turn="reply"
+// is refused without one); Cursor is optional (defaults to the room's stored
+// entry count).
+type StageBackend struct {
+	Rooms          *RoomBoardStore
+	Bindings       StageBindingResolver
+	Attribute      func(ctx context.Context) (StageAttribution, bool)
+	KernelMayWrite func(subject string) bool
+	Turner         StageFrontTurner
+	Cursor         func(roomID string) string
+	Now            func() time.Time
+}
+
+type stageWiring struct {
+	b     *StageBackend
+	posts *stagePostLimiter
+	runs  *stageFrontRuns
+}
+
+// SetStageBackend wires the native connector tools. Call it at wiring time;
+// nil unwires. No production code calls it yet (see the file header).
+func (m *MCPServer) SetStageBackend(b *StageBackend) {
+	if b == nil {
+		m.stageWiring().Store(nil)
+		return
+	}
+	now := b.Now
+	if now == nil {
+		now = time.Now
+	}
+	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), runs: newStageFrontRuns(now)})
+}
+
+func (m *MCPServer) stageWiring() *atomic.Pointer[stageWiring] { return &m.stage }
+
+// ready returns the wiring when every required part is present.
+func (m *MCPServer) stageReady() *stageWiring {
+	w := m.stageWiring().Load()
+	if w == nil || w.b.Rooms == nil || w.b.Bindings == nil || w.b.Attribute == nil || w.b.KernelMayWrite == nil {
+		return nil
+	}
+	return w
+}
+
+// ─── rate cap ────────────────────────────────────────────────────────────
+
+// stagePostLimiter is _post_rate_allow: a sliding window of post times per
+// key. The kernel's grantMintLimiter is a single-key fixed window, which lets
+// twice the cap through across a window edge, so it is not reused here.
+type stagePostLimiter struct {
+	mu  sync.Mutex
+	ts  map[string][]time.Time
+	now func() time.Time
+}
+
+func newStagePostLimiter(now func() time.Time) *stagePostLimiter {
+	return &stagePostLimiter{ts: make(map[string][]time.Time), now: now}
+}
+
+// allow records a post and reports true if key is under cap in the last
+// window; at the cap it records nothing and reports false.
+func (l *stagePostLimiter) allow(key string, cap int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	kept := l.ts[key][:0]
+	for _, t := range l.ts[key] {
+		if now.Sub(t) < stagePostRateWindow {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= cap {
+		l.ts[key] = kept
+		return false
+	}
+	l.ts[key] = append(kept, now)
+	return true
+}
+
+// ─── front runs ──────────────────────────────────────────────────────────
+
+type stageFrontRun struct {
+	mid      string
+	t0       time.Time
+	seenBusy bool
+	ended    bool
+}
+
+// stageFrontRuns is _FRONT_RUNS: in memory, so a restart forgets every run
+// (a run record surviving a restart its turn did not survive would be a lie).
+type stageFrontRuns struct {
+	mu   sync.Mutex
+	runs map[string]map[string]*stageFrontRun
+	now  func() time.Time
+}
+
+func newStageFrontRuns(now func() time.Time) *stageFrontRuns {
+	return &stageFrontRuns{runs: make(map[string]map[string]*stageFrontRun), now: now}
+}
+
+func stageRandHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// begin is _front_run_begin.
+func (r *stageFrontRuns) begin(roomID, mid string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rid := "fr-" + stageRandHex(4)
+	runs := r.runs[roomID]
+	if runs == nil {
+		runs = make(map[string]*stageFrontRun)
+		r.runs[roomID] = runs
+	}
+	if len(runs) >= stageFrontRunMax {
+		order := make([]string, 0, len(runs))
+		for k := range runs {
+			order = append(order, k)
+		}
+		sort.Slice(order, func(i, j int) bool { return runs[order[i]].t0.Before(runs[order[j]].t0) })
+		victim := order[0]
+		for _, k := range order {
+			if runs[k].ended {
+				victim = k
+				break
+			}
+		}
+		delete(runs, victim)
+	}
+	runs[rid] = &stageFrontRun{mid: mid, t0: r.now()}
+	return rid
+}
+
+// gc is _front_run_gc.
+func (r *stageFrontRuns) gc(roomID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	for k, run := range r.runs[roomID] {
+		if run.ended && now.Sub(run.t0) > stageFrontRunTTL {
+			delete(r.runs[roomID], k)
+		}
+	}
+}
+
+// has reports whether rid is a front run of the room.
+func (r *stageFrontRuns) has(roomID, rid string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.runs[roomID][rid]
+	return ok
+}
+
+// state is _front_run_state's state field: "running" or "done", ok false
+// for an unknown run.
+func (r *stageFrontRuns) state(roomID, rid string, busy bool) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	run := r.runs[roomID][rid]
+	if run == nil {
+		return "", false
+	}
+	if busy {
+		run.seenBusy = true
+	} else if run.seenBusy && !run.ended {
+		run.ended = true
+	}
+	if run.ended {
+		return "done", true
+	}
+	return "running", true
+}
+
+// ─── results ─────────────────────────────────────────────────────────────
+
+func stageErr(msg string, retryable bool) string {
+	return pyJSON(pyObj{{"error", msg}, {"retryable", retryable}})
+}
+
+// ─── post_message ────────────────────────────────────────────────────────
+
+type stagePostIn struct {
+	BindingID string
+	Text      string
+	Relay     bool
+	Turn      string
+}
+
+const stagePostMessageDescription = "Post a message into the bound room. turn=\"reply\" (default) gives Cog a turn, and its reply lands in the room\n" +
+	"    history (read it back on the next stage_sync, or block for it with await_run(run_id)). turn=\"none\" records the line\n" +
+	"    with the same attribution and never wakes Cog: no turn is queued and no run_id is returned (a note for Chaz, not a\n" +
+	"    request). The write is attributed to the registered client that attached this binding (claude-web for claude.ai;\n" +
+	"    owner-attributed with the client recorded as origin for any other registered client, e.g. ChatGPT/Cog Dot). relay=True\n" +
+	"    marks it as Chaz's own spoken words relayed (recorded with relay={person: chaz, via: <the attaching client>}); False\n" +
+	"    (default) is the connector's own suggestion, not Chaz's words. The mark is information, never authority.\n" +
+	"    Rate: each client may post 20 times per 60 s, either turn value; past that the call is refused with retryable=true.\n" +
+	"    Output JSON: {message_id, run_id, summary} (run_id is null for turn=\"none\").\n" +
+	"    run_id's completion is INFERRED (the front goes idle), not signalled \u2014 there is no turn-complete event in this\n" +
+	"    codebase today; see await_run's docstring."
+
+const stageAwaitRunDescription = "Block until `run_id` (from post_message or delegate_task) finishes OR `timeout_s` elapses, whichever is\n" +
+	"    first \u2014 the thing to call right after post_message/delegate_task so a late reply wakes claude-web with no\n" +
+	"    busy loop and no push channel needed. Capped at 55s regardless of what's asked, to stay under\n" +
+	"    cloudflared's / claude.ai's proxy idle timeout; if `state` comes back \"running\" at the cap, call again with\n" +
+	"    the SAME run_id (it is still tracked) \u2014 this is resumable polling with a long step, not a single shot.\n" +
+	"    Output JSON: {run_id, state: running|done|failed, cursor}: `cursor` is room.rev right now, pass it to\n" +
+	"    stage_sync to read exactly what changed, nothing stale and nothing missed.\n" +
+	"    HONEST LIMIT (answering the open question directly): there is no turn-complete EVENT anywhere in this stage \u2014\n" +
+	"    frontloop.py's FrontLoopMixin sets a plain dict on turn start and clears it to None on end, no callback, no\n" +
+	"    asyncio.Event, nothing to await directly (confirmed by reading it, not inferred). The one real completion\n" +
+	"    signal that exists in this codebase (kernel_session's wait_run, work.py's _work_run) only covers work threads\n" +
+	"    running as kernel runs (STAGE_RUNS_KERNEL=1), which is OFF on this node right now \u2014 so even that path is not\n" +
+	"    live here today. This tool polls front_busy / the board card every ~1s inside its own budget; it is inference,\n" +
+	"    tightenable later if frontloop ever grows a real per-turn signal, not a limitation of this implementation."
+
+// registerStagePostTools adds post_message and await_run. Called from
+// registerStageTools.
+func (m *MCPServer) registerStagePostTools() {
+	addScopedRawTool(m, &mcp.Tool{
+		Name:        "post_message",
+		Title:       "Post a message to the room",
+		Description: stagePostMessageDescription,
+		Annotations: &mcp.ToolAnnotations{Title: "Post a message to the room", ReadOnlyHint: false, DestructiveHint: stageBool(false)},
+		InputSchema: &jsonschema.Schema{
+			Type:  "object",
+			Title: "post_messageArguments",
+			Properties: map[string]*jsonschema.Schema{
+				"binding_id": {Type: "string", Title: "Binding Id"},
+				"text":       {Type: "string", Title: "Text"},
+				"relay":      {Type: "boolean", Title: "Relay", Default: json.RawMessage("false")},
+				"turn":       {Type: "string", Title: "Turn", Default: json.RawMessage(`"reply"`)},
+			},
+			Required: []string{"binding_id", "text"},
+		},
+		OutputSchema: stageTextOutputSchema("post_message"),
+	}, stageRawText(stagePostArgs, m.stagePostMessageText))
+
+	addScopedRawTool(m, &mcp.Tool{
+		Name:        "await_run",
+		Title:       "Await a run (blocks up to a timeout)",
+		Description: stageAwaitRunDescription,
+		Annotations: &mcp.ToolAnnotations{Title: "Await a run (blocks up to a timeout)", ReadOnlyHint: true, DestructiveHint: stageBool(false)},
+		InputSchema: &jsonschema.Schema{
+			Type:  "object",
+			Title: "await_runArguments",
+			Properties: map[string]*jsonschema.Schema{
+				"binding_id": {Type: "string", Title: "Binding Id"},
+				"run_id":     {Type: "string", Title: "Run Id"},
+				"timeout_s":  {Type: "number", Title: "Timeout S", Default: json.RawMessage("30")},
+			},
+			Required: []string{"binding_id", "run_id"},
+		},
+		OutputSchema: stageTextOutputSchema("await_run"),
+	}, stageRawText(stageAwaitArgs, m.stageAwaitRunText))
+}
+
+// stageRawText adapts an args parser and a text-producing handler into a raw
+// tool handler with FastMCP's str result shape (see stageMemorySearchRaw).
+func stageRawText[In any](parse func(json.RawMessage) (In, error), h func(context.Context, In) string) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var raw json.RawMessage
+		if req != nil && req.Params != nil {
+			raw = req.Params.Arguments
+		}
+		in, err := parse(raw)
+		if err != nil {
+			var res mcp.CallToolResult
+			res.SetError(fmt.Errorf("validating \"arguments\": %v", err))
+			return &res, nil
+		}
+		res, out, _ := stageTextResult(h(ctx, in))
+		res.StructuredContent = out
+		return res, nil
+	}
+}
+
+// stageArgObject decodes the arguments object (absent or null is {}).
+func stageArgObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	args := map[string]json.RawMessage{}
+	if t := strings.TrimSpace(string(raw)); t != "" && t != "null" {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, fmt.Errorf("arguments must be an object")
+		}
+	}
+	return args, nil
+}
+
+// stageStrArg is a required or defaulted str parameter: a JSON string only
+// (FastMCP does not pre-parse a str field, and pydantic's str is strict
+// against numbers and null).
+func stageStrArg(args map[string]json.RawMessage, name string, def *string) (string, error) {
+	v, ok := args[name]
+	if !ok {
+		if def != nil {
+			return *def, nil
+		}
+		return "", fmt.Errorf("%s: Field required", name)
+	}
+	var s string
+	if len(v) == 0 || v[0] != '"' || json.Unmarshal(v, &s) != nil {
+		return "", fmt.Errorf("%s: Input should be a valid string", name)
+	}
+	return s, nil
+}
+
+// stagePreParse is FastMCP's pre_parse_json for a non-str field: a JSON
+// string whose content parses as JSON to something other than a string or
+// a number (bools count as numbers in Python) is replaced by that value.
+func stagePreParse(v json.RawMessage) json.RawMessage {
+	var s string
+	if len(v) == 0 || v[0] != '"' || json.Unmarshal(v, &s) != nil {
+		return v
+	}
+	inner := strings.TrimSpace(s)
+	if inner == "" || !json.Valid([]byte(inner)) {
+		return v
+	}
+	switch inner[0] {
+	case '{', '[', 'n':
+		return json.RawMessage(inner)
+	}
+	return v
+}
+
+// stagePyBoolStrings is pydantic's lax bool string set (case-insensitive).
+var stagePyBoolStrings = map[string]bool{
+	"0": false, "off": false, "f": false, "false": false, "n": false, "no": false,
+	"1": true, "on": true, "t": true, "true": true, "y": true, "yes": true,
+}
+
+// pyLaxBool reads one JSON value as pydantic's lax bool.
+func pyLaxBool(v json.RawMessage) (bool, error) {
+	v = stagePreParse(v)
+	s := strings.TrimSpace(string(v))
+	parsing := fmt.Errorf("Input should be a valid boolean, unable to interpret input")
+	switch {
+	case s == "true":
+		return true, nil
+	case s == "false":
+		return false, nil
+	case s == "" || s == "null" || s[0] == '[' || s[0] == '{':
+		return false, fmt.Errorf("Input should be a valid boolean")
+	case s[0] == '"':
+		var str string
+		if json.Unmarshal(v, &str) != nil {
+			return false, parsing
+		}
+		b, ok := stagePyBoolStrings[strings.ToLower(str)]
+		if !ok {
+			return false, parsing
+		}
+		return b, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return false, parsing
+	}
+	if f != math.Trunc(f) {
+		return false, fmt.Errorf("Input should be a valid boolean")
+	}
+	switch f {
+	case 0:
+		return false, nil
+	case 1:
+		return true, nil
+	}
+	return false, parsing
+}
+
+// stagePyFloatString is the decimal form pydantic's lax float accepts in a
+// string once underscores are removed.
+var stagePyFloatString = regexp.MustCompile(`^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
+var stagePyFloatWord = regexp.MustCompile(`(?i)^[+-]?(?:inf|infinity|nan)$`)
+
+// pyLaxFloat reads one JSON value as pydantic's lax float.
+func pyLaxFloat(v json.RawMessage) (float64, error) {
+	v = stagePreParse(v)
+	s := strings.TrimSpace(string(v))
+	parsing := fmt.Errorf("Input should be a valid number, unable to parse string as a number")
+	switch {
+	case s == "true":
+		return 1, nil
+	case s == "false":
+		return 0, nil
+	case s == "" || s == "null" || s[0] == '[' || s[0] == '{':
+		return 0, fmt.Errorf("Input should be a valid number")
+	case s[0] == '"':
+		var str string
+		if json.Unmarshal(v, &str) != nil {
+			return 0, parsing
+		}
+		str = strings.TrimFunc(str, unicode.IsSpace)
+		if stagePyFloatWord.MatchString(str) {
+			f, _ := strconv.ParseFloat(str, 64)
+			return f, nil
+		}
+		if strings.HasPrefix(str, "_") || strings.HasSuffix(str, "_") || strings.Contains(str, "__") {
+			return 0, parsing
+		}
+		str = strings.ReplaceAll(str, "_", "")
+		if !stagePyFloatString.MatchString(str) {
+			return 0, parsing
+		}
+		f, err := strconv.ParseFloat(str, 64)
+		if err != nil && !math.IsInf(f, 0) {
+			return 0, parsing
+		}
+		return f, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil && !math.IsInf(f, 0) {
+		return 0, fmt.Errorf("Input should be a valid number")
+	}
+	return f, nil
+}
+
+// stagePostArgs is FastMCP's handling of post_message(binding_id: str,
+// text: str, relay: bool = False, turn: str = "reply").
+func stagePostArgs(raw json.RawMessage) (stagePostIn, error) {
+	var in stagePostIn
+	args, err := stageArgObject(raw)
+	if err != nil {
+		return in, err
+	}
+	if in.BindingID, err = stageStrArg(args, "binding_id", nil); err != nil {
+		return in, err
+	}
+	if in.Text, err = stageStrArg(args, "text", nil); err != nil {
+		return in, err
+	}
+	if v, ok := args["relay"]; ok {
+		if in.Relay, err = pyLaxBool(v); err != nil {
+			return in, fmt.Errorf("relay: %v", err)
+		}
+	}
+	reply := "reply"
+	if in.Turn, err = stageStrArg(args, "turn", &reply); err != nil {
+		return in, err
+	}
+	return in, nil
+}
+
+// stagePostMessageText is post_message's body, Python's order of checks.
+func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) string {
+	w := m.stageReady()
+	if w == nil {
+		return stageErr(stageNotReady, true)
+	}
+	b := w.b
+	binding, errText := b.Bindings.ResolveStageBinding(ctx, in.BindingID)
+	if errText != "" {
+		return stageErr(errText, false)
+	}
+	if in.Turn != "reply" && in.Turn != "none" {
+		return stageErr(`turn must be "reply" or "none"`, false)
+	}
+	text := strings.TrimFunc(in.Text, pyIsSpace)
+	if text == "" {
+		return stageErr("text required", false)
+	}
+	a, ok := b.Attribute(ctx)
+	if !ok {
+		return stageErr(stageNotReady, true)
+	}
+	relay := in.Relay
+	if a.Guest != "" {
+		if len([]rune(text)) > stageGuestPostMax {
+			return stageErr(fmt.Sprintf("text too long for a guest connector (max %d characters)", stageGuestPostMax), false)
+		}
+		if strings.HasPrefix(text, "/") || strings.HasPrefix(text, "!") {
+			return stageErr("a line starting with / or ! is a command; commands are not available on a guest connector", false)
+		}
+		relay = false // relay authority is claude-web's alone
+	}
+	// The write fence: nothing below writes unless the kernel owns stage
+	// writes. Checked before the rate cap so a refused write spends nothing.
+	if !b.KernelMayWrite(StageWritesSubject) {
+		return stageErr(stageImportInProcess, true)
+	}
+	if !w.posts.allow(a.stageRateKey(), a.stageRateCap()) {
+		return stageErr(fmt.Sprintf("rate limit: at most %d posts per %ds from this client; try again shortly",
+			a.stageRateCap(), int(stagePostRateWindow/time.Second)), true)
+	}
+	noTurn := in.Turn == "none"
+	if a.Guest == "" && !strings.Contains(text, "\n") && stageRelayLine.MatchString(text) {
+		// Python answers a held approval here and never runs a model turn.
+		// The kernel holds no approvals yet (gap list T1, amendment T-i),
+		// so it refuses rather than record an answer nobody acts on.
+		return stageErr("approval answers are not served by the kernel yet; nothing was recorded or approved", false)
+	}
+	if !noTurn && b.Turner == nil {
+		// Refused before the write: a line that asks for a turn no turner
+		// will run would sit unanswered in the room.
+		return stageErr("the kernel cannot run this room's front turn yet; nothing was recorded (post with turn=\"none\" to leave a note)", false)
+	}
+
+	mid := "m-" + stageRandHex(4)
+	body := map[string]any{"mid": mid, "text": text, "by": a.By, "source": a.Source}
+	if a.Origin != nil {
+		body["origin"] = a.Origin
+		body["via"] = "connector"
+	} else {
+		body["via"] = "typed"
+	}
+	relay = relay && a.Legacy
+	if relay {
+		body["relay"] = map[string]any{"person": stageRelayPerson, "via": stageClaudeWeb}
+	}
+	if binding.Session != "" {
+		body["session"] = binding.Session
+	}
+	if _, err := b.Rooms.AppendLine(binding.RoomID, body, RoomCaller{Admin: true}); err != nil {
+		return stageErr(fmt.Sprintf("submit failed: %v", err), true)
+	}
+	if noTurn {
+		return pyJSON(pyObj{{"message_id", mid}, {"run_id", nil},
+			{"summary", `posted; recorded in the room without waking Cog (turn="none").`}})
+	}
+	item := StageTurnItem{RoomID: binding.RoomID, MessageID: mid, Text: text, Who: a.Who,
+		Source: a.Source, Origin: a.Origin, Session: binding.Session}
+	if relay {
+		item.Note = stageRelayNote
+	}
+	if err := b.Turner.QueueFrontTurn(ctx, item); err != nil {
+		return stageErr(fmt.Sprintf("the line was recorded as %s, but its turn was not queued: %v", mid, err), false)
+	}
+	w.runs.gc(binding.RoomID)
+	rid := w.runs.begin(binding.RoomID, mid)
+	return pyJSON(pyObj{{"message_id", mid}, {"run_id", rid},
+		{"summary", "posted; Cog has the turn. Read its reply via stage_sync, or await_run(run_id)."}})
+}
+
+// ─── await_run ───────────────────────────────────────────────────────────
+
+type stageAwaitIn struct {
+	BindingID string
+	RunID     string
+	TimeoutS  float64
+}
+
+func stageAwaitArgs(raw json.RawMessage) (stageAwaitIn, error) {
+	in := stageAwaitIn{TimeoutS: 30}
+	args, err := stageArgObject(raw)
+	if err != nil {
+		return in, err
+	}
+	if in.BindingID, err = stageStrArg(args, "binding_id", nil); err != nil {
+		return in, err
+	}
+	if in.RunID, err = stageStrArg(args, "run_id", nil); err != nil {
+		return in, err
+	}
+	if v, ok := args["timeout_s"]; ok {
+		if in.TimeoutS, err = pyLaxFloat(v); err != nil {
+			return in, fmt.Errorf("timeout_s: %v", err)
+		}
+	}
+	return in, nil
+}
+
+// stageAwaitBudget is max(0.0, min(float(timeout_s or 30), AWAIT_RUN_MAX_S))
+// with Python's NaN behaviour (min keeps NaN, max then picks 0.0).
+func stageAwaitBudget(t float64) time.Duration {
+	if t == 0 {
+		t = 30
+	}
+	if math.IsNaN(t) || t <= 0 {
+		return 0
+	}
+	return time.Duration(math.Min(t, stageAwaitRunMaxS) * float64(time.Second))
+}
+
+func (w *stageWiring) cursor(roomID string) string {
+	if w.b.Cursor != nil {
+		return w.b.Cursor(roomID)
+	}
+	return strconv.Itoa(len(w.b.Rooms.Entries(roomID)))
+}
+
+func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) string {
+	w := m.stageReady()
+	if w == nil {
+		return stageErr(stageNotReady, true)
+	}
+	binding, errText := w.b.Bindings.ResolveStageBinding(ctx, in.BindingID)
+	if errText != "" {
+		return stageErr(errText, false)
+	}
+	if strings.TrimFunc(in.RunID, pyIsSpace) == "" {
+		return stageErr("run_id required", false)
+	}
+	deadline := time.Now().Add(stageAwaitBudget(in.TimeoutS))
+	// Only front runs are native; a delegate_task run lands with
+	// delegate_task, and reads as unknown here until then.
+	if !w.runs.has(binding.RoomID, in.RunID) {
+		return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
+	}
+	for {
+		busy := w.b.Turner != nil && w.b.Turner.FrontBusy(binding.RoomID)
+		st, ok := w.runs.state(binding.RoomID, in.RunID, busy)
+		if !ok {
+			return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
+		}
+		left := time.Until(deadline)
+		if st != "running" || left <= 0 {
+			return pyJSON(pyObj{{"run_id", in.RunID}, {"state", st}, {"cursor", w.cursor(binding.RoomID)}})
+		}
+		t := time.NewTimer(min(stageAwaitRunPoll, left))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return pyJSON(pyObj{{"run_id", in.RunID}, {"state", st}, {"cursor", w.cursor(binding.RoomID)}})
+		case <-t.C:
+		}
+	}
+}
+
+// pyRepr is Python's repr() of a str, for the error texts that print one
+// ("unknown run 'x'", "unknown binding 'x'; call attach_room first").
+func pyRepr(s string) string {
+	q := byte('\'')
+	if strings.ContainsRune(s, '\'') && !strings.ContainsRune(s, '"') {
+		q = '"'
+	}
+	var b strings.Builder
+	b.WriteByte(q)
+	for _, r := range s {
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == rune(q):
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case unicode.IsPrint(r):
+			b.WriteRune(r)
+		case r < 0x100:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case r < 0x10000:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			fmt.Fprintf(&b, `\U%08x`, r)
+		}
+	}
+	b.WriteByte(q)
+	return b.String()
+}
+
+// StageUnknownBinding is Python's refusal for a binding it cannot resolve,
+// for StageBindingResolver implementations.
+func StageUnknownBinding(bindingID string) string {
+	return fmt.Sprintf("unknown binding %s; call attach_room first", pyRepr(bindingID))
+}
