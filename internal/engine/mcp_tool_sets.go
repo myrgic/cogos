@@ -123,14 +123,27 @@ func newMCPToolScopes() *mcpToolScopes {
 // practice only by a test) gets the tool too.
 func addScopedTool[In, Out any](m *MCPServer, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out]) {
 	mcp.AddTool(m.server, m.trackTool(t), h)
-	reg := func(s *mcp.Server) { mcp.AddTool(s, t, h) }
+	m.scopes.record(t.Name, func(s *mcp.Server) { mcp.AddTool(s, t, h) })
+}
 
-	sc := m.scopes
+// addScopedRawTool is addScopedTool for an untyped handler: the SDK neither
+// validates the arguments against t.InputSchema nor decodes them, so the
+// handler reads req.Params.Arguments itself. Use it when a tool must
+// advertise one schema but accept more than the SDK's validator would (the
+// Stage tools match FastMCP, which coerces where JSON Schema refuses).
+func addScopedRawTool(m *MCPServer, t *mcp.Tool, h mcp.ToolHandler) {
+	m.server.AddTool(m.trackTool(t), h)
+	m.scopes.record(t.Name, func(s *mcp.Server) { s.AddTool(t, h) })
+}
+
+// record keeps a scoped tool's registration and applies it to every
+// already-built server whose allow-list names it.
+func (sc *mcpToolScopes) record(name string, reg func(*mcp.Server)) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	sc.scoped[t.Name] = reg
+	sc.scoped[name] = reg
 	for set, srv := range sc.servers {
-		if sc.allow[set][t.Name] {
+		if sc.allow[set][name] {
 			reg(srv)
 		}
 	}

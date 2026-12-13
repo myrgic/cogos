@@ -5,6 +5,7 @@ package engine
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -165,9 +166,103 @@ func TestStageMemorySearchCallShape(t *testing.T) {
 func TestStageMemorySearchBlankQuery(t *testing.T) {
 	m, _ := newToolSetTestServer(t)
 	srv := serveWithToolSets(t, m)
-	for _, q := range []string{"", "   ", "\t\n"} {
+	// Python's str.strip() also trims 0x1c-0x1f, which unicode.IsSpace does not.
+	for _, q := range []string{"", "   ", "\t\n", "\u001c", "\u001f", " \u001d\u001e\u3000"} {
 		if got := probeResultText(callStageTool(t, srv.URL, "memory_search", map[string]any{"query": q})); got != "error: query required" {
 			t.Errorf("query %q: %q", q, got)
+		}
+	}
+}
+
+// callStageToolRaw sends the arguments as exact JSON bytes, so a value such
+// as 10**30 reaches the kernel as written.
+func callStageToolRaw(t *testing.T, url, name, args string) *mcp.CallToolResult {
+	t.Helper()
+	session := connectAs(t, url, strp(string(MCPToolSetStage)))
+	res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: json.RawMessage(args)})
+	if err != nil {
+		t.Fatalf("%s as stage: %v", name, err)
+	}
+	return res
+}
+
+// FastMCP's pydantic coerces limit leniently; the kernel must answer the
+// same calls with a normal result, not a schema-validation tool error.
+func TestStageMemorySearchLenientLimit(t *testing.T) {
+	m, root := newToolSetTestServer(t)
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		writeTestFile(t, filepath.Join(root, ".cog", "mem", "semantic", name+".cog.md"),
+			"---\ntitle: \"Note "+name+"\"\n---\nzebrafish marker\n")
+	}
+	srv := serveWithToolSets(t, m)
+	ok := []struct {
+		limit string
+		count int
+	}{
+		{`"2"`, 2},                             // numeric string
+		{`" +2 "`, 2},                          // pydantic trims and takes a sign
+		{`"2.0"`, 2},                           // integral fraction
+		{`true`, 1},                            // bool is int: True == 1
+		{`false`, 1},                           // False == 0, clamped to 1
+		{`1000000000000000`, 3},                // 10**15, clamped to 50 (3 hits exist)
+		{`1000000000000000000000000000000`, 3}, // 10**30
+		{`"1000000000000000000000000000000"`, 3},
+		{`1e15`, 3},
+		{`2.0`, 2},
+	}
+	for _, c := range ok {
+		res := callStageToolRaw(t, srv.URL, "memory_search", `{"query": "zebrafish", "limit": `+c.limit+`}`)
+		got := probeResultText(res)
+		if res.IsError || !strings.Contains(got, fmt.Sprintf(`"count": %d,`, c.count)) {
+			t.Errorf("limit %s: isError=%v %s, want count %d", c.limit, res.IsError, got, c.count)
+		}
+	}
+	// Both sides refuse these: null, a fraction, non-numeric strings.
+	for _, limit := range []string{`null`, `2.5`, `"2.5"`, `"abc"`, `"true"`, `[2]`, `1e30`} {
+		if res := callStageToolRaw(t, srv.URL, "memory_search", `{"query": "zebrafish", "limit": `+limit+`}`); !res.IsError {
+			t.Errorf("limit %s: want a tool error, got %s", limit, probeResultText(res))
+		}
+	}
+	// query must still be a string, and is required.
+	for _, args := range []string{`{"limit": 2}`, `{"query": 5}`, `{"query": null}`} {
+		if res := callStageToolRaw(t, srv.URL, "memory_search", args); !res.IsError {
+			t.Errorf("args %s: want a tool error, got %s", args, probeResultText(res))
+		}
+	}
+}
+
+// Each want is what pydantic-core 2.50 (mcp 1.30 FastMCP) made of the value,
+// clamped to 1..50 by the tool; -1 means a validation error.
+func TestPyLaxIntMatchesPydantic(t *testing.T) {
+	digits := func(n int) string { return strings.Repeat("1", n) }
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{`5`, 5}, {`"5"`, 5}, {`" 5 "`, 5}, {`"5.0"`, 5}, {`"5.00"`, 5}, {`"+5"`, 5},
+		{`"-3"`, 1}, {`"5_0"`, 50}, {`"1_0.0"`, 10}, {`"05"`, 5}, {`"00"`, 1}, {`"-0"`, 1},
+		{`"\u00a05"`, 5}, {`"\u30005"`, 5}, {`"\u20285"`, 5}, {`"\u00855"`, 5}, {`"5\u000b"`, 5},
+		{`true`, 1}, {`false`, 1}, {`-1`, 1}, {`-0`, 1}, {`1E1`, 10}, {`1.0E+1`, 10}, {`-0.0`, 1},
+		{`9223372036854774784.0`, 50}, {`-9223372036854774784.0`, 1}, {`9223372036854775808`, 50},
+		{`"` + digits(4300) + `"`, 50}, {`"-` + digits(4299) + `"`, 1}, {`"0000` + digits(4300) + `"`, 50},
+		{`"5.5"`, -1}, {`"1e1"`, -1}, {`"0x10"`, -1}, {`"\u0665"`, -1}, {`"abc"`, -1}, {`""`, -1},
+		{`"true"`, -1}, {`"5."`, -1}, {`".5e1"`, -1}, {`"_5"`, -1}, {`"5__0"`, -1}, {`"5_"`, -1},
+		{`"+ 5"`, -1}, {`"5 .0"`, -1}, {`"1.0_0"`, -1}, {`"\u001c5"`, -1}, {`"\u200b5"`, -1},
+		{`"\ufeff5"`, -1}, {`"5\u0000"`, -1}, {`"[5]"`, -1}, {`null`, -1}, {`[5]`, -1}, {`{}`, -1},
+		{`5.5`, -1}, {`1e30`, -1}, {`9.3e18`, -1}, {`-9223372036854775808.0`, -1}, {`1e400`, -1},
+		{`"` + digits(4301) + `"`, -1}, {`"-` + digits(4300) + `"`, -1}, {`"` + digits(4301) + `.0"`, -1},
+	}
+	for _, c := range cases {
+		got, err := pyLaxInt(json.RawMessage(c.in))
+		if err != nil {
+			got = -1
+		}
+		if got != c.want {
+			label := c.in
+			if len(label) > 40 {
+				label = label[:40] + "..."
+			}
+			t.Errorf("pyLaxInt(%s) = %d (err %v), want %d", label, got, err, c.want)
 		}
 	}
 }

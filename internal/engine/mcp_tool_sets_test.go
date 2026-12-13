@@ -213,19 +213,13 @@ func TestMCPToolSetExternalSeesNoOperatorTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list as stage: %v", err)
 	}
-	// The stage catalog holds only tools registered through addScopedTool
-	// (the native Stage tools), never an operator-only tool.
-	if len(m.scopes.allow[MCPToolSetStage]) == 0 {
-		if len(res.Tools) != 0 {
-			t.Errorf("stage catalog = %v, want empty until Stage tools land", sortedToolNames(res.Tools))
-		}
-	} else {
-		// Operator-only means on the operator server but not registered
-		// through addScopedTool: scoped tools are on both by design.
-		for _, name := range sortedToolNames(res.Tools) {
-			if _, scoped := m.scopes.scoped[name]; !scoped && slices.Contains(operator, name) {
-				t.Errorf("stage caller sees operator tool %s", name)
-			}
+	// The stage catalog holds only scoped tools (addScopedTool or
+	// addScopedRawTool: the native Stage tools), never an operator-only tool.
+	// Operator-only means on the operator server but not scoped: scoped
+	// tools are on both by design.
+	for _, name := range sortedToolNames(res.Tools) {
+		if _, scoped := m.scopes.scoped[name]; !scoped && slices.Contains(operator, name) {
+			t.Errorf("stage caller sees operator tool %s", name)
 		}
 	}
 	// Resources (kernel state, nucleus, field) are operator-only too.

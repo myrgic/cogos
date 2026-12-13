@@ -18,10 +18,16 @@
 // input and output schemas are set by hand to FastMCP's, so tools/list
 // matches too.
 //
-// Registration goes through addScopedTool only, so the tool is on the
-// operator server and on every set whose allow-list names it, and nowhere
-// else. No non-test code calls WithMCPToolSet yet, so until the
-// public-listener route lands no external caller can reach these.
+// Arguments. FastMCP validates with pydantic in lax mode, which accepts
+// more than the schema it advertises ("limit": "5", true, 10**30). The SDK
+// would refuse those against the same schema before the handler ran, so
+// memory_search is registered raw (addScopedRawTool) and its arguments are
+// checked here, the way pydantic checks them (stageMemorySearchArgs).
+//
+// Registration goes through addScopedTool or addScopedRawTool only, so the
+// tool is on the operator server and on every set whose allow-list names
+// it, and nowhere else. No non-test code calls WithMCPToolSet yet, so until
+// the public-listener route lands no external caller can reach these.
 package engine
 
 import (
@@ -29,6 +35,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -70,7 +78,7 @@ func stageBool(b bool) *bool { return &b }
 // registerStageTools adds the native Stage connector tools. Called from
 // registerTools.
 func (m *MCPServer) registerStageTools() {
-	addScopedTool(m, &mcp.Tool{
+	addScopedRawTool(m, &mcp.Tool{
 		Name:  "memory_search",
 		Title: "Search node memory",
 		// The Python docstring, verbatim (FastMCP serves it as the description).
@@ -88,14 +96,157 @@ func (m *MCPServer) registerStageTools() {
 			Required: []string{"query"},
 		},
 		OutputSchema: stageTextOutputSchema("memory_search"),
-	}, withToolObserver(m, "memory_search", m.toolStageMemorySearch))
+	}, m.stageMemorySearchRaw(withToolObserver(m, "memory_search", m.toolStageMemorySearch)))
 }
 
-// stageMemorySearchIn is the call's arguments. The SDK applies the input
-// schema's default before decoding, so an omitted limit arrives as 5.
+// stageMemorySearchIn is the call's arguments after FastMCP-style
+// validation (stageMemorySearchArgs).
 type stageMemorySearchIn struct {
 	Query string `json:"query"`
 	Limit int    `json:"limit"`
+}
+
+// stageMemorySearchRaw validates and decodes the arguments the way FastMCP
+// did, then calls the typed handler. The tool is registered raw because the
+// advertised schema (FastMCP's, "limit": integer) is stricter than what
+// FastMCP accepts: pydantic coerces "5", true and 10**30, which the SDK's
+// JSON Schema check would refuse before the handler ran.
+func (m *MCPServer) stageMemorySearchRaw(h func(context.Context, *mcp.CallToolRequest, stageMemorySearchIn) (*mcp.CallToolResult, any, error)) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var raw json.RawMessage
+		if req != nil && req.Params != nil {
+			raw = req.Params.Arguments
+		}
+		in, err := stageMemorySearchArgs(raw)
+		if err != nil {
+			var res mcp.CallToolResult
+			res.SetError(fmt.Errorf("validating \"arguments\": %v", err))
+			return &res, nil
+		}
+		res, out, err := h(ctx, req, in)
+		if err != nil {
+			var errRes mcp.CallToolResult
+			errRes.SetError(err)
+			return &errRes, nil
+		}
+		if res == nil {
+			res = &mcp.CallToolResult{}
+		}
+		if out != nil {
+			res.StructuredContent = out
+		}
+		return res, nil
+	}
+}
+
+// stageMemorySearchArgs is FastMCP's argument handling for
+// memory_search(query: str, limit: int = 5): pre_parse_json, then pydantic's
+// lax validation. query must be a JSON string. limit is missing (5), a bool
+// (True is 1), an integral JSON number, or a string pydantic reads as an int;
+// the tool clamps it to 1..50 afterwards. null, arrays, objects, fractional
+// numbers and other strings are errors. Unknown keys are ignored.
+func stageMemorySearchArgs(raw json.RawMessage) (stageMemorySearchIn, error) {
+	in := stageMemorySearchIn{Limit: 5}
+	args := map[string]json.RawMessage{}
+	if t := strings.TrimSpace(string(raw)); t != "" && t != "null" {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return in, fmt.Errorf("arguments must be an object")
+		}
+	}
+	q, ok := args["query"]
+	if !ok {
+		return in, fmt.Errorf("query: Field required")
+	}
+	if len(q) == 0 || q[0] != '"' || json.Unmarshal(q, &in.Query) != nil {
+		return in, fmt.Errorf("query: Input should be a valid string")
+	}
+	if l, ok := args["limit"]; ok {
+		n, err := pyLaxInt(l)
+		if err != nil {
+			return in, fmt.Errorf("limit: %v", err)
+		}
+		in.Limit = n
+	}
+	return in, nil
+}
+
+// pyIntMaxDigits is CPython's int/str conversion limit
+// (sys.get_int_max_str_digits). A longer integer is refused: by the JSON-RPC
+// parser for a JSON number, by pydantic for a string. A negative number gets
+// one digit fewer, as measured against pydantic-core 2.50 and mcp 1.30.
+const pyIntMaxDigits = 4300
+
+// pyLaxIntString matches the string forms pydantic's lax int accepts: an
+// optional sign, digits with single underscores between them, and an
+// optional fraction of zeros only ("5", "+5", "1_0", "5.00").
+var pyLaxIntString = regexp.MustCompile(`^([+-]?)([0-9](?:_?[0-9])*)(?:\.0+)?$`)
+
+// pyLaxInt reads one JSON value as pydantic's lax int and returns it already
+// clamped to 1..50, the only range the tool uses, so arbitrarily large
+// integers need no big-number arithmetic.
+func pyLaxInt(v json.RawMessage) (int, error) {
+	s := strings.TrimSpace(string(v))
+	invalid := fmt.Errorf("Input should be a valid integer")
+	switch {
+	case s == "true":
+		return 1, nil
+	case s == "false":
+		return 1, nil // False is 0, clamped to 1
+	case s == "":
+		return 0, invalid
+	case s[0] == '"':
+		var str string
+		if err := json.Unmarshal(v, &str); err != nil {
+			return 0, invalid
+		}
+		// pydantic trims Unicode White_Space, which is unicode.IsSpace
+		// (not str.strip(): 0x1c-0x1f are not trimmed here).
+		mm := pyLaxIntString.FindStringSubmatch(strings.TrimFunc(str, unicode.IsSpace))
+		if mm == nil {
+			return 0, fmt.Errorf("Input should be a valid integer, unable to parse string as an integer")
+		}
+		return pyClampDigits(mm[1] == "-", strings.ReplaceAll(mm[2], "_", ""))
+	case s[0] == '-' || (s[0] >= '0' && s[0] <= '9'):
+		if !strings.ContainsAny(s, ".eE") {
+			neg := s[0] == '-'
+			return pyClampDigits(neg, strings.TrimPrefix(s, "-"))
+		}
+		// A JSON float: Python reads it as a float, and pydantic takes it
+		// only when it is finite, integral and inside int64.
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			return 0, invalid
+		}
+		if f != math.Trunc(f) {
+			return 0, fmt.Errorf("Input should be a valid integer, got a number with a fractional part")
+		}
+		if f >= 1<<63 || f <= -(1<<63) {
+			return 0, fmt.Errorf("Unable to parse input string as an integer, exceeded maximum size")
+		}
+		return max(1, min(int(f), 50)), nil
+	}
+	return 0, invalid // null, array, object
+}
+
+// pyClampDigits clamps a decimal integer given as sign and digits to 1..50,
+// refusing one longer than Python will convert.
+func pyClampDigits(neg bool, digits string) (int, error) {
+	digits = strings.TrimLeft(digits, "0")
+	limit := pyIntMaxDigits
+	if neg {
+		limit--
+	}
+	if len(digits) > limit {
+		return 0, fmt.Errorf("Unable to parse input string as an integer, exceeded maximum size")
+	}
+	if digits == "" || neg {
+		return 1, nil
+	}
+	if len(digits) > 2 {
+		return 50, nil
+	}
+	n, _ := strconv.Atoi(digits)
+	return max(1, min(n, 50)), nil
 }
 
 // stageMemorySearchFetch is the fixed window GET /memory/search returns
@@ -115,7 +266,7 @@ func (m *MCPServer) toolStageMemorySearch(_ context.Context, _ *mcp.CallToolRequ
 // clamped to 1..50), each hit projected to path, score, title and uri, in
 // Python's json.dumps form.
 func stageMemorySearchText(workspaceRoot string, in stageMemorySearchIn) string {
-	if strings.TrimFunc(in.Query, unicode.IsSpace) == "" {
+	if strings.TrimFunc(in.Query, pyIsSpace) == "" {
 		return "error: query required"
 	}
 	limit := max(1, min(in.Limit, 50))
@@ -172,6 +323,12 @@ func stageHitString(h map[string]any, k string) string {
 		return s
 	}
 	return ""
+}
+
+// pyIsSpace is Python's str.isspace for one code point, the set str.strip()
+// trims: unicode.IsSpace plus the separators 0x1c-0x1f.
+func pyIsSpace(r rune) bool {
+	return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
 }
 
 // clipRunes is Python's s[:n]: n code points, not bytes.
