@@ -172,6 +172,7 @@ var ErrLedgerBucketReserved = errors.New("ledger: bucket is reserved")
 var reservedLedgerBuckets = map[string]bool{
 	StageOwnershipLedgerBucket:     true,
 	connectorBindingsLedgerSession: true,
+	RoomMetaLedgerBucket:           true,
 }
 
 // isReservedLedgerBucket reports whether sessionID resolves to a reserved
