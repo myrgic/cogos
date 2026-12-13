@@ -539,18 +539,67 @@ func TestRoomMeta_LegacyBagHasNoReaders_Static(t *testing.T) {
 		t.Fatal("room_meta.go not found")
 	}
 
-	touchesLegacy := func(e ast.Expr) bool {
+	// Taint tracking over room_meta.go. Sources: the bag's fields (selectors
+	// legacy, Legacy, LegacyMap) and SetLegacy's value parameter. Any local
+	// assigned from a tainted expression, or bound as the VALUE of a range
+	// over one, is tainted too (to a fixpoint), so an alias such as
+	// `d := rec.legacy[k]; json.Unmarshal(d, &x)` is caught. Range keys are
+	// not tainted: keys are names, not contents. A tainted expression may
+	// only be an argument to a copy/compare/size call or to commitLocked (the
+	// durability path, itself in this file and walked here), and may only be
+	// returned from Legacy, the bag's one accessor (which the reference half
+	// above keeps unreachable from kernel code).
+	tainted := map[string]bool{}
+	ast.Inspect(self, func(n ast.Node) bool {
+		if fd, ok := n.(*ast.FuncDecl); ok && fd.Name.Name == "SetLegacy" {
+			for _, fl := range fd.Type.Params.List {
+				for _, nm := range fl.Names {
+					if nm.Name == "value" {
+						tainted["value"] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+	if !tainted["value"] {
+		t.Fatal("SetLegacy has no value parameter; update this test's taint sources")
+	}
+	// carries reports whether evaluating e yields (a copy of) legacy bytes.
+	// A call carries only when it is append (a copy); every other call's
+	// result is not bag content (len, bytes.Equal, checkLegacy and
+	// commitLocked return sizes, bools and errors), and passing bag bytes to
+	// any non-allowed call is flagged separately below.
+	var carries func(e ast.Node) bool
+	carries = func(e ast.Node) bool {
 		found := false
 		ast.Inspect(e, func(n ast.Node) bool {
+			if found {
+				return false
+			}
 			switch x := n.(type) {
+			case *ast.CallExpr:
+				if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "append" {
+					for _, a := range x.Args {
+						if carries(a) {
+							found = true
+						}
+					}
+				}
+				return false
+			case *ast.BinaryExpr:
+				// A comparison or logical op yields a bool, not bag content.
+				switch x.Op {
+				case token.EQL, token.NEQ, token.LAND, token.LOR, token.LSS, token.GTR, token.LEQ, token.GEQ:
+					return false
+				}
 			case *ast.SelectorExpr:
 				switch x.Sel.Name {
 				case "legacy", "Legacy", "LegacyMap":
 					found = true
 				}
 			case *ast.Ident:
-				// Loop/param names the bag's values are bound to in room_meta.go.
-				if x.Name == "value" || x.Name == "v" {
+				if tainted[x.Name] {
 					found = true
 				}
 			}
@@ -558,31 +607,122 @@ func TestRoomMeta_LegacyBagHasNoReaders_Static(t *testing.T) {
 		})
 		return found
 	}
+	touchesLegacy := carries
+	for changed := true; changed; {
+		changed = false
+		mark := func(e ast.Expr) {
+			if id, ok := e.(*ast.Ident); ok && id.Name != "_" && !tainted[id.Name] {
+				tainted[id.Name], changed = true, true
+			}
+		}
+		ast.Inspect(self, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for i, r := range x.Rhs {
+					if !carries(r) {
+						continue
+					}
+					if len(x.Rhs) == len(x.Lhs) {
+						mark(x.Lhs[i])
+					} else {
+						mark(x.Lhs[0]) // v, ok := m[k]: only v is bag content
+					}
+				}
+			case *ast.ValueSpec:
+				for i, v := range x.Values {
+					if carries(v) && i < len(x.Names) {
+						mark(x.Names[i])
+					}
+				}
+			case *ast.RangeStmt:
+				if x.Value != nil && carries(x.X) {
+					mark(x.Value)
+				}
+			}
+			return true
+		})
+	}
 	// st.commitLocked is the durability path (validate, base64 JSON in the
 	// ledger, apply); it is itself in this file and inspected by this walk.
 	allowed := map[string]bool{"append": true, "len": true, "bytes.Equal": true, "checkLegacy": true, "st.commitLocked": true}
-	ast.Inspect(self, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
+	for _, decl := range self.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.ReturnStmt:
+				if fd.Name.Name == "Legacy" {
+					return true
+				}
+				for _, r := range x.Results {
+					if touchesLegacy(r) {
+						t.Errorf("%s: %s returns legacy bytes; only Legacy may", fset.Position(x.Pos()), fd.Name.Name)
+					}
+				}
+			case *ast.CallExpr:
+				name := ""
+				switch fn := x.Fun.(type) {
+				case *ast.Ident:
+					name = fn.Name
+				case *ast.SelectorExpr:
+					if id, ok := fn.X.(*ast.Ident); ok {
+						name = id.Name + "." + fn.Sel.Name
+					} else {
+						name = "?." + fn.Sel.Name
+					}
+				}
+				for _, a := range x.Args {
+					if touchesLegacy(a) && !allowed[name] {
+						t.Errorf("%s: legacy bytes passed to %s; the bag must stay inert (copy, compare, size only)",
+							fset.Position(x.Pos()), name)
+					}
+				}
+			}
 			return true
-		}
-		name := ""
-		switch fn := call.Fun.(type) {
-		case *ast.Ident:
-			name = fn.Name
-		case *ast.SelectorExpr:
-			if x, ok := fn.X.(*ast.Ident); ok {
-				name = x.Name + "." + fn.Sel.Name
-			} else {
-				name = "?." + fn.Sel.Name
-			}
-		}
-		for _, a := range call.Args {
-			if touchesLegacy(a) && !allowed[name] {
-				t.Errorf("%s: legacy bytes passed to %s; the bag must stay inert (copy, compare, size only)",
-					fset.Position(call.Pos()), name)
-			}
-		}
-		return true
-	})
+		})
+	}
+}
+
+// File sizes survive replay exactly up to 2^53 (the ledger's float64
+// numbers); anything larger is refused rather than silently rounded.
+func TestRoomMeta_FileSizeExactAcrossReplay(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	st := openTestRoomMeta(t, root)
+	if _, err := st.AddFile("r5", RoomFile{BlobHash: testHashA, Name: "over.bin", Size: int64(1)<<53 + 1}, "t", "t"); !errors.Is(err, ErrRoomMetaInvalid) {
+		t.Fatalf("size above 2^53: err = %v; want invalid", err)
+	}
+	const big = int64(1) << 53
+	if _, err := st.AddFile("r5", RoomFile{BlobHash: testHashA, Name: "big.bin", Size: big}, "t", "t"); err != nil {
+		t.Fatal(err)
+	}
+	files, err := openTestRoomMeta(t, root).Files("r5")
+	if err != nil || len(files) != 1 || files[0].Size != big {
+		t.Fatalf("after reopen files = %+v, %v; want Size %d", files, err, big)
+	}
+}
+
+// One snapshot listing the same record twice imports it once; two different
+// records with one identity are a conflict that writes nothing.
+func TestRoomMeta_ImportDuplicateWithinSnapshot(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	st := openTestRoomMeta(t, root)
+	f := RoomFile{ID: "u1", BlobHash: testHashA, Name: "a.txt"}
+	if _, err := st.Import("r6", RoomMetaImport{Files: []RoomFile{f, f}}, "t", "t"); err != nil {
+		t.Fatalf("identical duplicate in one import: %v", err)
+	}
+	if files, _ := st.Files("r6"); len(files) != 1 {
+		t.Fatalf("files = %+v; want one", files)
+	}
+	g := f
+	g.Name = "b.txt"
+	if _, err := st.Import("r7", RoomMetaImport{Archived: true, Files: []RoomFile{f, g}}, "t", "t"); !errors.Is(err, ErrRoomMetaConflict) {
+		t.Fatalf("differing duplicate: err = %v; want conflict", err)
+	}
+	if m, _ := st.Get("r7"); m.Known {
+		t.Errorf("a refused import recorded something: %+v", m)
+	}
 }

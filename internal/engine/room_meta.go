@@ -80,6 +80,9 @@ const (
 	maxRoomFileMetaBytes    = 64 << 10
 	maxRoomMetaReasonBytes  = 500
 	maxRoomMetaChangedBytes = 200
+	// maxRoomFileSize is 2^53: the ledger event's data is a map[string]any,
+	// so numbers pass through float64 and are exact only up to here.
+	maxRoomFileSize = 1 << 53
 )
 
 var (
@@ -156,8 +159,8 @@ func validateRoomFile(f RoomFile) error {
 		return fmt.Errorf("%w: kind %q is not a plain lowercase label", ErrRoomMetaInvalid, f.Kind)
 	case len(f.ContentType) > 255:
 		return fmt.Errorf("%w: content_type is at most 255 bytes", ErrRoomMetaInvalid)
-	case f.Size < 0:
-		return fmt.Errorf("%w: size is negative", ErrRoomMetaInvalid)
+	case f.Size < 0 || f.Size > maxRoomFileSize:
+		return fmt.Errorf("%w: size must be 0..%d", ErrRoomMetaInvalid, int64(maxRoomFileSize))
 	case len(f.Meta) > maxRoomFileMetaBytes:
 		return fmt.Errorf("%w: meta is at most %d bytes", ErrRoomMetaInvalid, maxRoomFileMetaBytes)
 	}
@@ -649,11 +652,21 @@ func (st *RoomMetaStore) Import(roomID string, imp RoomMetaImport, changedBy, re
 		}
 		ch.LegacyMap[k] = append([]byte(nil), v...)
 	}
+	pending := map[string]RoomFile{}
 	for _, f := range imp.Files {
 		f = f.clone()
 		if err := validateRoomFile(f); err != nil {
 			return RoomMeta{}, err
 		}
+		// The same record twice in one snapshot is skipped like a re-import;
+		// two different records with one identity are a conflict.
+		if prev, ok := pending[f.key()]; ok {
+			if prev.equal(f) {
+				continue
+			}
+			return RoomMeta{}, fmt.Errorf("%w: file %q appears twice in the import with different content", ErrRoomMetaConflict, f.Name)
+		}
+		pending[f.key()] = f
 		if cur != nil {
 			if i, ok := cur.fileIdx[f.key()]; ok {
 				if cur.files[i].equal(f) {
