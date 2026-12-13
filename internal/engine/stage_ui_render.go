@@ -512,7 +512,7 @@ func validateStageUISection(s *stageUISection, where string) error {
 			return refuse("%s: %v", where, err)
 		}
 	}
-	if s.Upstream != "" {
+	if s.Upstream != "" && !isStageUIUpstreamNone(s.Upstream) {
 		u, err := url.Parse(s.Upstream)
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return refuse("%s: stage_ui.upstream %q: want scheme://host:port", where, s.Upstream)
@@ -537,6 +537,9 @@ func validateStageUISection(s *stageUISection, where string) error {
 	}
 	if _, ok := normalizeStageUIConnectorAuthMode(s.ConnectorAuth); !ok {
 		return refuse("%s: stage_ui.connector_auth %q: want off, shadow or enforce", where, s.ConnectorAuth)
+	}
+	if s.Supervise != nil && isStageUIUpstreamNone(s.Upstream) {
+		return refuse("%s: stage_ui.supervise is not allowed with upstream: %s (there is no upstream to keep alive)", where, StageUIUpstreamNone)
 	}
 	if sp := s.Supervise; sp != nil {
 		// Present: it must be startable (newStageUISupervisor's checks, without
