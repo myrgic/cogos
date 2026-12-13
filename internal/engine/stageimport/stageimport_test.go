@@ -457,6 +457,46 @@ func TestImportFixtureEndToEnd(t *testing.T) {
 	}
 }
 
+// T-g: against a store that already holds every mirrored key (production's
+// state), the import writes one share-link event (the guest's issue) and no
+// revoke and no supersede.
+func TestImportNeverMintsRevokesOrRotates(t *testing.T) {
+	f := newFixture(t)
+	k := newKernel(t)
+	src := f.load(t)
+	pre, err := NewImporter(k, src, filepath.Join(t.TempDir(), "seed.jsonl"), "", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := pre.ExpectedLinks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre.J.Close()
+	for _, s := range sortedKeys(exp) {
+		if _, err := k.Links.Import(exp[s], ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _, _ := k.LedgerCounts()
+	_, rep := runImport(t, k, src, filepath.Join(t.TempDir(), "j.jsonl"), "", Options{TimeShift: time.Since(f.snap)})
+	after, _, _ := k.LedgerCounts()
+	sl := "identity-share-links"
+	if d := after[sl]["identity.share.issued"] - before[sl]["identity.share.issued"]; d != 1 {
+		t.Errorf("T-g: %d share links issued, want 1 (the guest)", d)
+	}
+	if after[sl]["identity.share.revoked"] != 0 {
+		t.Errorf("T-g: %d revokes", after[sl]["identity.share.revoked"])
+	}
+	if rep.Counts["links"]["verified"] != len(exp) || rep.Counts["links"]["imported-by-hash"] != 1 {
+		t.Errorf("T-g: link outcomes %v", rep.Counts["links"])
+	}
+	raw, _ := os.ReadFile(filepath.Join(k.Root, ".cog", "ledger", sl, "events.jsonl"))
+	if strings.Contains(string(raw), "superseded_link_id") {
+		t.Error("T-g: the import superseded a link")
+	}
+}
+
 // T-k and T-l on the fixture: rollback, Python edits, stale journal refused,
 // the global-store gate, a fresh attempt serving Python's new state, and one
 // kernel-only write surviving rollback and a later attempt exactly once.
