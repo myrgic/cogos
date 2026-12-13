@@ -470,6 +470,81 @@ func TestStageUIRender_CLIExitCodesAndWrites(t *testing.T) {
 	}
 }
 
+// --out aliasing --decl must be refused on a VALID, DRIFTING declaration (one
+// that would otherwise write a candidate and exit 3), and neither kernel.yaml
+// nor the declaration may change.
+func TestStageUIRender_CLIRefusesOutAliasingDecl(t *testing.T) {
+	setup := func(t *testing.T) (ws, kf, df string, live, decl []byte) {
+		ws = t.TempDir()
+		kdir := filepath.Join(ws, ".cog", "config")
+		ndir := filepath.Join(kdir, "node", "nodes")
+		if err := os.MkdirAll(ndir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		kf = filepath.Join(kdir, "kernel.yaml")
+		live = []byte(liveWith(renderLiveBlock))
+		if err := os.WriteFile(kf, live, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		df = filepath.Join(ndir, "node-a.node.hcl")
+		decl = []byte(strings.Replace(declWith(ws, declMatching), `"enforce"`, `"shadow"`, 1))
+		if err := os.WriteFile(df, decl, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Control: the same input with a distinct --out drifts (exit 3).
+		ctl := filepath.Join(t.TempDir(), "candidate")
+		if code := runNodeRender([]string{"stage-ui", "--node", "node-a", "--workspace", ws, "--decl", df, "--out", ctl}, ""); code != stageUIRenderDrift {
+			t.Fatalf("control: want drift exit %d, got %d", stageUIRenderDrift, code)
+		}
+		return ws, kf, df, live, decl
+	}
+	check := func(t *testing.T, code int, kf, df string, live, decl []byte) {
+		t.Helper()
+		if code != stageUIRenderRefuse {
+			t.Fatalf("want refusal exit %d, got %d", stageUIRenderRefuse, code)
+		}
+		if got, _ := os.ReadFile(kf); !bytes.Equal(got, live) {
+			t.Fatal("kernel.yaml was modified")
+		}
+		if got, _ := os.ReadFile(df); !bytes.Equal(got, decl) {
+			t.Fatal("declaration file was modified")
+		}
+	}
+
+	t.Run("SameAbsolutePath", func(t *testing.T) {
+		ws, kf, df, live, decl := setup(t)
+		code := runNodeRender([]string{"stage-ui", "--node", "node-a", "--workspace", ws, "--decl", df, "--out", df}, "")
+		check(t, code, kf, df, live, decl)
+	})
+
+	t.Run("DifferentRelativeSpellings", func(t *testing.T) {
+		ws, kf, df, live, decl := setup(t)
+		t.Chdir(filepath.Dir(df))
+		relDecl := "node-a.node.hcl"
+		relOut := filepath.Join("..", "nodes", ".", "node-a.node.hcl")
+		if relDecl == relOut {
+			t.Fatal("test bug: spellings must differ")
+		}
+		code := runNodeRender([]string{"stage-ui", "--node", "node-a", "--workspace", ws, "--decl", relDecl, "--out", relOut}, "")
+		check(t, code, kf, df, live, decl)
+	})
+
+	t.Run("OutIsSymlinkToDecl", func(t *testing.T) {
+		ws, kf, df, live, decl := setup(t)
+		link := filepath.Join(t.TempDir(), "candidate.link")
+		if err := os.Symlink(df, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		code := runNodeRender([]string{"stage-ui", "--node", "node-a", "--workspace", ws, "--decl", df, "--out", link}, "")
+		check(t, code, kf, df, live, decl)
+		// writeFileAtomic renames over the link rather than through it, so the
+		// link surviving as a link is the other half of "nothing was written".
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("--out symlink was replaced (err %v)", err)
+		}
+	})
+}
+
 // A dry run against a real node's files, when they are present (read-only;
 // the candidate goes to a temp dir). Skipped unless both env vars are set.
 func TestStageUIRender_LiveDryRun(t *testing.T) {
