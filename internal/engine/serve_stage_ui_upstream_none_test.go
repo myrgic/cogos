@@ -297,3 +297,52 @@ func TestStageUIUpstreamNone_Config(t *testing.T) {
 		t.Error("newStageUISupervisor accepted upstream none")
 	}
 }
+
+// Review finding (Sonnet, round 1, on 9804fe4): /oauth/authorize is served on
+// the listener and POSTs the consent notice to oauth.stage_notify_url, which
+// defaults to the Python Stage, independently of stage_ui.upstream. Under
+// none the listener must not serve it. Real OAuth wiring, the real
+// notifyStage (no test hook), a live notify stub: the none listener answers
+// 404 and the stub and the oauth_notify counter stay at 0; the same request
+// through a proxying listener on the same Server does reach the stub (so the
+// 0 is not vacuous). Metadata stays served under none.
+func TestStageUIUpstreamNone_OAuthAuthorizeDoesNotNotify(t *testing.T) {
+	env := newOAuthAuthzEnv(t)
+	env.state.notify = nil // the real HTTP POST
+	var notified atomic.Int64
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		notified.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(stub.Close)
+	env.srv.cfg.OAuth.StageNotifyURL = stub.URL + "/local/oauth-consent"
+	counter := env.srv.stageUpstreamCounter()
+
+	build := func(up string) *stageUIHandler {
+		return stageUIHandlerOf(t, StageUIConfig{Upstream: up, oauthPublic: env.srv.oauthPublicHandler, upstreamCounter: counter})
+	}
+	authorize := func(h http.Handler) *httptest.ResponseRecorder {
+		return ownedRequest(t, h, http.MethodGet, oauthAuthorizePath+"?"+validQuery().Encode(),
+			map[string]string{"Accept": "application/json"})
+	}
+
+	none := build(StageUIUpstreamNone)
+	if rec := authorize(none); rec.Code != http.StatusNotFound {
+		t.Fatalf("none: /oauth/authorize = %d %q, want 404", rec.Code, rec.Body.String())
+	}
+	if n, c := notified.Load(), counter.snapshot().Requests[stageUpstreamOAuthNotify]; n != 0 || c != 0 {
+		t.Fatalf("none: consent notice sent %d times, oauth_notify %d; want 0 and 0", n, c)
+	}
+	if rec := ownedRequest(t, none, http.MethodGet, oauthWellKnownASPath, nil); rec.Code != http.StatusOK {
+		t.Fatalf("none: AS metadata = %d, want 200 (still served)", rec.Code)
+	}
+
+	up, _ := ownedUpstream(t)
+	if rec := authorize(build(up.URL)); rec.Code == http.StatusNotFound {
+		t.Fatalf("proxying listener: /oauth/authorize = 404 %q; the control must reach the handler", rec.Body.String())
+	}
+	if notified.Load() != 1 || counter.snapshot().Requests[stageUpstreamOAuthNotify] != 1 {
+		t.Fatalf("control: notified %d, oauth_notify %d; want 1 and 1 (else the none 0 is vacuous)",
+			notified.Load(), counter.snapshot().Requests[stageUpstreamOAuthNotify])
+	}
+}

@@ -165,8 +165,11 @@ const (
 	// it defaults to DefaultStageUIUpstream, the Python Stage. Under none the
 	// reverse proxy and the key probe are never built, so nothing can dial an
 	// upstream, and every path the listener does not serve itself (static,
-	// stats, supervisor status, the OAuth public paths, kernel routes under
-	// an owned prefix) answers the Stage's plain 404. An owned prefix with no
+	// stats, supervisor status, the OAuth metadata, status and token paths,
+	// kernel routes under an owned prefix) answers the Stage's plain 404.
+	// /oauth/authorize is withheld too: it POSTs the consent notice to
+	// oauth.stage_notify_url, which defaults to the Python Stage. An owned
+	// prefix with no
 	// kernel route still answers 502, the loud migration-gap signal, and
 	// counts as owned_fallthrough. "none" was never a valid upstream (it has
 	// no scheme or host, so it was refused), so reserving it changes no
@@ -645,6 +648,17 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		// allowlist on the raw path; see serve_oauth_public.go. Never the
 		// prefix helper, never /v1/oauth/*.
 		if oauthPublic != nil && isOAuthListenerPath(r.URL.Path) {
+			if noUpstream && r.URL.Path == oauthAuthorizePath {
+				// /oauth/authorize is the one OAuth path that dials: it
+				// POSTs the consent notice to oauth.stage_notify_url, whose
+				// default is the Python Stage (serve_oauth.go). A listener
+				// with no upstream must not reach Python by any route, so it
+				// does not serve authorize. Authorization belongs on the
+				// issuer's host; metadata, status and token stay served.
+				tally.noteNoUpstream(path.Clean(r.URL.Path))
+				writeStageKeyRefusal(w, false)
+				return
+			}
 			oauthPublic.ServeHTTP(w, r)
 			return
 		}
