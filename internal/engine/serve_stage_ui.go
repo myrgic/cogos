@@ -212,6 +212,12 @@ type StageUIConfig struct {
 	// reads per request. Set by startStageUI; nil means the handler builds a
 	// fixed set from OwnedPrefixes.
 	ownedSet *stageUIOwnedSet
+
+	// upstreamCounter counts the listener's requests toward the Python Stage
+	// (proxy and key probe; serve_stage_ui_upstream_counter.go). Set by
+	// startStageUI to the Server's one counter; nil means the handler builds
+	// its own, so the stats body always carries one.
+	upstreamCounter *stageUpstreamCounter
 }
 
 // StageUISupervisorConfig is the resolved stage_ui.supervise block: the command
@@ -461,7 +467,11 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		return nil, nil, err
 	}
 	guard := newStageGuard(c.PublicHost)
-	guard.keyKnown = probeKeyKnown(target)
+	upstreamCounter := c.upstreamCounter
+	if upstreamCounter == nil {
+		upstreamCounter = newStageUpstreamCounter(upstream)
+	}
+	guard.keyKnown = probeKeyKnown(target, upstreamCounter)
 	mode, ok := normalizeStageUIKeysMode(c.Keys)
 	if !ok {
 		slog.Warn("stage-ui: unknown keys mode, running as off", "keys", c.Keys)
@@ -531,6 +541,9 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		},
 		ModifyResponse: guard.afterResponse,
 		FlushInterval:  -1, // stream (SSE, long polls) without buffering
+		// Every forwarded request and websocket upgrade counts toward the
+		// G3-P upstream counter, before it is sent (a refused dial counts).
+		Transport: upstreamCounter.transport(stageUpstreamProxy, nil),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			slog.Warn("stage-ui: upstream error", "upstream", upstream, "err", err)
 			if r.Method == http.MethodGet && r.URL.Path == guardListPath {
@@ -592,7 +605,7 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 				writeStageKeyRefusal(w, false)
 				return
 			}
-			serveStageUIStats(w, r, tally)
+			serveStageUIStats(w, r, tally, upstreamCounter)
 			return
 		}
 		if clean == stageUISupervisorPath {
@@ -640,6 +653,9 @@ type stageUIRouteStats struct {
 	Upstream         map[string]int64 `json:"upstream"`
 	OwnedFallthrough map[string]int64 `json:"owned_fallthrough"`
 	Kernel           map[string]int64 `json:"kernel"`
+	// StageUpstream is the G3-P counter: every request the kernel sent toward
+	// the Python Stage, by caller (serve_stage_ui_upstream_counter.go).
+	StageUpstream *stageUpstreamStats `json:"stage_upstream,omitempty"`
 }
 
 // stageUITally counts the listener's traffic by route group: what was proxied
@@ -731,13 +747,15 @@ var stageUIKeyedGroup = map[string]bool{"r": true, "k": true, "h": true, "pair":
 
 // serveStageUIStats answers GET /v1/stage-ui/stats from the counters. It runs
 // behind the guard like every other request, and touches no counter itself.
-func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally) {
+func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally, up *stageUpstreamCounter) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "stage-ui: stats is GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSONResp(w, http.StatusOK, t.snapshot())
+	s := t.snapshot()
+	s.StageUpstream = up.snapshot()
+	writeJSONResp(w, http.StatusOK, s)
 }
 
 // stageUIInjectedSupervisor returns the supervisor startStageUI wired into the
@@ -803,6 +821,9 @@ func serveStageUIStatic(w http.ResponseWriter, r *http.Request, dir string) bool
 func (s *Server) startStageUI() {
 	c := s.cfg.StageUI
 	c.shareLinks = func() *ShareLinkStore { return s.shareLinks }
+	// One G3-P counter per Server: the proxy, the key probe and the
+	// supervisor's health probe all count into it.
+	c.upstreamCounter = s.stageUpstreamCounter()
 
 	// The supervisor comes first: it is what keeps the upstream the listener
 	// proxies to alive, and it does not depend on the listener's addr.

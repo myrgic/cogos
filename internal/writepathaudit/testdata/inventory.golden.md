@@ -159,7 +159,7 @@ Total sites: 278  (cog: 118, home: 2, elsewhere: 12, unanchored: 102, dynamic: 4
 | `<TempDir>` | (*modalityProxy).playAudio (`os.CreateTemp`) | internal/engine/mcp_modality_proxy.go:853 | internal:engine |
 | `<TempDir>` | streamFetch (`os.CreateTemp`) | internal/engine/remote_hydrate_spike.go:195 | internal:engine |
 | `<TempDir>` | streamFetch (`io.Copy`) | internal/engine/remote_hydrate_spike.go:204 | internal:engine |
-| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1670 | internal:engine |
+| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1676 | internal:engine |
 | `<TempDir>` | writeTempMCPConfig (`os.CreateTemp`) | internal/engine/serve_claude_code.go:460 | internal:engine |
 | `<TempDir>` | verifyStageUICandidate (`os.MkdirTemp`) | internal/engine/stage_ui_render.go:705 | internal:engine |
 | `<TempDir>` | (*ghPagesStrategy).Deploy (`os.MkdirTemp`) | internal/providers/site/site.go:741 | provider:site |
@@ -226,10 +226,10 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `dirname({path})` | writeFileAtomic (`os.MkdirAll`) | internal/engine/stage_ui_render.go:847 | internal:engine |
 | `dirname({path})` | writeFileAtomic (`os.CreateTemp`) | internal/engine/stage_ui_render.go:850 | internal:engine |
 | `{path}` | writeFileAtomic (`os.Rename`) | internal/engine/stage_ui_render.go:866 | internal:engine |
-| `dirname({s.LogFile})` | (*stageUISupervisor).startChild (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:548 | internal:engine |
-| `{s.LogFile}` | (*stageUISupervisor).startChild (`os.OpenFile`) | internal/engine/stage_ui_supervisor.go:552 | internal:engine |
-| `dirname({s.PidFile})` | writePidFile (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:981 | internal:engine |
-| `{s.PidFile}` | writePidFile (`os.WriteFile`) | internal/engine/stage_ui_supervisor.go:985 | internal:engine |
+| `dirname({s.LogFile})` | (*stageUISupervisor).startChild (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:551 | internal:engine |
+| `{s.LogFile}` | (*stageUISupervisor).startChild (`os.OpenFile`) | internal/engine/stage_ui_supervisor.go:555 | internal:engine |
+| `dirname({s.PidFile})` | writePidFile (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:984 | internal:engine |
+| `{s.PidFile}` | writePidFile (`os.WriteFile`) | internal/engine/stage_ui_supervisor.go:988 | internal:engine |
 | `<call:turnSidecarPath>.tmp` | PatchTurnSpeculative (`os.Create`) | internal/engine/turn_storage.go:254 | internal:engine |
 | `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:267 | internal:engine |
 | `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:356 | internal:engine |
@@ -396,7 +396,7 @@ Total subprocess sites: 91
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "launchctl", args...)` | internal/engine/service_supervisor_launchctl.go:422 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("id", "-u")` | internal/engine/service_supervisor_launchctl.go:449 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("sh", "-c", "echo $HOME")` | internal/engine/service_supervisor_launchctl.go:459 | internal:engine |
-| `{s.Cwd}` | `exec.Command(s.cmd[0], s.cmd[1:]...)` | internal/engine/stage_ui_supervisor.go:558 | internal:engine |
+| `{s.Cwd}` | `exec.Command(s.cmd[0], s.cmd[1:]...)` | internal/engine/stage_ui_supervisor.go:561 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("taskkill", "/PID", strconv.Itoa(pid))` | internal/engine/stage_ui_supervisor_windows.go:40 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("taskkill", "/F", "/PID", strconv.Itoa(pid))` | internal/engine/stage_ui_supervisor_windows.go:49 | internal:engine |
 | `{workspace}` | `exec.CommandContext(ctx, "sh", "-c", h.Shell)` | internal/engine/transition_hooks.go:225 | internal:engine |

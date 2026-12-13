@@ -293,7 +293,10 @@ func newStageUISupervisor(c StageUIConfig) (*stageUISupervisor, error) {
 		maxBackoff:     MaxStageUISupervisorBackoff,
 		healthyReset:   StageUISupervisorHealthyReset,
 		now:            time.Now,
-		client:         &http.Client{Timeout: DefaultStageUISupervisorHealthTimeout},
+		client: &http.Client{Timeout: DefaultStageUISupervisorHealthTimeout,
+			// A supervised Stage is a Python dependency: its health probes
+			// count toward the G3-P upstream counter.
+			Transport: c.upstreamCounter.transport(stageUpstreamSupervisorHealth, nil)},
 	}, nil
 }
 

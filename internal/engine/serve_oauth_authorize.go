@@ -144,6 +144,9 @@ type oauthASState struct {
 	// notify delivers the pending request to the stage. nil means the HTTP
 	// POST to oauth.stage_notify_url.
 	notify func(ctx context.Context, url string, p oauthConsentNotice) error
+	// upstream is the Server's G3-P counter: the HTTP POST of notifyStage
+	// counts toward it (oauth_notify). Set by asState; nil counts nothing.
+	upstream *stageUpstreamCounter
 }
 
 func newOAuthASState() *oauthASState {
@@ -163,6 +166,9 @@ func (s *Server) asState() *oauthASState {
 	s.oauthASOnce.Do(func() {
 		if s.oauthAS == nil {
 			s.oauthAS = newOAuthASState()
+		}
+		if s.oauthAS.upstream == nil {
+			s.oauthAS.upstream = s.stageUpstreamCounter()
 		}
 	})
 	return s.oauthAS
@@ -573,7 +579,7 @@ func (st *oauthASState) notifyStage(ctx context.Context, target string, p oauthC
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{
 		Timeout:       oauthNotifyTimeout,
-		Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		Transport:     st.upstream.transport(stageUpstreamOAuthNotify, &http.Transport{Proxy: nil, DisableKeepAlives: true}),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	resp, err := client.Do(req)
