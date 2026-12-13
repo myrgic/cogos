@@ -1,0 +1,222 @@
+// serve_oauth_clients.go — the kernel serving the CIMD client-metadata
+// documents (draft-ietf-oauth-client-id-metadata-document) for the OAuth
+// clients whose documents the stage hosts today: dsh, cog-duet, cog-codex.
+//
+// A port of stage-python oauth_clients.py. The kernel's own /authorize
+// (serve_oauth_cimd.go) FETCHES these documents over SSRF-guarded https and
+// requires, per document:
+//
+//	client_id                  == the URL it was fetched from, byte for byte
+//	token_endpoint_auth_method == "none" (public client: PKCE, no secret)
+//	redirect_uris              1..16 entries, and the request's redirect_uri
+//	                           must also be on oauth.redirect_uris
+//
+// CANDIDATE ONLY. The routes are registered on the API mux (:6932, loopback)
+// alone. They are NOT on the public stage_ui listener's allowlist
+// (isOAuthListenerPath), so https://<issuer>/oauth/clients/* still proxies to
+// the Python stage, and that is still what /authorize fetches. Moving the
+// public path onto these handlers is a separate cutover step.
+//
+// Same rules as the Python module, kept deliberately:
+//
+//   - Derivation, not configuration, for the identity half. client_id is
+//     the scheme://host of the resource the AS issues tokens for
+//     (oauthSettings().Resource, which kernel.yaml keeps equal to the stage's
+//     STAGE_OAUTH_RESOURCE) plus the client's fixed path, so a document can
+//     never advertise an id other than the URL it is served at publicly.
+//   - Only the redirect URI is configurable, by the SAME env var per client
+//     the stage reads, with the same defaults and the same precedence: unset
+//     or empty falls back to the default; set to whitespace means "none".
+//   - A client with no redirect URI is not served (404), never served with a
+//     guessed one. cog-duet has no default on purpose: claude.ai's callback
+//     is an operator input.
+//
+// Every document is public, carries nothing private and is served unkeyed.
+package engine
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// oauthStageClient is one CIMD client registration (oauth_clients.Client).
+type oauthStageClient struct {
+	Key             string // short registry key
+	Path            string // the path the document is served at (== the client_id's path)
+	Name            string // client_name declared in the document (display only)
+	RedirectEnv     string // env var holding this client's redirect URI
+	DefaultRedirect string // "" = none: must be configured to be served
+}
+
+// oauthStageClients mirrors oauth_clients.CLIENTS, in order.
+var oauthStageClients = []oauthStageClient{
+	{
+		Key:             "dsh",
+		Path:            "/oauth/clients/dsh",
+		Name:            "DeepSeek Harness (stage bridge)",
+		RedirectEnv:     "STAGE_OAUTH_DSH_REDIRECT_URI",
+		DefaultRedirect: "https://dsh.myrgic.com/oauth/stage-bridge/callback",
+	},
+	{
+		// Cog Duet (claude.ai seat): no default. Not served until the
+		// operator sets STAGE_OAUTH_COG_DUET_REDIRECT_URI.
+		Key:         "cog-duet",
+		Path:        "/oauth/clients/cog-duet",
+		Name:        "Cog Duet",
+		RedirectEnv: "STAGE_OAUTH_COG_DUET_REDIRECT_URI",
+	},
+	{
+		Key:         "cog-codex",
+		Path:        "/oauth/clients/cog-codex",
+		Name:        "Cog Codex",
+		RedirectEnv: "STAGE_OAUTH_COG_CODEX_REDIRECT_URI",
+		// The callback Codex generates for this MCP endpoint with mcp_oauth_callback_port=14673.
+		DefaultRedirect: "http://127.0.0.1:14673/callback/yg4stctw29e7",
+	},
+}
+
+// oauthClientDocument is the served document. Field order is the stage's
+// dict order, so the encoded bytes match.
+type oauthClientDocument struct {
+	ClientID                string   `json:"client_id"`
+	ClientName              string   `json:"client_name"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	GrantTypes              []string `json:"grant_types"`
+	ResponseTypes           []string `json:"response_types"`
+}
+
+// redirectURIs is oauth_clients.redirect_uris:
+// (os.environ.get(env) or default or "").strip(), as a 0- or 1-entry list.
+// getenv is os.Getenv in production.
+func (c oauthStageClient) redirectURIs(getenv func(string) string) []string {
+	raw := getenv(c.RedirectEnv)
+	if raw == "" {
+		raw = c.DefaultRedirect
+	}
+	raw = strings.TrimFunc(raw, pyIsSpace) // str.strip(): also trims 0x1c-0x1f
+	if raw == "" {
+		return nil
+	}
+	return []string{raw}
+}
+
+// oauthClientOrigin is oauth_clients.origin(): scheme://host of the resource.
+// ok is false when the resource has no scheme or host, or carries userinfo
+// (Python would keep it in netloc, but validateClientIDURL refuses a
+// client_id with userinfo, so such a document could never be used), so no
+// document can advertise an id that is not a usable absolute URL.
+func oauthClientOrigin(resource string) (string, bool) {
+	u, err := url.Parse(resource)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	return u.Scheme + "://" + u.Host, true
+}
+
+// oauthClientDocumentFor builds c's document against resource. ok is false
+// when the client is not served (no redirect URI, or no usable origin).
+func oauthClientDocumentFor(c oauthStageClient, resource string, getenv func(string) string) (oauthClientDocument, bool) {
+	origin, ok := oauthClientOrigin(resource)
+	if !ok {
+		return oauthClientDocument{}, false
+	}
+	redirects := c.redirectURIs(getenv)
+	if len(redirects) == 0 {
+		return oauthClientDocument{}, false
+	}
+	return oauthClientDocument{
+		ClientID:                origin + c.Path,
+		ClientName:              c.Name,
+		RedirectURIs:            redirects,
+		TokenEndpointAuthMethod: "none",
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		ResponseTypes:           []string{"code"},
+	}, true
+}
+
+// encodeOAuthClientDocument matches Starlette's JSONResponse
+// (json.dumps(ensure_ascii=False, separators=(",", ":"))): compact, no HTML
+// escaping (< > & stay literal), no trailing newline, and U+2028/U+2029 as
+// literal characters (encoding/json always escapes those two).
+func encodeOAuthClientDocument(doc oauthClientDocument) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
+	}
+	return unescapeJSONLineSeparators(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
+}
+
+// unescapeJSONLineSeparators turns encoding/json's \u2028 and \u2029 escapes
+// back into the literal characters. An escape is one only when the backslash
+// before "u2028" is itself unescaped (an even run of backslashes precedes
+// it), so an input holding the six characters `\u2028` (encoded `\\u2028`)
+// is left alone.
+func unescapeJSONLineSeparators(b []byte) []byte {
+	if !bytes.Contains(b, []byte(`\u202`)) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' {
+			out = append(out, b[i])
+			continue
+		}
+		if i+5 < len(b) && b[i+1] == 'u' && b[i+2] == '2' && b[i+3] == '0' && b[i+4] == '2' && (b[i+5] == '8' || b[i+5] == '9') {
+			if b[i+5] == '8' {
+				out = append(out, "\u2028"...)
+			} else {
+				out = append(out, "\u2029"...)
+			}
+			i += 5
+			continue
+		}
+		// Any other escape: copy the backslash and the escaped byte as a pair.
+		out = append(out, b[i])
+		if i+1 < len(b) {
+			i++
+			out = append(out, b[i])
+		}
+	}
+	return out
+}
+
+// handleOAuthClientMetadata serves one client's document (GET and HEAD; the
+// method-prefixed mux pattern answers anything else with 405 Allow: GET, HEAD).
+// 404 when the client has no redirect URI configured, as the stage does.
+func (s *Server) handleOAuthClientMetadata(c oauthStageClient) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		doc, ok := oauthClientDocumentFor(c, s.oauthSettings().Resource, os.Getenv)
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		body, err := encodeOAuthClientDocument(doc)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}
+}
+
+// registerOAuthClientRoutes mounts the documents on the API mux. Caller
+// (registerOAuthRoutes) has already checked oauth.enabled. /oauth/* is
+// grant-exempt there (isOAuthPublicPath), as a public document must be.
+func (s *Server) registerOAuthClientRoutes(mux *http.ServeMux) {
+	for _, c := range oauthStageClients {
+		s.route(mux, "GET "+c.Path, s.handleOAuthClientMetadata(c))
+	}
+}
