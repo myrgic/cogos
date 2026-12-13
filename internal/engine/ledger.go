@@ -170,7 +170,8 @@ var ErrLedgerBucketReserved = errors.New("ledger: bucket is reserved")
 // sanitising and case-folded, since a case-insensitive filesystem maps
 // "Stage-Ownership" onto the same directory.
 var reservedLedgerBuckets = map[string]bool{
-	StageOwnershipLedgerBucket: true,
+	StageOwnershipLedgerBucket:     true,
+	connectorBindingsLedgerSession: true,
 }
 
 // isReservedLedgerBucket reports whether sessionID resolves to a reserved
