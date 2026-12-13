@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -232,6 +233,147 @@ func TestOAuthClients_AcceptedByKernelFetcherAndAllowlist(t *testing.T) {
 			if !oauthRedirectAllowed(liveRedirectAllowlist, u) {
 				t.Errorf("%s: redirect %q is not on oauth.redirect_uris", c, u)
 			}
+		}
+	}
+}
+
+// pyCIMDDifferential is stage-python's own output for edge-case redirect
+// strings: each "in" set as STAGE_OAUTH_DSH_REDIRECT_URI with
+// STAGE_OAUTH_RESOURCE=https://stage.example.test/mcp, then oauth_clients.served
+// and JSONResponse(oauth_clients.document(c)).body (null when not served).
+// Covers U+2028/U+2029 (which encoding/json escapes and Starlette does not),
+// C0/C1 controls, \x1c-\x1f and Unicode spaces at the edges and inside, a
+// literal backslash-u2028 text, astral and combining characters, and HTML
+// characters. Regenerate with the stage venv; the escapes below are ASCII JSON.
+const pyCIMDDifferential = `[
+ {
+  "in": "a\u2028b\u2029c",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"a\u2028b\u2029c\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "x\u0085y\u00a0z\u3000w",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"x\u0085y\u00a0z\u3000w\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "q\u001cr\u001fs",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"q\\u001cr\\u001fs\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "\u0001\u0007\b\u000b\f\u000e\u001b\u007f",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"\\u0001\\u0007\\b\\u000b\\f\\u000e\\u001b\u007f\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "t\tn\nr\rb\bf\f",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"t\\tn\\nr\\rb\\bf\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "quote\"back\\slash/sl",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"quote\\\"back\\\\slash/sl\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "\\u2028 literal",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"\\\\u2028 literal\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "emoji\ud83d\ude00",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"emoji\ud83d\ude00\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "e\u0301",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"e\u0301\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "<>&'",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"<>&'\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "\u0085lead",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"lead\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "trail\u2029",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"trail\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "\u200bzw",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"\u200bzw\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "\ufeffbom",
+  "served": true,
+  "body": "{\"client_id\":\"https://stage.example.test/oauth/clients/dsh\",\"client_name\":\"DeepSeek Harness (stage bridge)\",\"redirect_uris\":[\"\ufeffbom\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+ },
+ {
+  "in": "\u001c",
+  "served": false,
+  "body": null
+ },
+ {
+  "in": "\u00a0",
+  "served": false,
+  "body": null
+ },
+ {
+  "in": "\u2028",
+  "served": false,
+  "body": null
+ }
+]`
+
+func TestOAuthClients_DifferentialAgainstPython(t *testing.T) {
+	var cases []struct {
+		In     string  `json:"in"`
+		Served bool    `json:"served"`
+		Body   *string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(pyCIMDDifferential), &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) < 15 {
+		t.Fatalf("differential table has %d cases", len(cases))
+	}
+	for _, c := range cases {
+		env := func(k string) string {
+			if k == "STAGE_OAUTH_DSH_REDIRECT_URI" {
+				return c.In
+			}
+			return ""
+		}
+		doc, ok := oauthClientDocumentFor(oauthStageClients[0], "https://stage.example.test/mcp", env)
+		if ok != c.Served {
+			t.Errorf("%q: served = %v, Python %v", c.In, ok, c.Served)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		got, err := encodeOAuthClientDocument(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != *c.Body {
+			t.Errorf("%q: bytes differ\n  go %q\n  py %q", c.In, got, *c.Body)
+		}
+	}
+}
+
+func TestOAuthClients_OriginRefusesUserinfo(t *testing.T) {
+	for _, r := range []string{"https://u:p@stage.example.test/mcp", "https://u@stage.example.test/mcp", "/mcp", "stage.example.test/mcp", "://x"} {
+		if o, ok := oauthClientOrigin(r); ok {
+			t.Errorf("oauthClientOrigin(%q) = %q, want refused", r, o)
 		}
 	}
 }

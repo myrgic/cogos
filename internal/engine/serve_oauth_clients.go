@@ -107,11 +107,13 @@ func (c oauthStageClient) redirectURIs(getenv func(string) string) []string {
 }
 
 // oauthClientOrigin is oauth_clients.origin(): scheme://host of the resource.
-// ok is false when the resource has no scheme or host, so no document can
-// advertise an id that is not an absolute URL.
+// ok is false when the resource has no scheme or host, or carries userinfo
+// (Python would keep it in netloc, but validateClientIDURL refuses a
+// client_id with userinfo, so such a document could never be used), so no
+// document can advertise an id that is not a usable absolute URL.
 func oauthClientOrigin(resource string) (string, bool) {
 	u, err := url.Parse(resource)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
 		return "", false
 	}
 	return u.Scheme + "://" + u.Host, true
@@ -138,8 +140,10 @@ func oauthClientDocumentFor(c oauthStageClient, resource string, getenv func(str
 	}, true
 }
 
-// encodeOAuthClientDocument matches Starlette's JSONResponse: compact
-// separators, no HTML escaping (< > & stay literal), no trailing newline.
+// encodeOAuthClientDocument matches Starlette's JSONResponse
+// (json.dumps(ensure_ascii=False, separators=(",", ":"))): compact, no HTML
+// escaping (< > & stay literal), no trailing newline, and U+2028/U+2029 as
+// literal characters (encoding/json always escapes those two).
 func encodeOAuthClientDocument(doc oauthClientDocument) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -147,7 +151,41 @@ func encodeOAuthClientDocument(doc oauthClientDocument) ([]byte, error) {
 	if err := enc.Encode(doc); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	return unescapeJSONLineSeparators(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
+}
+
+// unescapeJSONLineSeparators turns encoding/json's \u2028 and \u2029 escapes
+// back into the literal characters. An escape is one only when the backslash
+// before "u2028" is itself unescaped (an even run of backslashes precedes
+// it), so an input holding the six characters `\u2028` (encoded `\\u2028`)
+// is left alone.
+func unescapeJSONLineSeparators(b []byte) []byte {
+	if !bytes.Contains(b, []byte(`\u202`)) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' {
+			out = append(out, b[i])
+			continue
+		}
+		if i+5 < len(b) && b[i+1] == 'u' && b[i+2] == '2' && b[i+3] == '0' && b[i+4] == '2' && (b[i+5] == '8' || b[i+5] == '9') {
+			if b[i+5] == '8' {
+				out = append(out, "\u2028"...)
+			} else {
+				out = append(out, "\u2029"...)
+			}
+			i += 5
+			continue
+		}
+		// Any other escape: copy the backslash and the escaped byte as a pair.
+		out = append(out, b[i])
+		if i+1 < len(b) {
+			i++
+			out = append(out, b[i])
+		}
+	}
+	return out
 }
 
 // handleOAuthClientMetadata serves one client's document (GET and HEAD; the
