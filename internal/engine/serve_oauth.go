@@ -195,6 +195,10 @@ func (s *Server) registerOAuthRoutes(mux *http.ServeMux) {
 	s.route(mux, "GET "+oauthAuthorizeStatusPath+"{id}", s.handleOAuthAuthorizeStatus) // K3
 	s.route(mux, "POST "+oauthTokenPath, s.handleOAuthToken)                           // K4
 
+	// CIMD client-metadata documents, candidate only: API mux, not the public
+	// listener (serve_oauth_clients.go).
+	s.registerOAuthClientRoutes(mux)
+
 	// Internal, grant-gated, never on the public listener (K3/K4).
 	s.route(mux, "POST "+oauthInternalPrefix+"/requests/{id}/approve", s.handleOAuthRequestApprove) // K3
 	s.route(mux, "POST "+oauthInternalPrefix+"/requests/{id}/deny", s.handleOAuthRequestDeny)       // K3
