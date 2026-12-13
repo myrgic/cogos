@@ -98,6 +98,12 @@ type Server struct {
 	agentController AgentController // nil until SetAgentController is called
 	mcpServer       *MCPServer      // so SetAgentController can propagate to tools
 
+	// stageUpstream counts the kernel's requests toward the Python Stage
+	// (serve_stage_ui_upstream_counter.go, the G3-P counter). Built lazily by
+	// stageUpstreamCounter(); one per Server, never reset by a listener restart.
+	stageUpstream     *stageUpstreamCounter
+	stageUpstreamOnce sync.Once
+
 	// reconcileDaemon backs GET /v1/reconcile/coherence (First Instruments
 	// Module B, M1-B). nil until SetReconcileDaemon is called — the daemon is
 	// constructed after NewServer in engine.Boot, so this is wired

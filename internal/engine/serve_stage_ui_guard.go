@@ -580,9 +580,11 @@ func (g *stageGuard) afterResponse(resp *http.Response) error {
 }
 
 // probeKeyKnown builds the default keyKnown: a room/member key answers
-// GET /r/<k>/device non-404, a home key answers GET /h/<k>/ non-404.
-func probeKeyKnown(upstream *url.URL) func(context.Context, string) bool {
+// GET /r/<k>/device non-404, a home key answers GET /h/<k>/ non-404. Each
+// probe request counts toward the G3-P upstream counter (key_probe).
+func probeKeyKnown(upstream *url.URL, counter *stageUpstreamCounter) func(context.Context, string) bool {
 	client := &http.Client{Timeout: 3 * time.Second,
+		Transport:     counter.transport(stageUpstreamKeyProbe, nil),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return func(ctx context.Context, seg string) bool {
 		if !stageGuardSegRe.MatchString(seg) {
