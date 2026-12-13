@@ -783,9 +783,23 @@ func runNodeRender(args []string, workspace string) int {
 	if *out == "" {
 		*out = filepath.Join(ws, ".cog", "run", "stage-ui-render", "kernel.yaml.candidate")
 	}
+	// Normalize both paths to absolute, whether defaulted or caller-supplied,
+	// so the collision checks below compare like with like.
+	for _, p := range []*string{decl, out} {
+		abs, err := filepath.Abs(*p)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "refused: %v\n", err)
+			return stageUIRenderRefuse
+		}
+		*p = abs
+	}
 	kf := filepath.Join(ws, ".cog", "config", "kernel.yaml")
 	if samePath(*out, kf) {
 		fmt.Fprintln(os.Stderr, "refused: --out is kernel.yaml itself; this command never writes the live file")
+		return stageUIRenderRefuse
+	}
+	if samePath(*out, *decl) {
+		fmt.Fprintln(os.Stderr, "refused: --out is the declaration file itself; this command never writes input files")
 		return stageUIRenderRefuse
 	}
 
