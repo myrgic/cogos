@@ -9,7 +9,8 @@
 //     so it keeps today's behaviour byte for byte. Operator is not a set
 //     name: only the absence of a name makes a caller an operator.
 //   - MCPToolSetStage: a named allow-list for external seats (the Stage
-//     connector). Empty for now: the Stage tools are not in the kernel yet.
+//     connector). It lists the Stage tools the kernel implements natively
+//     (mcp_stage_tools.go); the rest are still only on the Python Stage.
 //   - Any other name, "operator" included: no tools and no resources (fail
 //     closed).
 //
@@ -53,10 +54,15 @@ const MCPToolSetStage MCPToolSet = "stage"
 // addScopedTool; an unrecognised set name is not a key here and gets no
 // tools.
 func defaultMCPToolSetAllow() map[MCPToolSet]map[string]bool {
+	// The stage set lists exactly the Stage connector tools that have a
+	// native implementation (stageToolNames, mcp_stage_tools.go). The rest
+	// of the Python connector's tools land one by one.
+	stage := make(map[string]bool, len(stageToolNames))
+	for _, name := range stageToolNames {
+		stage[name] = true
+	}
 	return map[MCPToolSet]map[string]bool{
-		// Stage tools are not in the kernel yet; the set exists so the
-		// public listener can name it, and it lists nothing until they land.
-		MCPToolSetStage: {},
+		MCPToolSetStage: stage,
 	}
 }
 

@@ -213,15 +213,17 @@ func TestMCPToolSetExternalSeesNoOperatorTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list as stage: %v", err)
 	}
-	// The stage allow-list is empty today, so the stage catalog is empty.
-	// Once Stage tools land, it must still hold no operator tool.
+	// The stage catalog holds only tools registered through addScopedTool
+	// (the native Stage tools), never an operator-only tool.
 	if len(m.scopes.allow[MCPToolSetStage]) == 0 {
 		if len(res.Tools) != 0 {
 			t.Errorf("stage catalog = %v, want empty until Stage tools land", sortedToolNames(res.Tools))
 		}
 	} else {
+		// Operator-only means on the operator server but not registered
+		// through addScopedTool: scoped tools are on both by design.
 		for _, name := range sortedToolNames(res.Tools) {
-			if slices.Contains(operator, name) {
+			if _, scoped := m.scopes.scoped[name]; !scoped && slices.Contains(operator, name) {
 				t.Errorf("stage caller sees operator tool %s", name)
 			}
 		}
@@ -428,8 +430,9 @@ func TestMCPToolSetScopedRegistration(t *testing.T) {
 			t.Errorf("operator catalog lacks %s", name)
 		}
 	}
-	// Stage does not list them: its allow-list is empty.
-	if got := listToolsAs(t, srv.URL, strp(string(MCPToolSetStage))); len(got) != 0 {
-		t.Errorf("stage catalog = %v, want empty", sortedToolNames(got))
+	// Stage does not list them: its allow-list names only the native Stage
+	// tools (stageToolNames).
+	if got := sortedToolNames(listToolsAs(t, srv.URL, strp(string(MCPToolSetStage)))); !slices.Equal(got, slices.Sorted(slices.Values(stageToolNames))) {
+		t.Errorf("stage catalog = %v, want %v", got, stageToolNames)
 	}
 }
