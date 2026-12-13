@@ -673,3 +673,141 @@ func TestAppendBatchGenesisFirst(t *testing.T) {
 	resetLedgerCacheForTest()
 	assertStoresIdentical(t, roomID, a, b, rootA, rootB)
 }
+
+// multiLogScript is a room written on two logs: node-a (this node) and node-b
+// (the peer, whose certificate is delivered with its first entry). Every
+// node-b entry depends on the node-a entry just before it, so the batch
+// exercises deps, a foreign certificate, and the rec.certs commit path.
+// It returns the genesis JSON, the batch (in causal order), and the peer cert.
+func multiLogScript(t *testing.T, f *roomStoreFixture, n int) (string, []byte, []RoomBatchEntry, []byte, []*room.Entry) {
+	t.Helper()
+	peer, err := LoadNodeDeviceKey(filepath.Join(filepath.Dir(f.certDir), "node-b"))
+	if err != nil {
+		t.Fatalf("load node-b key: %v", err)
+	}
+	roomID := f.declare(fmt.Sprintf("multi-%d", len(f.rooms)))
+	pa := room.NewAppender(roomID, peer.DeviceID(), peer.priv)
+	_ = pa.Observe(f.gens[roomID])
+	var out []RoomBatchEntry
+	var es []*room.Entry
+	certSent := false
+	for len(out) < n {
+		a := f.mk(roomID, room.KindLine, room.Actor{Person: "chaz"}, map[string]any{"text": fmt.Sprintf("a%d", len(out))})
+		out, es = append(out, RoomBatchEntry{Raw: roomJSON(t, a)}), append(es, a)
+		_ = pa.Observe(a)
+		if len(out) >= n {
+			break
+		}
+		b, err := pa.Next(room.KindLine, room.Actor{Person: "vroku"}, roomID, map[string]any{"text": fmt.Sprintf("b%d", len(out))}, f.hlc())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b.Deps) == 0 {
+			t.Fatal("peer entry carries no deps; the script would not exercise them")
+		}
+		be := RoomBatchEntry{Raw: roomJSON(t, b)}
+		if !certSent {
+			be.CertDER = peer.certDER
+			certSent = true
+		}
+		out, es = append(out, be), append(es, b)
+		// node-a's next entry depends on the peer's, so both logs interleave.
+		_ = f.apps[roomID].Observe(b)
+	}
+	return roomID, f.genesisJSON(roomID), out, peer.certDER, es
+}
+
+// TestAppendBatchMultiLogDepsAndForeignCert: a two-log history with deps both
+// ways and a foreign certificate delivered mid-batch lands identically to
+// sequential Append, including the stored cert list.
+func TestAppendBatchMultiLogDepsAndForeignCert(t *testing.T) {
+	t.Cleanup(resetLedgerCacheForTest)
+	f := newRoomStoreFixture(t)
+	roomID, genesis, batch, peerCert, _ := multiLogScript(t, f, 60)
+	r := runBoth(t, f, roomID, genesis, batch, RoomCaller{Admin: true})
+	if r.seqErr != nil || r.batchErr != nil {
+		t.Fatalf("sequential %v (at %d), batch %v", r.seqErr, r.seqIdx, r.batchErr)
+	}
+	if len(r.batchViews) != 60 {
+		t.Fatalf("batch stored %d; want 60", len(r.batchViews))
+	}
+	r.b.mu.RLock()
+	has := hasCertDER(r.b.rooms[roomID].certs, peerCert)
+	r.b.mu.RUnlock()
+	if !has {
+		t.Fatal("the peer certificate was not recorded on the room")
+	}
+	assertStoresIdentical(t, roomID, r.a, r.b, r.rootA, r.rootB)
+}
+
+// TestAppendBatchCertDeliveredLater: the peer's first entry arrives WITHOUT
+// its certificate and the second carries it. Append holds the first
+// (cert_missing). A joint fold would hold the certificate and accept both, so
+// the run must stop at the first peer entry and let Append decide it.
+func TestAppendBatchCertDeliveredLater(t *testing.T) {
+	t.Cleanup(resetLedgerCacheForTest)
+	f := newRoomStoreFixture(t)
+	roomID, genesis, batch, peerCert, _ := multiLogScript(t, f, 20)
+	// batch[1] is the first peer entry (it carries the cert); batch[3] the
+	// second. Move the cert from the first to the second.
+	if batch[1].CertDER == nil {
+		t.Fatal("script: batch[1] should carry the peer cert")
+	}
+	batch[1].CertDER = nil
+	batch[3].CertDER = peerCert
+	// Precondition, so the test is not vacuous: the joint fold accepts batch[1].
+	{
+		var all []*room.Entry
+		all = append(all, f.gens[roomID])
+		for _, b := range batch[:4] {
+			e, err := room.ParseEntry(b.Raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, e)
+		}
+		out, _, _, err := foldRoom(roomID, all, [][]byte{f.key.certDER, peerCert}, f.key.DeviceID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v := out.Verdicts[2]; v.Status != room.StatusAccepted {
+			t.Fatalf("precondition: joint fold verdict for batch[1] = %v %s; want accepted", v.Status, v.Code)
+		}
+	}
+	r := runBoth(t, f, roomID, genesis, batch, RoomCaller{Admin: true})
+	// Append's error for a cert-missing entry is ErrRoomInvalid "no verdict
+	// for entry" (Evaluate does not index wire-held entries in byID), not
+	// ErrRoomHeld. AppendBatch must match Append, whatever Append says.
+	if r.seqErr == nil || r.seqIdx != 1 {
+		t.Fatalf("reference: sequential failed at %d (%v); want 1 (cert not yet delivered)", r.seqIdx, r.seqErr)
+	}
+	var be *RoomBatchError
+	if !errors.As(r.batchErr, &be) || be.Index != 1 || be.Err.Error() != r.seqErr.Error() {
+		t.Fatalf("batch error %v; want index 1 and %q", r.batchErr, r.seqErr)
+	}
+	assertStoresIdentical(t, roomID, r.a, r.b, r.rootA, r.rootB)
+}
+
+// TestAppendBatchDepNotYetStored: a peer entry whose dep is a node-a entry
+// that comes LATER in the batch. Append holds it (deps_unheld); a joint fold
+// would accept it once the dep is in the set.
+func TestAppendBatchDepNotYetStored(t *testing.T) {
+	t.Cleanup(resetLedgerCacheForTest)
+	f := newRoomStoreFixture(t)
+	roomID, genesis, batch, _, _ := multiLogScript(t, f, 20)
+	// batch[4] is node-a's 3rd entry, batch[5] the peer entry that depends on
+	// it. Its prev (batch[3]) is earlier, so only the dep is out of order.
+	// Moving batch[5] before batch[4] keeps node-a's own log in order.
+	in := append([]RoomBatchEntry(nil), batch[:4]...)
+	in = append(in, batch[5], batch[4])
+	in = append(in, batch[6:]...)
+	r := runBoth(t, f, roomID, genesis, in, RoomCaller{Admin: true})
+	if r.seqErr == nil || r.seqIdx != 4 || !errors.Is(r.seqErr, ErrRoomHeld) {
+		t.Fatalf("reference: sequential failed at %d (%v); want 4, held", r.seqIdx, r.seqErr)
+	}
+	var be *RoomBatchError
+	if !errors.As(r.batchErr, &be) || be.Index != 4 || be.Err.Error() != r.seqErr.Error() {
+		t.Fatalf("batch error %v; want index 4 and %q", r.batchErr, r.seqErr)
+	}
+	assertStoresIdentical(t, roomID, r.a, r.b, r.rootA, r.rootB)
+}
