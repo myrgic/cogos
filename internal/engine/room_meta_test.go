@@ -538,6 +538,14 @@ func TestRoomMeta_LegacyBagHasNoReaders_Static(t *testing.T) {
 	if self == nil {
 		t.Fatal("room_meta.go not found")
 	}
+	// The walk below tracks the bag by its field names; reflection or unsafe
+	// could read it without naming them, so neither may be imported here.
+	for _, imp := range self.Imports {
+		switch strings.Trim(imp.Path.Value, `"`) {
+		case "reflect", "unsafe", "encoding/gob":
+			t.Errorf("room_meta.go imports %s: a reader could reach the legacy bag without naming it", imp.Path.Value)
+		}
+	}
 
 	// Taint tracking over room_meta.go. Sources: the bag's fields (selectors
 	// legacy, Legacy, LegacyMap) and SetLegacy's value parameter. Any local
