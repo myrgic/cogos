@@ -185,6 +185,9 @@ type stageFrontRoomQ struct {
 	queue   []StageTurnItem
 	running bool
 	busy    bool
+	// live is the room's open front session (Python's self.acp while its
+	// process runs). Only the room's own loop goroutine touches it.
+	live stageFrontSession
 }
 
 var _ StageFrontTurner = (*KernelStageFrontTurner)(nil)
@@ -320,7 +323,7 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 		}
 	}
 
-	sess, err := t.ensure(ctx, roomID, &st)
+	sess, err := t.ensure(ctx, roomID, q, &st)
 	if err != nil {
 		fail(err)
 		return
@@ -346,6 +349,9 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 	res, err := stageFrontPromptAndWait(ctx, sess, blocks)
 	t.setBusy(q, false) // front_turn_end: when it returns or raises
 	accepted = res.accepted
+	if errors.Is(err, errStageFrontSessionEnded) {
+		q.live = nil // the process is gone: the next turn re-ensures
+	}
 	if err != nil {
 		fail(err)
 		return
@@ -360,9 +366,15 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 	}
 }
 
-// ensure is Room.ensure's session half: load the room's front session, or
-// start a fresh one when there is none or the load fails.
-func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, st *StageFrontTurnState) (stageFrontSession, error) {
+// ensure is Room.ensure's session half: a live session is reused untouched
+// (Python returns early while the process runs, so primed is NOT forced on
+// it); otherwise load the room's front session, or start a fresh one when
+// there is none or the load fails.
+func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *stageFrontRoomQ, st *StageFrontTurnState) (stageFrontSession, error) {
+	if q.live != nil && q.live.ID() == st.ACPSession {
+		return q.live, nil
+	}
+	q.live = nil
 	opts := HermesACPOpts{Profile: t.cfg.Profile, Cwd: t.cfg.Workspace}
 	if validRoomID(roomID) {
 		opts.Room = roomID
@@ -376,6 +388,7 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, st *
 				st.Primed = true
 			}
 			st.ACPSession = s.ID()
+			q.live = s
 			return s, nil
 		}
 		slog.Warn("stage front turner: load failed, starting fresh", "room", roomID, "session", st.ACPSession, "err", err)
@@ -385,8 +398,12 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, st *
 		return nil, err
 	}
 	st.ACPSession, st.Primed = s.ID(), false
+	q.live = s
 	return s, nil
 }
+
+// errStageFrontSessionEnded: the session's event ring closed with no turn_end.
+var errStageFrontSessionEnded = errors.New("session ended without a turn_end")
 
 // stageFrontSettle is Room._settle_turn.
 func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {
@@ -471,7 +488,7 @@ func stageFrontPromptAndWait(ctx context.Context, sess stageFrontSession, blocks
 		}
 		if got == 0 && seq == before {
 			res.text = text.String()
-			return res, errors.New("session ended without a turn_end")
+			return res, errStageFrontSessionEnded
 		}
 		ring.Unsubscribe(sub)
 		sub = ring.Subscribe(seq, stageFrontEventBuffer)
@@ -869,7 +886,9 @@ func stageFrontMediaAt(r []rune, i int) int {
 		return -1
 	}
 	pathOK := func(c rune) bool { return c != '\n' && c != '`' && c != '\'' && c != '"' && c != '<' && c != '>' }
-	alnum := func(c rune) bool { return c < 128 && (c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') }
+	alnum := func(c rune) bool {
+		return c < 128 && (c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9')
+	}
 	look := func(j int) bool {
 		if j == len(r) {
 			return true
