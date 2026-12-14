@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -137,4 +139,59 @@ func (b *Broker) LoadImported(hs []ImportedHold) {
 		b.holds[ih.ID] = &hold{Hold: Hold{ID: ih.ID, SessionID: ih.Session, CreatedAt: ih.Created, ExpiresAt: ih.Expires,
 			State: st, Imported: true, Class: ih.Class, Line: line}, answer: make(chan acp.RequestPermissionResponse, 1)}
 	}
+}
+
+// ImportedHoldsPath is where the stage importer leaves the typed imported
+// holds for the kernel to load at boot: <root>/.cog/approvals/imported-holds.json.
+func ImportedHoldsPath(root string) string {
+	return filepath.Join(root, ".cog", "approvals", "imported-holds.json")
+}
+
+// WriteImportedHolds writes hs to ImportedHoldsPath(root), atomically.
+func WriteImportedHolds(root string, hs []ImportedHold) error {
+	p := ImportedHoldsPath(root)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(struct {
+		Holds []ImportedHold `json:"holds"`
+	}{hs}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".imported-holds-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), p)
+}
+
+// ReadImportedHolds reads ImportedHoldsPath(root). A missing file is no holds.
+func ReadImportedHolds(root string) ([]ImportedHold, error) {
+	raw, err := os.ReadFile(ImportedHoldsPath(root))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var f struct {
+		Holds []ImportedHold `json:"holds"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, fmt.Errorf("approval: %s: %w", ImportedHoldsPath(root), err)
+	}
+	return f.Holds, nil
 }

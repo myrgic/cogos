@@ -45,7 +45,16 @@ type approvalEnv struct {
 
 func newApprovalEnv(t *testing.T, on bool) *approvalEnv {
 	t.Helper()
+	return newApprovalEnvWith(t, on, nil)
+}
+
+// newApprovalEnvWith runs pre on the workspace root before the server boots.
+func newApprovalEnvWith(t *testing.T, on bool, pre func(root string)) *approvalEnv {
+	t.Helper()
 	root := makeWorkspace(t)
+	if pre != nil {
+		pre(root)
+	}
 	cfg := makeConfig(t, root)
 	cfg.WriteRouteGrantAuthDisabled = false
 	cfg.ApprovalNative = on
@@ -488,5 +497,38 @@ func TestApprovalNative_NoModelCallableApprovalPath(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Imported Python holds left by the stage importer are loaded at boot: an
+// answer naming one gets its cutover line, not unknown_hold.
+func TestApprovalNative_ImportedHoldsLoadedAtBoot(t *testing.T) {
+	raw := []byte(`{"holds": {"ap-0d0d0d": {"id": "ap-0d0d0d", "class": "relay-ok", "state": "held"},
+		"ap-0c0c0c": {"id": "ap-0c0c0c", "class": "confirm", "state": "consumed"}}}`)
+	hs, err := approval.ImportPythonHolds(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newApprovalEnvWith(t, true, func(root string) {
+		if err := approval.WriteImportedHolds(root, hs); err != nil {
+			t.Fatal(err)
+		}
+	})
+	st := e.srv.approvalState()
+	code, out := e.answer(t, approvalOwnerToken, "ap-0d0d0d", "sha256:x", "allow", st.csrf("ap-0d0d0d", e.owner.LinkID))
+	if code != http.StatusGone || errCode(out) != string(approval.CodeExpiredHold) || errMessage(out) != approval.CutoverLine("ap-0d0d0d") {
+		t.Fatalf("answer to a died-at-cutover hold = %d %v", code, out)
+	}
+	code, out = e.answer(t, approvalOwnerToken, "ap-0c0c0c", "sha256:x", "allow", st.csrf("ap-0c0c0c", e.owner.LinkID))
+	if code != http.StatusGone || !strings.Contains(errMessage(out), "Python Stage request (consumed)") {
+		t.Fatalf("answer to an imported consumed hold = %d %v", code, out)
+	}
+	// They are data, not work: never on the owner's pending list.
+	if code, out := e.call(t, "GET", "/v1/approvals/pending", approvalOwnerToken, nil); code != http.StatusOK || len(out["holds"].([]any)) != 0 {
+		t.Fatalf("pending = %d %v", code, out)
+	}
+	// With the surface off nothing is loaded (and no broker exists).
+	if off := newApprovalEnvWith(t, false, func(root string) { _ = approval.WriteImportedHolds(root, hs) }); off.srv.ApprovalBroker() != nil {
+		t.Fatal("a broker with the surface off")
 	}
 }

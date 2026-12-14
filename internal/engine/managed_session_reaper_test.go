@@ -185,7 +185,7 @@ func TestReap_APermissionParkedSessionIsNeverReaped(t *testing.T) {
 		t.Fatalf("permission lost: %+v", s.Info())
 	}
 	since := s.Events().LastSeq()
-	if err := s.ResolvePermission(req.RequestID, "allow"); err != nil {
+	if err := s.ResolvePermission(req.RequestID, ""); err != nil {
 		t.Fatal(err)
 	}
 	waitEvent(t, s, since, kind(MSEventTurnEnd))

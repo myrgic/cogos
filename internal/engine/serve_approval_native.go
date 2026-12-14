@@ -109,6 +109,18 @@ func (s *Server) approvalState() *approvalNativeState {
 			Allowed:  []approval.Source{approval.SourcePairedDevicePage},
 			Recorder: approvalLedgerRecorder(root),
 		})
+		// Python Stage holds the importer left (approval.ImportedHoldsPath)
+		// are loaded as tombstones: an answer naming one is refused with its
+		// line ("died at the cutover ... Ask again"), never accepted.
+		if root != "" {
+			hs, err := approval.ReadImportedHolds(root)
+			if err != nil {
+				slog.Error("approval: imported holds not loaded", "err", err)
+			} else if len(hs) > 0 {
+				st.broker.LoadImported(hs)
+				slog.Info("approval: imported Python holds loaded as tombstones", "count", len(hs))
+			}
+		}
 	})
 	return st
 }

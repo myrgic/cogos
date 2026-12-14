@@ -134,10 +134,15 @@ func TestManagedSessionHTTP_FullFlowWithReplay(t *testing.T) {
 		RequestID string `json:"request_id"`
 	}
 	_ = json.Unmarshal(permEv.Data, &reqID)
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusOK {
-		t.Fatalf("permission = %d", code)
+	// An allow is refused on this untyped route (approval is typed); a
+	// cancel is the one answer it takes.
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusForbidden {
+		t.Fatalf("untyped allow = %d, want 403", code)
 	}
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusNotFound {
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": ""}, nil); code != http.StatusOK {
+		t.Fatalf("permission cancel = %d", code)
+	}
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": ""}, nil); code != http.StatusNotFound {
 		t.Fatalf("double answer = %d, want 404", code)
 	}
 	// Let the turn finish while nobody is attached.

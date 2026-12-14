@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/myrgic/cogos/internal/approval"
 	"github.com/myrgic/cogos/internal/engine"
 )
 
@@ -357,6 +358,16 @@ func TestImportFixtureEndToEnd(t *testing.T) {
 	shift := time.Since(f.snap) // D8: valid at the stop == valid now
 	journal := filepath.Join(t.TempDir(), "import-journal.jsonl")
 	im, rep := runImport(t, k, src, journal, "", Options{TimeShift: shift, BatchLines: 2})
+	// The typed imported holds are left for the kernel's approval broker: the
+	// fixture's held hold died at the cutover, the consumed one is kept.
+	holds, err := approval.ReadImportedHolds(k.Root)
+	if err != nil || len(holds) != 2 {
+		t.Fatalf("imported holds = %+v, %v", holds, err)
+	}
+	if holds[0].ID != "ap-000001" || !holds[0].DiedAtCutover || holds[0].State != approval.StateExpired || holds[0].Line != approval.CutoverLine("ap-000001") ||
+		holds[1].ID != "ap-000002" || holds[1].DiedAtCutover || holds[1].State != approval.StateConsumed {
+		t.Fatalf("imported holds = %+v", holds)
+	}
 	g, err := im.Verify()
 	if err != nil {
 		t.Fatal(err)

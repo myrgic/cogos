@@ -179,11 +179,19 @@ func TestHermesACPDriver_PermissionParksUntilAnswered(t *testing.T) {
 	if err := s.ResolvePermission("bogus", "allow"); err != ErrPermissionNotFound {
 		t.Fatalf("bogus resolve: %v", err)
 	}
-	if err := s.ResolvePermission(pr.RequestID, "allow"); err != nil {
+	// An allow through the untyped route is refused and the request stays
+	// parked: approval is typed (TestHermesACPDriver_TypedApproval*).
+	if err := s.ResolvePermission(pr.RequestID, "allow"); !errors.Is(err, ErrPermissionTypedOnly) {
+		t.Fatalf("untyped allow: %v", err)
+	}
+	if len(s.Info().PendingPermissions) != 1 {
+		t.Fatal("a refused allow dropped the request")
+	}
+	if err := s.ResolvePermission(pr.RequestID, ""); err != nil {
 		t.Fatal(err)
 	}
 	ev := waitEvent(t, s, req.Seq, func(ev ManagedSessionEvent) bool {
-		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "permission:selected:allow")
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "permission:cancelled:")
 	})
 	waitEvent(t, s, ev.Seq, kind(MSEventTurnEnd))
 }

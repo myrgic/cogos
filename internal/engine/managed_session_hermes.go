@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/myrgic/cogos/internal/acprpc"
+	"github.com/myrgic/cogos/internal/approval"
 )
 
 // DriverHermesACP is the driver name accepted by POST /v1/managed-sessions.
@@ -54,6 +55,10 @@ var (
 	ErrTurnInFlight           = errors.New("managed session: a turn is already in flight")
 	ErrInvalidManagedSession  = errors.New("managed session: invalid request")
 	ErrPermissionNotFound     = errors.New("managed session: no such pending permission request")
+	// ErrPermissionTypedOnly: an allow (any option id) was sent to the untyped
+	// permission route. Approval is a typed approval.Response from the owner
+	// on a paired device; the route only cancels. See PermissionTypedOnlyError.
+	ErrPermissionTypedOnly = errors.New("managed session: permission answers other than cancel are typed approvals")
 	// ErrManagedSessionForbidden: the request is well-formed but the caller
 	// may not do it (today: a fork naming a room other than its parent's).
 	ErrManagedSessionForbidden = errors.New("managed session: forbidden")
@@ -120,6 +125,12 @@ type HermesACPDriverConfig struct {
 	JournalDir string
 	// RingSize bounds each session's replay buffer.
 	RingSize int
+	// Approvals is the typed approval broker (serve_approval_native.go). When
+	// set, every session/request_permission becomes a broker hold, answered
+	// only by the owner's typed approval.Response. Nil (approval.native off):
+	// no request can be allowed; it waits until it is cancelled or
+	// PermissionTimeout passes, then resolves cancelled (a deny).
+	Approvals *approval.Broker
 	// PermissionTimeout is how long a permission request waits in the kernel
 	// for an answer before resolving as cancelled. Default 30 minutes — long
 	// enough to survive a stage restart, short enough not to wedge a turn.
@@ -616,6 +627,7 @@ type HermesACPSession struct {
 	proc      *hermesProcess
 	ring      *EventRing
 	permTO    time.Duration
+	approvals *approval.Broker // nil = approval.native off: nothing can allow
 	mcp       []json.RawMessage
 
 	mu         sync.Mutex
@@ -655,8 +667,30 @@ type pendingPermission struct {
 	ID        string          `json:"request_id"`
 	Params    json.RawMessage `json:"params"`
 	CreatedAt time.Time       `json:"created_at"`
-	answer    chan string
+	// HoldID and ContentHash name the broker hold (approval.native on): the
+	// owner answers it at /v1/approvals/<hold_id>. Empty when off.
+	HoldID      string `json:"hold_id,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+	answer      chan string
 }
+
+// PermissionTypedOnlyError is ResolvePermission's refusal of an allow sent to
+// the untyped route. errors.Is(err, ErrPermissionTypedOnly) holds.
+type PermissionTypedOnlyError struct {
+	RequestID string
+	HoldID    string
+}
+
+func (e *PermissionTypedOnlyError) Error() string {
+	if e.HoldID != "" {
+		return fmt.Sprintf("approval is a typed answer: the owner answers %s on a paired device at /v1/approvals/%s; "+
+			"this route only cancels (option_id \"\"); nothing was approved", e.RequestID, e.HoldID)
+	}
+	return fmt.Sprintf("approval is a typed answer from the owner's paired device, and approval.native is off, so %s "+
+		"cannot be allowed: it resolves as a deny when cancelled (option_id \"\") or when it times out; nothing was approved", e.RequestID)
+}
+
+func (e *PermissionTypedOnlyError) Is(target error) bool { return target == ErrPermissionTypedOnly }
 
 // ManagedSessionInfo is the JSON view of a session (GET routes).
 type ManagedSessionInfo struct {
@@ -1196,6 +1230,11 @@ func (s *HermesACPSession) reapplySettings(ctx context.Context, conn *acprpc.Con
 
 // parkPermission records a request, emits it, and blocks until answered,
 // cancelled or timed out. Returns the chosen option id ("" = cancelled).
+//
+// With an approval broker (approval.native on) the request is also a broker
+// hold, and the only answer that can select an option is the owner's typed
+// approval.Response on that hold. Without one, nothing can select an option:
+// the request resolves cancelled when cancelled or at the timeout.
 func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 	pp := &pendingPermission{
 		ID:        "perm-" + strconv.FormatUint(s.permSeq.Add(1), 10),
@@ -1203,26 +1242,79 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 		CreatedAt: time.Now().UTC(),
 		answer:    make(chan string, 1),
 	}
+	broker := s.approvals
+	if broker != nil {
+		h, err := broker.Raise(params)
+		if err != nil {
+			// A request the broker cannot hold (no options, duplicate ids, not
+			// JSON) cannot be answered by anyone: deny it now.
+			log.Printf("managed session %s: permission request not held, denied: %v", s.id, err)
+			s.ring.Append(MSEventPermissionRequest, map[string]any{"request_id": pp.ID, "params": params})
+			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "unholdable"})
+			return ""
+		}
+		pp.HoldID, pp.ContentHash = string(h.ID), h.ContentHash
+	}
 	s.mu.Lock()
 	if s.perms == nil {
 		s.perms = map[string]*pendingPermission{}
 	}
 	s.perms[pp.ID] = pp
 	s.mu.Unlock()
-	s.ring.Append(MSEventPermissionRequest, map[string]any{"request_id": pp.ID, "params": params})
+	ev := map[string]any{"request_id": pp.ID, "params": params}
+	if pp.HoldID != "" {
+		ev["hold_id"], ev["content_hash"], ev["answer_at"] = pp.HoldID, pp.ContentHash, "/v1/approvals/"+pp.HoldID
+	}
+	s.ring.Append(MSEventPermissionRequest, ev)
 
+	var typed chan acpOutcome
+	if broker != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		typed = make(chan acpOutcome, 1)
+		go func() {
+			r := broker.Await(ctx, approval.HoldID(pp.HoldID))
+			if r.Outcome.Selected != nil {
+				typed <- acpOutcome{option: string(r.Outcome.Selected.OptionId)}
+				return
+			}
+			typed <- acpOutcome{}
+		}()
+	}
 	timer := time.NewTimer(s.permTO)
 	defer timer.Stop()
 	select {
-	case opt := <-pp.answer:
+	case opt := <-pp.answer: // cancelled (ResolvePermission "", cancelAllPermissions)
+		if broker != nil {
+			broker.Cancel(approval.HoldID(pp.HoldID))
+		}
 		return opt
+	case o := <-typed:
+		if s.takePermission(pp.ID) == nil {
+			return "" // cancelled at the same moment: the cancel path already answered the ring
+		}
+		if o.option == "" {
+			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "timeout", "hold_id": pp.HoldID})
+			return ""
+		}
+		s.noteActivity()
+		s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "selected", "option_id": o.option,
+			"by": "owner", "hold_id": pp.HoldID})
+		return o.option
 	case <-timer.C:
+		if broker != nil {
+			broker.Expire(approval.HoldID(pp.HoldID))
+		}
 		if s.takePermission(pp.ID) != nil {
 			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "timeout"})
 		}
 		return ""
 	}
 }
+
+// acpOutcome is a broker hold's result as the driver needs it: the selected
+// option id, or "" for cancelled.
+type acpOutcome struct{ option string }
 
 func (s *HermesACPSession) takePermission(id string) *pendingPermission {
 	s.mu.Lock()
@@ -1232,9 +1324,25 @@ func (s *HermesACPSession) takePermission(id string) *pendingPermission {
 	return pp
 }
 
-// ResolvePermission answers a parked request. optionID "" means cancelled.
+// ResolvePermission answers a parked request through the untyped route. Only
+// a cancel (optionID "") is accepted: it resolves the request as cancelled, a
+// deny, and ends its broker hold. Any option id is an allow (or a choice the
+// agent would act on) and is refused with *PermissionTypedOnlyError, which
+// names the hold the owner answers at /v1/approvals/<id>; the request stays
+// parked.
 func (s *HermesACPSession) ResolvePermission(requestID, optionID string) error {
-	pp := s.takePermission(requestID)
+	s.mu.Lock()
+	pp := s.perms[requestID]
+	s.mu.Unlock()
+	if pp == nil {
+		return ErrPermissionNotFound
+	}
+	if optionID != "" {
+		err := &PermissionTypedOnlyError{RequestID: requestID, HoldID: pp.HoldID}
+		log.Printf("managed session %s: untyped permission answer refused (option %q): %v", s.id, optionID, err)
+		return err
+	}
+	pp = s.takePermission(requestID)
 	if pp == nil {
 		return ErrPermissionNotFound
 	}
@@ -1526,7 +1634,7 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 	// session/update notifications, which must land in the ring.
 	sess := &HermesACPSession{
 		profile: opts.Profile, cwd: opts.Cwd, forkOf: opts.ForkOf, room: opts.Room, class: opts.Class, receipt: receipt, actor: opts.Actor, createdAt: time.Now().UTC(),
-		proc: proc, permTO: d.cfg.PermissionTimeout, mcp: opts.McpServers, state: StateStarting,
+		proc: proc, permTO: d.cfg.PermissionTimeout, approvals: d.cfg.Approvals, mcp: opts.McpServers, state: StateStarting,
 		perms: map[string]*pendingPermission{},
 	}
 	sess.lastActivity = sess.createdAt

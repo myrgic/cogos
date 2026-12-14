@@ -894,12 +894,19 @@ func (im *Importer) phaseSide() (int, error) {
 		// awaiting_confirm) or approved and never consumed died with Python's
 		// process and is imported expired, with approval.CutoverLine; classes
 		// are kept as data. The blob above stays byte-exact.
+		// The typed list is also left at approval.ImportedHoldsPath, which the
+		// kernel loads into its approval broker at boot, so an answer naming
+		// an imported hold is refused with its line, not as unknown.
 		if hs, err := approval.ImportPythonHolds(raw); err == nil {
 			for _, h := range hs {
 				if h.DiedAtCutover {
 					idx.HoldsDead = append(idx.HoldsDead, string(h.ID))
 				}
 			}
+			if err := approval.WriteImportedHolds(im.K.Root, hs); err != nil {
+				return 0, fmt.Errorf("stageimport: imported approval holds: %w", err)
+			}
+			im.Report.count("side", "approval_holds_typed")
 		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(im.Src.Dir, "connector-enroll.json")); err == nil {

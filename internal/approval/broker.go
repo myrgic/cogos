@@ -235,6 +235,12 @@ func (b *Broker) RequestPermission(ctx context.Context, raw json.RawMessage) acp
 	return b.Await(ctx, h.ID)
 }
 
+// Expire ends a held request as expired (its waiter's own deadline passed):
+// a deny.
+func (b *Broker) Expire(id HoldID) {
+	b.end(id, StateExpired, OutcomeExpired, "unanswered past its expiry; treated as denied")
+}
+
 // Cancel ends a held request as cancelled (its turn or session went away).
 func (b *Broker) Cancel(id HoldID) {
 	b.end(id, StateCancelled, OutcomeCancelled, "the request was withdrawn")
