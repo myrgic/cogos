@@ -46,8 +46,14 @@
 // process starts. A restart between the two reads of the gate would make any
 // delta read 0, a false pass. So the reading carries the process id and the
 // time the counter started (since); the runbook's two reads are comparable only
-// when both match. The counter is created once per Server (not per listener
-// start), so stopping and starting the listener does not reset it.
+// when both match. The Server counter is created once per Server (not per
+// listener start), and each stage_ui_listeners entry's counter once per entry
+// name, so stopping and starting a listener does not reset either.
+//
+// With stage_ui_listeners entries, proxy and key_probe are per listener and
+// every listener's body also carries "kernel": the kernel-wide sum (each
+// listener's own dials plus the shared callers once). The G3-P read is then
+// kernel.total, never one listener's total.
 //
 // Where it is read: GET /v1/stage-ui/stats on the listener (loopback,
 // unforwarded callers only, like the rest of that body), as "stage_upstream":
@@ -205,6 +211,65 @@ type stageUpstreamStats struct {
 	// primary stage_ui block's body is unchanged (both omitted).
 	Listener string   `json:"listener,omitempty"`
 	Shared   []string `json:"shared,omitempty"`
+	// Kernel is the kernel-wide G3-P reading: every request the kernel sent
+	// toward the Python Stage through ANY listener (review of #793, M1).
+	// Present on every listener's body only when stage_ui_listeners has
+	// entries; absent otherwise, so a single-listener body is unchanged.
+	// The G3-P gate reads Kernel.Total when it is present, never one
+	// listener's total.
+	Kernel *stageUpstreamKernelStats `json:"kernel,omitempty"`
+}
+
+// stageUpstreamKernelStats sums every listener's counter. ByListener is each
+// listener's own proxy + key_probe ("primary" is the stage_ui block); the
+// shared callers are counted once, in Shared. Total = sum(ByListener) +
+// sum(Shared).
+type stageUpstreamKernelStats struct {
+	Total      int64            `json:"total"`
+	ByListener map[string]int64 `json:"by_listener"`
+	Shared     map[string]int64 `json:"shared"`
+}
+
+// stageUIPrimaryListenerName is the primary stage_ui block's name in
+// kernel-wide readings. An entry may not take it.
+const stageUIPrimaryListenerName = "primary"
+
+// ownDials is a counter's own proxy + key_probe (never the shared callers).
+func (c *stageUpstreamCounter) ownDials() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.proxy.Load() + c.keyProbe.Load()
+}
+
+// stageUpstreamKernel is the kernel-wide reading, or nil when there are no
+// stage_ui_listeners entries (the primary's own counter is then the whole
+// kernel, as before). Counters of stopped entries are included: what they
+// sent still went to Python.
+func (s *Server) stageUpstreamKernel() *stageUpstreamKernelStats {
+	if s.cfg == nil || len(s.cfg.StageUIListeners) == 0 {
+		return nil
+	}
+	server := s.stageUpstreamCounter()
+	k := &stageUpstreamKernelStats{
+		ByListener: map[string]int64{stageUIPrimaryListenerName: server.ownDials()},
+		Shared:     map[string]int64{},
+	}
+	for _, caller := range stageUpstreamSharedCallers {
+		k.Shared[caller] = server.slot(caller).Load()
+	}
+	s.stageUIMu.Lock()
+	for name, c := range s.stageUIListenerCounters {
+		k.ByListener[name] = c.ownDials()
+	}
+	s.stageUIMu.Unlock()
+	for _, v := range k.ByListener {
+		k.Total += v
+	}
+	for _, v := range k.Shared {
+		k.Total += v
+	}
+	return k
 }
 
 // snapshot reads the counters. Every caller key is present. On a listener

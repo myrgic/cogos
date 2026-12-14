@@ -544,8 +544,8 @@ func (g *stageGuard) handle(w http.ResponseWriter, r *http.Request) (*http.Reque
 			g.unlock(ip)
 		}
 	}
-	ctx := context.WithValue(r.Context(), stageReqKey{}, &info)
 	info.guard = g
+	ctx := context.WithValue(r.Context(), stageReqKey{}, &info)
 	return r.WithContext(ctx), true
 }
 

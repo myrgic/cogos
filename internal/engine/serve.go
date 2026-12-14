@@ -116,6 +116,10 @@ type Server struct {
 	stageUIListeners        map[string]*stageUIListener
 	stageUIListenerCounters map[string]*stageUpstreamCounter
 	stageGuardLocks         *stageGuardLockouts
+	// oauthTokenLim is the /oauth/token rate limiter, one per Server so every
+	// stage_ui listener shares its budget (serve_oauth_public.go).
+	oauthTokenLim     *oauthPublicLimiter
+	oauthTokenLimOnce sync.Once
 
 	// reconcileDaemon backs GET /v1/reconcile/coherence (First Instruments
 	// Module B, M1-B). nil until SetReconcileDaemon is called — the daemon is

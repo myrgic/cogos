@@ -37,8 +37,21 @@
 //	shared  oauth_notify and supervisor_health (the Server counter; see
 //	        serve_stage_ui_upstream_counter.go for why those are not a
 //	        listener's), the share-link store, the OAuth store, the kernel
-//	        route mux, and the key-guess lockout table (one guessing budget
-//	        per IP across every hostname: the keys are the same keys).
+//	        route mux, the key-guess lockout table (one guessing budget
+//	        per IP across every hostname: the keys are the same keys), and
+//	        the /oauth/token rate limiter (one budget across hostnames).
+//
+// Reading them. GET /v1/stage-ui/stats on any listener carries, once entries
+// exist, stage_upstream.kernel: by_listener (each listener's own proxy +
+// key_probe, "primary" for the stage_ui block, stopped entries included) and
+// shared (counted once), summing to kernel.total. The G3-P gate reads
+// kernel.total. GET /v1/stage/keys/shadow adds a listeners map with each
+// entry's own key-shadow and connector counters. GET /v1/stage-ui/supervisor
+// on an entry answers only an unforwarded loopback caller (it is the Python
+// process's state, not the entry's to publish).
+//
+// Not covered: `cogos node render stage-ui` (stage_ui_render.go) renders and
+// drift-checks the primary stage_ui block only; it knows nothing of entries.
 //
 // Each entry is started and stopped on its own (startStageUIListener,
 // stopStageUIListener). Stopping one closes only its socket; its counter is
@@ -59,6 +72,7 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -67,6 +81,8 @@ import (
 	"regexp"
 	"sort"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // StageUIListenerConfig is one resolved stage_ui_listeners entry.
@@ -77,6 +93,9 @@ type StageUIListenerConfig struct {
 	StageUI StageUIConfig
 	// UpstreamSet records that the entry wrote upstream (required).
 	UpstreamSet bool
+	// DecodeErr is set when the entry could not be decoded; such an entry is
+	// refused at start (logged), and nothing else in kernel.yaml is affected.
+	DecodeErr error
 }
 
 // stageUIListenerSection is one entry of `stage_ui_listeners:`.
@@ -93,13 +112,35 @@ var stageUIListenerNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 // onto cfg. A non-empty list replaces the one before it (so v3: overrides the
 // top level, as a non-empty owned_prefixes does); an empty or absent list
 // leaves it alone.
-func applyStageUIListenersSection(cfg *Config, list []stageUIListenerSection) {
-	if len(list) == 0 {
+//
+// Each entry is decoded on its own (review of #793, S1): a malformed entry
+// (a scalar where a list belongs, an unknown key) is kept as a refused entry
+// carrying DecodeErr, which startStageUIListeners logs, and never makes the
+// whole kernel.yaml fail to decode. A stage_ui_listeners value that is not a
+// list at all is one refused entry.
+func applyStageUIListenersSection(cfg *Config, n yaml.Node) {
+	if n.Kind == 0 {
+		return // absent
+	}
+	if n.Kind != yaml.SequenceNode {
+		cfg.StageUIListeners = []StageUIListenerConfig{{Name: "(stage_ui_listeners)",
+			DecodeErr: fmt.Errorf("stage_ui_listeners: want a list of listener blocks, got a %s", yamlKindName(&n))}}
 		return
 	}
-	out := make([]StageUIListenerConfig, 0, len(list))
-	for i := range list {
-		e := list[i]
+	if len(n.Content) == 0 {
+		return
+	}
+	out := make([]StageUIListenerConfig, 0, len(n.Content))
+	for i, item := range n.Content {
+		var e stageUIListenerSection
+		if err := decodeStageUIListenerStrict(item, &e); err != nil {
+			name := e.Name
+			if name == "" {
+				name = fmt.Sprintf("#%d", i)
+			}
+			out = append(out, StageUIListenerConfig{Name: name, DecodeErr: fmt.Errorf("stage_ui_listeners[%d]: %w", i, err)})
+			continue
+		}
 		sec := e.Section
 		c := &Config{}
 		applyStageUISection(c, &sec)
@@ -108,11 +149,39 @@ func applyStageUIListenersSection(cfg *Config, list []stageUIListenerSection) {
 	cfg.StageUIListeners = out
 }
 
+// decodeStageUIListenerStrict decodes one entry, refusing unknown keys: an
+// added listener is new config, so a typo (e.g. "upsteam: none") must not
+// silently fall back to a default that means Python.
+func decodeStageUIListenerStrict(n *yaml.Node, e *stageUIListenerSection) error {
+	b, err := yaml.Marshal(n)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(e); err != nil {
+		// Best effort for the log line: the name alone.
+		var named struct {
+			Name string `yaml:"name"`
+		}
+		_ = n.Decode(&named)
+		e.Name = named.Name
+		return err
+	}
+	return nil
+}
+
 // validateStageUIListener checks one entry before it starts. The checks the
 // handler makes itself (upstream URL, owned prefixes) run there.
 func validateStageUIListener(e StageUIListenerConfig) error {
+	if e.DecodeErr != nil {
+		return e.DecodeErr
+	}
 	if !stageUIListenerNameRe.MatchString(e.Name) {
 		return fmt.Errorf("stage_ui_listeners: name %q: want [a-z0-9][a-z0-9-]*", e.Name)
+	}
+	if e.Name == stageUIPrimaryListenerName {
+		return fmt.Errorf("stage_ui_listeners: name %q is reserved for the stage_ui block", e.Name)
 	}
 	if e.StageUI.Addr == "" {
 		return fmt.Errorf("stage_ui_listeners[%s]: addr is required", e.Name)
@@ -173,16 +242,45 @@ func (s *Server) startStageUIListeners() {
 		return
 	}
 	seen := map[string]bool{}
+	// An entry may not take an address the primary or an earlier entry is
+	// configured on: if the primary was refused at start, a copy-pasted
+	// entry would otherwise bind the primary's public port under its own
+	// semantics (review of #793, S5). Port 0 (tests) never collides.
+	addrs := map[string]string{}
+	if a := stageUIAddrKey(s.cfg.StageUI.Addr); a != "" {
+		addrs[a] = stageUIPrimaryListenerName
+	}
 	for _, e := range s.cfg.StageUIListeners {
 		if seen[e.Name] {
 			slog.Error("stage-ui: listener disabled", "listener", e.Name, "err", "duplicate name")
 			continue
 		}
 		seen[e.Name] = true
+		if a := stageUIAddrKey(e.StageUI.Addr); a != "" {
+			if other, taken := addrs[a]; taken {
+				slog.Error("stage-ui: listener disabled", "listener", e.Name,
+					"err", fmt.Sprintf("addr %s is already configured for %s", e.StageUI.Addr, other))
+				continue
+			}
+			addrs[a] = e.Name
+		}
 		if err := s.startStageUIListener(e.Name); err != nil {
 			slog.Error("stage-ui: listener disabled", "listener", e.Name, "err", err)
 		}
 	}
+}
+
+// stageUIAddrKey normalises a listen address for the collision check:
+// localhost is 127.0.0.1; "" and port 0 give "" (never a collision).
+func stageUIAddrKey(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" || port == "0" {
+		return ""
+	}
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // stageUIListenerEntry finds the configured entry by name (the first one).
@@ -222,12 +320,21 @@ func (s *Server) startStageUIListener(name string) error {
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()
-	// The supervisor is the Python process's, so its status reads the same
-	// on every listener.
+	// The supervisor is the Python process's. An entry reports its status
+	// only to an operator on the box, never on its public hostname.
 	c.supervisor = s.stageUISupervisorRef
+	c.supervisorStatusSelfOnly = true
 	c.upstreamCounter = s.stageListenerCounter(name, c.Upstream)
+	c.kernelUpstream = s.stageUpstreamKernel
 	c.lockouts = s.stageGuardLockoutTable()
 	c.ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
+	if !isStageUIUpstreamNone(c.Upstream) {
+		// Allowed (a migration step may want it), but it is a Python
+		// dependency the entry's own G3-P total shows and the primary's own
+		// does not: the gate must read stage_upstream.kernel.total.
+		slog.Warn("stage-ui: listener proxies to an upstream; G3-P must read stage_upstream.kernel.total, not one listener",
+			"listener", name, "upstream", c.Upstream)
+	}
 	h, g, err := newStageUIHandlerG(c)
 	if err != nil {
 		return fmt.Errorf("stage_ui_listeners[%s]: %w", name, err)

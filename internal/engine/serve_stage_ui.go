@@ -276,6 +276,15 @@ type StageUIConfig struct {
 	// with the other listeners (serve_stage_ui_listeners.go). Set by
 	// startStageUI to the Server's table; nil gives the guard its own.
 	lockouts *stageGuardLockouts
+
+	// kernelUpstream, when set, supplies the kernel-wide G3-P reading added
+	// to the stats body (nil result = omitted). Set by startStageUI.
+	kernelUpstream func() *stageUpstreamKernelStats
+	// supervisorStatusSelfOnly answers GET /v1/stage-ui/supervisor only to
+	// an unforwarded loopback caller, like stats (set on stage_ui_listeners
+	// entries: the supervisor's state is the Python process's, not theirs to
+	// publish on a second hostname).
+	supervisorStatusSelfOnly bool
 }
 
 // StageUISupervisorConfig is the resolved stage_ui.supervise block: the command
@@ -704,10 +713,16 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 				writeStageKeyRefusal(w, false)
 				return
 			}
-			serveStageUIStats(w, r, tally, upstreamCounter)
+			serveStageUIStats(w, r, tally, upstreamCounter, c.kernelUpstream)
 			return
 		}
 		if clean == stageUISupervisorPath {
+			if c.supervisorStatusSelfOnly {
+				if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info == nil || !info.self || stageUIForwarded(r) {
+					writeStageKeyRefusal(w, false)
+					return
+				}
+			}
 			serveStageUISupervisorStatus(w, r, stageUIInjectedSupervisor(c))
 			return
 		}
@@ -884,7 +899,7 @@ var stageUIKeyedGroup = map[string]bool{"r": true, "k": true, "h": true, "pair":
 
 // serveStageUIStats answers GET /v1/stage-ui/stats from the counters. It runs
 // behind the guard like every other request, and touches no counter itself.
-func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally, up *stageUpstreamCounter) {
+func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally, up *stageUpstreamCounter, kernel func() *stageUpstreamKernelStats) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "stage-ui: stats is GET only", http.StatusMethodNotAllowed)
@@ -892,6 +907,9 @@ func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally, 
 	}
 	s := t.snapshot()
 	s.StageUpstream = up.snapshot()
+	if s.StageUpstream != nil && kernel != nil {
+		s.StageUpstream.Kernel = kernel()
+	}
 	writeJSONResp(w, http.StatusOK, s)
 }
 
@@ -965,9 +983,11 @@ func (s *Server) startStageUI() {
 func (s *Server) startStageUIPrimary() {
 	c := s.cfg.StageUI
 	c.shareLinks = func() *ShareLinkStore { return s.shareLinks }
-	// One G3-P counter per Server: the proxy, the key probe and the
-	// supervisor's health probe all count into it.
+	// The Server counter: the primary's proxy and key probe, and the
+	// Server-wide oauth_notify and supervisor health. With
+	// stage_ui_listeners entries the body also carries the kernel-wide sum.
 	c.upstreamCounter = s.stageUpstreamCounter()
+	c.kernelUpstream = s.stageUpstreamKernel
 	c.lockouts = s.stageGuardLockoutTable()
 
 	// The supervisor comes first: it is what keeps the upstream the listener

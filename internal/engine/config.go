@@ -383,7 +383,9 @@ type kernelConfigSection struct {
 
 	// StageUIListeners is the optional `stage_ui_listeners:` list: more
 	// stage_ui listeners alongside the primary one (serve_stage_ui_listeners.go).
-	StageUIListeners []stageUIListenerSection `yaml:"stage_ui_listeners"`
+	// Held as a raw node and decoded entry by entry, so a malformed entry is
+	// refused alone instead of making LoadConfig drop the whole file.
+	StageUIListeners yaml.Node `yaml:"stage_ui_listeners"`
 
 	// UI is the optional `ui:` block (serve_ui_artifacts.go).
 	UI *uiConfigSection `yaml:"ui"`
