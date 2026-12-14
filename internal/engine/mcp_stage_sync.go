@@ -21,9 +21,13 @@
 //   - work is {busy: false, queued: 0, threads: 0}: the kernel runs no Stage
 //     work threads (delegate_task is not native), which is what Python
 //     answers for a room with none.
-//   - attach_room lists the rooms the room map names whose kernel room
-//     exists. It has no reader for Python's private/archived room prefs (the
-//     metadata legacy bag has none by rule), so it does not filter on them.
+//   - attach_room lists, and every binding resolves to, only the rooms
+//     Python's _attachable admits for the caller: not archived, and not a
+//     private room this connector was not handed (prefs created_by). The
+//     record comes with the room map (StageRoomAccess, written by the
+//     importer at publish time from the stopped STATE); a room without one is
+//     hidden. A guest sees no room until the kernel carries the guest
+//     allowlist (fail closed).
 //   - attach_room mints a KB- binding, not a CW- one (§6), and only where
 //     writes are admitted for the room (group:stage-writes kernel, or the
 //     room's own subject: §5.1 rules a and b). Before the flip it answers

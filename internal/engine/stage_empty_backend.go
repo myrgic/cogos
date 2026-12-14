@@ -125,6 +125,11 @@ func stageSeatOf(ctx context.Context) string {
 	if a.ClientID != "" {
 		return "client:" + a.ClientID
 	}
+	if a.Legacy {
+		// The claude.ai client on the OAuth door: its attribution is the
+		// legacy claude-web surface with no ClientID and no key link (#800).
+		return "oauth:" + stageClaudeWeb
+	}
 	return ""
 }
 
@@ -171,13 +176,57 @@ func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID
 		// the empty Stage, not a gone room.
 		return unknown(ConnectorBindingRefusal{Reason: ConnectorBindingRefusedUnknown, Room: b.Room})
 	}
+	// _room's order (mcp_connector.py:644-675). A guest: a room it may not
+	// reach answers as an unknown binding. The kernel carries no guest
+	// allowlist or membership yet (guest_connector.may_reach), so every room
+	// is unreachable for a guest: fail closed.
+	if a, okA := stageAttributionFromContext(ctx); okA && a.Guest != "" {
+		return unknown(ConnectorBindingRefusal{Reason: ConnectorBindingRefusedUnknown, Room: b.Room})
+	}
+	acc, known := r.roomMap.Access(b.Room)
+	gone := "room " + b.Room + " is gone; re-attach"
+	if known && acc.Archived {
+		// An archived room left ROOMS; Python then says archived, not gone.
+		return StageBinding{}, "room " + b.Room + " is archived (closed, not deleted); it cannot be used until it is unarchived"
+	}
 	if !ok || r.rooms == nil {
-		return StageBinding{}, "room " + b.Room + " is gone; re-attach"
+		return StageBinding{}, gone
 	}
 	if _, exists := r.rooms.Heads(kernelRoom); !exists {
-		return StageBinding{}, "room " + b.Room + " is gone; re-attach"
+		return StageBinding{}, gone
+	}
+	// Re-checked on every use: a private room this seat was not handed
+	// answers exactly as a gone room (no oracle for which private ids exist).
+	if !stageRoomVisible(ctx, acc, known) {
+		return StageBinding{}, gone
 	}
 	return StageBinding{RoomID: kernelRoom, Session: b.Session, PythonRoom: b.Room, BoardHash: b.BoardHash}, ""
+}
+
+// stageRoomVisible is Python's _attachable for a mapped room
+// (mcp_connector.py:840-849): not archived, and either not private or handed
+// over to this connector by the created_by mark (_created_by_claude_web: the
+// mark equals _creator_mark, which is "claude-web" (the attribution's by) on
+// the claude.ai path and the OAuth client_id for any other client; "" never
+// matches). A guest reaches only its allowlisted rooms it is a member of,
+// which the kernel does not carry yet, so a guest sees none. Unknown is
+// hidden: no record, or no door attribution.
+func stageRoomVisible(ctx context.Context, acc StageRoomAccess, known bool) bool {
+	if !known || acc.Archived {
+		return false
+	}
+	a, ok := stageAttributionFromContext(ctx)
+	if !ok || a.Guest != "" {
+		return false
+	}
+	if !acc.Private {
+		return true
+	}
+	mark := a.ClientID
+	if a.Legacy {
+		mark = a.By
+	}
+	return mark != "" && acc.CreatedBy == mark
 }
 
 // TouchStageBinding implements StageBindingTable: Python's _touch_binding,
@@ -201,10 +250,11 @@ func (r *stageMappedBindings) SetStageBindingBoardHash(ctx context.Context, bind
 	_ = tbl.SetBoardHash(bindingID, stageBindingCaller(ctx), hash)
 }
 
-// StageRooms implements StageBindingTable: every room the map names whose
-// kernel room exists, in the map's order (sorted Python ids), with the title
-// it was created under.
-func (r *stageMappedBindings) StageRooms(context.Context) []StageRoomRef {
+// StageRooms implements StageBindingTable: every room the map names that this
+// caller may see (stageRoomVisible: not archived, not a private room it was
+// not handed) and whose kernel room exists, in the map's order (sorted Python
+// ids), with the title it was created under.
+func (r *stageMappedBindings) StageRooms(ctx context.Context) []StageRoomRef {
 	if r == nil || r.rooms == nil || !r.roomMap.Written() {
 		return nil
 	}
@@ -212,6 +262,9 @@ func (r *stageMappedBindings) StageRooms(context.Context) []StageRoomRef {
 	for _, py := range r.roomMap.PythonRoomIDs() {
 		k, ok := r.roomMap.Lookup(py)
 		if !ok {
+			continue
+		}
+		if acc, known := r.roomMap.Access(py); !stageRoomVisible(ctx, acc, known) {
 			continue
 		}
 		spec, ok := r.rooms.Spec(k)
@@ -233,6 +286,9 @@ func (r *stageMappedBindings) MintStageBinding(ctx context.Context, pythonRoom, 
 	}
 	if !r.writesAdmitted(pythonRoom) {
 		return "", stageImportInProcess
+	}
+	if acc, known := r.roomMap.Access(pythonRoom); !stageRoomVisible(ctx, acc, known) {
+		return "", "room " + pythonRoom + " is gone; re-attach"
 	}
 	caller := stageBindingCaller(ctx)
 	if caller.Seat == "" {

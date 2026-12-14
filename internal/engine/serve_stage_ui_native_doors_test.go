@@ -357,7 +357,8 @@ func TestNativeDoors_MapNamesOnlyItsRooms(t *testing.T) {
 	}
 
 	// The map names r-one (-> roomA) and r-three (-> a kernel room that does not exist).
-	if err := f.s.StageRoomMap().Write(testAttemptA, map[string]string{"r-one": f.roomA, "r-three": "no-such-room"}, "test"); err != nil {
+	if err := f.s.StageRoomMap().WriteWithAccess(testAttemptA, map[string]string{"r-one": f.roomA, "r-three": "no-such-room"},
+		map[string]StageRoomAccess{"r-one": {}, "r-three": {}}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if got := post("CW-1A2B"); !strings.Contains(got, stageImportInProcess) {

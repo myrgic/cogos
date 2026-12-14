@@ -262,7 +262,7 @@ func TestNativeDoors_ToolCallAttributionMatchesPresentingKey(t *testing.T) {
 	if _, err := tbl.Import(ConnectorBindingImport{IDHash: tbl.IDHash("CW-1A2B"), Room: "r-one", LastUsedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.StageRoomMap().Write(testAttemptA, map[string]string{"r-one": f.roomA}, "test"); err != nil {
+	if err := f.s.StageRoomMap().WriteWithAccess(testAttemptA, map[string]string{"r-one": f.roomA}, map[string]StageRoomAccess{"r-one": {}}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.own.Set(StageWritesSubject, StageOwnerKernel, 0, "test", "attribution test"); err != nil {

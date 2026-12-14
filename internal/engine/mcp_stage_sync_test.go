@@ -104,7 +104,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 		t.Fatal(err)
 	}
 	f.rm = NewStageRoomMap(t.TempDir())
-	if err := f.rm.Write(testAttemptA, map[string]string{syncPyRoom: kroom}, "test"); err != nil {
+	if err := f.rm.WriteWithAccess(testAttemptA, map[string]string{syncPyRoom: kroom}, map[string]StageRoomAccess{syncPyRoom: {}}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if f.own, err = OpenStageOwnershipStore(""); err != nil {
@@ -715,5 +715,229 @@ func TestAppendStageLine_UniqueRevsUnderConcurrency(t *testing.T) {
 	}
 	if len(seen) != 16 {
 		t.Errorf("%d distinct revs, want 16", len(seen))
+	}
+}
+
+// ─── visibility: private, handed-over and archived rooms ─────────────────
+
+// visFixture maps six Python rooms, each with the visibility record the
+// importer reads from STATE (or none), and imports one CW- binding per room
+// plus one for a room the map does not name.
+type visFixture struct {
+	*syncFixture
+	ids map[string]string // python room -> kernel room
+}
+
+var visRooms = map[string]struct {
+	title string
+	acc   *StageRoomAccess
+}{
+	"aaaa01": {"Open room", &StageRoomAccess{}},
+	"bbbb02": {"Chaz private", &StageRoomAccess{Private: true}},
+	"cccc03": {"Made by claude-web", &StageRoomAccess{Private: true, CreatedBy: stageClaudeWeb}},
+	"dddd04": {"Made by Dot", &StageRoomAccess{Private: true, CreatedBy: "https://chatgpt.com/cog-dot"}},
+	"eeee05": {"Archived room", &StageRoomAccess{Archived: true}},
+	"ffff06": {"No record", nil},
+}
+
+func newVisFixture(t *testing.T) *visFixture {
+	t.Helper()
+	f := newSyncFixture(t)
+	v := &visFixture{syncFixture: f, ids: map[string]string{}}
+	entries := map[string]string{}
+	access := map[string]StageRoomAccess{}
+	for py, r := range visRooms {
+		k, _, err := f.rooms.CreateRoom("vis-"+py, r.title, RoomCaller{Actor: "chaz"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.rooms.AppendLines(k, []map[string]any{{"id": "m-" + py, "rev": 1, "kind": "me", "by": "chaz", "text": "hi " + py, "ts": 1}}, RoomCaller{Admin: true}); err != nil {
+			t.Fatal(err)
+		}
+		v.ids[py], entries[py] = k, k
+		if r.acc != nil {
+			access[py] = *r.acc
+		}
+	}
+	// A fresh map holding only these rooms (the base fixture's map is replaced).
+	f.rm = NewStageRoomMap(t.TempDir())
+	if err := f.rm.WriteWithAccess(testAttemptA, entries, access, "test"); err != nil {
+		t.Fatal(err)
+	}
+	f.m.SetStageBackend(&StageBackend{
+		Rooms:          f.rooms,
+		Bindings:       &stageMappedBindings{bindings: f.table, roomMap: f.rm, rooms: f.rooms, mayWrite: f.own.KernelMayWrite},
+		Attribute:      stageAttributionFromContext,
+		KernelMayWrite: f.own.KernelMayWrite,
+		Now:            f.clock,
+	})
+	tbl := f.table()
+	for py := range visRooms {
+		if _, err := tbl.Import(ConnectorBindingImport{IDHash: tbl.IDHash(visBinding(py)), Room: py, LastUsedAt: f.clock()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tbl.Import(ConnectorBindingImport{IDHash: tbl.IDHash("CW-9999"), Room: "nnnn07", LastUsedAt: f.clock()}); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// visBinding is the CW- id imported for a room: CW-AA01 for aaaa01.
+func visBinding(py string) string { return "CW-" + strings.ToUpper(py[:2]+py[4:]) }
+
+// dotSeat is a non-claude.ai OAuth seat as the OAuth door (#800) attributes
+// it: not legacy, the client recorded as ClientID.
+func dotSeat() context.Context {
+	return withStageAttribution(context.Background(), StageAttribution{By: "connector", Source: "connector",
+		ClientID: "https://chatgpt.com/cog-dot", Origin: map[string]any{"client_id": "https://chatgpt.com/cog-dot"}})
+}
+
+// claudeOAuthSeat is the claude.ai client on the OAuth door: the legacy
+// claude-web attribution with no ClientID and no key link.
+func claudeOAuthSeat() context.Context {
+	return withStageAttribution(context.Background(), StageAttribution{Legacy: true, Who: stageClaudeWeb, By: stageClaudeWeb, Source: stageClaudeWeb})
+}
+
+// attach_room lists exactly the rooms Python's _attachable admits for the
+// caller, and answers a hidden room's id exactly as a nonexistent one.
+func TestStageVisibility_AttachRoomListsOnlyWhatPythonWould(t *testing.T) {
+	v := newVisFixture(t)
+	web := seat("link-web")
+	list := `"rooms": [{"id": "aaaa01", "title": "Open room"}, {"id": "cccc03", "title": "Made by claude-web"}]`
+	if got := v.attach(web, map[string]any{}); !strings.Contains(got, list) || !strings.Contains(got, "which room?") {
+		t.Fatalf("claude-web's room list: %s\nwant %s", got, list)
+	}
+	if got := v.attach(dotSeat(), map[string]any{}); !strings.Contains(got, `"rooms": [{"id": "aaaa01", "title": "Open room"}, {"id": "dddd04", "title": "Made by Dot"}]`) {
+		t.Errorf("Dot's room list: %s", got)
+	}
+	nonexistent := v.attach(web, map[string]any{"room": "zzzz99"})
+	for _, hidden := range []string{"bbbb02", "dddd04", "eeee05", "ffff06"} {
+		got := v.attach(web, map[string]any{"room": hidden})
+		if strings.ReplaceAll(got, hidden, "zzzz99") != nonexistent {
+			t.Errorf("attach to hidden %s = %s\nwant the nonexistent-room answer %s", hidden, got, nonexistent)
+		}
+	}
+	// A title names only a visible room.
+	if got := v.attach(web, map[string]any{"title": "Chaz private"}); !strings.HasPrefix(got, `{"error": "no room titled 'Chaz private'"`) {
+		t.Errorf("title of a hidden room: %s", got)
+	}
+	// Minting is refused for a hidden room even when called directly.
+	v.flip()
+	res := v.m.stageReady().b.Bindings.(StageBindingTable)
+	if id, errText := res.MintStageBinding(web, "bbbb02", ""); id != "" || errText == "" {
+		t.Errorf("mint on a hidden room = %q %q", id, errText)
+	}
+	if got := v.attach(web, map[string]any{"room": "cccc03"}); !kbIDRe.MatchString(got) {
+		t.Errorf("attach to the handed-over private room = %s", got)
+	}
+}
+
+// A binding on a private room this seat was not handed answers exactly as a
+// binding on a room that does not exist; an archived room answers Python's
+// archived text; a handed-over private room serves.
+func TestStageVisibility_BindingsFollowTheSameRule(t *testing.T) {
+	v := newVisFixture(t)
+	v.flip()
+	web := seat("link-web")
+	gone := func(py, text string) string { return strings.ReplaceAll(text, "nnnn07", py) }
+	nonexistentSync := v.sync(web, map[string]any{"binding_id": "CW-9999"})
+	nonexistentPost := v.m.stagePostMessageText(web, stagePostIn{BindingID: "CW-9999", Text: "x", Turn: "none"})
+	if nonexistentSync != stageErr("room nnnn07 is gone; re-attach", false) {
+		t.Fatalf("unmapped room: %s", nonexistentSync)
+	}
+	for _, py := range []string{"bbbb02", "dddd04", "ffff06"} {
+		id := visBinding(py)
+		if got := v.sync(web, map[string]any{"binding_id": id}); got != gone(py, nonexistentSync) {
+			t.Errorf("stage_sync on hidden %s = %s", py, got)
+		}
+		if got := v.m.stagePostMessageText(web, stagePostIn{BindingID: id, Text: "x", Turn: "none"}); got != gone(py, nonexistentPost) {
+			t.Errorf("post_message on hidden %s = %s", py, got)
+		}
+	}
+	archived := stageErr("room eeee05 is archived (closed, not deleted); it cannot be used until it is unarchived", false)
+	if got := v.sync(web, map[string]any{"binding_id": visBinding("eeee05")}); got != archived {
+		t.Errorf("stage_sync on an archived room = %s\nwant %s", got, archived)
+	}
+	if got := v.m.stagePostMessageText(web, stagePostIn{BindingID: visBinding("eeee05"), Text: "x", Turn: "none"}); got != archived {
+		t.Errorf("post_message on an archived room = %s", got)
+	}
+	for _, py := range []string{"aaaa01", "cccc03"} {
+		if o := decodeSync(t, v.sync(web, map[string]any{"binding_id": visBinding(py)})); len(o.Inbox) != 1 {
+			t.Errorf("visible %s: %+v", py, o)
+		}
+	}
+	// Dot was handed dddd04, not cccc03.
+	if o := decodeSync(t, v.sync(dotSeat(), map[string]any{"binding_id": visBinding("dddd04")})); len(o.Inbox) != 1 {
+		t.Errorf("Dot on its own private room: %+v", o)
+	}
+	if got := v.sync(dotSeat(), map[string]any{"binding_id": visBinding("cccc03")}); got != stageErr("room cccc03 is gone; re-attach", false) {
+		t.Errorf("Dot on claude-web's private room = %s", got)
+	}
+	// A guest reaches nothing until the kernel carries the guest allowlist:
+	// every binding is unknown to it.
+	guest := withStageAttribution(context.Background(), StageAttribution{Guest: "vroku", By: "vroku"})
+	if got := v.sync(guest, map[string]any{"binding_id": visBinding("aaaa01")}); got != stageErr(StageUnknownBinding(visBinding("aaaa01")), false) {
+		t.Errorf("guest = %s", got)
+	}
+	if got := v.attach(guest, map[string]any{}); !strings.Contains(got, `"rooms": []`) {
+		t.Errorf("guest room list = %s", got)
+	}
+}
+
+// The OAuth door's seats (#800): a non-claude.ai client is seat
+// client:<ClientID>, the claude.ai client the legacy oauth:claude-web seat.
+// Each mints and uses its own KB- binding, and neither resolves the other's
+// or a key-door seat's.
+func TestStageVisibility_OAuthSeatsMintAndHoldTheirOwnBindings(t *testing.T) {
+	v := newVisFixture(t)
+	v.flip()
+	if s := stageSeatOf(dotSeat()); s != "client:https://chatgpt.com/cog-dot" {
+		t.Fatalf("Dot's seat = %q", s)
+	}
+	if s := stageSeatOf(claudeOAuthSeat()); s != "oauth:claude-web" {
+		t.Fatalf("claude.ai OAuth seat = %q", s)
+	}
+	seats := map[string]context.Context{"dot": dotSeat(), "claude": claudeOAuthSeat(), "key": seat("link-web")}
+	ids := map[string]string{}
+	for name, ctx := range seats {
+		got := v.attach(ctx, map[string]any{"room": "aaaa01"})
+		mm := kbIDRe.FindStringSubmatch(got)
+		if mm == nil {
+			t.Fatalf("%s attach = %s", name, got)
+		}
+		ids[name] = mm[1]
+	}
+	for holder, id := range ids {
+		for name, ctx := range seats {
+			got := v.sync(ctx, map[string]any{"binding_id": id})
+			if ok := !strings.Contains(got, `"error"`); ok != (holder == name) {
+				t.Errorf("%s's KB- binding presented by %s: %s", holder, name, got)
+			}
+		}
+	}
+}
+
+func TestStageRoomMap_AccessReplaysAndFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	m := NewStageRoomMap(root)
+	acc := map[string]StageRoomAccess{"r-one": {Private: true, CreatedBy: "claude-web"}, "r-two": {Archived: true}}
+	if err := m.WriteWithAccess(testAttemptA, map[string]string{"r-one": "k1", "r-two": "k2", "r-three": "k3"}, acc, "t"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := OpenStageRoomMap(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for py, want := range acc {
+		if got, ok := again.Access(py); !ok || got != want {
+			t.Errorf("replayed access %s = %+v %v, want %+v", py, got, ok, want)
+		}
+	}
+	if _, ok := again.Access("r-three"); ok {
+		t.Error("a room written without a record must have none (hidden)")
+	}
+	if err := NewStageRoomMap("").WriteWithAccess(testAttemptA, map[string]string{"a": "b"}, map[string]StageRoomAccess{"zz": {}}, "t"); err == nil {
+		t.Error("a record for a room the map does not name must be refused")
 	}
 }

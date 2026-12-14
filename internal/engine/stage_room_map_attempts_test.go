@@ -688,15 +688,17 @@ func TestStageBackend_ResolverFollowsAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{cfg: makeConfig(t, root), roomBoard: rooms}
+	// A claude-web seat on the key door (a room needs a door's attribution to be visible).
+	seatCtx := withStageAttribution(context.Background(), StageAttribution{Legacy: true, By: stageClaudeWeb})
 	res := &stageMappedBindings{bindings: func() *ConnectorBindingStore { return tbl }, roomMap: s.StageRoomMap(), rooms: rooms}
-	resolve := func() (StageBinding, string) { return res.ResolveStageBinding(context.Background(), "CW-1A2B") }
+	resolve := func() (StageBinding, string) { return res.ResolveStageBinding(seatCtx, "CW-1A2B") }
 
 	_, noMap := resolve()
 	if !strings.Contains(noMap, "unknown binding") || !strings.Contains(noMap, "call attach_room first") {
 		t.Fatalf("no map yet: %q", noMap)
 	}
 
-	if err := s.StageRoomMap().Write(testAttemptA, map[string]string{"r-one": roomA}, "test"); err != nil {
+	if err := s.StageRoomMap().WriteWithAccess(testAttemptA, map[string]string{"r-one": roomA}, map[string]StageRoomAccess{"r-one": {}}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if b, refusal := resolve(); refusal != "" || b.RoomID != roomA {
@@ -712,11 +714,11 @@ func TestStageBackend_ResolverFollowsAttempts(t *testing.T) {
 	// After a restart: a new Server replays the bucket and is still empty.
 	s2 := &Server{cfg: makeConfig(t, root), roomBoard: rooms}
 	res2 := &stageMappedBindings{bindings: func() *ConnectorBindingStore { return tbl }, roomMap: s2.StageRoomMap(), rooms: rooms}
-	if _, refusal := res2.ResolveStageBinding(context.Background(), "CW-1A2B"); refusal != noMap {
+	if _, refusal := res2.ResolveStageBinding(seatCtx, "CW-1A2B"); refusal != noMap {
 		t.Fatalf("after a restart: %q, want %q", refusal, noMap)
 	}
 
-	if err := s.StageRoomMap().Write(testAttemptB, map[string]string{"r-one": roomB}, "test"); err != nil {
+	if err := s.StageRoomMap().WriteWithAccess(testAttemptB, map[string]string{"r-one": roomB}, map[string]StageRoomAccess{"r-one": {}}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if b, refusal := resolve(); refusal != "" || b.RoomID != roomB {
@@ -724,7 +726,7 @@ func TestStageBackend_ResolverFollowsAttempts(t *testing.T) {
 	}
 	s3 := &Server{cfg: makeConfig(t, root), roomBoard: rooms}
 	res3 := &stageMappedBindings{bindings: func() *ConnectorBindingStore { return tbl }, roomMap: s3.StageRoomMap(), rooms: rooms}
-	if b, refusal := res3.ResolveStageBinding(context.Background(), "CW-1A2B"); refusal != "" || b.RoomID != roomB {
+	if b, refusal := res3.ResolveStageBinding(seatCtx, "CW-1A2B"); refusal != "" || b.RoomID != roomB {
 		t.Fatalf("under B after a restart: %+v %q", b, refusal)
 	}
 }
