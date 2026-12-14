@@ -90,14 +90,24 @@ const (
 	oauthConsentDecisionDeny    = "deny"
 )
 
+// nativeConsentOn is the single answer to "is native consent on": OAuth enabled
+// AND oauth.native_consent true. Route registration, the grant-gate exemption
+// and the authorize branch that skips the stage notice all ask this, so they
+// cannot disagree about whether the surface exists.
+func (s *Server) nativeConsentOn() bool {
+	return s.cfg != nil && s.cfg.OAuth.Enabled && s.cfg.OAuth.NativeConsent
+}
+
 // isOAuthNativeConsentRequest reports whether r is one of the two native
 // consent routes AND native consent is switched on. The grant gate lets exactly
 // these through (they authenticate inside their handlers, with a device
 // credential a grant gate would refuse by name). With the switch off this is
 // always false, so the gate treats /v1/oauth/consent/* exactly as it always
-// has: gated, and 404 behind the gate.
+// has: gated, and 404 behind the gate. The {id} segment must match the request
+// id pattern, so "..", ".", percent-encoded forms, an empty or over-long id
+// never earn the exemption.
 func (s *Server) isOAuthNativeConsentRequest(r *http.Request) bool {
-	if s.cfg == nil || !s.cfg.OAuth.Enabled || !s.cfg.OAuth.NativeConsent {
+	if !s.nativeConsentOn() {
 		return false
 	}
 	p := r.URL.Path
@@ -109,15 +119,15 @@ func (s *Server) isOAuthNativeConsentRequest(r *http.Request) bool {
 			return false
 		}
 		id := p[len(oauthConsentAnswerPrefix) : len(p)-len(oauthConsentAnswerSuffix)]
-		return id != "" && !strings.Contains(id, "/")
+		return id != "" && oauthRequestIDRe.MatchString(id)
 	}
 	return false
 }
 
 // registerOAuthNativeConsentRoutes registers the two routes. No-op unless
-// oauth.native_consent is true.
+// nativeConsentOn.
 func (s *Server) registerOAuthNativeConsentRoutes(mux *http.ServeMux) {
-	if s.cfg == nil || !s.cfg.OAuth.NativeConsent {
+	if !s.nativeConsentOn() {
 		return
 	}
 	s.route(mux, "GET "+oauthConsentPendingPath, s.handleOAuthConsentPending)
@@ -158,6 +168,23 @@ func (s *Server) oauthConsentDevice(w http.ResponseWriter, r *http.Request) (*Sh
 		return nil, false
 	}
 	return l, true
+}
+
+// oauthConsentDeviceLive is the device condition the answer path needs, as a
+// predicate so the first check and the re-check under the lock are one rule:
+// a live device link of the grant's actor, with the owner role.
+func oauthConsentDeviceLive(l *ShareLink) bool {
+	return l != nil && l.Kind == ShareLinkKindDevice && l.Actor == oauthActor && l.Role == "owner"
+}
+
+// oauthConsentDeviceRecheck resolves dev again by its link hash, under the
+// authorization state lock, and reports whether it is still the same live owner
+// device. Lock order: the caller holds oauthASState.mu, then this takes the
+// share-link store's RLock (ResolveHash). The share-link store never calls back
+// into oauth state, so no path takes the two in the opposite order.
+func (s *Server) oauthConsentDeviceRecheck(dev *ShareLink) bool {
+	cur, ok := s.shareLinks.ResolveHash(dev.IntegrityHash)
+	return ok && cur.LinkID == dev.LinkID && oauthConsentDeviceLive(cur)
 }
 
 // ─── text sanitising ─────────────────────────────────────────────────────────
@@ -309,8 +336,20 @@ func (s *Server) handleOAuthConsentAnswer(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if st.consentAfterCheck != nil { // test seam only; nil in production
+		st.consentAfterCheck()
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	// Re-check the device under the lock, before any state change (an approve
+	// or a deny). The credential was verified a moment ago, outside the lock; a
+	// revoke or expiry in between must not let it change the request. A failed
+	// re-check answers like an unknown credential and leaves the request pending.
+	if !s.oauthConsentDeviceRecheck(dev) {
+		writeJSONError(w, http.StatusUnauthorized, "invalid_device_credential",
+			"the credential is not a live paired device (missing, expired or revoked)")
+		return
+	}
 	req, derr := s.oauthPendingLocked(st, r.PathValue("id"))
 	if derr != nil {
 		derr.write(w)

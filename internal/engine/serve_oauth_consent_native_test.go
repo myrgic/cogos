@@ -618,7 +618,7 @@ func TestOAuthNativeConsent_RateLimitPerDevice(t *testing.T) {
 
 func TestOAuthNativeConsent_ClientNameIsSanitisedAndMarkedAClaim(t *testing.T) {
 	env := newNativeConsentEnv(t, true)
-	evil := "Cl‮aude​\x00\x1b[31m \"Official\"\n“Approve”    Anthropic " + strings.Repeat("x", 200)
+	evil := "Cl\u202eaude\u200b\x00\x1b[31m \"Official\"\n“Approve”   \u00a0Anthropic " + strings.Repeat("x", 200)
 	env.cimd.setHandler(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		b, _ := json.Marshal(map[string]any{
@@ -653,9 +653,9 @@ func TestOAuthCleanText(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"Claude", "Claude"},
 		{"  a \t b\n c  ", "a b c"}, // tab and newline are control: dropped, not spaced
-		{"x‮y​z", "xyz"},
+		{"x\u202ey\u200bz", "xyz"},
 		{"“quoted” \"too\" 'and' `this`", "quoted too and this"},
-		{"a b", "ab"},
+		{"a\u00a0b", "ab"},
 		{"", ""},
 		{strings.Repeat("é", 50), strings.Repeat("é", 40)},
 	}
@@ -695,6 +695,69 @@ func TestOAuthNativeConsent_NotOnThePublicListenerAndGrantRoutesUnchanged(t *tes
 	if sc, body := env.post(t, "/v1/oauth/requests/"+res.RequestID+"/deny", env.consentToken(t), map[string]string{}); sc != 200 {
 		t.Errorf("grant-gated deny = %d %s", sc, body)
 	}
+
+	// The {id} segment must match the request-id pattern for the exemption to
+	// apply. Each of these must be refused by the GATE (never reach the handler):
+	// no credential -> the gate's 401 missing_grant; a device credential -> the
+	// gate's 403 share_link_not_grant. A mux redirect or 404 is also acceptable.
+	for _, c := range []struct{ name, id string }{
+		{"dot-dot", ".."},
+		{"dot", "."},
+		{"percent-encoded dot-dot", "%2e%2e"},
+		{"empty id", ""},
+		{"65-character id", strings.Repeat("a", 65)},
+		{"slash-encoded id", "oar%2Fx"},
+	} {
+		path := "/v1/oauth/consent/" + c.id + "/answer"
+		answer := map[string]string{"user_code": "ABCDEF", "decision": "approve"}
+		for _, cred := range []struct {
+			name, tok, errType string
+			want               int
+		}{
+			{"no credential", "", "missing_grant", http.StatusUnauthorized},
+			{"device credential", nativeDeviceToken, "share_link_not_grant", http.StatusForbidden},
+		} {
+			code, body, _ := env.rawCallNoRedirect(t, "POST", path, cred.tok, answer)
+			switch {
+			case code == cred.want:
+				if got := tokenGrantErr(t, body); got != cred.errType {
+					t.Errorf("%s / %s: %d %s, want the gate's %s", c.name, cred.name, code, body, cred.errType)
+				}
+			case code == http.StatusMovedPermanently || code == http.StatusTemporaryRedirect ||
+				code == http.StatusPermanentRedirect || code == http.StatusNotFound:
+				// the mux's own answer; the handler was not reached
+			default:
+				t.Errorf("%s / %s: %d %s, want the gate's refusal or the mux's redirect/404", c.name, cred.name, code, body)
+			}
+		}
+	}
+}
+
+// rawCallNoRedirect sends one request with the credential in X-Cogos-Grant (when
+// tok is not empty) and follows no redirects, so a mux redirect shows as itself.
+func (e *oauthAuthzEnv) rawCallNoRedirect(t *testing.T, method, path, tok string, body any) (int, string, http.Header) {
+	t.Helper()
+	var rd io.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		rd = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, e.ts.URL+path, rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok != "" {
+		req.Header.Set(GrantHeaderName, tok)
+	}
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), resp.Header
 }
 
 // The notify seam stays what it was: when native consent is OFF and a test (or
@@ -709,5 +772,198 @@ func TestOAuthNativeConsent_OffKeepsTheNotifySeam(t *testing.T) {
 	res := env.startFlow(t)
 	if len(got) != 1 || got[0].RequestID != res.RequestID {
 		t.Fatalf("seam saw %+v", got)
+	}
+}
+
+// ─── the switch and the device, together ─────────────────────────────────────
+
+// newNativeConsentEnvOAuthOff is newNativeConsentEnv with oauth.enabled FALSE and
+// native_consent TRUE: the switch alone must not open anything.
+func newNativeConsentEnvOAuthOff(t *testing.T) *oauthAuthzEnv {
+	t.Helper()
+	root := makeWorkspace(t)
+	cfg := makeConfig(t, root)
+	cfg.WriteRouteGrantAuthDisabled = false
+	cfg.OAuth = OAuthConfig{Enabled: false, Issuer: "https://stage.example.test", Resource: testResource, NativeConsent: true}
+	srv := NewServer(cfg, makeNucleus("Test", "unit-tester"), NewProcess(cfg, makeNucleus("Test", "unit-tester")))
+	env := &oauthAuthzEnv{srv: srv}
+	env.deviceLink = env.pairDevice(t, testDeviceHash)
+	env.ts = httptest.NewServer(srv.Handler())
+	t.Cleanup(env.ts.Close)
+	return env
+}
+
+func TestOAuthNativeConsent_OAuthDisabledSwitchOn(t *testing.T) {
+	env := newNativeConsentEnvOAuthOff(t)
+	if env.srv.nativeConsentOn() {
+		t.Fatal("nativeConsentOn is true with oauth.enabled false")
+	}
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", "/v1/oauth/consent/pending", nil},
+		{"POST", "/v1/oauth/consent/oar-0000000000000000/answer", map[string]string{"user_code": "ABCDEF", "decision": "approve"}},
+	} {
+		// A neighbouring path that does not exist: the reference answer.
+		ctrl := strings.Replace(c.path, "/consent/", "/never-existed/", 1)
+		for _, cred := range []struct {
+			name, tok string
+			want      int
+			errType   string
+		}{
+			{"no credential", "", http.StatusUnauthorized, "missing_grant"},
+			{"device credential", nativeDeviceToken, http.StatusForbidden, "share_link_not_grant"},
+		} {
+			code, body, _ := env.consentCall(t, c.method, c.path, cred.tok, c.body)
+			ccode, cbody, _ := env.consentCall(t, c.method, ctrl, cred.tok, c.body)
+			if code != cred.want || tokenGrantErr(t, body) != cred.errType {
+				t.Errorf("%s %s with %s = %d %s, want the gate's %d %s", c.method, c.path, cred.name, code, body, cred.want, cred.errType)
+			}
+			if code != ccode || tokenGrantErr(t, body) != tokenGrantErr(t, cbody) {
+				t.Errorf("%s %s with %s = %d %s, but the nonexistent path answers %d %s", c.method, c.path, cred.name, code, body, ccode, cbody)
+			}
+		}
+	}
+	if env.srv.oauth != nil && env.srv.oauth.Len() != 0 {
+		t.Fatal("a probe created a grant")
+	}
+}
+
+// ─── device re-check under the lock ──────────────────────────────────────────
+
+func TestOAuthNativeConsent_DeviceRevokedBeforeApprove(t *testing.T) {
+	env := newNativeConsentEnv(t, true)
+	env.pairDevice(t, sha256Hex(nativeOtherToken)) // a second live owner device
+	res := env.startFlow(t)
+	if code, cards, body := env.pendingList(t, nativeDeviceToken); code != 200 || len(cards) != 1 {
+		t.Fatalf("pending = %d %s", code, body)
+	}
+
+	// Revoke the answering device after its credential was checked and before
+	// the answer takes the authorization lock.
+	env.state.consentAfterCheck = func() {
+		if _, err := env.srv.shareLinks.Revoke(env.deviceLink.LinkID); err != nil {
+			t.Errorf("revoke: %v", err)
+		}
+	}
+	sc, body := env.answer(t, nativeDeviceToken, res.RequestID, res.UserCode, "approve")
+	env.state.consentAfterCheck = nil
+	if sc != http.StatusUnauthorized || !strings.Contains(body, "invalid_device_credential") {
+		t.Fatalf("approve by a device revoked mid-request = %d %s, want 401 invalid_device_credential", sc, body)
+	}
+	if env.reqStatus(res.RequestID) != oauthReqPending || env.srv.oauth.Len() != 0 {
+		t.Fatal("a revoked device changed the request or minted a grant")
+	}
+	// A live owner device can still approve the same request.
+	if sc, body := env.answer(t, nativeOtherToken, res.RequestID, res.UserCode, "approve"); sc != 200 {
+		t.Fatalf("a different live device after the revoke = %d %s", sc, body)
+	}
+	if env.srv.oauth.Len() != 1 {
+		t.Fatalf("grants = %d, want 1 from the live device", env.srv.oauth.Len())
+	}
+}
+
+// ─── credential transports and precedence ────────────────────────────────────
+
+// rawCallHdr sends one request with exactly the headers in hdr and follows no
+// redirects.
+func (e *oauthAuthzEnv) rawCallHdr(t *testing.T, method, path string, hdr http.Header, body any) (int, string) {
+	t.Helper()
+	var rd io.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		rd = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, e.ts.URL+path, rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, vs := range hdr {
+		req.Header[k] = vs
+	}
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestOAuthNativeConsent_CredentialTransports(t *testing.T) {
+	env := newNativeConsentEnv(t, true)
+	transports := []struct {
+		name string
+		set  func(h http.Header, tok string)
+	}{
+		{"X-Cogos-Grant", func(h http.Header, tok string) { h.Set(GrantHeaderName, tok) }},
+		{"Authorization Bearer", func(h http.Header, tok string) { h.Set("Authorization", "Bearer "+tok) }},
+		{"x-api-key", func(h http.Header, tok string) { h.Set("x-api-key", tok) }},
+	}
+	for _, tr := range transports {
+		t.Run(tr.name, func(t *testing.T) {
+			h := http.Header{}
+			tr.set(h, nativeDeviceToken)
+			res := env.startFlow(t)
+			if code, body := env.rawCallHdr(t, "GET", "/v1/oauth/consent/pending", h, nil); code != 200 || !strings.Contains(body, res.RequestID) {
+				t.Fatalf("pending via %s = %d %s", tr.name, code, body)
+			}
+			code, body := env.rawCallHdr(t, "POST", "/v1/oauth/consent/"+res.RequestID+"/answer", h,
+				map[string]string{"user_code": res.UserCode, "decision": "approve"})
+			if code != 200 || !strings.Contains(body, `"status":"approved"`) {
+				t.Fatalf("answer via %s = %d %s", tr.name, code, body)
+			}
+		})
+	}
+}
+
+func TestOAuthNativeConsent_CredentialPrecedence(t *testing.T) {
+	env := newNativeConsentEnv(t, true)
+	env.importLink(t, "share-key-precedence", ShareLinkImport{Kind: ShareLinkKindShare, Surface: "stage/room/prec", Actor: oauthActor, Role: "owner", Room: "prec"})
+	hdr := func(pairs ...string) http.Header {
+		h := http.Header{}
+		for i := 0; i+1 < len(pairs); i += 2 {
+			h.Set(pairs[i], pairs[i+1])
+		}
+		return h
+	}
+	cases := []struct {
+		name    string
+		h       http.Header
+		want    int
+		contain string
+	}{
+		// X-Cogos-Grant wins over the lower-precedence headers, so the share key
+		// is the one used and the device in x-api-key is never considered.
+		{"share in X-Cogos-Grant, device in x-api-key", hdr(GrantHeaderName, "share-key-precedence", "x-api-key", nativeDeviceToken), 403, "not_a_paired_device"},
+		{"share in Authorization, device in x-api-key", hdr("Authorization", "Bearer share-key-precedence", "x-api-key", nativeDeviceToken), 403, "not_a_paired_device"},
+		{"garbage in X-Cogos-Grant, device in x-api-key", hdr(GrantHeaderName, "not-a-credential", "x-api-key", nativeDeviceToken), 401, "invalid_device_credential"},
+		{"device in X-Cogos-Grant, share in Authorization", hdr(GrantHeaderName, nativeDeviceToken, "Authorization", "Bearer share-key-precedence"), 200, ""},
+		{"device in Authorization, share in x-api-key", hdr("Authorization", "Bearer "+nativeDeviceToken, "x-api-key", "share-key-precedence"), 200, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.want == 200 {
+				res := env.startFlow(t)
+				code, body := env.rawCallHdr(t, "GET", "/v1/oauth/consent/pending", c.h, nil)
+				if code != 200 || !strings.Contains(body, res.RequestID) {
+					t.Fatalf("GET = %d %s, want 200 with the device's list", code, body)
+				}
+				return
+			}
+			code, body := env.rawCallHdr(t, "GET", "/v1/oauth/consent/pending", c.h, nil)
+			if code != c.want || !strings.Contains(body, c.contain) {
+				t.Errorf("GET = %d %s, want %d %s", code, body, c.want, c.contain)
+			}
+			res := env.startFlow(t)
+			code, body = env.rawCallHdr(t, "POST", "/v1/oauth/consent/"+res.RequestID+"/answer", c.h,
+				map[string]string{"user_code": res.UserCode, "decision": "approve"})
+			if code != c.want || !strings.Contains(body, c.contain) || env.reqStatus(res.RequestID) != oauthReqPending {
+				t.Errorf("answer = %d %s, want %d %s with the request still pending", code, body, c.want, c.contain)
+			}
+		})
 	}
 }

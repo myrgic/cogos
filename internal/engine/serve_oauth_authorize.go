@@ -156,6 +156,11 @@ type oauthASState struct {
 	// consentLim is the per-device limiter of the native answer surface
 	// (serve_oauth_consent_native.go); built on first use, guarded by mu.
 	consentLim *oauthConsentLimiter
+	// consentAfterCheck is a TEST-ONLY seam, nil in production: the native
+	// answer handler calls it after the device credential is first verified and
+	// before it takes mu, so a test can revoke the device in that window and
+	// prove the re-check under the lock (serve_oauth_consent_native.go).
+	consentAfterCheck func()
 }
 
 func newOAuthASState() *oauthASState {
@@ -521,7 +526,7 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	// there is nothing to send. No HTTP request is made and the oauth_notify
 	// upstream counter does not move. Off, this is the unchanged POST.
 	var notifyErr error
-	if set.NativeConsent {
+	if s.nativeConsentOn() {
 		slog.Info("oauth: consent notice delivered in-process", "request_id", req.id)
 	} else {
 		notifyErr = st.notifyStage(r.Context(), set.StageNotifyURL, notice)
