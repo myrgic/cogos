@@ -67,7 +67,7 @@ func TestConnectorBindings_RollbackRetireThenRetry(t *testing.T) {
 	}
 
 	// Restart from the ledger, with the clock unchanged.
-	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestConnectorBindings_RollbackRetireThenRetry(t *testing.T) {
 	checkB("after B's imports", re)
 
 	// A second restart gives the same answers.
-	re2, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re2, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestConnectorBindings_RetireIdempotentSingleEvent(t *testing.T) {
 		t.Fatalf("%d retire events in the ledger, want exactly 1", c)
 	}
 
-	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func TestConnectorBindings_RetiredAttemptCannotImport(t *testing.T) {
 		t.Fatalf("expired row under a retired attempt: %v, want ErrConnectorBindingAttemptRetired", err)
 	}
 
-	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestConnectorBindings_ReplayIgnoresImportAfterRetire(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +347,7 @@ func TestConnectorBindings_TouchBeforeRetireDoesNotRevive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +515,7 @@ func TestConnectorBindings_RetireUntagged(t *testing.T) {
 		t.Fatalf("untagged row %s resolves after RetireUntagged: %v", u1, err)
 	}
 
-	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
