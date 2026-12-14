@@ -62,13 +62,20 @@ type G2 struct {
 	WorkQueueItems int            `json:"work_queue_tasks"` // tasks held inert in the legacy bag
 	WorkQueueOnBrd int            `json:"work_queue_on_board"`
 	Manifest       []ManifestDiff `json:"manifest_diffs,omitempty"`
+	// LinkEvents are the identity-share-links ledger events since the
+	// attempt began (§5.6 G2 last bullet, T-g): zero revoked and zero
+	// supersedes always; in production, issued only on the guest surface.
+	LinkEvents      LinkEvents `json:"link_events"`
+	GuestOnlyIssued bool       `json:"guest_only_issued_required"`
 }
 
 // OK is every check passing.
 func (g *G2) OK() bool {
 	return len(g.RoomsFailed) == 0 && len(g.RoomsMissing) == 0 && g.ClosedListOK && g.JournalFresh &&
 		g.BlobsMissing == 0 && g.LinksResolved == g.LinksExpected && g.WorkQueueOnBrd == 0 &&
-		g.BindingsStale == 0 && g.BindingsTagged == g.BindingsValid
+		g.BindingsStale == 0 && g.BindingsTagged == g.BindingsValid &&
+		g.LinkEvents.Revoked == 0 && g.LinkEvents.Superseded == 0 &&
+		(!g.GuestOnlyIssued || len(g.LinkEvents.IssuedNonGuest) == 0)
 }
 
 // Verify runs G2 against what im imported.
@@ -145,6 +152,10 @@ func (im *Importer) Verify() (*G2, error) {
 	g.BindingsLive = im.K.Bindings.Len()
 	g.BindingsTagged = im.K.Bindings.LiveByAttempt()[im.J.Header.Attempt]
 	g.BindingsStale = im.K.Bindings.StaleUnits(im.J.Header.Attempt)
+	if g.LinkEvents, err = linkEventsSince(im.K.Root, im.J.Header.LinksSeq); err != nil {
+		return nil, err
+	}
+	g.GuestOnlyIssued = im.Opt.Production
 	return g, nil
 }
 
@@ -486,8 +497,13 @@ func Rollback(k *Kernel, journal, attempt string) (bindings, links int, err erro
 	if bindings, err = k.Bindings.RetireAttempt(attempt); err != nil {
 		return 0, 0, fmt.Errorf("stageimport: retire bindings of attempt %s: %w", attempt, err)
 	}
-	links, err = RetireLinks(k, journal)
-	return bindings, links, err
+	// Links tagged with the attempt first (§5.6 part 2), then any the
+	// journal names that predate the tag.
+	if links, err = k.Links.RetireAttempt(attempt); err != nil {
+		return bindings, links, fmt.Errorf("stageimport: retire links of attempt %s: %w", attempt, err)
+	}
+	n, err := RetireLinks(k, journal)
+	return bindings, links + n, err
 }
 
 // RetireLinks revokes every share link the attempt's journal records as

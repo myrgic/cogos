@@ -23,6 +23,9 @@ type JournalHeader struct {
 	Attempt  string    `json:"attempt"`
 	Manifest string    `json:"manifest"` // sha256 of the STATE.sha256 listing
 	Started  time.Time `json:"started"`
+	// LinksSeq is how many lines the identity-share-links ledger bucket held
+	// when the attempt started: G2 counts that bucket's events after it (T-g).
+	LinksSeq int `json:"links_seq,omitempty"`
 }
 
 // JournalUnit is one finished unit.
@@ -99,6 +102,11 @@ func peekJournalAttempt(path string) (string, bool) {
 // header's manifest equals manifest, and is refused with ErrJournalStale
 // otherwise; attempt, when given, must match the file's.
 func OpenJournal(path, manifest, attempt string) (*Journal, error) {
+	return openJournal(path, manifest, attempt, 0)
+}
+
+// openJournal is OpenJournal; a fresh journal records linksSeq in its header.
+func openJournal(path, manifest, attempt string, linksSeq int) (*Journal, error) {
 	j := &Journal{Path: path, done: map[string]string{}, rooms: map[string]bool{}}
 	raw, err := os.Open(path)
 	switch {
@@ -150,7 +158,7 @@ func OpenJournal(path, manifest, attempt string) (*Journal, error) {
 		if attempt == "" {
 			attempt = NewAttemptID()
 		}
-		j.Header = JournalHeader{Kind: "attempt", Attempt: attempt, Manifest: manifest, Started: time.Now().UTC()}
+		j.Header = JournalHeader{Kind: "attempt", Attempt: attempt, Manifest: manifest, Started: time.Now().UTC(), LinksSeq: linksSeq}
 		if j.f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err != nil {
 			return nil, err
 		}
@@ -164,6 +172,9 @@ func OpenJournal(path, manifest, attempt string) (*Journal, error) {
 }
 
 func (j *Journal) write(v any) error {
+	if j.f == nil {
+		return fmt.Errorf("stageimport: journal %s is closed", j.Path)
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -209,10 +220,14 @@ func (j *Journal) Record(u JournalUnit) error {
 	return nil
 }
 
-// Close closes the file.
+// Close closes the file. A second Close is a no-op.
 func (j *Journal) Close() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if j.f == nil {
 		return nil
 	}
-	return j.f.Close()
+	err := j.f.Close()
+	j.f = nil
+	return err
 }

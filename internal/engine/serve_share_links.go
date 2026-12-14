@@ -40,6 +40,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +49,10 @@ import (
 // shareLinksLedgerSession is the ledger bucket for share-link events, at
 // .cog/ledger/identity-share-links/events.jsonl.
 const shareLinksLedgerSession = "identity-share-links"
+
+// ShareLinksLedgerBucket is that bucket's name, for readers outside the
+// package (the Stage importer's G2 counts its events, T-g).
+const ShareLinksLedgerBucket = shareLinksLedgerSession
 
 // ScopeStageKeys authorizes importing, resolving, listing and revoking share
 // links under the "stage/" surface prefix. The Stage service's own grant
@@ -141,6 +146,9 @@ type ShareLink struct {
 	IssuedAt      time.Time
 	ExpiresAt     time.Time // zero = does not expire
 	Confessed     string    // e.g. "pre-B0": a recorded deviation, empty if none
+	// Attempt is the Stage import attempt that wrote the link (§5.6 part 1),
+	// empty for every other writer. RetireAttempt revokes by it.
+	Attempt string
 }
 
 func (l *ShareLink) expired(now time.Time) bool {
@@ -158,9 +166,15 @@ type ShareLinkImport struct {
 	IntegrityHash string   `json:"integrity_hash"`
 	TTLHours      float64  `json:"ttl_hours,omitempty"`
 	Confessed     string   `json:"confessed,omitempty"`
+	// Attempt tags an in-process Stage import write with its attempt id. It
+	// is never read from a request body (json "-"): only the importer sets it.
+	Attempt string `json:"-"`
 }
 
 func (in *ShareLinkImport) validate() error {
+	if in.Attempt != "" && !connectorBindingAttemptRe.MatchString(in.Attempt) {
+		return fmt.Errorf("attempt must be 8 to 64 lowercase hex characters")
+	}
 	switch in.Kind {
 	case ShareLinkKindShare, ShareLinkKindDevice, ShareLinkKindConnector:
 	default:
@@ -208,10 +222,13 @@ func (in *ShareLinkImport) validate() error {
 // Surface: importing a different hash for a surface that already has a live
 // link supersedes it atomically (one ledger event).
 type ShareLinkStore struct {
-	mu            sync.RWMutex
-	byID          map[string]*ShareLink
-	bySurface     map[string]*ShareLink
-	byHash        map[string]*ShareLink
+	mu        sync.RWMutex
+	byID      map[string]*ShareLink
+	bySurface map[string]*ShareLink
+	byHash    map[string]*ShareLink
+	// revoked holds every integrity hash a revoke event has ended, live
+	// and on replay, so an import can refuse to bring one back.
+	revoked       map[string]bool
 	workspaceRoot string
 	appendEvent   identityGrantAppendFunc
 }
@@ -223,6 +240,7 @@ func NewShareLinkStoreWithLedger(workspaceRoot string) *ShareLinkStore {
 		byID:          make(map[string]*ShareLink),
 		bySurface:     make(map[string]*ShareLink),
 		byHash:        make(map[string]*ShareLink),
+		revoked:       make(map[string]bool),
 		workspaceRoot: workspaceRoot,
 		appendEvent:   AppendEvent,
 	}
@@ -273,6 +291,7 @@ func (st *ShareLinkStore) Import(in ShareLinkImport, parent string) (*ShareLink,
 		Parent:        parent,
 		IssuedAt:      now,
 		Confessed:     in.Confessed,
+		Attempt:       in.Attempt,
 	}
 	if in.TTLHours > 0 {
 		link.ExpiresAt = now.Add(time.Duration(in.TTLHours * float64(time.Hour)))
@@ -382,7 +401,58 @@ func (st *ShareLinkStore) Revoke(linkID string) (*ShareLink, error) {
 		return nil, fmt.Errorf("%w: %w", ErrShareLinkLedgerAppendFailed, err)
 	}
 	st.dropLocked(l)
+	st.revoked[l.IntegrityHash] = true
 	return l, nil
+}
+
+// WasRevoked reports whether a revoke event has ended a link with this
+// integrity hash (live or on replay). An importer refuses such a hash rather
+// than bringing a revoked key back.
+func (st *ShareLinkStore) WasRevoked(hash string) bool {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.revoked[hash]
+}
+
+// LiveOnSurface returns the unexpired link that holds surface, if any.
+func (st *ShareLinkStore) LiveOnSurface(surface string) (*ShareLink, bool) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	l, ok := st.bySurface[surface]
+	if !ok || l.expired(time.Now().UTC()) {
+		return nil, false
+	}
+	return l, true
+}
+
+// RetireAttempt revokes every live link the Stage import attempt wrote
+// (§5.6 part 2, retire by attempt id), one revoke event each, and returns how
+// many. The empty attempt is refused: untagged links are never an attempt's.
+func (st *ShareLinkStore) RetireAttempt(attempt string) (int, error) {
+	if !connectorBindingAttemptRe.MatchString(attempt) {
+		return 0, fmt.Errorf("attempt must be 8 to 64 lowercase hex characters")
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var ids []string
+	for id, l := range st.byID {
+		if l.Attempt == attempt {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	n := 0
+	now := time.Now().UTC()
+	for _, id := range ids {
+		l := st.byID[id]
+		if err := st.appendRevokedLocked(l, now); err != nil {
+			return n, fmt.Errorf("%w: %w", ErrShareLinkLedgerAppendFailed, err)
+		}
+		st.dropLocked(l)
+		st.revoked[l.IntegrityHash] = true
+		n++
+	}
+	return n, nil
 }
 
 // Snapshot returns the live links (no tokens exist in the store to leak).
@@ -458,6 +528,9 @@ func (st *ShareLinkStore) linkData(l *ShareLink) map[string]interface{} {
 	}
 	if !l.ExpiresAt.IsZero() {
 		d["expires_at"] = l.ExpiresAt.Format(time.RFC3339)
+	}
+	if l.Attempt != "" {
+		d["attempt"] = l.Attempt
 	}
 	return d
 }
@@ -549,6 +622,7 @@ func (st *ShareLinkStore) applyLedgerEvent(env *EventEnvelope) {
 			Parent:        str("parent"),
 			IssuedAt:      parseRFC3339Lenient(d["issued_at"]),
 			Confessed:     str("confessed"),
+			Attempt:       str("attempt"),
 		}
 		if _, has := d["expires_at"]; has {
 			l.ExpiresAt = parseRFC3339Lenient(d["expires_at"])
@@ -565,6 +639,9 @@ func (st *ShareLinkStore) applyLedgerEvent(env *EventEnvelope) {
 	case "identity.share.revoked":
 		if l, ok := st.byID[id]; ok {
 			st.dropLocked(l)
+		}
+		if h, _ := d["integrity_hash"].(string); h != "" {
+			st.revoked[h] = true
 		}
 	}
 }

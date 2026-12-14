@@ -17,6 +17,14 @@
 // G2 read-only against what that attempt imported (it does not import into a
 // scratch store).
 //
+// Authentication is the admin grant, not the address. Loopback is NOT an
+// authentication boundary: a tunnel such as cloudflared runs on the node and
+// delivers remote requests from 127.0.0.1. The grant gate in front of these
+// routes requires ScopeAdmin on every method, and the handlers refuse to run
+// at all when the gate is disabled (no "local-admin" fallback here), and
+// refuse a request the gate did not attach an admin grant to. The loopback
+// and no-Origin/Referer checks are defence in depth only.
+//
 // The route runs inside `cogos serve` because the stores it writes (the room
 // board, the share links, the binding table, the room map) are in-memory
 // views of ledger buckets that this Server owns; a second process would hold
@@ -74,6 +82,9 @@ const (
 	CodePublishRefused    = "publish_refused"
 	CodeImportFailed      = "import_failed"
 	CodeAlreadyPublished  = "already_published"
+	CodeGrantGateDisabled = "grant_gate_disabled"
+	CodeAdminGrant        = "admin_grant_required"
+	CodeLinkConflict      = "link_conflict"
 )
 
 // Run is one import or dry run, as the status route shows it.
@@ -167,16 +178,28 @@ func Register() {
 // Routes registers the four routes on mux.
 func (svc *Service) Routes(mux *http.ServeMux) {
 	p := engine.StageImportRoutePrefix
-	svc.srv.Route(mux, "POST "+p, guard(svc.handleStart))
-	svc.srv.Route(mux, "GET "+p, guard(svc.handleList))
-	svc.srv.Route(mux, "GET "+p+"/{id}", guard(svc.handleStatus))
-	svc.srv.Route(mux, "POST "+p+"/{attempt}/publish-room-map", guard(svc.handlePublish))
+	svc.srv.Route(mux, "POST "+p, svc.guard(svc.handleStart))
+	svc.srv.Route(mux, "GET "+p, svc.guard(svc.handleList))
+	svc.srv.Route(mux, "GET "+p+"/{id}", svc.guard(svc.handleStatus))
+	svc.srv.Route(mux, "POST "+p+"/{attempt}/publish-room-map", svc.guard(svc.handlePublish))
 }
 
-// guard refuses a browser-shaped or non-loopback request before the handler
-// runs. The grant gate in front of it has already required ScopeAdmin.
-func guard(h http.HandlerFunc) http.HandlerFunc {
+// guard runs before every handler. The admin grant is the authentication:
+// with the grant gate disabled the routes refuse outright, and a request the
+// gate did not attach an admin grant to is refused. Loopback and the
+// browser-header refusal are defence in depth: behind a tunnel such as
+// cloudflared every remote request arrives from 127.0.0.1.
+func (svc *Service) guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if svc.srv.GrantAuthDisabled() {
+			writeError(w, http.StatusForbidden, CodeGrantGateDisabled,
+				"the stage import routes need the grant gate: this kernel runs with write_route_grant_auth_disabled, and loopback is not authentication")
+			return
+		}
+		if !engine.RequestHasAdminGrant(r) {
+			writeError(w, http.StatusForbidden, CodeAdminGrant, "the stage import routes need an admin grant")
+			return
+		}
 		if r.Header.Get("Origin") != "" || r.Header.Get("Referer") != "" {
 			writeError(w, http.StatusForbidden, CodeLoopbackOnly, "the stage import routes refuse requests carrying Origin or Referer")
 			return
@@ -317,29 +340,29 @@ func (svc *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 			"the server has no connector binding table (no binding-HMAC key loaded); nothing was imported")
 		return
 	}
-	if !svc.run.TryLock() {
-		writeError(w, http.StatusConflict, CodeImportInProgress, "another import or publish is running")
+	// The global-store checks read the Server's stores directly, before any
+	// kernel is built (building one opens stores, which may write).
+	if n := bindings.StaleUnits(attempt); n > 0 {
+		writeError(w, http.StatusConflict, CodeStaleGlobalUnits,
+			fmt.Sprintf("%d live connector binding(s) from another attempt or untagged; roll them back first", n))
 		return
 	}
-	k, err := svc.kernelFor(bindings)
-	if err != nil {
-		svc.run.Unlock()
-		writeError(w, http.StatusServiceUnavailable, CodeKernelUnavailable, err.Error())
-		return
-	}
-	if attempt != "" {
-		if n := k.Bindings.StaleUnits(attempt); n > 0 {
-			svc.run.Unlock()
-			writeError(w, http.StatusConflict, CodeStaleGlobalUnits,
-				fmt.Sprintf("%d live connector binding(s) from another attempt or untagged; roll them back first", n))
-			return
-		}
-		if cur := k.RoomMap.CurrentAttempt(); cur != "" && cur != attempt {
-			svc.run.Unlock()
+	if m := svc.srv.StageRoomMap(); m != nil {
+		if cur := m.CurrentAttempt(); cur != "" && cur != attempt {
 			writeError(w, http.StatusConflict, CodeStaleGlobalUnits,
 				fmt.Sprintf("the stage room map of attempt %s is current; roll it back first", cur))
 			return
 		}
+	}
+	if !svc.run.TryLock() {
+		writeError(w, http.StatusConflict, CodeImportInProgress, "another import or publish is running")
+		return
+	}
+	k, err := svc.kernelFor(bindings, req.DryRun)
+	if err != nil {
+		svc.run.Unlock()
+		writeError(w, http.StatusServiceUnavailable, CodeKernelUnavailable, err.Error())
+		return
 	}
 	id := attempt
 	if req.DryRun {
@@ -369,12 +392,17 @@ func (svc *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 }
 
 // kernelFor returns the production kernel on the server's stores, built once
-// per binding table.
-func (svc *Service) kernelFor(bindings *engine.ConnectorBindingStore) (*stageimport.Kernel, error) {
+// per binding table. A dry run reuses that kernel when one exists (reusing it
+// writes nothing) and otherwise gets a read-only one, not cached, whose
+// opening writes nothing either.
+func (svc *Service) kernelFor(bindings *engine.ConnectorBindingStore, dryRun bool) (*stageimport.Kernel, error) {
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
 	if svc.kernel != nil && svc.kBinding == bindings {
 		return svc.kernel, nil
+	}
+	if dryRun {
+		return stageimport.NewProductionKernelReadOnly(svc.srv, bindings)
 	}
 	k, err := stageimport.NewProductionKernel(svc.srv, bindings)
 	if err != nil {
@@ -411,6 +439,10 @@ func refusalCode(err error) (string, bool) {
 		return CodeClosedList, true
 	case errors.Is(err, stageimport.ErrRawKey):
 		return CodeRawKey, true
+	case errors.Is(err, stageimport.ErrLinkConflict):
+		return CodeLinkConflict, true
+	case errors.Is(err, errSourceTree):
+		return CodeSourcePermissions, true
 	case errors.Is(err, stageimport.ErrSurrogate):
 		return CodeInvalidRequest, true
 	}
@@ -426,13 +458,15 @@ func (svc *Service) execute(k *stageimport.Kernel, run *Run) {
 		}
 		svc.finish(run, state, code, err)
 	}
-	src, err := stageimport.LoadSource(run.SourceDir, stageimport.LoadOptions{
-		ExcludedPath: run.ExcludedPath, ReferencesPath: run.ReferencesPath})
-	if err != nil {
+	// Every entry of the source is the kernel user's own, and none is a
+	// symlink, as LoadSource reads it.
+	if err := svc.checkTree(run.SourceDir); err != nil {
 		refuse(err)
 		return
 	}
-	if err := stageimport.CheckVaultRefs(src); err != nil {
+	src, err := stageimport.LoadSource(run.SourceDir, stageimport.LoadOptions{
+		ExcludedPath: run.ExcludedPath, ReferencesPath: run.ReferencesPath})
+	if err != nil {
 		refuse(err)
 		return
 	}
@@ -441,11 +475,13 @@ func (svc *Service) execute(k *stageimport.Kernel, run *Run) {
 		return
 	}
 	// TimeShift 0: a binding's expiry is judged by the real clock (D8).
-	im, err := stageimport.NewImporter(k, src, run.Journal, run.Attempt, stageimport.Options{PriorJournals: run.PriorJournals})
+	// NewImporter decides every refusal before its first write.
+	im, err := stageimport.NewImporter(k, src, run.Journal, run.Attempt, svc.options(run))
 	if err != nil {
 		refuse(err)
 		return
 	}
+	defer im.J.Close() // also on a panic; Run closes it too
 	svc.setPhase(run, "importing")
 	rep, err := im.Run()
 	svc.mu.Lock()
@@ -490,21 +526,10 @@ func (svc *Service) verify(im *stageimport.Importer, src *stageimport.Source, ru
 // dryRun runs every refusal check and, if the source has a journal, G2
 // read-only against that attempt. It writes nothing.
 func (svc *Service) dryRun(k *stageimport.Kernel, src *stageimport.Source, run *Run, refuse func(error)) {
-	cl := stageimport.CheckClosedList(src.Entries, src.Excluded)
-	if !cl.OK() {
-		refuse(fmt.Errorf("%w: unnamed %v, absent %v", stageimport.ErrClosedList, cl.Unnamed, cl.AbsentNeeded))
+	// The same refusals the import decides before its first write.
+	if err := stageimport.Preflight(k, src, run.Attempt, svc.options(run)); err != nil {
+		refuse(err)
 		return
-	}
-	if len(run.PriorJournals) > 0 {
-		stale, err := stageimport.StaleGlobalUnits(k, run.PriorJournals, time.Now().UTC())
-		if err != nil {
-			refuse(err)
-			return
-		}
-		if len(stale) > 0 {
-			refuse(fmt.Errorf("%w: %d live unit(s) from attempt %s", stageimport.ErrStaleGlobalUnits, len(stale), stale[0].Attempt))
-			return
-		}
 	}
 	if run.Attempt == "" {
 		svc.mu.Lock()
@@ -513,7 +538,7 @@ func (svc *Service) dryRun(k *stageimport.Kernel, src *stageimport.Source, run *
 		svc.finish(run, StateDone, "", nil)
 		return
 	}
-	im, err := stageimport.OpenAttemptForVerify(k, src, run.Journal)
+	im, err := stageimport.OpenAttemptForVerify(k, src, run.Journal, svc.options(run))
 	if err != nil {
 		refuse(err)
 		return
@@ -622,7 +647,45 @@ func (svc *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"attempt": attempt, "room_map_published": true, "rooms": len(im.Report.RoomMap)})
 }
 
+// options are the importer options of every production run: Production on
+// (links VERIFY only except the guest's, VAULTREF-only key fields in the
+// source and its side stores, guest-only issues in G2), TimeShift 0, and the
+// journals of earlier attempts beside the source.
+func (svc *Service) options(run *Run) stageimport.Options {
+	return stageimport.Options{PriorJournals: run.PriorJournals, Production: true}
+}
+
 // ---------------------------------------------------------------- source checks
+
+// errSourceTree: an entry inside source_dir is a symlink or another user's.
+var errSourceTree = errors.New("stageimportop: source_permissions")
+
+// checkTree refuses any entry under the source that is a symlink, is not a
+// regular file or directory, or is not owned by the kernel user. The source
+// directory is 0700 and the kernel user's, so nobody else can swap an entry
+// between this walk and the read.
+func (svc *Service) checkTree(root string) error {
+	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink", errSourceTree, rel)
+		}
+		if !fi.Mode().IsRegular() && !fi.IsDir() {
+			return fmt.Errorf("%w: %s is not a regular file or directory", errSourceTree, rel)
+		}
+		if uid, ok := ownerUID(fi); !ok || uid != svc.UID {
+			return fmt.Errorf("%w: %s is not owned by the kernel user", errSourceTree, rel)
+		}
+		return nil
+	})
+}
 
 func (svc *Service) checkPrivateDir(p string) error {
 	fi, err := os.Lstat(p)

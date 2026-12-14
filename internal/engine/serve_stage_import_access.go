@@ -58,3 +58,19 @@ func (s *Server) BlobStore() *BlobStore {
 func StageOperatorCaller(r *http.Request) string {
 	return stageOwnershipCaller(r)
 }
+
+// GrantAuthDisabled reports whether this Server runs with the write-route
+// grant gate off (write_route_grant_auth_disabled). The Stage import routes
+// refuse to run then: loopback is not an authentication boundary (a tunnel
+// such as cloudflared delivers remote requests from 127.0.0.1), the admin
+// grant is.
+func (s *Server) GrantAuthDisabled() bool {
+	return s != nil && s.grantAuthDisabled()
+}
+
+// RequestHasAdminGrant reports whether the grant gate verified a grant
+// carrying ScopeAdmin for r. A request that never passed the gate has none.
+func RequestHasAdminGrant(r *http.Request) bool {
+	g, ok := grantFromContext(r.Context())
+	return ok && grantHasScope(g, ScopeAdmin)
+}

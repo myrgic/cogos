@@ -263,6 +263,12 @@ func (st *RoomMetaStore) RequireBlobs(exists func(hash string) bool) {
 // is an error and no store is returned; an unterminated final fragment that
 // does not parse (a torn append) is logged and cut off.
 func OpenRoomMetaStore(workspaceRoot string) (*RoomMetaStore, error) {
+	return openRoomMetaStore(workspaceRoot, true)
+}
+
+// openRoomMetaStore is the replay; cutTorn false leaves a torn final
+// fragment on disk (skipped in memory), so the open writes nothing.
+func openRoomMetaStore(workspaceRoot string, cutTorn bool) (*RoomMetaStore, error) {
 	st := newRoomMetaStore(workspaceRoot)
 	if workspaceRoot == "" {
 		return st, nil
@@ -297,6 +303,8 @@ func OpenRoomMetaStore(workspaceRoot string) (*RoomMetaStore, error) {
 			if err := st.replayLine(trimmed); err != nil {
 				return nil, fmt.Errorf("room meta log line %d: %w", lineNo, err)
 			}
+		} else if !cutTorn {
+			slog.Warn("room meta: ignoring a torn final line (read-only open; not cut)", "path", path, "line", lineNo)
 		} else {
 			slog.Warn("room meta: ignoring a torn final line (no trailing newline, not JSON); cutting it off the log",
 				"path", path, "line", lineNo, "bytes", len(tail))
@@ -822,9 +830,29 @@ func OpenStageImportMeta(workspaceRoot string) (StageImportMeta, error) {
 	return stageImportMetaView{st: st}, nil
 }
 
-type stageImportMetaView struct{ st *RoomMetaStore }
+// ErrStageImportMetaReadOnly: an import through the read-only view.
+var ErrStageImportMetaReadOnly = errors.New("room meta: the stage import view is read-only")
+
+// OpenStageImportMetaReadOnly is OpenStageImportMeta for a dry run: the
+// replay writes nothing (a torn final fragment is skipped, not cut off), and
+// ImportStageRoom is refused.
+func OpenStageImportMetaReadOnly(workspaceRoot string) (StageImportMeta, error) {
+	st, err := openRoomMetaStore(workspaceRoot, false)
+	if err != nil {
+		return nil, err
+	}
+	return stageImportMetaView{st: st, readOnly: true}, nil
+}
+
+type stageImportMetaView struct {
+	st       *RoomMetaStore
+	readOnly bool
+}
 
 func (v stageImportMetaView) ImportStageRoom(roomID string, archived bool, bag map[string][]byte, files []RoomFile, changedBy, reason string) error {
+	if v.readOnly {
+		return ErrStageImportMetaReadOnly
+	}
 	return v.st.ImportStageRoom(roomID, archived, bag, files, changedBy, reason)
 }
 func (v stageImportMetaView) IsArchived(roomID string) (bool, error)     { return v.st.IsArchived(roomID) }

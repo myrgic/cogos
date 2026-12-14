@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/myrgic/cogos/internal/engine"
+	"github.com/myrgic/cogos/internal/engine/stageimport"
 	"github.com/myrgic/cogos/pkg/substrate/bep"
 )
 
@@ -55,16 +56,26 @@ type env struct {
 	srv      *engine.Server
 	bindings *engine.ConnectorBindingStore
 	svc      *Service
-	mux      *http.ServeMux
-	src      string // STATE copy
+	handler  http.Handler // the Server's own: grant gate, CORS, mux
+	admin    string       // an admin grant token
+	other    string       // a live grant without ScopeAdmin
+	src      string       // STATE copy
 	refs     string
 	base     string
 }
 
-// newEnv builds (not serves) a Server the way `cogos serve` does, on a test
-// root, with the node device key the Server loads at construction already in
-// place (the importer never mints one), and the service on its stores.
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvOpts(t, false, "") }
+
+func newEnvGate(t *testing.T, gateDisabled bool) *env { return newEnvOpts(t, gateDisabled, "") }
+
+// newEnvGate builds (not serves) a Server the way `cogos serve` does, on a
+// test root, with the node device key the Server loads at construction
+// already in place (the importer never mints one), the routes registered
+// through engine.RegisterHTTPExtensions as cmd/cogos does, the grant gate
+// on (unless gateDisabled) and an admin grant on the ledger. The mirrored
+// keys of the fixture are in the Server's share-link store, as the mirror
+// keeps them in production, except skipMirror.
+func newEnvOpts(t *testing.T, gateDisabled bool, skipMirror string) *env {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	if err := os.MkdirAll(bep.CertDir(), 0o700); err != nil {
@@ -87,21 +98,38 @@ func newEnv(t *testing.T) *env {
 	writeFile(t, filepath.Join(root, ".cog/config/identity.yaml"),
 		"default_identity: test\nidentity_directory: projects/cog_lab_package/identities\n")
 	writeFile(t, filepath.Join(root, "projects/cog_lab_package/identities/identity_test.md"), "# Test\nRole: tester\n")
+	reg := engine.NewIdentityGrantRegistryWithLedger(root)
+	admin, err := reg.MintOrReuse("stage-import-operator", []string{engine.ScopeAdmin}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := reg.MintOrReuse("stage-studio", []string{engine.ScopeStageKeys}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := &engine.Config{WorkspaceRoot: root, CogDir: filepath.Join(root, ".cog"), Port: 0,
 		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90,
-		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: true}
+		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: gateDisabled}
 	nuc := &engine.Nucleus{Name: "Test", Role: "tester", Card: "# Test\n", WorkspaceRoot: root, LoadedAt: time.Now()}
-	srv := engine.NewServer(cfg, nuc, engine.NewProcess(cfg, nuc))
 	bindings, err := engine.RebuildConnectorBindingStoreFromLedger(root, testHMACKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := New(srv)
-	svc.Bindings = func() *engine.ConnectorBindingStore { return bindings }
-	svc.StageWritesKernel = func() bool { return false }
-	mux := http.NewServeMux()
-	svc.Routes(mux)
-	e := &env{root: root, srv: srv, bindings: bindings, svc: svc, mux: mux}
+	var svc *Service
+	prev := engine.RegisterHTTPExtensions
+	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
+		svc = New(s)
+		svc.Bindings = func() *engine.ConnectorBindingStore { return bindings }
+		svc.StageWritesKernel = func() bool { return false }
+		svc.Routes(mux)
+	}
+	srv := engine.NewServer(cfg, nuc, engine.NewProcess(cfg, nuc))
+	engine.RegisterHTTPExtensions = prev
+	if svc == nil {
+		t.Fatal("the extension hook did not run")
+	}
+	mirror(t, srv.ShareLinks(), skipMirror)
+	e := &env{root: root, srv: srv, bindings: bindings, svc: svc, handler: srv.Handler(), admin: admin.Token, other: other.Token}
 	e.base = t.TempDir()
 	e.src = filepath.Join(e.base, "state")
 	e.refs = filepath.Join(e.base, "references.jsonl")
@@ -194,6 +222,37 @@ func writeState(t *testing.T, base string) {
 	}
 }
 
+// mirroredLinks are the fixture's keys as the mirror holds them in the live
+// share-link store (the import only verifies these).
+func mirroredLinks() map[string]engine.ShareLinkImport {
+	room := []string{"stage:room:r1"}
+	return map[string]engine.ShareLinkImport{
+		"stage/room/r1/owner": {Kind: engine.ShareLinkKindShare, Surface: "stage/room/r1/owner", Actor: "chaz", Role: "owner",
+			Room: "r1", Scope: room, IntegrityHash: shaHex("room-key-value-r1"), Confessed: "pre-B0"},
+		"stage/room/r1/member/vroku": {Kind: engine.ShareLinkKindShare, Surface: "stage/room/r1/member/vroku", Actor: "vroku",
+			Role: "collaborator", Room: "r1", Scope: room, IntegrityHash: shaHex("member-key-r1-vroku")},
+		"stage/home/chaz": {Kind: engine.ShareLinkKindShare, Surface: "stage/home/chaz", Actor: "chaz", Role: "owner",
+			Scope: []string{"stage:home"}, IntegrityHash: shaHex("home-chaz"), Confessed: "pre-B0"},
+		"stage/home/vroku": {Kind: engine.ShareLinkKindShare, Surface: "stage/home/vroku", Actor: "vroku", Role: "collaborator",
+			Scope: []string{"stage:home"}, IntegrityHash: shaHex("home-vroku")},
+		"stage/device/dev-000001": {Kind: engine.ShareLinkKindDevice, Surface: "stage/device/dev-000001", Actor: "chaz", Role: "owner",
+			Scope: []string{"stage:device", "stage:packs", "stage:screens"}, IntegrityHash: shaHex("device-cookie"), Confessed: "pre-B0"},
+	}
+}
+
+// mirror puts every mirrored key except skip into links.
+func mirror(t *testing.T, links *engine.ShareLinkStore, skip string) {
+	t.Helper()
+	for s, in := range mirroredLinks() {
+		if s == skip {
+			continue
+		}
+		if _, err := links.Import(in, ""); err != nil {
+			t.Fatalf("mirror %s: %v", s, err)
+		}
+	}
+}
+
 // setRooms rewrites rooms.json through fn.
 func setRooms(t *testing.T, e *env, fn func(rooms []map[string]any)) {
 	t.Helper()
@@ -224,8 +283,9 @@ func (e *env) do(t *testing.T, method, path string, body any) (int, map[string]a
 	}
 	req := httptest.NewRequest(method, path, rd)
 	req.RemoteAddr = "127.0.0.1:50123"
+	req.Header.Set(engine.GrantHeaderName, e.admin)
 	rec := httptest.NewRecorder()
-	e.mux.ServeHTTP(rec, req)
+	e.handler.ServeHTTP(rec, req)
 	var out map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
 	return rec.Code, out
@@ -539,11 +599,12 @@ func TestNonLoopbackRefused(t *testing.T) {
 		b, _ := json.Marshal(map[string]any{"source_dir": e.src, "references_path": e.refs})
 		req := httptest.NewRequest(c.method, c.path, bytes.NewReader(b))
 		req.RemoteAddr = c.remote
+		req.Header.Set(engine.GrantHeaderName, e.admin)
 		if c.origin != "" {
 			req.Header.Set("Origin", c.origin)
 		}
 		rec := httptest.NewRecorder()
-		e.mux.ServeHTTP(rec, req)
+		e.handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), CodeLoopbackOnly) {
 			t.Errorf("%s %s from %s origin %q: %d %s", c.method, c.path, c.remote, c.origin, rec.Code, rec.Body.String())
 		}
@@ -600,5 +661,297 @@ func TestStaleGlobalUnitsRefused(t *testing.T) {
 	code, out := e.do(t, "POST", "/v1/stage/import", map[string]any{"source_dir": src2, "references_path": e.refs})
 	if code != http.StatusConflict || out["error"] != CodeStaleGlobalUnits {
 		t.Fatalf("second attempt with the first's bindings live: %d %v", code, out)
+	}
+}
+
+// ─── review round 1: links, write-free refusals, side stores, the gate ──
+
+// startRefused starts an import and requires a refusal with code, no
+// journal, no ledger line and no raw value in the status.
+func (e *env) startRefused(t *testing.T, code string, extra map[string]any) map[string]any {
+	t.Helper()
+	before := e.ledgerLines(t)
+	snap := e.tree(t)
+	c, out := e.start(t, extra)
+	if c != http.StatusAccepted {
+		t.Fatalf("start: %d %v", c, out)
+	}
+	st := e.wait(t, out["id"].(string))
+	if st["state"] != StateRefused || st["code"] != code {
+		t.Fatalf("state %v code %v (%v), want refused %s", st["state"], st["code"], st["error"], code)
+	}
+	if b, _ := json.Marshal(st); bytes.Contains(b, []byte("SECRET")) {
+		t.Fatal("the status carries a raw value")
+	}
+	if after := e.ledgerLines(t); after != before {
+		t.Fatalf("a refused import wrote %d ledger lines", after-before)
+	}
+	if _, err := os.Stat(JournalPath(e.src)); extra["dry_run"] != true && !os.IsNotExist(err) {
+		t.Fatal("a refused import created its journal")
+	}
+	if d := diffTree(snap, e.tree(t)); d != "" {
+		t.Fatalf("a refused import changed the filesystem: %s", d)
+	}
+	return st
+}
+
+// tree is every file and directory under the Server root and the source's
+// parent, by path, with mode and content hash. The Server's request tracing
+// (.cog/.state/buses: every route's handler span, written for any request on
+// any route) is left out: it is the Server's telemetry, not the import's.
+func (e *env) tree(t *testing.T) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	buses := filepath.Join(e.root, ".cog", ".state", "buses")
+	for _, dir := range []string{e.root, e.base} {
+		err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if p == buses {
+				return filepath.SkipDir
+			}
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return err
+			}
+			v := fi.Mode().String()
+			if fi.Mode().IsRegular() {
+				b, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				v += " " + shaHex(string(b))
+			}
+			out[p] = v
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
+}
+
+func diffTree(a, b map[string]string) string {
+	for p, v := range a {
+		if b[p] != v {
+			return "changed or removed " + p
+		}
+	}
+	for p := range b {
+		if _, ok := a[p]; !ok {
+			return "added " + p
+		}
+	}
+	return ""
+}
+
+// B1: a mirrored surface live under a different (rotated) key refuses the
+// import before any write; the live link is not superseded.
+func TestRotatedKeyRefusedInPreflight(t *testing.T) {
+	e := newEnv(t)
+	in := mirroredLinks()["stage/room/r1/owner"]
+	in.IntegrityHash = shaHex("room-key-r1-ROTATED")
+	rotated, err := e.srv.ShareLinks().Import(in, "") // supersedes the mirrored one: a rotation
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.startRefused(t, CodeLinkConflict, nil)
+	if l, ok := e.srv.ShareLinks().LiveOnSurface("stage/room/r1/owner"); !ok || l.LinkID != rotated.LinkID {
+		t.Fatal("the rotated key is no longer the live link on its surface")
+	}
+	e.startRefused(t, CodeLinkConflict, map[string]any{"dry_run": true})
+}
+
+// B1: a mirrored key that was revoked refuses the import (never revived),
+// and a mirrored key the store does not hold refuses it too (VERIFY only).
+func TestRevokedOrMissingMirroredKeyRefused(t *testing.T) {
+	e := newEnv(t)
+	l, ok := e.srv.ShareLinks().ResolveHash(shaHex("home-vroku"))
+	if !ok {
+		t.Fatal("fixture: home-vroku not mirrored")
+	}
+	if _, err := e.srv.ShareLinks().Revoke(l.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	e.startRefused(t, CodeLinkConflict, nil)
+	if _, ok := e.srv.ShareLinks().ResolveHash(shaHex("home-vroku")); ok {
+		t.Fatal("the refused import revived a revoked key")
+	}
+
+	e2 := newEnvOpts(t, false, "stage/device/dev-000001")
+	e2.startRefused(t, CodeLinkConflict, nil)
+	if _, ok := e2.srv.ShareLinks().ResolveHash(shaHex("device-cookie")); ok {
+		t.Fatal("production imported a mirrored key it should only verify")
+	}
+}
+
+// B1: the guest link is the one link the import writes, tagged with the
+// attempt; Rollback retires it by attempt and leaves the mirrored keys. The
+// import's G2 counts zero revokes and supersedes and issues on the guest
+// surface only (T-g).
+func TestGuestLinkTaggedAndRetiredByRollback(t *testing.T) {
+	e := newEnv(t)
+	st := e.importOK(t, nil)
+	attempt := st["attempt"].(string)
+	ev := st["g2"].(map[string]any)["link_events"].(map[string]any)
+	if ev["revoked"] != 0.0 || ev["superseded"] != 0.0 || ev["issued_guest"] != 1.0 || ev["issued_non_guest"] != nil {
+		t.Fatalf("link events %v, want 0 revoked, 0 superseded, 1 guest issue only", ev)
+	}
+	l, ok := e.srv.ShareLinks().LiveOnSurface("stage/guest/vroku")
+	if !ok || l.Attempt != attempt {
+		t.Fatalf("guest link %+v, want live and tagged %s", l, attempt)
+	}
+	_, nl, err := stageimport.Rollback(e.svc.kernel, JournalPath(e.src), attempt)
+	if err != nil || nl != 1 {
+		t.Fatalf("rollback: links %d err %v, want 1", nl, err)
+	}
+	if _, ok := e.srv.ShareLinks().LiveOnSurface("stage/guest/vroku"); ok {
+		t.Fatal("the guest link survived the rollback")
+	}
+	for s := range mirroredLinks() {
+		if !e.srv.ShareLinks().HasLiveSurface(s) {
+			t.Errorf("rollback revoked the mirrored key on %s", s)
+		}
+	}
+	// A rebuilt store keeps the tag and the revoke.
+	re, err := engine.RebuildShareLinkStoreFromLedger(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if re.HasLiveSurface("stage/guest/vroku") || !re.WasRevoked(shaHex("gk_guest")) {
+		t.Fatal("the ledger does not replay the retire")
+	}
+}
+
+// G2 fails when a link was revoked inside the attempt's window, and the room
+// map is then not published.
+func TestG2CountsLinkRevokesInTheWindow(t *testing.T) {
+	e := newEnv(t)
+	st := e.importOK(t, nil)
+	attempt := st["attempt"].(string)
+	x, err := e.srv.ShareLinks().Import(engine.ShareLinkImport{Kind: engine.ShareLinkKindShare, Surface: "stage/home/zed",
+		Actor: "zed", Role: "guest", Scope: []string{"stage:home"}, IntegrityHash: shaHex("zed")}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.srv.ShareLinks().Revoke(x.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.do(t, "POST", "/v1/stage/import/"+attempt+"/publish-room-map", nil); code != http.StatusConflict || out["error"] != CodeG2NotPassed {
+		t.Fatalf("publish with a revoke in the window: %d %v", code, out)
+	}
+	if e.srv.StageRoomMap().Written() {
+		t.Fatal("the map was written")
+	}
+}
+
+// M1: a dry run leaves the filesystem byte-identical, before any import and
+// after one.
+func TestDryRunWritesNothing(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 2; i++ {
+		snap := e.tree(t)
+		code, out := e.start(t, map[string]any{"dry_run": true})
+		if code != http.StatusAccepted {
+			t.Fatalf("dry start: %d %v", code, out)
+		}
+		dry := e.wait(t, out["id"].(string))
+		if dry["state"] != StateDone || (i == 1 && dry["g2_ok"] != true) {
+			t.Fatalf("dry run %d: state %v g2_ok %v (%v)", i, dry["state"], dry["g2_ok"], dry["error"])
+		}
+		if d := diffTree(snap, e.tree(t)); d != "" {
+			t.Fatalf("dry run %d (%v) changed the filesystem: %s", i, dry["note"], d)
+		}
+		if i == 0 {
+			e.importOK(t, nil)
+		}
+	}
+}
+
+// M2: a raw secret in any side store refuses the import before any write;
+// connector-enroll.json is imported as records only, never byte-exact.
+func TestRawKeyInSideStoresRefused(t *testing.T) {
+	for _, c := range []struct{ name, file, body string }{
+		{"approval hold token", "approval_holds.json", `{"holds":{"ap-1":{"id":"ap-1","state":"held","token":"raw-SECRET"}}}`},
+		{"approvals log secret", "approvals.jsonl", `{"x":1}` + "\n" + `{"secret":"raw-SECRET"}` + "\n"},
+		{"secret reveal value", "secret-reveals.json", `{"r1":{"name":"stage/x","value":"raw-SECRET"}}`},
+		{"webhook secret", "mcp_events.json", `{"subscriptions":{"s1":{"url":"https://example.invalid/hook","webhook_secret":"raw-SECRET"}}}`},
+		{"webhook url key", "mcp_events.json", `{"subscriptions":{"s1":{"url":"https://example.invalid/hook?token=raw-SECRET"}}}`},
+		{"enroll token field", "connector-enroll.json", `{"` + shaHex("e") + `":{"state":"consumed","ts":1,"token":"raw-SECRET"}}`},
+		{"front door key path", "front-door", "https://example.invalid/k/raw-SECRET"},
+		{"url key param", "url", "https://example.invalid/?key=raw-SECRET"},
+		{"published front door", "front-door-published.json", `{"origin":"https://example.invalid/r/raw-SECRET"}`},
+		{"raw CW id", "kernel-session-classes.json", `{"s1":"CW-0A1BSECRET"}`},
+		{"device pending code", "devices.json", `{"trusted":{},"pending":{"p1":{"pair_token":"raw-SECRET"}},"single_use":{}}`},
+		{"guest raw gk key", "guest-connectors.json", `{"vroku":{"key_hash":"` + shaHex("gk_guest") + `","note":"gk_SECRETvalue"}}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			writeFile(t, filepath.Join(e.src, c.file), c.body)
+			e.startRefused(t, CodeRawKey, nil)
+		})
+	}
+	e := newEnv(t)
+	raw, err := os.ReadFile(filepath.Join(e.src, "connector-enroll.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.importOK(t, nil)
+	if e.srv.BlobStore() != nil && e.srv.BlobStore().Exists(shaHex(string(raw))) {
+		t.Fatal("connector-enroll.json was stored byte-exact")
+	}
+	if engine.NewBlobStore(e.root).Exists(shaHex(string(raw))) {
+		t.Fatal("connector-enroll.json was stored byte-exact")
+	}
+}
+
+// Low: a symlink inside the source refuses the import as it is read.
+func TestSymlinkInSourceRefused(t *testing.T) {
+	e := newEnv(t)
+	target := filepath.Join(t.TempDir(), "elsewhere.txt")
+	writeFile(t, target, "outside")
+	if err := os.Remove(filepath.Join(e.src, "shots", "x.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(e.src, "shots", "x.txt")); err != nil {
+		t.Fatal(err)
+	}
+	e.startRefused(t, CodeSourcePermissions, nil)
+}
+
+// M3: the admin grant is the authentication. With the gate disabled the
+// routes refuse; without a grant, or with a grant lacking ScopeAdmin, too.
+func TestAdminGrantRequired(t *testing.T) {
+	e := newEnv(t)
+	for _, c := range []struct {
+		name, token string
+		want        int
+	}{{"no grant", "", http.StatusUnauthorized}, {"non-admin grant", e.other, http.StatusForbidden}} {
+		for _, rt := range []struct{ method, path string }{
+			{"POST", "/v1/stage/import"}, {"GET", "/v1/stage/import"}, {"GET", "/v1/stage/import/0123456789ab"},
+			{"POST", "/v1/stage/import/0123456789ab/publish-room-map"},
+		} {
+			b, _ := json.Marshal(map[string]any{"source_dir": e.src, "references_path": e.refs})
+			req := httptest.NewRequest(rt.method, rt.path, bytes.NewReader(b))
+			req.RemoteAddr = "127.0.0.1:4000"
+			if c.token != "" {
+				req.Header.Set(engine.GrantHeaderName, c.token)
+			}
+			rec := httptest.NewRecorder()
+			e.handler.ServeHTTP(rec, req)
+			if rec.Code != c.want {
+				t.Errorf("%s: %s %s = %d %s, want %d", c.name, rt.method, rt.path, rec.Code, rec.Body.String(), c.want)
+			}
+		}
+	}
+	off := newEnvGate(t, true)
+	code, out := off.start(t, nil)
+	if code != http.StatusForbidden || out["error"] != CodeGrantGateDisabled {
+		t.Fatalf("gate disabled: %d %v", code, out)
+	}
+	if _, err := os.Stat(JournalPath(off.src)); !os.IsNotExist(err) {
+		t.Fatal("an import ran with the gate disabled")
 	}
 }

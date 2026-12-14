@@ -35,6 +35,19 @@ var (
 // package never sees the key). The room metadata store is opened here, as
 // the only in-process instance: the Server does not hold one yet.
 func NewProductionKernel(s *engine.Server, bindings *engine.ConnectorBindingStore) (*Kernel, error) {
+	return newProductionKernel(s, bindings, false)
+}
+
+// NewProductionKernelReadOnly is the kernel a dry run verifies with: the same
+// live stores, but opening it writes nothing (the blob store is not
+// initialised, the room metadata view replays without cutting a torn tail
+// and refuses imports, and the room map is not attached). Only reads and G2
+// run on it.
+func NewProductionKernelReadOnly(s *engine.Server, bindings *engine.ConnectorBindingStore) (*Kernel, error) {
+	return newProductionKernel(s, bindings, true)
+}
+
+func newProductionKernel(s *engine.Server, bindings *engine.ConnectorBindingStore, readOnly bool) (*Kernel, error) {
 	if s == nil {
 		return nil, errors.New("stageimport: nil server")
 	}
@@ -52,15 +65,25 @@ func NewProductionKernel(s *engine.Server, bindings *engine.ConnectorBindingStor
 	blobs := s.BlobStore()
 	if blobs == nil {
 		blobs = engine.NewBlobStore(root)
-		if err := blobs.Init(); err != nil {
-			return nil, err
+		if !readOnly {
+			if err := blobs.Init(); err != nil {
+				return nil, err
+			}
 		}
 	}
 	k := &Kernel{Root: root, Rooms: rooms, Blobs: blobs, Links: links, Bindings: bindings, Caller: engine.RoomCaller{Admin: true}}
-	if k.Meta, err = engine.OpenStageImportMeta(root); err != nil {
+	if readOnly {
+		k.Meta, err = engine.OpenStageImportMetaReadOnly(root)
+	} else {
+		k.Meta, err = engine.OpenStageImportMeta(root)
+	}
+	if err != nil {
 		return nil, err
 	}
 	k.Meta.RequireBlobs(k.Blobs.Exists)
+	if readOnly {
+		return k, nil
+	}
 	if err := k.AttachServer(s); err != nil {
 		return nil, err
 	}
@@ -166,7 +189,7 @@ func CheckVaultRefs(src *Source) error {
 // room map and binding outcomes come from the journal, the file hashes from
 // the source. Nothing is written and the journal is not opened for append. A
 // journal built from another manifest is refused (ErrJournalStale).
-func OpenAttemptForVerify(k *Kernel, src *Source, journalPath string) (*Importer, error) {
+func OpenAttemptForVerify(k *Kernel, src *Source, journalPath string, opt Options) (*Importer, error) {
 	f, err := os.Open(journalPath)
 	if err != nil {
 		return nil, err
@@ -205,7 +228,7 @@ func OpenAttemptForVerify(k *Kernel, src *Source, journalPath string) (*Importer
 			ErrJournalStale, j.Header.Attempt, j.Header.Manifest, src.Manifest)
 	}
 	cl := CheckClosedList(src.Entries, src.Excluded)
-	im := &Importer{K: k, Src: src, J: j, Report: &Report{Attempt: j.Header.Attempt, Manifest: src.Manifest, ClosedList: cl,
+	im := &Importer{K: k, Src: src, J: j, Opt: opt, Report: &Report{Attempt: j.Header.Attempt, Manifest: src.Manifest, ClosedList: cl,
 		RoomMap: map[string]string{}, Counts: map[string]map[string]int{}}}
 	bindings := map[string]string{}
 	for _, u := range units {
