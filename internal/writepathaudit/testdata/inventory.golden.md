@@ -91,7 +91,7 @@ Total sites: 285  (cog: 120, home: 2, elsewhere: 12, unanchored: 106, dynamic: 4
 | `<WorkspaceRoot>/.cog/ledger/identity-oauth/events.jsonl` | (*OAuthStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_oauth_store.go:813 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/identity-pairing/events.jsonl` | (*pairingStore).append (`engine.AppendEvent(bucket)`) | internal/engine/serve_pairing.go:147 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/responses/events.jsonl` | (*responseLog).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_responses_store.go:390 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:478 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:551 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/ledger/stage-room-map/events.jsonl)` | lockStageRoomMapBucket (`os.MkdirAll`) | internal/engine/stage_room_map.go:412 | internal:engine |
 | `<TempDir>/.cog/config` | verifyStageUICandidate (`os.MkdirAll`) | internal/engine/stage_ui_render.go:713 | internal:engine |
 | `<TempDir>/.cog/config/kernel.yaml` | verifyStageUICandidate (`os.WriteFile`) | internal/engine/stage_ui_render.go:716 | internal:engine |
@@ -233,9 +233,9 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{s.LogFile}` | (*stageUISupervisor).startChild (`os.OpenFile`) | internal/engine/stage_ui_supervisor.go:560 | internal:engine |
 | `dirname({s.PidFile})` | writePidFile (`os.MkdirAll`) | internal/engine/stage_ui_supervisor.go:989 | internal:engine |
 | `{s.PidFile}` | writePidFile (`os.WriteFile`) | internal/engine/stage_ui_supervisor.go:993 | internal:engine |
-| `{journalPath}` | OpenJournal (`os.OpenFile`) | internal/engine/stageimport/journal.go:146 | internal:engine |
-| `{journalPath}` | OpenJournal (`os.OpenFile`) | internal/engine/stageimport/journal.go:154 | internal:engine |
-| `<call:rehearsalRoot>/node-key` | NewRehearsalKernel (`os.MkdirAll`) | internal/engine/stageimport/kernel.go:48 | internal:engine |
+| `{path}` | openJournal (`os.OpenFile`) | internal/engine/stageimport/journal.go:154 | internal:engine |
+| `{path}` | openJournal (`os.OpenFile`) | internal/engine/stageimport/journal.go:162 | internal:engine |
+| `<call:rehearsalRoot>/node-key` | NewRehearsalKernel (`os.MkdirAll`) | internal/engine/stageimport/kernel.go:49 | internal:engine |
 | `<call:turnSidecarPath>.tmp` | PatchTurnSpeculative (`os.Create`) | internal/engine/turn_storage.go:254 | internal:engine |
 | `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:267 | internal:engine |
 | `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:356 | internal:engine |
@@ -323,7 +323,7 @@ These sites write to disk but this tool could not structurally resolve their pat
 | `<expr>.tmp` | (*ProjectionReconciler).ApplyPlan (`os.WriteFile`) | internal/engine/projection_reconciler.go:426 | internal:engine |
 | `<expr>` | (*ProjectionReconciler).ApplyPlan (`os.Rename`) | internal/engine/projection_reconciler.go:436 | internal:engine |
 | `<call:fmt.Sprintf>` | (*rotatingWriter).rotateLocked (`os.Rename`) | internal/engine/rotating_writer.go:130 | internal:engine |
-| `<max-depth>` | rehearsalRoot (`os.MkdirAll`) | internal/engine/stageimport/kernel.go:123 | internal:engine |
+| `<max-depth>` | rehearsalRoot (`os.MkdirAll`) | internal/engine/stageimport/kernel.go:124 | internal:engine |
 | `{dst}/<call:filepath.Rel>` | func literal (line 939) (`os.MkdirAll`) | internal/providers/site/site.go:949 | provider:site |
 | `<call:t.TempDir>/projects/cog_lab_package/identities/identity_test.md` | makeMinimalWorkspace (`os.WriteFile`) | internal/testkernel/testkernel.go:588 | internal:testkernel |
 | `{m.nodeDir}/aliases.yaml.tmp.<call:fmt.Sprintf>` | writeFile (`os.WriteFile`) | pkg/alias/alias.go:328 | pkg:alias |
