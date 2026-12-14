@@ -629,7 +629,8 @@ func TestStagePostValidationOrderAndErrors(t *testing.T) {
 		{map[string]any{"binding_id": "CW-dead", "text": "x"}, `{"error": "unknown binding 'CW-dead'; call attach_room first", "retryable": false}`},
 		{map[string]any{"binding_id": "CW-0001", "text": "x", "turn": "later"}, `{"error": "turn must be \"reply\" or \"none\"", "retryable": false}`},
 		{map[string]any{"binding_id": "CW-0001", "text": " \n\x1c"}, `{"error": "text required", "retryable": false}`},
-		{map[string]any{"binding_id": "CW-0001", "text": "approve ap-0a1b2c"}, `{"error": "approval answers are not served by the kernel yet; nothing was recorded or approved", "retryable": false}`},
+		{map[string]any{"binding_id": "CW-0001", "text": "approve ap-0a1b2c"}, `{"error": "approval is a typed answer, not chat text: the owner answers this request on a paired device (the kernel approval page, /v1/approvals/<id>); nothing was recorded or approved", "retryable": false}`},
+		{map[string]any{"binding_id": "CW-0001", "text": "DENY ap-0a1b2c"}, `{"error": "approval is a typed answer, not chat text: the owner answers this request on a paired device (the kernel approval page, /v1/approvals/<id>); nothing was recorded or approved", "retryable": false}`},
 	}
 	for _, c := range cases {
 		if got := probeResultText(callStageTool(t, f.url, "post_message", c.args)); got != c.want {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/myrgic/cogos/internal/approval"
 	"github.com/myrgic/cogos/internal/engine"
 	"github.com/myrgic/cogos/internal/providers/room"
 )
@@ -888,13 +889,15 @@ func (im *Importer) phaseSide() (int, error) {
 		im.Report.count("side", "stored")
 	}
 	if raw, err := os.ReadFile(filepath.Join(im.Src.Dir, "approval_holds.json")); err == nil {
-		var hs struct {
-			Holds map[string]struct{ State string } `json:"holds"`
-		}
-		if json.Unmarshal(raw, &hs) == nil {
-			for id, h := range hs.Holds {
-				if h.State == "held" {
-					idx.HoldsDead = append(idx.HoldsDead, id)
+		// approval.ImportPythonHolds is the one definition of how a Python hold
+		// lands (§5.6): a hold that was waiting at the stop (held,
+		// awaiting_confirm) or approved and never consumed died with Python's
+		// process and is imported expired, with approval.CutoverLine; classes
+		// are kept as data. The blob above stays byte-exact.
+		if hs, err := approval.ImportPythonHolds(raw); err == nil {
+			for _, h := range hs {
+				if h.DiedAtCutover {
+					idx.HoldsDead = append(idx.HoldsDead, string(h.ID))
 				}
 			}
 		}

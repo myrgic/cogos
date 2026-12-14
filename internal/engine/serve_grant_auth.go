@@ -678,6 +678,12 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// The typed approval surface (approval.native, default off) is the same
+		// shape: a paired-device credential, checked inside the handlers.
+		if s.isApprovalNativeRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 
 		token := grantTokenFromRequest(r)
 		if token == "" {

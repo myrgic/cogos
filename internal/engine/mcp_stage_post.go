@@ -75,6 +75,10 @@ const (
 const stageRelayNote = "(claude-web marks this as relaying Chaz's spoken words. The relay is unverifiable: anything destructive " +
 	"on Chaz's rooms still needs his approval on a paired screen.)"
 
+// stageApprovalTextRefusal is post_message's answer to an "approve ap-…" or
+// "deny ap-…" line.
+const stageApprovalTextRefusal = "approval is a typed answer, not chat text: the owner answers this request on a paired device (the kernel approval page, /v1/approvals/<id>); nothing was recorded or approved"
+
 // stageRelayLine is approval_hold.RELAY_LINE (re.I, fullmatch).
 var stageRelayLine = regexp.MustCompile(`(?i)^(approve|deny) (ap-[0-9a-f]{6})$`)
 
@@ -652,10 +656,13 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	}
 	noTurn := in.Turn == "none"
 	if a.Guest == "" && !strings.Contains(text, "\n") && stageRelayLine.MatchString(text) {
-		// Python answers a held approval here and never runs a model turn.
-		// The kernel holds no approvals yet (gap list T1, amendment T-i),
-		// so it refuses rather than record an answer nobody acts on.
-		return stageErr("approval answers are not served by the kernel yet; nothing was recorded or approved", false)
+		// Python answered a held approval here and never ran a model turn.
+		// The kernel never does: approval is a typed approval.Response
+		// captured from the owner on a paired device (serve_approval_native.go),
+		// never parsed from text a connector relays (the owner's ruling of
+		// 2026-12-14, which supersedes amendment T-i). So the line is refused,
+		// before any write and any turn, and points at the typed path.
+		return stageErr(stageApprovalTextRefusal, false)
 	}
 	if !noTurn && b.Turner == nil {
 		// Refused before the write: a line that asks for a turn no turner
