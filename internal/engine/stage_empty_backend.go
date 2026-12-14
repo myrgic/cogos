@@ -111,7 +111,7 @@ func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID
 // python until the cutover's step 6, and by a nil record (kernel owns
 // nothing) when none could be opened.
 func (s *Server) newStageEmptyBackend() *StageBackend {
-	return &StageBackend{
+	b := &StageBackend{
 		Rooms: s.roomBoard,
 		Bindings: &stageMappedBindings{
 			bindings: func() *ConnectorBindingStore { return nil },
@@ -121,6 +121,12 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 		Attribute:      stageAttributionFromContext,
 		KernelMayWrite: s.stageOwnership.KernelMayWrite,
 	}
+	// The front turner (stage_front_backend.go). Assigned only when built: a
+	// nil *KernelStageFrontTurner in the interface would read as a turner.
+	if t := s.stageFrontTurnerFor(); t != nil {
+		b.Turner = t
+	}
+	return b
 }
 
 // wireStageNativeBackend is the one production call of SetStageBackend. It is

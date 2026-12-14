@@ -92,7 +92,11 @@ type Server struct {
 	// stageRoomMap is the Python room id to kernel room map the native Stage
 	// doors read (stage_room_map.go); opened lazily by StageRoomMap, guarded
 	// by stageUIMu.
-	stageRoomMap    *StageRoomMap
+	stageRoomMap *StageRoomMap
+	// stageFront is the one front turner every native Stage backend shares
+	// (stage_front_backend.go); built on first use, closed by Shutdown.
+	stageFrontMu    sync.Mutex
+	stageFront      *KernelStageFrontTurner
 	stageUIReloadMu sync.Mutex // serialises POST /v1/stage-ui/reload
 	// stageUISup is the Stage upstream supervisor (stage_ui_supervisor.go);
 	// nil unless stage_ui.supervise is configured.
@@ -754,6 +758,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.stopBackground()
 	s.stopStageUI()
+	// The front turner holds managed sessions: stop its room loops (no
+	// listener can queue a turn any more) before the driver closes them.
+	s.closeStageFrontTurner()
 	if s.managedSessions != nil {
 		s.managedSessions.Close()
 	}
