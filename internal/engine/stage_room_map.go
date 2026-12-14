@@ -17,7 +17,12 @@
 // kinds of event, each carrying the importer attempt id (the same lowercase
 // hex 8 to 64 characters as connector bindings, connectorBindingAttemptRe):
 //
-//	stage.room_map.written {attempt, entries, count, written_by}
+//	stage.room_map.written {attempt, entries, count, written_by, access?}
+//
+// access (WriteWithAccess) is each room's visibility record, StageRoomAccess:
+// {archived, private, created_by}. A binary older than access ignores the
+// field and serves every mapped room; this one hides a room with no record.
+//
 //	stage.room_map.retired {attempt}
 //
 // The state is "no current map" or "map of attempt A is current":
@@ -159,10 +164,28 @@ var (
 	ErrStageRoomMapNotCurrent = errors.New("stage room map: attempt is not the current map's")
 )
 
+// StageRoomAccess is what the Python Stage decided a room's visibility by,
+// carried with the map so the native tools apply the same rule
+// (mcp_connector.py _attachable and _created_by_claude_web, rooms.py
+// archive_room). The importer reads it from the stopped STATE at publish
+// time: Archived is the room's archived flag, Private its prefs["private"]
+// (Python truthiness) and CreatedBy its prefs["created_by"] mark, the hand-over
+// of a private room to the connector that created it. The room metadata store
+// keeps prefs only in its legacy bag, which by rule has no reader, so the map
+// is where the kernel learns them.
+//
+// A room the map names with no access record is hidden: fail closed.
+type StageRoomAccess struct {
+	Archived  bool
+	Private   bool
+	CreatedBy string
+}
+
 // stageRoomMapState is the pure state machine. attempt "" is "no current map".
 type stageRoomMapState struct {
 	attempt   string
 	entries   map[string]string // python room id -> kernel room id
+	access    map[string]StageRoomAccess
 	writtenAt time.Time
 	writtenBy string
 	wrote     map[string]bool // every attempt that has written
@@ -186,8 +209,8 @@ func (s *stageRoomMapState) checkWrite(attempt string) error {
 	return nil
 }
 
-func (s *stageRoomMapState) applyWrite(attempt string, entries map[string]string, at time.Time, by string) {
-	s.attempt, s.entries, s.writtenAt, s.writtenBy = attempt, entries, at, by
+func (s *stageRoomMapState) applyWrite(attempt string, entries map[string]string, access map[string]StageRoomAccess, at time.Time, by string) {
+	s.attempt, s.entries, s.access, s.writtenAt, s.writtenBy = attempt, entries, access, at, by
 	s.wrote[attempt] = true
 }
 
@@ -205,7 +228,7 @@ func (s *stageRoomMapState) checkRetire(attempt string) (noop bool, err error) {
 
 func (s *stageRoomMapState) applyRetire(attempt string) {
 	if s.attempt == attempt {
-		s.attempt, s.entries, s.writtenAt, s.writtenBy = "", nil, time.Time{}, ""
+		s.attempt, s.entries, s.access, s.writtenAt, s.writtenBy = "", nil, nil, time.Time{}, ""
 	}
 	s.retired[attempt] = true
 }
@@ -278,6 +301,22 @@ func (m *StageRoomMap) Lookup(pythonRoomID string) (kernelRoom string, ok bool) 
 	}
 	kernelRoom, ok = m.st.entries[pythonRoomID]
 	return kernelRoom, ok
+}
+
+// Access returns the visibility record the current map carries for a Python
+// room id. ok is false while no map is current and for a room written without
+// one; such a room is hidden (fail closed).
+func (m *StageRoomMap) Access(pythonRoomID string) (StageRoomAccess, bool) {
+	if m == nil {
+		return StageRoomAccess{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.st.attempt == "" {
+		return StageRoomAccess{}, false
+	}
+	a, ok := m.st.access[pythonRoomID]
+	return a, ok
 }
 
 // PythonRoomIDs returns the Python room ids the current map names, sorted. It
@@ -403,7 +442,31 @@ func stageRoomMapEnvelope(eventType string, now time.Time, data map[string]inter
 // ledger append happens first; on failure the state stays as it was and the
 // error wraps ErrStageRoomMapLedgerAppendFailed. Write does not publish the
 // event to live subscribers: nothing subscribes to this bucket.
+//
+// Write carries no visibility record, so every room it names is hidden from
+// the native tools (fail closed); the importer publishes with WriteWithAccess.
 func (m *StageRoomMap) Write(attempt string, entries map[string]string, writtenBy string) error {
+	return m.WriteWithAccess(attempt, entries, nil, writtenBy)
+}
+
+// validateStageRoomMapAccess refuses a record for a room the map does not
+// name, or an oversized mark.
+func validateStageRoomMapAccess(entries map[string]string, access map[string]StageRoomAccess) error {
+	for py, a := range access {
+		if _, ok := entries[py]; !ok {
+			return fmt.Errorf("%w: an access record names a room the map does not", ErrStageRoomMapInvalid)
+		}
+		if len(a.CreatedBy) > 512 {
+			return fmt.Errorf("%w: a created_by mark is too long", ErrStageRoomMapInvalid)
+		}
+	}
+	return nil
+}
+
+// WriteWithAccess is Write with each room's visibility record
+// (StageRoomAccess). The records go into the same written event, under
+// "access", and are replayed with the map. A room with no record is hidden.
+func (m *StageRoomMap) WriteWithAccess(attempt string, entries map[string]string, access map[string]StageRoomAccess, writtenBy string) error {
 	if m == nil {
 		return fmt.Errorf("%w: no store", ErrStageRoomMapInvalid)
 	}
@@ -413,9 +476,18 @@ func (m *StageRoomMap) Write(attempt string, entries map[string]string, writtenB
 	if err := validateStageRoomMapEntries(entries); err != nil {
 		return err
 	}
+	if err := validateStageRoomMapAccess(entries, access); err != nil {
+		return err
+	}
 	cp := make(map[string]string, len(entries))
 	for k, v := range entries {
 		cp[k] = v
+	}
+	acc := make(map[string]StageRoomAccess, len(access))
+	accData := make(map[string]interface{}, len(access))
+	for k, v := range access {
+		acc[k] = v
+		accData[k] = map[string]interface{}{"archived": v.Archived, "private": v.Private, "created_by": v.CreatedBy}
 	}
 	by := strings.TrimSpace(writtenBy)
 	if len(by) > 200 {
@@ -428,14 +500,18 @@ func (m *StageRoomMap) Write(attempt string, entries map[string]string, writtenB
 		if err := cur.checkWrite(attempt); err != nil {
 			return nil, false, err
 		}
-		env := stageRoomMapEnvelope(StageRoomMapEventType, now, map[string]interface{}{
+		data := map[string]interface{}{
 			"attempt":    attempt,
 			"entries":    cp,
 			"count":      len(cp),
 			"written_by": by,
-		})
+		}
+		if len(accData) > 0 {
+			data["access"] = accData
+		}
+		env := stageRoomMapEnvelope(StageRoomMapEventType, now, data)
 		return env, false, nil
-	}, func(cur *stageRoomMapState) { cur.applyWrite(attempt, cp, now, by) })
+	}, func(cur *stageRoomMapState) { cur.applyWrite(attempt, cp, acc, now, by) })
 }
 
 // Retire ends an attempt: write-ahead event stage.room_map.retired
@@ -643,6 +719,27 @@ func replayStageRoomMapBucket(workspaceRoot string) (stageRoomMapState, stageRoo
 		if validateStageRoomMapEntries(entries) != nil {
 			return bad(n, "invalid map")
 		}
+		var access map[string]StageRoomAccess
+		if rawAcc, present := data["access"]; present {
+			obj, ok := rawAcc.(map[string]interface{})
+			if !ok {
+				return bad(n, "access is not an object")
+			}
+			access = make(map[string]StageRoomAccess, len(obj))
+			for k, v := range obj {
+				rec, ok := v.(map[string]interface{})
+				arch, okA := rec["archived"].(bool)
+				priv, okP := rec["private"].(bool)
+				cb, okC := rec["created_by"].(string)
+				if !ok || !okA || !okP || !okC {
+					return bad(n, "malformed access record")
+				}
+				access[k] = StageRoomAccess{Archived: arch, Private: priv, CreatedBy: cb}
+			}
+			if validateStageRoomMapAccess(entries, access) != nil {
+				return bad(n, "invalid access record")
+			}
+		}
 		if err := st.checkWrite(attempt); err != nil {
 			if errors.Is(err, ErrStageRoomMapAlreadyWritten) {
 				return bad(n, "second write while a map is current")
@@ -651,7 +748,7 @@ func replayStageRoomMapBucket(workspaceRoot string) (stageRoomMapState, stageRoo
 		}
 		at, _ := time.Parse(time.RFC3339, env.HashedPayload.Timestamp)
 		by, _ := data["written_by"].(string)
-		st.applyWrite(attempt, entries, at, by)
+		st.applyWrite(attempt, entries, access, at, by)
 	}
 	if torn.bytes > 0 {
 		slog.Warn("stage-room-map: ignoring a torn final fragment (no trailing newline, not JSON); "+

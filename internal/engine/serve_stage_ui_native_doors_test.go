@@ -232,8 +232,15 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 			t.Errorf("operator tool %s is in the key door's catalog", p.name)
 		}
 	}
-	// No native tool lists rooms: the gate is the binding resolver.
-	for _, n := range []string{"list_rooms", "attach_room", "stage_sync", "read_board"} {
+	// attach_room and stage_sync are native (mcp_stage_sync.go); the other
+	// room tools are not yet. With no map attach_room lists no room.
+	if got := f.call(sess, "attach_room", map[string]any{}); !strings.Contains(got, `"rooms": []`) {
+		t.Errorf("attach_room on an empty Stage = %s, want no room to pick", got)
+	}
+	if got := f.call(sess, "stage_sync", map[string]any{"binding_id": "CW-1A2B"}); got != stageErr(StageUnknownBinding("CW-1A2B"), false) {
+		t.Errorf("stage_sync on an empty Stage = %s, want the unknown-binding refusal", got)
+	}
+	for _, n := range []string{"list_rooms", "read_board"} {
 		if hasTool(res.Tools, n) {
 			t.Errorf("%s is natively served; this slice assumed none of the room tools exist yet", n)
 		}
@@ -350,7 +357,8 @@ func TestNativeDoors_MapNamesOnlyItsRooms(t *testing.T) {
 	}
 
 	// The map names r-one (-> roomA) and r-three (-> a kernel room that does not exist).
-	if err := f.s.StageRoomMap().Write(testAttemptA, map[string]string{"r-one": f.roomA, "r-three": "no-such-room"}, "test"); err != nil {
+	if err := f.s.StageRoomMap().WriteWithAccess(testAttemptA, map[string]string{"r-one": f.roomA, "r-three": "no-such-room"},
+		map[string]StageRoomAccess{"r-one": {}, "r-three": {}}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if got := post("CW-1A2B"); !strings.Contains(got, stageImportInProcess) {

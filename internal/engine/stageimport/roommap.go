@@ -1,6 +1,7 @@
 package stageimport
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -65,10 +66,61 @@ func PublishRoomMap(k *Kernel, im *Importer, g *G2) error {
 	if im == nil || im.Report == nil || len(im.Report.RoomMap) == 0 {
 		return errors.New("stageimport: the attempt mapped no rooms")
 	}
-	if err := k.RoomMap.Write(im.J.Header.Attempt, im.Report.RoomMap, "stage-importer"); err != nil {
+	if err := k.RoomMap.WriteWithAccess(im.J.Header.Attempt, im.Report.RoomMap, RoomAccess(im.Src, im.Report.RoomMap), "stage-importer"); err != nil {
 		return fmt.Errorf("stageimport: write room map of attempt %s: %w", im.J.Header.Attempt, err)
 	}
 	return nil
+}
+
+// RoomAccess is each mapped room's visibility record, read from the stopped
+// STATE the way the Python Stage reads it (mcp_connector.py _attachable,
+// _created_by_claude_web): the room's archived flag, bool(prefs["private"])
+// and prefs["created_by"] when it is a string. A room whose prefs cannot be
+// read is recorded private with no mark, so it stays hidden (fail closed).
+func RoomAccess(src *Source, mapped map[string]string) map[string]engine.StageRoomAccess {
+	out := make(map[string]engine.StageRoomAccess, len(mapped))
+	if src == nil {
+		return out
+	}
+	for _, r := range src.Rooms {
+		if _, ok := mapped[r.ID]; !ok {
+			continue
+		}
+		a := engine.StageRoomAccess{Archived: r.Archived}
+		if raw, ok := r.Raw["prefs"]; ok && string(raw) != "null" {
+			var prefs map[string]any
+			if err := json.Unmarshal(raw, &prefs); err != nil {
+				a.Private = true
+			} else {
+				a.Private = pyTruthy(prefs["private"])
+				a.CreatedBy, _ = prefs["created_by"].(string)
+			}
+		}
+		out[r.ID] = a
+	}
+	return out
+}
+
+// pyTruthy is Python's bool() on a decoded JSON value.
+func pyTruthy(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case string:
+		return x != ""
+	case float64:
+		return x != 0
+	case json.Number:
+		f, err := x.Float64()
+		return err != nil || f != 0
+	case map[string]any:
+		return len(x) > 0
+	case []any:
+		return len(x) > 0
+	}
+	return true
 }
 
 // staleRoomMap reports another attempt's current map (nil map: nothing to

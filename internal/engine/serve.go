@@ -196,6 +196,12 @@ type Server struct {
 	// /v1/stage/ownership. Nil when its log failed to replay (fail closed).
 	stageOwnership *StageOwnershipStore
 
+	// connectorBindings is the Stage connector binding table
+	// (connector_bindings.go), built at boot from the vaulted binding-HMAC
+	// key (stage_connector_bindings_boot.go). Nil when no key was loaded:
+	// every binding then answers "unknown binding".
+	connectorBindings *ConnectorBindingStore
+
 	// pairing holds open pairing requests (serve_pairing.go): in-memory, with
 	// hash-only ledger events. pairingLimiter bounds unauthenticated creation;
 	// pairingPollWait overrides the long-poll length when non-zero (tests).
@@ -367,6 +373,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 		stageOwnership = nil
 	}
 	s.stageOwnership = stageOwnership
+	s.connectorBindings = openServerConnectorBindings(cfg.WorkspaceRoot, loadStageRefsHMACKey())
 	s.pairing = newPairingStore(cfg.WorkspaceRoot)
 	s.pairingLimiter = newGrantMintLimiter(pairingCreateLimit, pairingCreateWindow)
 	s.grantMintLimiter = newGrantMintLimiter(defaultGrantMintRateLimit, defaultGrantMintRateWindow)
