@@ -866,6 +866,7 @@ type SideIndex struct {
 
 func (im *Importer) phaseSide() (int, error) {
 	idx := SideIndex{Attempt: im.J.Header.Attempt, Files: map[string]string{}}
+	var typedHolds []approval.ImportedHold
 	for _, name := range sideFiles {
 		raw, err := os.ReadFile(filepath.Join(im.Src.Dir, name))
 		if err != nil {
@@ -896,17 +897,16 @@ func (im *Importer) phaseSide() (int, error) {
 		// are kept as data. The blob above stays byte-exact.
 		// The typed list is also left at approval.ImportedHoldsPath, which the
 		// kernel loads into its approval broker at boot, so an answer naming
-		// an imported hold is refused with its line, not as unknown.
+		// an imported hold is refused with its line, not as unknown. It is
+		// written last (below), after every phase that can refuse and after
+		// the side index is recorded, so a failed import leaves no file.
 		if hs, err := approval.ImportPythonHolds(raw); err == nil {
 			for _, h := range hs {
 				if h.DiedAtCutover {
 					idx.HoldsDead = append(idx.HoldsDead, string(h.ID))
 				}
 			}
-			if err := approval.WriteImportedHolds(im.K.Root, hs); err != nil {
-				return 0, fmt.Errorf("stageimport: imported approval holds: %w", err)
-			}
-			im.Report.count("side", "approval_holds_typed")
+			typedHolds = hs
 		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(im.Src.Dir, "connector-enroll.json")); err == nil {
@@ -931,6 +931,12 @@ func (im *Importer) phaseSide() (int, error) {
 	}
 	if err := im.J.Record(JournalUnit{Phase: "side", Key: "index", Hash: h, Outcome: "imported", Ref: h}); err != nil {
 		return 0, err
+	}
+	if typedHolds != nil {
+		if err := approval.WriteImportedHolds(im.K.Root, typedHolds); err != nil {
+			return 0, fmt.Errorf("stageimport: imported approval holds: %w", err)
+		}
+		im.Report.count("side", "approval_holds_typed")
 	}
 	return len(idx.Files), nil
 }
