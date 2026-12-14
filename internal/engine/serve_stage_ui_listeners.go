@@ -317,6 +317,7 @@ func (s *Server) startStageUIListener(name string) error {
 	c.shareLinks = func() *ShareLinkStore { return s.shareLinks }
 	c.grants = func() *IdentityGrantRegistry { return s.identityGrants }
 	c.oauthPublic = s.oauthPublicHandler
+	c.oauthNativeConsent = s.nativeConsentOn
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()

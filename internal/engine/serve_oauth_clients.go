@@ -11,11 +11,18 @@
 //	redirect_uris              1..16 entries, and the request's redirect_uri
 //	                           must also be on oauth.redirect_uris
 //
-// CANDIDATE ONLY. The routes are registered on the API mux (:6932, loopback)
-// alone. They are NOT on the public stage_ui listener's allowlist
-// (isOAuthListenerPath), so https://<issuer>/oauth/clients/* still proxies to
-// the Python stage, and that is still what /authorize fetches. Moving the
-// public path onto these handlers is a separate cutover step.
+// Where they are served. On the API mux (:6932, loopback) always. On a
+// public stage_ui listener only when that listener has no upstream
+// (upstream: none) or owns the path (owned_prefixes covering /oauth/clients):
+// a listener still proxying to Python leaves https://<host>/oauth/clients/*
+// to Python unless the operator moves it (serve_stage_ui_oauth_door.go). And
+// /authorize resolves a client_id that names one of these documents in
+// process (oauthLocalClientMetadata), so a sign-in for cog-duet or cog-codex
+// no longer goes out through the tunnel to fetch it.
+//
+// The redirect URI may also come from kernel.yaml
+// (oauth.client_redirect_uris.<key>), between the env var and the default;
+// that is the redirect-URI parity step of the cutover (amendment §6, A3).
 //
 // Same rules as the Python module, kept deliberately:
 //
@@ -37,6 +44,7 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -95,7 +103,20 @@ type oauthClientDocument struct {
 // (os.environ.get(env) or default or "").strip(), as a 0- or 1-entry list.
 // getenv is os.Getenv in production.
 func (c oauthStageClient) redirectURIs(getenv func(string) string) []string {
+	return c.redirectURIsWith(getenv, nil)
+}
+
+// redirectURIsWith is redirectURIs with kernel.yaml's
+// oauth.client_redirect_uris between the env var and the built-in default:
+// env (set and non-empty) > configured[c.Key] > DefaultRedirect. The env var
+// keeps its Python meaning, so a node that still sets it is unchanged.
+func (c oauthStageClient) redirectURIsWith(getenv func(string) string, configured map[string]string) []string {
 	raw := getenv(c.RedirectEnv)
+	if raw == "" {
+		if v, ok := configured[c.Key]; ok {
+			raw = v
+		}
+	}
 	if raw == "" {
 		raw = c.DefaultRedirect
 	}
@@ -122,11 +143,17 @@ func oauthClientOrigin(resource string) (string, bool) {
 // oauthClientDocumentFor builds c's document against resource. ok is false
 // when the client is not served (no redirect URI, or no usable origin).
 func oauthClientDocumentFor(c oauthStageClient, resource string, getenv func(string) string) (oauthClientDocument, bool) {
+	return oauthClientDocumentWith(c, resource, getenv, nil)
+}
+
+// oauthClientDocumentWith is oauthClientDocumentFor with the configured
+// redirect URIs (oauth.client_redirect_uris).
+func oauthClientDocumentWith(c oauthStageClient, resource string, getenv func(string) string, configured map[string]string) (oauthClientDocument, bool) {
 	origin, ok := oauthClientOrigin(resource)
 	if !ok {
 		return oauthClientDocument{}, false
 	}
-	redirects := c.redirectURIs(getenv)
+	redirects := c.redirectURIsWith(getenv, configured)
 	if len(redirects) == 0 {
 		return oauthClientDocument{}, false
 	}
@@ -193,7 +220,8 @@ func unescapeJSONLineSeparators(b []byte) []byte {
 // 404 when the client has no redirect URI configured, as the stage does.
 func (s *Server) handleOAuthClientMetadata(c oauthStageClient) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		doc, ok := oauthClientDocumentFor(c, s.oauthSettings().Resource, os.Getenv)
+		set := s.oauthSettings()
+		doc, ok := oauthClientDocumentWith(c, set.Resource, os.Getenv, set.ClientRedirectURIs)
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -210,6 +238,67 @@ func (s *Server) handleOAuthClientMetadata(c oauthStageClient) http.HandlerFunc 
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
 	}
+}
+
+// oauthStageClientKnown reports whether key names a stage-hosted client.
+func oauthStageClientKnown(key string) bool {
+	for _, c := range oauthStageClients {
+		if c.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// isOAuthClientDocumentPath reports whether p (as received, never cleaned) is
+// exactly one client's document path.
+func isOAuthClientDocumentPath(p string) bool {
+	for _, c := range oauthStageClients {
+		if c.Path == p {
+			return true
+		}
+	}
+	return false
+}
+
+// oauthLocalClientMetadata resolves a client_id that names one of the
+// kernel's OWN client documents (origin of oauth.resource + a client path) in
+// process, without the outward https fetch. /authorize used to fetch these
+// from https://<issuer>/oauth/clients/..., which went out through the tunnel
+// and back into the stage_ui listener, and so to the Python Stage while that
+// path was not kernel-owned: a sign-in for cog-duet or cog-codex depended on
+// Python even though the kernel builds the very same document. The rules the
+// fetch path applies still hold: the client_id must pass validateClientIDURL
+// (https, default port, host on oauth.allowed_client_hosts), and the document
+// is the one handleOAuthClientMetadata serves (same builder, same redirect
+// precedence), validated by the same parseClientMetadata. ok is false for any
+// other client_id, which then goes through the guarded fetch as before.
+func (s *Server) oauthLocalClientMetadata(clientID string, set oauthSettings) (*oauthClientMetadata, bool, error) {
+	origin, ok := oauthClientOrigin(set.Resource)
+	if !ok {
+		return nil, false, nil
+	}
+	for _, c := range oauthStageClients {
+		if origin+c.Path != clientID {
+			continue
+		}
+		if _, err := validateClientIDURL(clientID, set.AllowedClientHosts); err != nil {
+			return nil, true, err
+		}
+		doc, served := oauthClientDocumentWith(c, set.Resource, os.Getenv, set.ClientRedirectURIs)
+		if !served {
+			// The public route answers 404 for this client: so does the
+			// in-process lookup.
+			return nil, true, fmt.Errorf("%w: client %s has no redirect URI configured", ErrOAuthClientMetadata, c.Key)
+		}
+		body, err := encodeOAuthClientDocument(doc)
+		if err != nil {
+			return nil, true, fmt.Errorf("%w: %v", ErrOAuthClientMetadata, err)
+		}
+		m, err := parseClientMetadata(clientID, body)
+		return m, true, err
+	}
+	return nil, false, nil
 }
 
 // registerOAuthClientRoutes mounts the documents on the API mux. Caller

@@ -118,9 +118,11 @@ func TestNativeDoors_KeyDoorPathHandling(t *testing.T) {
 }
 
 // /mcp on this listener: no token and a token the kernel does not hold answer
-// the Stage's 401 challenge, byte for byte, whatever the token looks like; only
-// a live token gets past the challenge, to the listener's 404 (the OAuth door is
-// not served natively).
+// the Stage's 401 challenge, byte for byte, whatever the token looks like. The
+// fixture's live token was issued for another resource (stage.myrgic.com, not
+// this listener's oauth.resource), so the OAuth door refuses it as Python's
+// gate did: 401 "token not issued for this resource" (the served case is
+// serve_stage_ui_oauth_door_test.go).
 func TestNativeDoors_McpBearerAnswersPinned(t *testing.T) {
 	f := newNativeFixture(t, StageUIUpstreamNone, true)
 	meta := `Bearer resource_metadata="https://` + k5PublicHost + `/.well-known/oauth-protected-resource/mcp"`
@@ -141,7 +143,7 @@ func TestNativeDoors_McpBearerAnswersPinned(t *testing.T) {
 		{"syntactically valid, unknown", "Bearer cgat_nope", 401, string(wantBad), meta + `, error="invalid_token"`},
 		{"well-formed 43-character token the store does not hold", "Bearer " + OAuthAccessTokenPrefix + "Zq9XvK2mLw7RtB4nYc8HdP3sFg6JaE1uVo5TiN0xQzW", 401, string(wantBad), meta + `, error="invalid_token"`},
 		{"scheme in lower case", "bearer " + OAuthAccessTokenPrefix + "Zq9XvK2mLw7RtB4nYc8HdP3sFg6JaE1uVo5TiN0xQzW", 401, string(wantBad), meta + `, error="invalid_token"`},
-		{"a live token", "Bearer " + f.live, 404, "not found", ""},
+		{"a live token for another resource", "Bearer " + f.live, 401, string(stageOAuthRefusalBody("unauthorized: token not issued for this resource")), meta + `, error="invalid_token"`},
 	} {
 		hdr := map[string]string{"Content-Type": "application/json"}
 		if tc.auth != "" {
