@@ -135,9 +135,11 @@ type Run struct {
 // time.
 type Service struct {
 	srv *engine.Server
-	// Bindings returns the server's connector binding table. The default is
-	// the Server's ConnectorBindings accessor when the Server has one; nil
-	// means no table (no binding-HMAC key loaded) and every import refuses.
+	// Bindings returns the connector binding table to import into: by
+	// default the Server's own, Server.ConnectorBindings (built at boot with
+	// the vaulted stage/refs-hmac-key), so the native Stage resolver sees the
+	// imported rows at once. nil means no table (no binding-HMAC key loaded)
+	// and every import refuses.
 	Bindings func() *engine.ConnectorBindingStore
 	// StageWritesKernel reports whether group:stage-writes is already owned
 	// by the kernel (the import is a pre-flip step and refuses after it).
@@ -153,23 +155,11 @@ type Service struct {
 	kBinding *engine.ConnectorBindingStore
 }
 
-// connectorBindingsServer is the Server accessor of the binding table
-// (stage_connector_bindings_boot.go, built with the vaulted
-// stage/refs-hmac-key). A Server without it has no table to import into.
-type connectorBindingsServer interface {
-	ConnectorBindings() *engine.ConnectorBindingStore
-}
-
 // New returns the service for srv.
 func New(srv *engine.Server) *Service {
 	return &Service{
-		srv: srv,
-		Bindings: func() *engine.ConnectorBindingStore {
-			if p, ok := any(srv).(connectorBindingsServer); ok {
-				return p.ConnectorBindings()
-			}
-			return nil
-		},
+		srv:               srv,
+		Bindings:          srv.ConnectorBindings,
 		StageWritesKernel: func() bool { return srv.StageKernelMayWrite(engine.StageWritesSubject) },
 		UID:               os.Getuid(),
 		runs:              map[string]*Run{},

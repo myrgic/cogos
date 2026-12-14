@@ -112,15 +112,29 @@ func newEnvOpts(t *testing.T, gateDisabled bool, skipMirror string) *env {
 		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90,
 		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: gateDisabled}
 	nuc := &engine.Nucleus{Name: "Test", Role: "tester", Card: "# Test\n", WorkspaceRoot: root, LoadedAt: time.Now()}
-	bindings, err := engine.RebuildConnectorBindingStoreFromLedger(root, testHMACKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	srv, svc := newServer(t, cfg, nuc)
+	bindings := srv.ConnectorBindings()
+	mirror(t, srv.ShareLinks(), skipMirror)
+	e := &env{root: root, srv: srv, bindings: bindings, svc: svc, handler: srv.Handler(), admin: admin.Token, other: other.Token}
+	e.base = t.TempDir()
+	e.src = filepath.Join(e.base, "state")
+	e.refs = filepath.Join(e.base, "references.jsonl")
+	writeState(t, e.base)
+	return e
+}
+
+// newServer builds a Server as `cogos serve` does, with the routes registered
+// through engine.RegisterHTTPExtensions and the binding-HMAC key in the
+// environment, so the import runs on the Server's own binding table
+// (Server.ConnectorBindings, read once per process and then unset, as at
+// boot). The service keeps its default Bindings, the Server's accessor.
+func newServer(t *testing.T, cfg *engine.Config, nuc *engine.Nucleus) (*engine.Server, *Service) {
+	t.Helper()
+	t.Setenv(engine.StageRefsHMACKeyEnv, string(testHMACKey))
 	var svc *Service
 	prev := engine.RegisterHTTPExtensions
 	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
 		svc = New(s)
-		svc.Bindings = func() *engine.ConnectorBindingStore { return bindings }
 		svc.StageWritesKernel = func() bool { return false }
 		svc.Routes(mux)
 	}
@@ -129,13 +143,13 @@ func newEnvOpts(t *testing.T, gateDisabled bool, skipMirror string) *env {
 	if svc == nil {
 		t.Fatal("the extension hook did not run")
 	}
-	mirror(t, srv.ShareLinks(), skipMirror)
-	e := &env{root: root, srv: srv, bindings: bindings, svc: svc, handler: srv.Handler(), admin: admin.Token, other: other.Token}
-	e.base = t.TempDir()
-	e.src = filepath.Join(e.base, "state")
-	e.refs = filepath.Join(e.base, "references.jsonl")
-	writeState(t, e.base)
-	return e
+	if srv.ConnectorBindings() == nil {
+		t.Fatal("the Server built no connector binding table")
+	}
+	if svc.Bindings() != srv.ConnectorBindings() {
+		t.Fatal("the import does not use the Server's own binding table")
+	}
+	return srv, svc
 }
 
 // writeState is the importer's own fixture shape (stageimport_test.go), with
@@ -980,21 +994,8 @@ func (e *env) restart(t *testing.T) {
 	cfg := &engine.Config{WorkspaceRoot: e.root, CogDir: filepath.Join(e.root, ".cog"), Port: 0,
 		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90, ToolCallValidationEnabled: true}
 	nuc := &engine.Nucleus{Name: "Test", Role: "tester", Card: "# Test\n", WorkspaceRoot: e.root, LoadedAt: time.Now()}
-	bindings, err := engine.RebuildConnectorBindingStoreFromLedger(e.root, testHMACKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var svc *Service
-	prev := engine.RegisterHTTPExtensions
-	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
-		svc = New(s)
-		svc.Bindings = func() *engine.ConnectorBindingStore { return bindings }
-		svc.StageWritesKernel = func() bool { return false }
-		svc.Routes(mux)
-	}
-	srv := engine.NewServer(cfg, nuc, engine.NewProcess(cfg, nuc))
-	engine.RegisterHTTPExtensions = prev
-	e.srv, e.svc, e.bindings, e.handler = srv, svc, bindings, srv.Handler()
+	srv, svc := newServer(t, cfg, nuc)
+	e.srv, e.svc, e.bindings, e.handler = srv, svc, srv.ConnectorBindings(), srv.Handler()
 }
 
 func (e *env) rollback(t *testing.T, attempt, sourceDir string) (int, map[string]any) {
