@@ -51,9 +51,14 @@
 // a challenge in which the card does not reveal the answer (decoy codes) would
 // prove comparison. The device credential, not the code, is the authority.
 //
-// Where it listens. API mux only (:6932, loopback), never the public stage_ui
-// listener: that listener's exact allowlist (serve_oauth_public.go) is
-// untouched and sends every /v1/oauth/* path to the proxy as before.
+// Where it listens. These two /v1/oauth/consent/* routes are on the API mux
+// only (:6932, loopback), never on the public stage_ui listener, whose exact
+// allowlist (serve_oauth_public.go) still sends every /v1/oauth/* path to the
+// proxy (or 404 under upstream: none). A paired SCREEN answers through the
+// public consent page instead, /oauth/consent on a listener that serves the
+// OAuth door natively (serve_oauth_consent_public.go). Both front doors run
+// the same device check and the same answer logic (oauthConsentDeviceFor,
+// oauthConsentAnswerAs).
 package engine
 
 import (
@@ -146,8 +151,14 @@ func (s *Server) registerOAuthNativeConsentRoutes(mux *http.ServeMux) {
 // refusal. The verification happens here, against the live share-link store,
 // on every call.
 func (s *Server) oauthConsentDevice(w http.ResponseWriter, r *http.Request) (*ShareLink, bool) {
+	return s.oauthConsentDeviceFor(w, grantTokenFromRequest(r))
+}
+
+// oauthConsentDeviceFor is oauthConsentDevice for a credential the caller has
+// already taken from the request (the public consent page reads the paired
+// screen's device cookie as well; serve_oauth_consent_public.go).
+func (s *Server) oauthConsentDeviceFor(w http.ResponseWriter, token string) (*ShareLink, bool) {
 	w.Header().Set("Cache-Control", "no-store")
-	token := grantTokenFromRequest(r)
 	if token == "" {
 		writeJSONError(w, http.StatusUnauthorized, "missing_device_credential",
 			GrantHeaderName+" (a paired-device credential) is required")
@@ -255,6 +266,12 @@ func (s *Server) handleOAuthConsentPending(w http.ResponseWriter, r *http.Reques
 	if _, ok := s.oauthConsentDevice(w, r); !ok {
 		return
 	}
+	writeJSONResp(w, http.StatusOK, map[string]any{"requests": s.oauthConsentCards()})
+}
+
+// oauthConsentCards lists the pending requests as cards, oldest first. The
+// caller has authenticated a paired device.
+func (s *Server) oauthConsentCards() []oauthConsentCard {
 	st := s.asState()
 	st.mu.Lock()
 	st.pruneLocked(s.oauthRevokeUnredeemed)
@@ -296,7 +313,7 @@ func (s *Server) handleOAuthConsentPending(w http.ResponseWriter, r *http.Reques
 	for _, row := range rows {
 		cards = append(cards, row.card)
 	}
-	writeJSONResp(w, http.StatusOK, map[string]any{"requests": cards})
+	return cards
 }
 
 // ─── POST /v1/oauth/consent/{id}/answer ──────────────────────────────────────
@@ -322,6 +339,13 @@ func (s *Server) handleOAuthConsentAnswer(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	s.oauthConsentAnswerAs(w, r, dev, r.PathValue("id"))
+}
+
+// oauthConsentAnswerAs answers request id as the authenticated device dev:
+// the rate limit, the body rules, the re-check under the lock and the F3 code
+// rule. One body for the API-mux route and the public consent page.
+func (s *Server) oauthConsentAnswerAs(w http.ResponseWriter, r *http.Request, dev *ShareLink, id string) {
 	st := s.asState()
 	if !st.consentLimiter().allow(dev.IntegrityHash) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(oauthConsentAnswerWindow/time.Second)))
@@ -366,7 +390,7 @@ func (s *Server) handleOAuthConsentAnswer(w http.ResponseWriter, r *http.Request
 			"the credential is not a live paired device (missing, expired or revoked)")
 		return
 	}
-	req, derr := s.oauthPendingLocked(st, r.PathValue("id"))
+	req, derr := s.oauthPendingLocked(st, id)
 	if derr != nil {
 		derr.write(w)
 		return

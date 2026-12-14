@@ -21,14 +21,14 @@
 //	                           principal and from nothing the caller sent
 //	                           (WithMCPToolSet). Reads only: every write is fenced
 //	                           while group:stage-writes is python.
-//	/mcp                       REFUSED, NOT SERVED. No bearer or an invalid
-//	                           cgat_ token answers the same 401 and
-//	                           WWW-Authenticate challenge (RFC 9728 metadata URL)
-//	                           the Stage sends, so a client can start discovery.
-//	                           A valid token is NOT served: audience, scope,
-//	                           actor and client checks, and a principal for the
-//	                           tool set, are the OAuth door's work, which this
-//	                           slice does not do. It answers the listener's 404.
+//	/mcp                       SERVED: the OAuth sign-in door
+//	                           (serve_stage_ui_oauth_door.go). A bearer access
+//	                           token this kernel's authorization server issued,
+//	                           live, for oauth.resource, carrying mcp:connector,
+//	                           acting for chaz through a registered client,
+//	                           opens the stage tool set; anything else answers
+//	                           the Stage's own 401/403 and WWW-Authenticate
+//	                           challenge, byte for byte.
 //	/mcp-connector/guest/...   NOT SERVED (404). The guest's room allowlist, rate
 //	                           cap and tool allowlist are Stage-local data the
 //	                           kernel does not hold until the import carries them.
@@ -189,7 +189,7 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 			return true
 		case stageSessionUnknown:
 			d.tally.noteKernel("/mcp-connector/{key}")
-			http.Error(w, "session not found", http.StatusNotFound)
+			writeStageUnknownSession(w)
 			return true
 		}
 	}
@@ -225,18 +225,4 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 func (d *stageNativeDoors) writeKeyRefusal(w http.ResponseWriter, r *http.Request) {
 	d.tally.noteKernel("/mcp-connector/{key}")
 	d.challenge.writeRefusal(w, r, connectorVerdict{door: "key"})
-}
-
-// serveOAuthDoor answers /mcp: the Stage's 401 challenge when the request has
-// no usable token, and the listener's 404 when it has one (see the file header).
-func (d *stageNativeDoors) serveOAuthDoor(w http.ResponseWriter, r *http.Request) {
-	v, decided := d.challenge.oauthVerdict(r)
-	if decided && !v.known {
-		v.challenge = d.challenge.challengeFor(r, v)
-		d.tally.noteKernel("/mcp")
-		d.challenge.writeRefusal(w, r, v)
-		return
-	}
-	d.tally.noteNoUpstream("/mcp")
-	writeStageKeyRefusal(w, false)
 }

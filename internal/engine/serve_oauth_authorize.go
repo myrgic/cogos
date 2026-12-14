@@ -456,7 +456,12 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	// The CIMD fetch is the expensive, outward-facing step: it runs last,
 	// after every cheap local check has passed.
-	meta, err := st.cimd.Fetch(r.Context(), clientID, set.AllowedClientHosts)
+	// A client_id naming one of the kernel's own client documents is resolved
+	// in process (serve_oauth_clients.go); any other goes out under the guard.
+	meta, local, err := s.oauthLocalClientMetadata(clientID, set)
+	if !local {
+		meta, err = st.cimd.Fetch(r.Context(), clientID, set.AllowedClientHosts)
+	}
 	if err != nil {
 		slog.Warn("oauth: client metadata rejected", "client_id", clientID, "err", err)
 		oauthAuthorizeError(w, r, http.StatusBadRequest, "invalid_client", "the client could not be verified")

@@ -14,6 +14,13 @@
 //     and the whole of /v1/oauth/*, falls through to the proxy exactly as it
 //     did before K5. isOAuthPublicPath (serve_oauth.go) is a PREFIX predicate
 //     for the :6932 grant-gate exemption and must not be used here.
+//   - Two more groups are served only where the listener serves the OAuth
+//     door natively (upstream: none, or an owned prefix covering them):
+//     GET /oauth/clients/{dsh,cog-duet,cog-codex} (the CIMD documents) and
+//     the paired screen's consent page, GET /oauth/consent and
+//     POST /oauth/consent/{id}/answer. Their exact list is
+//     isOAuthNativeListenerPath (serve_stage_ui_oauth_door.go); a listener
+//     that proxies to Python and does not own them proxies them as before.
 //   - A DEDICATED mux holds the four handlers. The main API mux is never
 //     reachable from this listener, so /v1/oauth/introspect, approve/deny and
 //     the grant list/revoke cannot be served here by construction, not just by
@@ -230,6 +237,15 @@ func (s *Server) oauthPublicHandler() http.Handler {
 	reg("GET "+oauthAuthorizePath, s.handleOAuthAuthorize)
 	reg("GET "+oauthAuthorizeStatusPath+"{id}", s.handleOAuthAuthorizeStatus)
 	reg("POST "+oauthTokenPath, s.handleOAuthToken)
+	// Served only where the listener serves the OAuth door natively (the
+	// listener's isOAuthNativeListenerPath branch decides; this mux is the
+	// second, independent allowlist): the stage-hosted CIMD documents and the
+	// paired screen's consent page.
+	for _, c := range oauthStageClients {
+		reg("GET "+c.Path, s.handleOAuthClientMetadata(c))
+	}
+	reg("GET "+oauthConsentPublicPath, s.handleOAuthConsentPublicPage)
+	reg("POST "+oauthConsentPublicPrefix+"{id}"+oauthConsentAnswerSuffix, s.handleOAuthConsentPublicAnswer)
 
 	// One limiter per Server, shared by every stage_ui listener that serves
 	// these paths: a caller spraying /oauth/token across hostnames gets the

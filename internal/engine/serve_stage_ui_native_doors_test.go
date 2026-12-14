@@ -279,7 +279,8 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 		}
 	}
 	// /mcp: the challenge with the metadata URL for no token and a bad one,
-	// and 404 for a valid token (the OAuth door is not served natively).
+	// and, for a live token issued for another resource, the OAuth door's
+	// audience refusal (serve_stage_ui_oauth_door.go).
 	code, body, hdr := f.raw("POST", "/mcp", nil, "{}")
 	if code != 401 || !strings.Contains(hdr.Get("WWW-Authenticate"), `resource_metadata="https://`+k5PublicHost+`/.well-known/oauth-protected-resource/mcp"`) ||
 		body != string(stageOAuthRefusalBody("unauthorized: bearer token required")) {
@@ -289,8 +290,9 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 	if code != 401 || !strings.Contains(hdr.Get("WWW-Authenticate"), `error="invalid_token"`) {
 		t.Errorf("/mcp with a bad token = %d %v", code, hdr)
 	}
-	if code, body, _ := f.raw("POST", "/mcp", map[string]string{"Authorization": "Bearer " + f.live}, "{}"); code != 404 || body != "not found" {
-		t.Errorf("/mcp with a valid token = %d %q, want the listener's 404 (not served natively)", code, body)
+	if code, body, _ := f.raw("POST", "/mcp", map[string]string{"Authorization": "Bearer " + f.live}, "{}"); code != 401 ||
+		body != string(stageOAuthRefusalBody("unauthorized: token not issued for this resource")) {
+		t.Errorf("/mcp with a live token for another resource = %d %q, want the audience 401", code, body)
 	}
 	// Anything else the listener does not serve is the 404 of upstream: none.
 	if code, _, _ := f.raw("GET", "/v1/rooms", nil, ""); code != 404 {

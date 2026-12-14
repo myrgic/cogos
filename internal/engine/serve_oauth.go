@@ -24,6 +24,7 @@ package engine
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -78,6 +79,15 @@ type OAuthConfig struct {
 	// answer routes under /v1/oauth/consent/ exist. Default off; off, behaviour
 	// is unchanged and those routes do not exist.
 	NativeConsent bool
+	// ClientRedirectURIs carries, per stage-hosted CIMD client key (dsh,
+	// cog-duet, cog-codex; serve_oauth_clients.go), the redirect URI its
+	// document names. It is the kernel.yaml home of the STAGE_OAUTH_*_REDIRECT_URI
+	// env vars the Python Stage read (amendment two-tracks §6, A3 "redirect-URI
+	// parity"): without it cog-duet, which has no built-in default, answers 404
+	// once Python is gone. Precedence per client: the env var when set and
+	// non-empty (unchanged behaviour), else this entry, else the built-in
+	// default. An unknown key is ignored (logged at load).
+	ClientRedirectURIs map[string]string
 }
 
 // oauthConfigSection is the `oauth:` block as written in kernel.yaml.
@@ -89,6 +99,8 @@ type oauthConfigSection struct {
 	RedirectURIs       []string `yaml:"redirect_uris"`
 	StageNotifyURL     string   `yaml:"stage_notify_url"`
 	NativeConsent      bool     `yaml:"native_consent"`
+	// ClientRedirectURIs: see OAuthConfig.ClientRedirectURIs.
+	ClientRedirectURIs map[string]string `yaml:"client_redirect_uris"`
 }
 
 // applyOAuthSection overlays a kernel.yaml oauth block onto cfg.
@@ -113,6 +125,17 @@ func applyOAuthSection(cfg *Config, s *oauthConfigSection) {
 		cfg.OAuth.StageNotifyURL = s.StageNotifyURL
 	}
 	cfg.OAuth.NativeConsent = s.NativeConsent
+	if len(s.ClientRedirectURIs) > 0 {
+		m := make(map[string]string, len(s.ClientRedirectURIs))
+		for k, v := range s.ClientRedirectURIs {
+			if !oauthStageClientKnown(k) {
+				slog.Warn("oauth: client_redirect_uris names an unknown client; ignored", "client", k)
+				continue
+			}
+			m[k] = v
+		}
+		cfg.OAuth.ClientRedirectURIs = m
+	}
 }
 
 // oauthSettings is OAuthConfig with every default filled in.
@@ -123,6 +146,7 @@ type oauthSettings struct {
 	RedirectURIs       []string
 	StageNotifyURL     string
 	NativeConsent      bool
+	ClientRedirectURIs map[string]string
 }
 
 // oauthSettings resolves the effective settings from the config.
@@ -138,6 +162,7 @@ func (s *Server) oauthSettings() oauthSettings {
 		RedirectURIs:       c.RedirectURIs,
 		StageNotifyURL:     c.StageNotifyURL,
 		NativeConsent:      c.NativeConsent,
+		ClientRedirectURIs: c.ClientRedirectURIs,
 	}
 	if out.Issuer == "" {
 		switch {

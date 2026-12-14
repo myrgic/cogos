@@ -244,6 +244,10 @@ type StageUIConfig struct {
 	// (serve_oauth_public.go). Set by startStageUI; nil (or a nil handler,
 	// when oauth.enabled is off) means those paths are proxied like any other.
 	oauthPublic func() http.Handler
+	// oauthNativeConsent reports oauth.native_consent (Server.nativeConsentOn).
+	// With it on, /oauth/authorize dials nothing, so a listener with no
+	// upstream may serve it. Set by startStageUI; nil means off.
+	oauthNativeConsent func() bool
 
 	// oauth and oauthResource supply the OAuth store and the resource (token
 	// audience) for ConnectorAuth's /mcp check. Set by startStageUI; nil
@@ -692,17 +696,30 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		// allowlist on the raw path; see serve_oauth_public.go. Never the
 		// prefix helper, never /v1/oauth/*.
 		if oauthPublic != nil && isOAuthListenerPath(r.URL.Path) {
-			if noUpstream && r.URL.Path == oauthAuthorizePath {
+			if noUpstream && r.URL.Path == oauthAuthorizePath &&
+				(c.oauthNativeConsent == nil || !c.oauthNativeConsent()) {
 				// /oauth/authorize is the one OAuth path that dials: it
 				// POSTs the consent notice to oauth.stage_notify_url, whose
 				// default is the Python Stage (serve_oauth.go). A listener
 				// with no upstream must not reach Python by any route, so it
-				// does not serve authorize. Authorization belongs on the
-				// issuer's host; metadata, status and token stay served.
+				// does not serve authorize unless native consent is on, in
+				// which case the notice is delivered in process and nothing
+				// is dialled. Metadata, status and token stay served.
 				tally.noteNoUpstream(path.Clean(r.URL.Path))
 				writeStageKeyRefusal(w, false)
 				return
 			}
+			oauthPublic.ServeHTTP(w, r)
+			return
+		}
+		// The OAuth paths the kernel serves only where it serves the OAuth
+		// door natively: the stage-hosted CIMD client documents and the
+		// paired screen's consent page (serve_stage_ui_oauth_door.go). A
+		// listener that proxies to Python leaves them to Python unless the
+		// operator owns them (owned_prefixes).
+		if oauthPublic != nil && isOAuthNativeListenerPath(r.URL.Path) &&
+			(noUpstream || hasAnyOwnedPrefix(path.Clean(r.URL.Path), ownedSet.load())) {
+			tally.noteKernel(path.Clean(r.URL.Path))
 			oauthPublic.ServeHTTP(w, r)
 			return
 		}
@@ -1023,6 +1040,7 @@ func (s *Server) startStageUIPrimary() {
 	}
 	c.grants = func() *IdentityGrantRegistry { return s.identityGrants }
 	c.oauthPublic = s.oauthPublicHandler
+	c.oauthNativeConsent = s.nativeConsentOn
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()
