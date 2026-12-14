@@ -345,6 +345,7 @@ func (g *stageGuard) mergeGuardList(body []byte) []byte {
 func stageGuardLogPath(p string) string {
 	p = stageGuardKeyLogRe.ReplaceAllString(p, "/$1/…")
 	p = stageGuardPairLogRe.ReplaceAllString(p, "/pair/…")
+	p = stageScrubConnectorPath(p)
 	if len(p) > 80 {
 		p = p[:80]
 	}

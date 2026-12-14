@@ -26,8 +26,10 @@
 //
 // Registration goes through addScopedTool or addScopedRawTool only, so the
 // tool is on the operator server and on every set whose allow-list names
-// it, and nowhere else. No non-test code calls WithMCPToolSet yet, so until
-// the public-listener route lands no external caller can reach these.
+// it, and nowhere else. The only non-test caller of WithMCPToolSet is the
+// native key door of a stage_ui listener with native_doors on and upstream:
+// none (serve_stage_ui_native_doors.go), so on every other listener no
+// external caller can reach these.
 package engine
 
 import (

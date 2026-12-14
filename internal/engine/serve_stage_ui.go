@@ -218,6 +218,11 @@ type StageUIConfig struct {
 	ConnectorAuth  string   // connector door checks: off (default) | shadow | enforce (serve_stage_ui_connector.go)
 	ConnectorActor string   // the principal the /mcp-connector/<key> door admits; empty = claude-web
 
+	// NativeDoors turns on the kernel's own Stage connector doors
+	// (serve_stage_ui_native_doors.go). Honoured only with Upstream: none; on a
+	// listener that proxies to the Python Stage it is ignored (and logged).
+	NativeDoors bool
+
 	// Supervise, when enabled, makes the kernel start and keep the Python
 	// Stage upstream alive (stage_ui_supervisor.go). An absent block leaves the
 	// listener proxying to whatever is already there, exactly as before.
@@ -251,6 +256,10 @@ type StageUIConfig struct {
 	// (serve_stage_ui_kernel_routes.go). Set by startStageUI; nil in
 	// handler-only tests, where every owned path answers 502 as before.
 	kernelRoutes *http.ServeMux
+
+	// nativeMCP supplies the kernel MCP server the native doors hand a
+	// resolved caller to. Set by startStageUI when NativeDoors is honoured.
+	nativeMCP func() *MCPServer
 
 	// ownedSet, when set, is the reloadable owned-prefix list the handler
 	// reads per request. Set by startStageUI; nil means the handler builds a
@@ -297,6 +306,7 @@ type stageUISection struct {
 	LocalActor     string                    `yaml:"local_actor"`
 	ConnectorAuth  string                    `yaml:"connector_auth"`
 	ConnectorActor string                    `yaml:"connector_actor"`
+	NativeDoors    bool                      `yaml:"native_doors"`
 	Supervise      *stageUISupervisorSection `yaml:"supervise"`
 }
 
@@ -340,6 +350,9 @@ func applyStageUISection(cfg *Config, s *stageUISection) {
 	}
 	if s.ConnectorAuth != "" {
 		cfg.StageUI.ConnectorAuth = s.ConnectorAuth
+	}
+	if s.NativeDoors {
+		cfg.StageUI.NativeDoors = true
 	}
 	if s.ConnectorActor != "" {
 		cfg.StageUI.ConnectorActor = s.ConnectorActor
@@ -569,6 +582,15 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 	}
 	kernelRoutes := c.kernelRoutes
 	tally := newStageUITally()
+	// The native connector doors exist only on a listener with no upstream.
+	var native *stageNativeDoors
+	if c.NativeDoors {
+		if noUpstream && c.nativeMCP != nil {
+			native = newStageNativeDoors(c, tally)
+		} else if !noUpstream {
+			slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
+		}
+	}
 	var oauthPublic http.Handler
 	if c.oauthPublic != nil {
 		oauthPublic = c.oauthPublic()
@@ -663,6 +685,9 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			return
 		}
 		clean := path.Clean(r.URL.Path)
+		if native != nil && native.serve(w, r, clean) {
+			return
+		}
 		if clean == stageUIStatsPath {
 			// Operators only: a loopback caller that did not come through the
 			// tunnel (the guard's "self") and carries no proxy or tunnel
@@ -824,6 +849,9 @@ func stageUIRouteGroup(clean string) string {
 	if len(segs) < 2 {
 		return "/" + segs[0]
 	}
+	if g, ok := stageConnectorRouteGroup(segs[0], segs[1]); ok {
+		return g
+	}
 	if stageUIKeyedGroup[segs[0]] {
 		// The second segment of a keyed path is a room, member or home key
 		// (or a pairing code): a bearer secret. A counter key is shown by
@@ -957,6 +985,14 @@ func (s *Server) startStageUI() {
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()
+	if c.NativeDoors {
+		if isStageUIUpstreamNone(c.Upstream) {
+			c.nativeMCP = func() *MCPServer { return s.mcpServer }
+		} else {
+			slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
+			c.NativeDoors = false
+		}
+	}
 	// newStageUIHandlerG validates OwnedPrefixes and refuses to start on a
 	// bad list, so the set is only used when the list is valid.
 	c.ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
@@ -969,6 +1005,12 @@ func (s *Server) startStageUI() {
 	if err != nil {
 		slog.Error("stage-ui: listen failed", "addr", c.Addr, "err", err)
 		return
+	}
+	// Only now, with the config validated and the port bound, is the shared
+	// MCP server given its stage backend (c.NativeDoors is still true only for
+	// an upstream: none listener, see above).
+	if c.NativeDoors {
+		s.wireStageNativeBackend()
 	}
 	// No Read/WriteTimeout: WebSocket and SSE connections are long-lived.
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second}

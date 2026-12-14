@@ -1,0 +1,206 @@
+// serve_stage_ui_native_doors_sessions.go — MCP sessions on the native key
+// door are bound to the key that created them (review round 1, S3).
+//
+// Why a binding is needed. The key door hands every admitted request to one
+// shared scoped handler, and that handler has one session table. The SDK
+// takes the context its tool handlers run with from the request that carried
+// the initialize call, not from the request that carries each call
+// (TestSDKToolContextValuesComeFrom measures this against go-sdk v1.5.0). So,
+// without a binding, a session id minted under key A:
+//
+//   - is accepted when presented with key B, and its tool calls keep running
+//     with A's context (tool set, attribution, key identity);
+//   - survives A's revocation or expiry, because nothing looks at the key
+//     again after initialize.
+//
+// What the door does about it. At initialize it records, against the new
+// session id, the integrity hash of the link that opened it. On every later
+// request that carries Mcp-Session-Id it re-resolves the presented key (the
+// same Resolve, the same actor and surface rules as the first request) and
+// compares that link's hash with the recorded one:
+//
+//	equal             served.
+//	different, or no  refused with the Stage's own 403 key body (the same
+//	key that resolves bytes as any refused key), whatever the session id.
+//	no record         404 "session not found", the SDK's own answer for an
+//	                  unknown id, so a client whose session ended re-initialises
+//	                  instead of reading a 403 as a revoked key.
+//
+// A request whose key is the one the session is bound to but no longer
+// resolves (revoked, expired, demoted) is refused and also ends the session
+// (the SDK session is closed and the record dropped), so a stale session does
+// not wait for its idle timeout.
+//
+// Limitation, stated rather than hidden: nothing runs at the instant of
+// revocation, so an SSE stream already open on a session (the GET stream the
+// SDK serves for server-initiated messages) stays open until the session's
+// next request is refused, the client closes it, or the SDK's idle timeout
+// ends the session. The stage tool set sends nothing on that stream but
+// tools/list_changed; a tool call's own answer travels on the POST that made
+// it, and every new POST is re-checked.
+//
+// The record is bounded: it is dropped when the SDK session ends (the
+// session's Wait returns: DELETE, idle timeout, transport close, or the
+// door's own close), and capped at stageDoorSessionCap entries, the oldest
+// evicted (its SDK session is closed with it, so no session is left running
+// without a record).
+//
+// The table is per listener, not per MCP server. A session id minted through
+// another listener's door is unknown here and answers 404.
+package engine
+
+import (
+	"net/http"
+	"sync"
+)
+
+// stageMCPSessionHeader is the streamable-HTTP session header.
+const stageMCPSessionHeader = "Mcp-Session-Id"
+
+// stageDoorSessionCap bounds the sessions one door tracks.
+const stageDoorSessionCap = 1024
+
+type stageSessionVerdict int
+
+const (
+	stageSessionUnknown  stageSessionVerdict = iota // no record for the id
+	stageSessionBound                               // recorded, and the key's link is the one
+	stageSessionMismatch                            // recorded for another link
+)
+
+type stageSessionRec struct {
+	hash string // IntegrityHash of the link that initialised the session
+	seq  uint64
+}
+
+type stageSessionTable struct {
+	mu   sync.Mutex
+	byID map[string]stageSessionRec
+	seq  uint64
+	cap  int
+}
+
+func newStageSessionTable(capacity int) *stageSessionTable {
+	if capacity <= 0 {
+		capacity = stageDoorSessionCap
+	}
+	return &stageSessionTable{byID: map[string]stageSessionRec{}, cap: capacity}
+}
+
+// bind records sid against hash and returns the id it evicted to stay within
+// the cap ("" when none).
+func (t *stageSessionTable) bind(sid, hash string) (evicted string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, replace := t.byID[sid]; !replace && len(t.byID) >= t.cap {
+		var oldest uint64
+		for id, r := range t.byID {
+			if evicted == "" || r.seq < oldest {
+				evicted, oldest = id, r.seq
+			}
+		}
+		delete(t.byID, evicted)
+	}
+	t.seq++
+	t.byID[sid] = stageSessionRec{hash: hash, seq: t.seq}
+	return evicted
+}
+
+func (t *stageSessionTable) check(sid, hash string) stageSessionVerdict {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.byID[sid]
+	switch {
+	case !ok:
+		return stageSessionUnknown
+	case r.hash == hash:
+		return stageSessionBound
+	}
+	return stageSessionMismatch
+}
+
+// boundTo reports whether sid is recorded for hash.
+func (t *stageSessionTable) boundTo(sid, hash string) bool {
+	return t.check(sid, hash) == stageSessionBound
+}
+
+func (t *stageSessionTable) drop(sid string) {
+	t.mu.Lock()
+	delete(t.byID, sid)
+	t.mu.Unlock()
+}
+
+func (t *stageSessionTable) len() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.byID)
+}
+
+// stageSessionBinder watches the response to a request that carried no
+// session id (an initialize) and, when the SDK answers 2xx with a new
+// Mcp-Session-Id, records it before the first byte reaches the client, so the
+// client cannot use the id ahead of its record. It forwards Flush (the SDK
+// streams SSE) and exposes the wrapped writer for http.ResponseController.
+type stageSessionBinder struct {
+	http.ResponseWriter
+	bind func(sid string)
+	once sync.Once
+}
+
+func (b *stageSessionBinder) note(code int) {
+	b.once.Do(func() {
+		if code/100 != 2 {
+			return
+		}
+		if sid := b.Header().Get(stageMCPSessionHeader); sid != "" {
+			b.bind(sid)
+		}
+	})
+}
+
+func (b *stageSessionBinder) WriteHeader(code int) {
+	b.note(code)
+	b.ResponseWriter.WriteHeader(code)
+}
+
+func (b *stageSessionBinder) Write(p []byte) (int, error) {
+	b.note(http.StatusOK)
+	return b.ResponseWriter.Write(p)
+}
+
+func (b *stageSessionBinder) Flush() {
+	b.note(http.StatusOK)
+	if f, ok := b.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (b *stageSessionBinder) Unwrap() http.ResponseWriter { return b.ResponseWriter }
+
+// closeStageSession ends the SDK session sid on the stage tool set's server
+// (a no-op when it is already gone).
+func closeStageSession(m *MCPServer, sid string) {
+	if m == nil || sid == "" {
+		return
+	}
+	for ss := range m.serverForToolSet(MCPToolSetStage).Sessions() {
+		if ss.ID() == sid {
+			_ = ss.Close()
+			return
+		}
+	}
+}
+
+// watchStageSession drops sid's record when the SDK session ends, whatever
+// ended it.
+func (d *stageNativeDoors) watchStageSession(m *MCPServer, sid string) {
+	for ss := range m.serverForToolSet(MCPToolSetStage).Sessions() {
+		if ss.ID() == sid {
+			go func() {
+				_ = ss.Wait()
+				d.sessions.drop(sid)
+			}()
+			return
+		}
+	}
+}
