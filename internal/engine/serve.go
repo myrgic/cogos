@@ -108,6 +108,19 @@ type Server struct {
 	stageUpstream     *stageUpstreamCounter
 	stageUpstreamOnce sync.Once
 
+	// stageUIListeners are the running stage_ui_listeners entries by name,
+	// stageUIListenerCounters their G3-P counters (kept across a stop and
+	// start of the entry, like the primary's), and stageGuardLocks the
+	// key-guess lockout table every listener shares
+	// (serve_stage_ui_listeners.go). All under stageUIMu.
+	stageUIListeners        map[string]*stageUIListener
+	stageUIListenerCounters map[string]*stageUpstreamCounter
+	stageGuardLocks         *stageGuardLockouts
+	// oauthTokenLim is the /oauth/token rate limiter, one per Server so every
+	// stage_ui listener shares its budget (serve_oauth_public.go).
+	oauthTokenLim     *oauthPublicLimiter
+	oauthTokenLimOnce sync.Once
+
 	// reconcileDaemon backs GET /v1/reconcile/coherence (First Instruments
 	// Module B, M1-B). nil until SetReconcileDaemon is called — the daemon is
 	// constructed after NewServer in engine.Boot, so this is wired

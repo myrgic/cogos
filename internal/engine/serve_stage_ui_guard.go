@@ -96,15 +96,40 @@ type stageGuard struct {
 	// (the Stage host's operator). Empty under enforce refuses every request.
 	localActor string
 
+	// mu guards fails and locked. A pointer so stage_ui_listeners entries can
+	// share one lockout table with the primary listener (useLockouts): a key
+	// guesser locked out on one hostname is locked out on all of them.
+	mu     *sync.Mutex
+	fails  map[string][]time.Time
+	locked map[string]time.Time
+}
+
+// stageGuardLockouts is a lockout table several guards can share
+// (serve_stage_ui_listeners.go). The keys are the same on every listener, so
+// the guessing budget is per IP across all of them, not per listener.
+type stageGuardLockouts struct {
 	mu     sync.Mutex
 	fails  map[string][]time.Time
 	locked map[string]time.Time
+}
+
+func newStageGuardLockouts() *stageGuardLockouts {
+	return &stageGuardLockouts{fails: map[string][]time.Time{}, locked: map[string]time.Time{}}
+}
+
+// useLockouts makes g read and write the shared table l. Call before g serves.
+func (g *stageGuard) useLockouts(l *stageGuardLockouts) {
+	if l == nil {
+		return
+	}
+	g.mu, g.fails, g.locked = &l.mu, l.fails, l.locked
 }
 
 func newStageGuard(publicHost string) *stageGuard {
 	return &stageGuard{
 		publicHost: stageGuardHostOnly(normalizeStagePublicHost(publicHost)),
 		now:        time.Now,
+		mu:         &sync.Mutex{},
 		fails:      map[string][]time.Time{},
 		locked:     map[string]time.Time{},
 	}
@@ -176,6 +201,10 @@ type stageReqInfo struct {
 	// conn is the kernel's connector verdict for a request it let through,
 	// compared with the Stage's answer in afterResponse. nil when undecided.
 	conn *connectorVerdict
+	// guard is the listener's guard that let the request through, so a
+	// kernel route on any listener counts a key miss on that listener's
+	// lockout table (stageUINoteKeyMiss), not only on the primary's.
+	guard *stageGuard
 }
 
 func stageIsWebSocket(r *http.Request) bool {
@@ -515,6 +544,7 @@ func (g *stageGuard) handle(w http.ResponseWriter, r *http.Request) (*http.Reque
 			g.unlock(ip)
 		}
 	}
+	info.guard = g
 	ctx := context.WithValue(r.Context(), stageReqKey{}, &info)
 	return r.WithContext(ctx), true
 }

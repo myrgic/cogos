@@ -115,6 +115,10 @@ type KeyShadowStats struct {
 
 	// Connector is stage_ui.connector_auth's counters; absent when it is off.
 	Connector *ConnectorAuthStats `json:"connector,omitempty"`
+
+	// Listeners holds each running stage_ui_listeners entry's own counters,
+	// by name; absent when there are none (serve_stage_ui_listeners.go).
+	Listeners map[string]KeyShadowStats `json:"listeners,omitempty"`
 }
 
 func (k *keyShadow) stats(mode string) KeyShadowStats {
@@ -241,6 +245,31 @@ func (s *Server) handleKeyShadowStats(w http.ResponseWriter, r *http.Request) {
 	if g != nil && g.connector != nil {
 		cs := g.connector.stats()
 		out.Connector = &cs
+	}
+	// stage_ui_listeners entries each have their own guard (review of #793,
+	// S2). Absent with no entries, so the single-listener body is unchanged.
+	for _, name := range s.stageUIListenerNames() {
+		s.stageUIMu.Lock()
+		var lg *stageGuard
+		if l := s.stageUIListeners[name]; l != nil {
+			lg = l.guard
+		}
+		s.stageUIMu.Unlock()
+		if lg == nil {
+			continue
+		}
+		ls := KeyShadowStats{Mode: StageUIKeysOff}
+		if lg.shadow != nil {
+			ls = lg.shadow.stats(lg.keysMode)
+		}
+		if lg.connector != nil {
+			cs := lg.connector.stats()
+			ls.Connector = &cs
+		}
+		if out.Listeners == nil {
+			out.Listeners = map[string]KeyShadowStats{}
+		}
+		out.Listeners[name] = ls
 	}
 	writeJSONResp(w, http.StatusOK, out)
 }

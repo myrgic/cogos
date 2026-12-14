@@ -202,6 +202,14 @@ func (l *grantMintLimiter) idle(now time.Time) bool {
 	return l.windowStart.IsZero() || now.Sub(l.windowStart) >= l.window
 }
 
+// oauthPublicTokenLimiter returns the Server's one /oauth/token limiter.
+func (s *Server) oauthPublicTokenLimiter() *oauthPublicLimiter {
+	s.oauthTokenLimOnce.Do(func() {
+		s.oauthTokenLim = newOAuthPublicLimiter(oauthTokenIPLimit, oauthTokenGlobalLimit, oauthTokenIPWindow, oauthTokenMaxTrackedIPs)
+	})
+	return s.oauthTokenLim
+}
+
 // oauthPublicHandler builds the handler for the four public AS paths on the
 // stage_ui listener. It returns nil when oauth.enabled is false, so a kernel
 // without the oauth: block leaves the listener exactly as it was.
@@ -223,7 +231,10 @@ func (s *Server) oauthPublicHandler() http.Handler {
 	reg("GET "+oauthAuthorizeStatusPath+"{id}", s.handleOAuthAuthorizeStatus)
 	reg("POST "+oauthTokenPath, s.handleOAuthToken)
 
-	lim := newOAuthPublicLimiter(oauthTokenIPLimit, oauthTokenGlobalLimit, oauthTokenIPWindow, oauthTokenMaxTrackedIPs)
+	// One limiter per Server, shared by every stage_ui listener that serves
+	// these paths: a caller spraying /oauth/token across hostnames gets the
+	// same per-IP and global budget as on one (review of #793, S3).
+	lim := s.oauthPublicTokenLimiter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == oauthTokenPath {
 			// The read deadline is armed FIRST, before the limiter: net/http
