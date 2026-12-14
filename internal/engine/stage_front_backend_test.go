@@ -110,13 +110,12 @@ func TestStageFrontLive_PostReplyAnsweredInRoom(t *testing.T) {
 	if n := countKind(lf.f.lines(), "sys"); n != 0 {
 		t.Fatalf("sys lines = %d: %v", n, lf.f.lines())
 	}
-	// await_run sees the turn's busy window end. It may already be over (the
-	// inferred-run blind spot #784 documents), so allow "running" only while
-	// the front is still busy.
-	a := lf.f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 2})
-	if a["state"] != "done" && a["state"] != "running" {
-		t.Fatalf("await_run = %v", a)
-	}
+	// await_run on this run is not asserted here: acpfake answers faster
+	// than await_run's 1 s poll, so the run is never seen busy (#784's
+	// documented blind spot). TestStageFrontLive_AwaitRunSeesTheTurn holds a
+	// turn busy across polls and requires "done".
+	_ = rid
+	waitFrontIdle(t, lf.turner, lf.f.roomID)
 	if lf.turner.FrontBusy(lf.f.roomID) {
 		t.Error("front still busy after its reply landed")
 	}
@@ -155,6 +154,45 @@ func TestStageFrontLive_PostReplyAnsweredInRoom(t *testing.T) {
 	}
 	if n := len(lf.d.List()); n != 1 {
 		t.Errorf("sessions after two turns = %d, want 1", n)
+	}
+}
+
+// await_run over a real turn that stays busy across its 1 s polls: the run
+// reads "running" while the agent works and "done" once the reply landed.
+func TestStageFrontLive_AwaitRunSeesTheTurn(t *testing.T) {
+	lf := newLiveFrontFixture(t)
+	lf.f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "open the session"})
+	lf.waitLine(t, kindIs("cog"))
+	waitFrontIdle(t, lf.turner, lf.f.roomID)
+	// Past every onboarding note, so the prompt is the line alone and the
+	// fake agent reads its "sleep<ms>" verb; no [from] prefix either.
+	st, _ := lf.turner.cfg.State.LoadFrontState(lf.f.roomID)
+	st.Primed, st.Caps, st.BubbleUsed, st.BubbleNoteTurns = true, stageFrontCaps, true, stageFrontBubbleNoteMax
+	if err := lf.turner.cfg.State.SaveFrontState(lf.f.roomID, st); err != nil {
+		t.Fatal(err)
+	}
+	a := *lf.f.attr.Load()
+	a.Who = ""
+	lf.f.attr.Store(&a)
+
+	out := lf.f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "sleep2500 then answer"})
+	rid, _ := out["run_id"].(string)
+	deadline := time.Now().Add(5 * time.Second)
+	for !lf.turner.FrontBusy(lf.f.roomID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !lf.turner.FrontBusy(lf.f.roomID) {
+		t.Fatal("the sleeping turn never showed busy")
+	}
+	if r := lf.f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 0.01}); r["state"] != "running" {
+		t.Fatalf("await_run mid-turn = %v", r)
+	}
+	r := lf.f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 15})
+	if r["state"] != "done" {
+		t.Fatalf("await_run after the turn = %v", r)
+	}
+	if n := countKind(lf.f.lines(), "cog"); n != 2 {
+		t.Fatalf("cog lines = %d, want 2 (the sleeping turn's reply landed by done)", n)
 	}
 }
 

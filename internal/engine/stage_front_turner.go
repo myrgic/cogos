@@ -421,6 +421,10 @@ func stageFrontSessionLive(s stageFrontSession) bool {
 	return true
 }
 
+// The production session must carry the live check, or reap detection above
+// silently turns off.
+var _ interface{ live() error } = (*HermesACPSession)(nil)
+
 // stageFrontSettle is Room._settle_turn.
 func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {
 	switch {
