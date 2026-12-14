@@ -57,9 +57,25 @@
 // (ErrStageRoomMapInvalid) and the reason logged: two unretired writes, a
 // written event for a retired attempt, a retire of an attempt that is neither
 // current nor new while a map is current, a second retire of one attempt, an
-// event with a missing or malformed attempt, an unknown event type, a torn or
-// garbage line, an invalid map. The Stage is then empty, never wrongly
+// event with a missing or malformed attempt, an unknown event type, a line
+// that does not parse, an invalid map. The Stage is then empty, never wrongly
 // populated.
+//
+// The one thing spared is a torn final fragment: bytes after the last newline
+// that are not JSON, the trace of an append cut short by a crash. Its Write or
+// Retire never returned success and no reader ever saw it (the event is
+// appended before memory changes), so replay logs it and serves the state of
+// the whole lines before it. Replay does not touch the file: it holds no lock,
+// and another process's append in flight looks the same. The next Write or
+// Retire that has an event to append cuts the fragment off first, under the
+// bucket's file lock, where no other writer can be mid-append; if it were
+// left, the ledger would end it with a newline before appending, and the
+// fragment would become an unreadable line in the middle of the bucket, fatal
+// to every later replay. A call that is refused, or has nothing to append,
+// leaves the fragment where it is. Nothing else unterminated is spared: a
+// final line with no newline that is JSON is replayed like any other line
+// (the ledger's newline then completes it), and an unreadable line that ends
+// in a newline, wherever it is, still fails closed.
 //
 // Legacy events. The format merged before this one wrote stage.room_map.written
 // with no attempt. No production bucket holds one (nothing called Write), so a
@@ -96,7 +112,7 @@
 package engine
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -484,13 +500,23 @@ func (m *StageRoomMap) transition(decide func(*stageRoomMapState) (*EventEnvelop
 		return fmt.Errorf("%w: bucket lock: %v", ErrStageRoomMapLedgerAppendFailed, err)
 	}
 	defer fl.Release()
-	cur, err := replayStageRoomMap(m.workspaceRoot)
+	cur, torn, err := replayStageRoomMapBucket(m.workspaceRoot)
 	if err != nil {
 		return fmt.Errorf("%w: the ledger bucket cannot be replayed: %v", ErrStageRoomMapInvalid, err)
 	}
 	env, noop, err := decide(&cur)
 	if err != nil || noop {
 		return err
+	}
+	if torn.bytes > 0 {
+		// Under the file lock no other writer is mid-append, so the fragment
+		// is dead; it goes before the ledger's newline can bury it mid-file.
+		path := stageRoomMapBucketPath(m.workspaceRoot)
+		if err := stageRoomMapCutTornTail(path, torn.bodyLen); err != nil {
+			return fmt.Errorf("%w: cut torn final fragment off the bucket: %v", ErrStageRoomMapLedgerAppendFailed, err)
+		}
+		slog.Warn("stage-room-map: cut a torn final fragment off the bucket before appending",
+			"path", path, "bytes", torn.bytes)
 	}
 	if err := m.appendEvent(m.workspaceRoot, StageRoomMapLedgerBucket, env); err != nil {
 		return fmt.Errorf("%w: %v", ErrStageRoomMapLedgerAppendFailed, err)
@@ -502,36 +528,88 @@ func (m *StageRoomMap) transition(decide func(*stageRoomMapState) (*EventEnvelop
 	return nil
 }
 
+// stageRoomMapTornTail describes a torn final fragment of the bucket: bodyLen
+// is the length of the whole lines before it (where a cut truncates to) and
+// bytes the fragment's length; bytes 0 means there is none.
+type stageRoomMapTornTail struct {
+	bodyLen int64
+	bytes   int
+}
+
+// stageRoomMapCutTornTail truncates the bucket file to bodyLen and fsyncs it
+// (a var so a test can make the cut fail). Called only under the bucket's
+// file lock.
+var stageRoomMapCutTornTail = func(path string, bodyLen int64) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(bodyLen); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // replayStageRoomMap folds the bucket through the state machine. No bucket is
 // the empty state. Anything the machine could not have produced is an error
-// (and is logged with its reason).
+// (and is logged with its reason), except a torn final fragment, which is
+// logged and ignored (see the file header).
 func replayStageRoomMap(workspaceRoot string) (stageRoomMapState, error) {
+	st, _, err := replayStageRoomMapBucket(workspaceRoot)
+	return st, err
+}
+
+// replayStageRoomMapBucket is replayStageRoomMap that also reports the torn
+// final fragment it ignored, for the writer that will cut it. It never
+// changes the file.
+func replayStageRoomMapBucket(workspaceRoot string) (stageRoomMapState, stageRoomMapTornTail, error) {
 	st := newStageRoomMapState()
+	none := stageRoomMapTornTail{}
 	path := stageRoomMapBucketPath(workspaceRoot)
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return st, nil
+			return st, none, nil
 		}
 		slog.Error("stage-room-map: bucket unreadable; serving no rooms", "err", err)
-		return st, fmt.Errorf("open stage-room-map ledger: %w", err)
+		return st, none, fmt.Errorf("read stage-room-map ledger: %w", err)
 	}
-	defer f.Close()
-	bad := func(line int, reason string) (stageRoomMapState, error) {
+	bad := func(line int, reason string) (stageRoomMapState, stageRoomMapTornTail, error) {
 		slog.Error("stage-room-map: bucket cannot be replayed; serving no rooms", "line", line, "reason", reason)
-		return newStageRoomMapState(), fmt.Errorf("stage-room-map ledger line %d: %s", line, reason)
+		return newStageRoomMapState(), none, fmt.Errorf("stage-room-map ledger line %d: %s", line, reason)
 	}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
-	n := 0
-	for sc.Scan() {
-		n++
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	// body is every newline-terminated line; tail is what follows the last
+	// newline (empty when the file ends in one).
+	body, tail := raw, []byte(nil)
+	if i := bytes.LastIndexByte(raw, '\n'); i < len(raw)-1 {
+		body, tail = raw[:i+1], raw[i+1:]
+	}
+	lines := bytes.Split(body, []byte("\n"))
+	if len(body) > 0 {
+		lines = lines[:len(lines)-1] // Split yields one empty element after the final newline
+	}
+	torn := none
+	if trimmed := bytes.TrimSpace(tail); len(trimmed) > 0 {
+		if json.Valid(trimmed) {
+			// A whole event still waiting for its newline: an ordinary line.
+			lines = append(lines, trimmed)
+		} else {
+			torn = stageRoomMapTornTail{bodyLen: int64(len(body)), bytes: len(tail)}
+		}
+	}
+	for n, rawLine := range lines {
+		n++ // 1-based, as in the file
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
 			continue
 		}
 		var env EventEnvelope
-		if err := json.Unmarshal([]byte(line), &env); err != nil {
+		if err := json.Unmarshal(line, &env); err != nil {
 			return bad(n, "unreadable line")
 		}
 		data := env.HashedPayload.Data
@@ -553,9 +631,9 @@ func replayStageRoomMap(workspaceRoot string) (stageRoomMapState, error) {
 			st.applyRetire(attempt)
 			continue
 		}
-		raw, _ := data["entries"].(map[string]interface{})
-		entries := make(map[string]string, len(raw))
-		for k, v := range raw {
+		rawEntries, _ := data["entries"].(map[string]interface{})
+		entries := make(map[string]string, len(rawEntries))
+		for k, v := range rawEntries {
 			s, ok := v.(string)
 			if !ok {
 				return bad(n, "non-string entry")
@@ -575,18 +653,20 @@ func replayStageRoomMap(workspaceRoot string) (stageRoomMapState, error) {
 		by, _ := data["written_by"].(string)
 		st.applyWrite(attempt, entries, at, by)
 	}
-	if err := sc.Err(); err != nil {
-		slog.Error("stage-room-map: bucket scan failed; serving no rooms", "err", err)
-		return newStageRoomMapState(), fmt.Errorf("scan stage-room-map ledger: %w", err)
+	if torn.bytes > 0 {
+		slog.Warn("stage-room-map: ignoring a torn final fragment (no trailing newline, not JSON); "+
+			"the next write or retire cuts it off", "path", path, "line", len(lines)+1, "bytes", torn.bytes)
 	}
-	return st, nil
+	return st, torn, nil
 }
 
 // OpenStageRoomMap replays the bucket. No bucket is the "no map yet" state.
 // A bucket that cannot be read, or that holds a sequence the state machine
 // could not have produced, also yields "no map yet", with the reason logged
 // and returned as err; Write and Retire are then refused, and the Stage
-// serves no room rather than a map nobody can vouch for.
+// serves no room rather than a map nobody can vouch for. A torn final
+// fragment is not such a bucket: the map of the whole lines is served and
+// usable, and the file is left as it is until the next append.
 func OpenStageRoomMap(workspaceRoot string) (*StageRoomMap, error) {
 	m := NewStageRoomMap(workspaceRoot)
 	if workspaceRoot == "" {
