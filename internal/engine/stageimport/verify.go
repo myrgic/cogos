@@ -254,8 +254,9 @@ func (im *Importer) checkRoom(r *Room, kid string) (RoomCheck, error) {
 		if nativeFields[f] {
 			continue
 		}
-		v, ok, err := im.K.Meta.Legacy(kid, f)
-		if err != nil || !ok || string(v) != string(r.Raw[f]) {
+		// D9: a compare inside room_meta.go; the stored bytes never come back.
+		eq, err := im.K.Meta.LegacyEqual(kid, f, r.Raw[f])
+		if err != nil || !eq {
 			c.LegacyExact = false
 			break
 		}

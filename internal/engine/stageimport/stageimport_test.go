@@ -346,9 +346,18 @@ func TestImportFixtureEndToEnd(t *testing.T) {
 		t.Error("r1 imported archived")
 	}
 	// The queued task is inert bytes in the legacy bag, not a board item.
-	wq, ok, _ := k.Meta.Legacy(rep.RoomMap["r1"], "work_queue")
-	if !ok || !strings.Contains(string(wq), "b-queued1") || g.WorkQueueOnBrd != 0 || g.WorkQueueItems != 1 {
-		t.Errorf("work_queue: %q ok=%v on-board=%d", wq, ok, g.WorkQueueOnBrd)
+	var r1 *Room
+	for i := range src.Rooms {
+		if src.Rooms[i].ID == "r1" {
+			r1 = src.Rooms[i]
+		}
+	}
+	ok, _ := k.Meta.LegacyEqual(rep.RoomMap["r1"], "work_queue", r1.Raw["work_queue"])
+	if !ok || !strings.Contains(string(r1.Raw["work_queue"]), "b-queued1") || g.WorkQueueOnBrd != 0 || g.WorkQueueItems != 1 {
+		t.Errorf("work_queue: equal=%v on-board=%d items=%d", ok, g.WorkQueueOnBrd, g.WorkQueueItems)
+	}
+	if ok, _ := k.Meta.LegacyEqual(rep.RoomMap["r1"], "work_queue", append(append([]byte(nil), r1.Raw["work_queue"]...), ' ')); ok {
+		t.Error("LegacyEqual matched bytes that differ by one trailing byte")
 	}
 	// Aliases are attempt-scoped.
 	for _, s := range k.Rooms.List(k.Caller) {

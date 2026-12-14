@@ -515,10 +515,10 @@ func (im *Importer) phaseMeta() (int, error) {
 		if !im.wanted(r.ID) || kid == "" {
 			continue
 		}
-		imp := engine.RoomMetaImport{Archived: r.Archived, Legacy: map[string][]byte{"stage_id": mustJSON(r.ID)}}
+		bag := map[string][]byte{"stage_id": mustJSON(r.ID)}
 		for _, f := range r.Fields {
 			if !nativeFields[f] {
-				imp.Legacy[f] = append([]byte(nil), r.Raw[f]...)
+				bag[f] = append([]byte(nil), r.Raw[f]...)
 			}
 		}
 		files, err := im.RoomFiles(r)
@@ -527,13 +527,12 @@ func (im *Importer) phaseMeta() (int, error) {
 			im.Report.count("meta", "refused")
 			continue
 		}
-		imp.Files = files
 		hash := r.RawHash
 		if im.J.Done("meta", r.ID, hash) {
 			im.Report.count("meta", "skipped")
 			continue
 		}
-		if _, err := im.K.Meta.Import(kid, imp, "stage-importer", "stage-export/v1 attempt "+im.J.Header.Attempt); err != nil {
+		if err := im.K.Meta.ImportStageRoom(kid, r.Archived, bag, files, "stage-importer", "stage-export/v1 attempt "+im.J.Header.Attempt); err != nil {
 			im.Report.Refused = append(im.Report.Refused, fmt.Sprintf("meta %s: %v", r.ID, err))
 			im.Report.count("meta", "refused")
 			continue

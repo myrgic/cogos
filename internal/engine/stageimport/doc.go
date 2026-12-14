@@ -54,4 +54,13 @@
 //	   decided as at a real cutover, where the import runs right after the
 //	   stop and the shift is 0. The binding table's own clock is not touched:
 //	   that would be a kernel change outside this build's approved scope.
+//	D9 the importer holds the room metadata store only as
+//	   engine.StageImportMeta, which has no method returning legacy bytes.
+//	   G2's byte-exact legacy check is LegacyEqual, a compare performed
+//	   inside room_meta.go that answers match or not, so #783's static guard
+//	   (TestRoomMeta_LegacyBagHasNoReaders_Static) is untouched and still
+//	   passes: nothing outside room_meta.go names the concrete store. Imported
+//	   tasks stay inert: TestImportedTasksAreNeverDecodedOrRun serves a full
+//	   kernel over an imported work_queue and finds no run, no session, no
+//	   board entry and no copy.
 package stageimport

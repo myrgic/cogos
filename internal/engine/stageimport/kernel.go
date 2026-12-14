@@ -16,9 +16,11 @@ import (
 // under one workspace root. It is never the live kernel: NewRehearsalKernel
 // refuses a root outside the OS temp directory.
 type Kernel struct {
-	Root     string
-	Rooms    *engine.RoomBoardStore
-	Meta     *engine.RoomMetaStore
+	Root  string
+	Rooms *engine.RoomBoardStore
+	// Meta is the importer's compare-only view of the room metadata store
+	// (D9): it can import and compare legacy bytes, never read them back.
+	Meta     engine.StageImportMeta
 	Blobs    *engine.BlobStore
 	Links    *engine.ShareLinkStore
 	Bindings *engine.ConnectorBindingStore
@@ -57,7 +59,7 @@ func NewRehearsalKernel(root string, bindingHMACKey []byte) (*Kernel, error) {
 	if err := k.Blobs.Init(); err != nil {
 		return nil, err
 	}
-	if k.Meta, err = engine.OpenRoomMetaStore(real); err != nil {
+	if k.Meta, err = engine.OpenStageImportMeta(real); err != nil {
 		return nil, err
 	}
 	k.Meta.RequireBlobs(k.Blobs.Exists)
