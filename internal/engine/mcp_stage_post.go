@@ -16,7 +16,9 @@
 // nobody will answer.
 //
 // Inert by construction. Every tool here needs a StageBackend
-// (SetStageBackend), and no non-test code calls SetStageBackend. With none,
+// (SetStageBackend), and the only non-test caller is wireStageNativeBackend
+// (stage_empty_backend.go), reached only for a stage_ui listener with
+// native_doors on and upstream: none. With none,
 // each call answers Python's own "stage not ready" error and touches
 // nothing. With one, every write is also refused unless the ownership record
 // names the kernel as the owner of group:stage-writes (amendment §5.1 step

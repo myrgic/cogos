@@ -169,10 +169,11 @@ func TestStagePostUnwiredIsInert(t *testing.T) {
 	}
 }
 
-// No production code wires the backend: the tools stay inert until a later
-// change wires them on purpose (and that change is the one to review). The
-// scan covers every non-test .go file in the repository, and any use of the
-// name other than its definition (a call, a method value) counts.
+// Exactly one production file wires the backend, on purpose:
+// stage_empty_backend.go (wireStageNativeBackend), reached only for a stage_ui
+// listener with native_doors on and upstream: none. Any other use of the name
+// (a call, a method value), in any non-test .go file in the repository, still
+// fails, and so does a second use in that file or none at all.
 func TestStageBackendHasNoProductionCaller(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -183,7 +184,7 @@ func TestStageBackendHasNoProductionCaller(t *testing.T) {
 	}
 	use := regexp.MustCompile(`\bSetStageBackend\b`)
 	def := regexp.MustCompile(`^func \(m \*MCPServer\) SetStageBackend\(`)
-	scanned, defs := 0, 0
+	scanned, defs, wired := 0, 0, 0
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -211,12 +212,19 @@ func TestStageBackendHasNoProductionCaller(t *testing.T) {
 				defs++
 				continue
 			}
+			if filepath.Base(path) == "stage_empty_backend.go" {
+				wired++
+				continue
+			}
 			t.Errorf("%s:%d uses SetStageBackend: wiring the native connector tools is its own reviewed change", path, i+1)
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if wired != 1 {
+		t.Fatalf("stage_empty_backend.go uses SetStageBackend %d times, want exactly 1", wired)
 	}
 	if scanned < 100 || defs != 1 {
 		t.Fatalf("scanned %d files and found %d definitions: the guard is not looking at the repository", scanned, defs)
