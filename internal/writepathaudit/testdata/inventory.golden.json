@@ -1613,6 +1613,16 @@
     },
     {
       "file": "internal/engine/stage_room_map.go",
+      "primitive": "os.OpenFile",
+      "func": "func literal",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/stage_room_map.go",
       "primitive": "os.MkdirAll",
       "func": "lockStageRoomMapBucket",
       "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/ledger/stage-room-map/events.jsonl)",
@@ -2793,11 +2803,11 @@
     }
   ],
   "summary": {
-    "total": 279,
+    "total": 280,
     "cog": 119,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 102,
+    "unanchored": 103,
     "dynamic": 44,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 12,
@@ -2806,7 +2816,7 @@
       "os.CreateTemp": 11,
       "os.MkdirAll": 88,
       "os.MkdirTemp": 3,
-      "os.OpenFile": 32,
+      "os.OpenFile": 33,
       "os.Rename": 41,
       "os.Symlink": 1,
       "os.WriteFile": 70,
