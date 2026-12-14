@@ -89,6 +89,9 @@ func NewImporter(k *Kernel, src *Source, journalPath, attempt string, opt Option
 			attempt = NewAttemptID()
 		}
 	}
+	if !validAttemptID(attempt) {
+		return nil, fmt.Errorf("stageimport: attempt id %.70q must be 8 to 64 lowercase hex characters (the binding store's format)", attempt)
+	}
 	if n := k.Bindings.StaleUnits(attempt); n > 0 {
 		return nil, fmt.Errorf("%w: %d live connector binding(s) from another attempt or untagged (by attempt %v); "+
 			"roll back with RetireAttempt, or RetireUntagged for untagged rows, first",
@@ -844,7 +847,7 @@ func (im *Importer) phaseSide() (int, error) {
 		if json.Unmarshal(raw, &es) == nil {
 			for id, e := range es {
 				if e.State == "pending" {
-					idx.EnrollDead = append(idx.EnrollDead, id[:8])
+					idx.EnrollDead = append(idx.EnrollDead, clip(id, 8))
 				}
 			}
 		}

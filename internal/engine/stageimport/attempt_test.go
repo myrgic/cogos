@@ -102,6 +102,26 @@ func TestUntaggedBindingIsStaleAndNotRetiredByAttempt(t *testing.T) {
 	}
 }
 
+// A malformed attempt id is refused at construction (review round 2), before
+// the journal or any store is written, not in the bindings phase.
+func TestMalformedAttemptRefusedUpFront(t *testing.T) {
+	f := newFixture(t)
+	k := newKernel(t)
+	j := filepath.Join(t.TempDir(), "j.jsonl")
+	_, before, _ := k.LedgerCounts()
+	for _, bad := range []string{"ZZ", "abc", "ABCDEF12", strings.Repeat("a", 65)} {
+		if _, err := NewImporter(k, f.load(t), j, bad, Options{}); err == nil {
+			t.Errorf("attempt %q accepted", bad)
+		}
+	}
+	if _, err := os.Stat(j); !os.IsNotExist(err) {
+		t.Error("a refused attempt created its journal")
+	}
+	if _, after, _ := k.LedgerCounts(); after != before {
+		t.Errorf("refused attempts wrote %d ledger events", after-before)
+	}
+}
+
 // D9, hardened after review: the importer's view cannot be type-asserted back
 // to anything that returns legacy bytes or writes the bag.
 func TestStageImportMetaViewHidesLegacy(t *testing.T) {

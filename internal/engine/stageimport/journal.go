@@ -55,6 +55,21 @@ func NewAttemptID() string {
 	return hex.EncodeToString(b)
 }
 
+// validAttemptID mirrors the binding store's attempt format
+// (connector_bindings.go: ^[0-9a-f]{8,64}$), so a bad id is refused at
+// construction, not in the bindings phase after the files are written.
+func validAttemptID(s string) bool {
+	if len(s) < 8 || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // peekJournalAttempt returns the attempt id in an existing journal's header,
 // so NewImporter can run the stale-units gate against a resumed attempt's
 // own id before anything is written.
