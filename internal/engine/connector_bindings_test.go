@@ -254,7 +254,7 @@ func TestConnectorBindings_FutureLastUseClamped(t *testing.T) {
 	if left := b.ExpiresAt().Sub(clk.now()); left != ConnectorBindingTTL {
 		t.Fatalf("future last use: %v left, want exactly %v", left, ConnectorBindingTTL)
 	}
-	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestConnectorBindings_LedgerRebuild(t *testing.T) {
 		t.Fatalf("%d touch events, want 1 (rate-limited to one per 5 min)", n)
 	}
 
-	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
