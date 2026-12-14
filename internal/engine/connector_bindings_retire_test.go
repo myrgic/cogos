@@ -205,6 +205,13 @@ func TestConnectorBindings_RetiredAttemptCannotImport(t *testing.T) {
 	if err := attemptImport(st, "CW-0B0B"); !errors.Is(err, ErrConnectorBindingAttemptRetired) {
 		t.Fatalf("new row under a retired attempt: %v, want ErrConnectorBindingAttemptRetired", err)
 	}
+	// The retired check comes before the expiry check: a row that would also
+	// be expired still gets the retired error, not ErrConnectorBindingExpired.
+	_, err := st.Import(ConnectorBindingImport{IDHash: st.IDHash("CW-0D0D"), Room: retireRoom, Client: tbClient,
+		Attempt: attA, LastUsedAt: clk.now().Add(-25 * time.Hour)})
+	if !errors.Is(err, ErrConnectorBindingAttemptRetired) || errors.Is(err, ErrConnectorBindingExpired) {
+		t.Fatalf("expired row under a retired attempt: %v, want ErrConnectorBindingAttemptRetired", err)
+	}
 
 	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
 	if err != nil {
@@ -369,5 +376,199 @@ func TestConnectorBindings_RetireLedgerHoldsNoRawID(t *testing.T) {
 		if strings.Contains(raw, id) {
 			t.Fatalf("the ledger holds the raw binding id %q", id)
 		}
+	}
+}
+
+// A touch does not change a row's attempt tag: the tag survives the slide,
+// so the row is still counted under its attempt and retired with it.
+func TestConnectorBindings_TouchKeepsAttemptTag(t *testing.T) {
+	st, clk := newTestBindingStore(t, t.TempDir())
+	importAttempt(t, st, "CW-0A0A", attA, retireRoom, clk.now())
+	clk.advance(10 * time.Minute)
+	if _, err := st.Touch("CW-0A0A", tbOAuth); err != nil {
+		t.Fatalf("touch: %v", err)
+	}
+	if got := st.LiveByAttempt()[attA]; got != 1 {
+		t.Fatalf("LiveByAttempt()[A] = %d after a touch, want 1", got)
+	}
+	if n, err := st.RetireAttempt(attA); n != 1 || err != nil {
+		t.Fatalf("RetireAttempt(A) = %d, %v; want 1, nil", n, err)
+	}
+	if _, err := st.Resolve("CW-0A0A", tbOAuth); !errors.Is(err, ErrConnectorBindingUnknown) {
+		t.Fatalf("Resolve after retire: %v, want unknown", err)
+	}
+	if _, err := st.Touch("CW-0A0A", tbOAuth); !errors.Is(err, ErrConnectorBindingUnknown) {
+		t.Fatalf("Touch after retire: %v, want unknown", err)
+	}
+}
+
+// Attempt A's row for X expires; attempt B then imports X with its own room
+// and last use. B's row must win, through a replay and through a retire of A.
+func TestConnectorBindings_LaterAttemptReplacesExpiredRowAcrossReplay(t *testing.T) {
+	root := t.TempDir()
+	st, clk := newTestBindingStore(t, root)
+	const x = "CW-0A0A"
+	importAttempt(t, st, x, attA, retireRoom, clk.now().Add(-time.Hour))
+	clk.advance(25 * time.Hour) // A's row is now expired
+	bLast := clk.now()
+	importAttempt(t, st, x, attB, "d4e5f6", bLast)
+
+	check := func(label string, s *ConnectorBindingStore) {
+		t.Helper()
+		b, err := s.Resolve(x, tbOAuth)
+		if err != nil {
+			t.Fatalf("%s: Resolve(X): %v", label, err)
+		}
+		if b.Room != "d4e5f6" {
+			t.Fatalf("%s: X resolves to room %q, want B's d4e5f6", label, b.Room)
+		}
+		if want := bLast.Add(ConnectorBindingTTL); !b.ExpiresAt().Equal(want) {
+			t.Fatalf("%s: X expires %v, want B's %v", label, b.ExpiresAt(), want)
+		}
+	}
+	check("after B's import", st)
+
+	re, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after rebuild", re)
+
+	if n, err := re.RetireAttempt(attA); n != 0 || err != nil {
+		t.Fatalf("RetireAttempt(A) = %d, %v; want 0 (A's row was replaced), nil", n, err)
+	}
+	check("after retire of A", re)
+	if got := re.LiveByAttempt(); len(got) != 1 || got[attB] != 1 {
+		t.Fatalf("LiveByAttempt after retire of A = %v, want only B:1", got)
+	}
+
+	re2, err := rebuildConnectorBindingStoreAt(root, testBindingHMACKey, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after retire and rebuild", re2)
+	if got := re2.LiveByAttempt(); len(got) != 1 || got[attB] != 1 {
+		t.Fatalf("LiveByAttempt after retire and rebuild = %v, want only B:1", got)
+	}
+}
+
+// A live row of another attempt refuses an import under a new attempt, and
+// an untagged import over it, with no write and no change to the row.
+func TestConnectorBindings_ImportRefusedWhileOtherAttemptLive(t *testing.T) {
+	root := t.TempDir()
+	st, clk := newTestBindingStore(t, root)
+	const x = "CW-0A0A"
+	importAttempt(t, st, x, attA, retireRoom, clk.now())
+	linesBefore := strings.Count(readBindingsLedger(t, root), "\n")
+
+	if _, err := st.Import(ConnectorBindingImport{IDHash: st.IDHash(x), Room: "d4e5f6", Client: tbClient,
+		Attempt: attB, LastUsedAt: clk.now()}); !errors.Is(err, ErrConnectorBindingStaleAttempt) {
+		t.Fatalf("import of X under B: %v, want ErrConnectorBindingStaleAttempt", err)
+	}
+	if _, err := st.Import(ConnectorBindingImport{IDHash: st.IDHash(x), Room: "d4e5f6", Client: tbClient,
+		LastUsedAt: clk.now()}); !errors.Is(err, ErrConnectorBindingStaleAttempt) {
+		t.Fatalf("untagged import of X over A's live row: %v, want ErrConnectorBindingStaleAttempt", err)
+	}
+	if n := strings.Count(readBindingsLedger(t, root), "\n"); n != linesBefore {
+		t.Fatalf("refused imports appended %d ledger lines, want 0", n-linesBefore)
+	}
+	b, err := st.Resolve(x, tbOAuth)
+	if err != nil {
+		t.Fatalf("Resolve(X): %v", err)
+	}
+	if b.Room != retireRoom || b.Attempt != attA {
+		t.Fatalf("X = room %q attempt %q, want room %q attempt %q", b.Room, b.Attempt, retireRoom, attA)
+	}
+}
+
+// RetireUntagged removes the untagged rows (live or expired) and nothing else,
+// survives a rebuild, and does not block later untagged imports.
+func TestConnectorBindings_RetireUntagged(t *testing.T) {
+	root := t.TempDir()
+	st, clk := newTestBindingStore(t, root)
+	now := clk.now()
+	const u1, u2, a1 = "CW-0A0A", "CW-0B0B", "CW-0C0C"
+	untagged := func(s *ConnectorBindingStore, id string) {
+		t.Helper()
+		if _, err := s.Import(ConnectorBindingImport{IDHash: s.IDHash(id), Room: retireRoom, Client: tbClient,
+			LastUsedAt: clk.now()}); err != nil {
+			t.Fatalf("untagged import of %s: %v", id, err)
+		}
+	}
+	untagged(st, u1)
+	untagged(st, u2)
+	importAttempt(t, st, a1, attA, retireRoom, now)
+	if got := st.StaleUnits(attB); got != 3 {
+		t.Fatalf("before: StaleUnits(B) = %d, want 3", got)
+	}
+
+	if n, err := st.RetireUntagged(); n != 2 || err != nil {
+		t.Fatalf("RetireUntagged = %d, %v; want 2, nil", n, err)
+	}
+	if got := st.StaleUnits(attB); got != 1 {
+		t.Fatalf("after: StaleUnits(B) = %d, want 1", got)
+	}
+	if _, err := st.Resolve(a1, tbOAuth); err != nil {
+		t.Fatalf("A's row no longer resolves: %v", err)
+	}
+	if _, err := st.Resolve(u1, tbOAuth); !errors.Is(err, ErrConnectorBindingUnknown) {
+		t.Fatalf("untagged row %s resolves after RetireUntagged: %v", u1, err)
+	}
+
+	re, err := RebuildConnectorBindingStoreFromLedger(root, testBindingHMACKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.now = clk.now
+	if got := re.StaleUnits(attB); got != 1 {
+		t.Fatalf("after rebuild: StaleUnits(B) = %d, want 1", got)
+	}
+	if _, err := re.Resolve(a1, tbOAuth); err != nil {
+		t.Fatalf("after rebuild: A's row does not resolve: %v", err)
+	}
+	if _, err := re.Resolve(u2, tbOAuth); !errors.Is(err, ErrConnectorBindingUnknown) {
+		t.Fatalf("after rebuild: untagged row %s resolves: %v", u2, err)
+	}
+
+	// A new untagged import after the retire succeeds.
+	untagged(st, "CW-0D0D")
+	if _, err := st.Resolve("CW-0D0D", tbOAuth); err != nil {
+		t.Fatalf("new untagged row does not resolve: %v", err)
+	}
+	if n, err := st.RetireUntagged(); n != 1 || err != nil {
+		t.Fatalf("RetireUntagged of the new row = %d, %v; want 1, nil", n, err)
+	}
+
+	// With no untagged rows the call appends nothing.
+	linesBefore := strings.Count(readBindingsLedger(t, root), "\n")
+	if n, err := st.RetireUntagged(); n != 0 || err != nil {
+		t.Fatalf("no-op RetireUntagged = %d, %v; want 0, nil", n, err)
+	}
+	if n := strings.Count(readBindingsLedger(t, root), "\n"); n != linesBefore {
+		t.Fatalf("no-op RetireUntagged appended %d ledger lines, want 0", n-linesBefore)
+	}
+	if c := strings.Count(readBindingsLedger(t, root), "connector.binding.untagged_retired"); c != 2 {
+		t.Fatalf("%d untagged_retired events, want 2", c)
+	}
+}
+
+// RetireUntagged is write-ahead: a failed append leaves the untagged rows in place.
+func TestConnectorBindings_RetireUntaggedAppendFailure(t *testing.T) {
+	st, clk := newTestBindingStore(t, t.TempDir())
+	if _, err := st.Import(ConnectorBindingImport{IDHash: st.IDHash("CW-0A0A"), Room: retireRoom, Client: tbClient,
+		LastUsedAt: clk.now()}); err != nil {
+		t.Fatal(err)
+	}
+	st.appendEvent = func(string, string, *EventEnvelope) error { return errors.New("disk full") }
+
+	n, err := st.RetireUntagged()
+	if !errors.Is(err, ErrConnectorBindingsLedgerAppendFailed) || n != 0 {
+		t.Fatalf("RetireUntagged with a failing ledger = %d, %v; want 0 and ErrConnectorBindingsLedgerAppendFailed", n, err)
+	}
+	if _, err := st.Resolve("CW-0A0A", tbOAuth); err != nil {
+		t.Fatalf("untagged row gone after a failed append: %v", err)
+	}
+	if got := st.StaleUnits(attB); got != 1 {
+		t.Fatalf("StaleUnits(B) = %d after a failed append, want 1", got)
 	}
 }
