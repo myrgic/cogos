@@ -229,7 +229,7 @@ func ReadLedgerEntry(workspaceRoot, bucket, eventHash string) (*LedgerEntryResul
 
 	hashAlg := GetHashAlgorithm(workspaceRoot)
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), maxLedgerAppendBody+(1<<20))
+	sc.Buffer(make([]byte, 1<<20), ledgerLineMaxBytes)
 	for sc.Scan() {
 		var env EventEnvelope
 		if json.Unmarshal(sc.Bytes(), &env) != nil || env.Metadata.Hash != eventHash {
