@@ -403,6 +403,14 @@ func requiredScopeForRequest(r *http.Request) string {
 		return ScopeAdmin
 	}
 
+	// Stage import (serve_stage_import_access.go): it writes the live room,
+	// binding, share-link and room-map stores from a Python STATE copy, so
+	// every method, reads included, sits with the credential-issuing
+	// authority.
+	if isStageImportRoutePath(path) {
+		return ScopeAdmin
+	}
+
 	// Managed-session writes (create/fork/resume/prompt/cancel/mode/model/
 	// permission/detach). Before this mapping the function returned "" for
 	// the whole family, and grantHasScope(g, "") passes, so any live grant
@@ -793,6 +801,11 @@ func isGrantExemptRequest(r *http.Request) bool {
 	// The Stage ownership record is gated on every method too: a read needs
 	// a live grant, a flip needs ScopeAdmin.
 	if isStageOwnershipRoutePath(r.URL.Path) {
+		return false
+	}
+	// The Stage import operator routes (serve_stage_import_access.go) are
+	// gated on every method: an attempt's status names kernel room ids.
+	if isStageImportRoutePath(r.URL.Path) {
 		return false
 	}
 	// The run board is gated on every method too (like /v1/identity): GET is

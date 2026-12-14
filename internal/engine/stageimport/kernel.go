@@ -13,8 +13,9 @@ import (
 )
 
 // Kernel is the set of in-process kernel stores the importer writes, all
-// under one workspace root. It is never the live kernel: NewRehearsalKernel
-// refuses a root outside the OS temp directory.
+// under one workspace root. NewRehearsalKernel opens scratch stores and
+// refuses a root outside the OS temp directory; NewProductionKernel
+// (production.go) takes the live Server's own stores.
 type Kernel struct {
 	Root  string
 	Rooms *engine.RoomBoardStore

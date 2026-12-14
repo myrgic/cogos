@@ -237,6 +237,9 @@
 //	LOOP  /v1/sessions/*          {id}[/context] embeds SessionBlock.Content
 //	                              (raw context-block text); presence rides
 //	LOOP  /v1/skills/*            exec returns skill output; list rides
+//	LOOP  /v1/stage/import/*      an import attempt's report: Stage room ids,
+//	                              kernel room ids, per-room refusals
+//	                              (stageimportop, an extension route)
 //	LOOP  /v1/tool-calls          args+outputs across all ledgers (round 4)
 //	LOOP  /v1/traces              source defaults to "all" (traces_query.go),
 //	                              which includes the proprioceptive source;
@@ -475,6 +478,7 @@ var loopbackOnlyPrefixes = []string{
 	"/v1/responses",
 	"/v1/sessions",
 	"/v1/skills",
+	"/v1/stage/import",
 	"/v1/tool-calls",
 	"/v1/traces",
 }
