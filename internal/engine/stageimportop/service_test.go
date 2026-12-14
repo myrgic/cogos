@@ -883,9 +883,11 @@ func TestRawKeyInSideStoresRefused(t *testing.T) {
 		{"front door key path", "front-door", "https://example.invalid/k/raw-SECRET"},
 		{"url key param", "url", "https://example.invalid/?key=raw-SECRET"},
 		{"published front door", "front-door-published.json", `{"origin":"https://example.invalid/r/raw-SECRET"}`},
-		{"raw CW id", "kernel-session-classes.json", `{"s1":"CW-0A1BSECRET"}`},
+		{"raw CW id", "kernel-session-classes.json", `{"s1":"bound to CW-0A1B"}`},
+		{"raw CW id in a hunk", "approval_holds.json", `{"holds":{"ap-1":{"id":"ap-1","hunk":"@@ -1 +1 @@\n+CW-9F3E"}}}`},
 		{"device pending code", "devices.json", `{"trusted":{},"pending":{"p1":{"pair_token":"raw-SECRET"}},"single_use":{}}`},
-		{"guest raw gk key", "guest-connectors.json", `{"vroku":{"key_hash":"` + shaHex("gk_guest") + `","note":"gk_SECRETvalue"}}`},
+		{"guest raw gk key", "guest-connectors.json", `{"vroku":{"key_hash":"` + shaHex("gk_guest") + `","note":"gk_SECRET` + strings.Repeat("x", 26) + `"}}`},
+		{"raw gk key in a command", "approvals.jsonl", `{"command":"curl -H 'Authorization: Bearer gk_SECRET` + strings.Repeat("y", 26) + `'"}` + "\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -954,4 +956,15 @@ func TestAdminGrantRequired(t *testing.T) {
 	if _, err := os.Stat(JournalPath(off.src)); !os.IsNotExist(err) {
 		t.Fatal("an import ran with the gate disabled")
 	}
+}
+
+// The real snapshot's look-alike mentions (CW- with 7 and with 4 uppercase
+// letters that are not hex, in a hunk and in a command) do not refuse the
+// import.
+func TestLookAlikeMentionsImport(t *testing.T) {
+	e := newEnv(t)
+	writeFile(t, filepath.Join(e.src, "approval_holds.json"),
+		`{"holds":{"ap-000001":{"id":"ap-000001","state":"consumed","hunk":"@@ -3 +3 @@\n-old CW-ABCDEFG\n+new"}}}`)
+	writeFile(t, filepath.Join(e.src, "approvals.jsonl"), `{"command":"grep -E \"CW-WXYZ\" bindings.json"}`+"\n")
+	e.importOK(t, nil)
 }

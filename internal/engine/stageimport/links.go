@@ -281,9 +281,99 @@ func refValue(v any) bool {
 	return false
 }
 
-// rawTokenRe finds the raw shapes of Stage credentials in a side file:
-// a CW- binding id or a gk_ guest key.
-var rawTokenRe = regexp.MustCompile(`CW-[0-9A-Za-z]{4,}|gk_[A-Za-z0-9_-]{6,}`)
+// The raw shapes of the two Stage credentials Python mints, exactly:
+//
+//   - a CW- binding id is "CW-" + secrets.token_hex(2).upper()
+//     (stage-python mcp_connector.py, both mint sites): CW- and 4 uppercase
+//     hex digits, as a whole word;
+//   - a guest connector key is KEY_PREFIX + secrets.token_urlsafe(24)
+//     (guest_connector.py, KEY_PREFIX "gk_"): gk_ and 32 base64url
+//     characters, as a whole token.
+//
+// Free text (a diff hunk, a recorded command) is scanned too, so a real id
+// pasted into one still refuses; a mention that only looks alike (CW- and
+// letters that are not 4 hex digits, a short gk_ word) does not.
+const (
+	cwBodyLen = 4  // token_hex(2), uppercased
+	gkBodyLen = 32 // token_urlsafe(24): base64url of 24 bytes, unpadded
+)
+
+func isWordByte(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isB64URLByte(b byte) bool { return isWordByte(b) || b == '-' }
+
+func isUpperHexByte(b byte) bool { return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') }
+
+// rawTokenCount counts the real-shaped CW- ids and gk_ keys in b. Every
+// occurrence of each prefix is judged on its own (overlapping text such as
+// "CW-CW-0A1B" is not skipped): the byte before must not continue a word,
+// and the body must be exactly the minted shape, ending where the word ends.
+func rawTokenCount(b []byte) int {
+	n := 0
+	for i := 0; ; {
+		j := bytes.Index(b[i:], []byte("CW-"))
+		if j < 0 {
+			break
+		}
+		at := i + j
+		i = at + 1
+		if at > 0 && isWordByte(b[at-1]) {
+			continue
+		}
+		body := at + 3
+		end := body
+		for end < len(b) && isWordByte(b[end]) {
+			end++
+		}
+		if end-body != cwBodyLen {
+			continue
+		}
+		ok := true
+		for _, c := range b[body:end] {
+			ok = ok && isUpperHexByte(c)
+		}
+		if ok {
+			n++
+		}
+	}
+	for i := 0; ; {
+		j := bytes.Index(b[i:], []byte("gk_"))
+		if j < 0 {
+			break
+		}
+		at := i + j
+		i = at + 1
+		if at > 0 && isB64URLByte(b[at-1]) {
+			continue
+		}
+		end := at + 3
+		for end < len(b) && isB64URLByte(b[end]) {
+			end++
+		}
+		if end-at-3 == gkBodyLen {
+			n++
+		}
+	}
+	return n
+}
+
+// containsRawToken reports whether s holds a real-shaped CW- id or gk_ key.
+func containsRawToken(s string) bool { return rawTokenCount([]byte(s)) > 0 }
+
+// errSchemaNameRe is a map key an error may name: a lowercase schema word.
+var errSchemaNameRe = regexp.MustCompile(`^[a-z][a-z_]{0,40}$`)
+
+// errSeg is a map key as an error path shows it: a lowercase schema word
+// stays, anything else (an id, a hash, a token, a store keyed by a secret)
+// becomes "*", so no value can reach an error through a path.
+func errSeg(k string) string {
+	if errSchemaNameRe.MatchString(k) {
+		return k
+	}
+	return "*"
+}
 
 // urlKeyRe finds a key carried in a URL: a key/token query parameter or a
 // /r/, /k/, /h/ key path segment, whose value is not a vault reference.
@@ -309,9 +399,9 @@ func walkKeyFields(file, path string, v any) error {
 	case map[string]any:
 		for _, k := range sortedKeys(x) {
 			if isKeyField(k, file) && !refValue(x[k]) {
-				return fmt.Errorf("%w: %s %s%s is not a VAULTREF[...] or REDACTED", ErrRawKey, file, path, k)
+				return fmt.Errorf("%w: %s %s%s is not a VAULTREF[...] or REDACTED", ErrRawKey, file, path, errSeg(k))
 			}
-			if err := walkKeyFields(file, path+k+".", x[k]); err != nil {
+			if err := walkKeyFields(file, path+errSeg(k)+".", x[k]); err != nil {
 				return err
 			}
 		}
@@ -344,8 +434,8 @@ func CheckSideStores(src *Source) error {
 			}
 			return err
 		}
-		if rawTokenRe.Match(raw) {
-			return fmt.Errorf("%w: %s holds a raw CW- id or gk_ key", ErrRawKey, name)
+		if rawTokenCount(raw) > 0 {
+			return fmt.Errorf("%w: %s holds a raw CW- binding id or gk_ guest key", ErrRawKey, name)
 		}
 		switch {
 		case name == "front-door" || name == "url":
