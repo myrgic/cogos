@@ -31,6 +31,12 @@ type Options struct {
 	PriorJournals []string
 	// Now is the clock for that check (nil = time.Now).
 	Now func() time.Time
+	// Production is the live kernel's import (NewProductionKernel): every
+	// non-guest share link is VERIFY only (a missing one refuses the import
+	// instead of being imported by hash), every key field of the source and
+	// its side stores must be a vault reference, and G2 requires that the
+	// import issued links on the guest surface only (T-g).
+	Production bool
 }
 
 // PhaseTiming is the wall time of one phase. The four the amendment names
@@ -68,6 +74,9 @@ type Importer struct {
 	Opt     Options
 	Report  *Report
 	fileSum map[string]string // STATE-relative path -> sha256, from the manifest pass
+	// linkPlan is the share-link phase, decided before the first write
+	// (planLinks); phaseLinks only carries it out.
+	linkPlan []linkAction
 }
 
 // NewImporter checks the closed list (and refuses on any miss), then opens
@@ -92,6 +101,41 @@ func NewImporter(k *Kernel, src *Source, journalPath, attempt string, opt Option
 	if !validAttemptID(attempt) {
 		return nil, fmt.Errorf("stageimport: attempt id %.70q must be 8 to 64 lowercase hex characters (the binding store's format)", attempt)
 	}
+	plan, err := preflight(k, src, attempt, opt)
+	if err != nil {
+		return nil, err
+	}
+	seq, err := linkLedgerLines(k.Root)
+	if err != nil {
+		return nil, err
+	}
+	j, err := openJournal(journalPath, src.Manifest, attempt, seq)
+	if err != nil {
+		return nil, err
+	}
+	if opt.BatchLines <= 0 {
+		opt.BatchLines = 2000
+	}
+	return &Importer{K: k, Src: src, J: j, Opt: opt, linkPlan: plan, Report: &Report{
+		Attempt: j.Header.Attempt, Manifest: src.Manifest, ClosedList: cl,
+		RoomMap: map[string]string{}, Counts: map[string]map[string]int{},
+	}}, nil
+}
+
+// Preflight runs every refusal NewImporter decides before its first write,
+// and writes nothing: a dry run's check. attempt "" judges a new attempt
+// (any other attempt's live unit is stale). The journal's own refusal
+// (journal_stale) is OpenAttemptForVerify's.
+func Preflight(k *Kernel, src *Source, attempt string, opt Options) error {
+	cl := CheckClosedList(src.Entries, src.Excluded)
+	if !cl.OK() {
+		return fmt.Errorf("%w: unnamed %v, absent %v", ErrClosedList, cl.Unnamed, cl.AbsentNeeded)
+	}
+	_, err := preflight(k, src, attempt, opt)
+	return err
+}
+
+func preflight(k *Kernel, src *Source, attempt string, opt Options) ([]linkAction, error) {
 	if n := k.Bindings.StaleUnits(attempt); n > 0 {
 		return nil, fmt.Errorf("%w: %d live connector binding(s) from another attempt or untagged (by attempt %v); "+
 			"roll back with RetireAttempt, or RetireUntagged for untagged rows, first",
@@ -114,17 +158,21 @@ func NewImporter(k *Kernel, src *Source, journalPath, attempt string, opt Option
 				ErrStaleGlobalUnits, len(stale), stale[0].Phase, clip(stale[0].Key, 24), stale[0].Attempt)
 		}
 	}
-	j, err := OpenJournal(journalPath, src.Manifest, attempt)
-	if err != nil {
+	// Every other refusal is decided here too, before the journal (the first
+	// write) is created: raw keys, binding rows, and the share-link plan.
+	pre := &Importer{K: k, Src: src, Opt: opt, J: &Journal{Header: JournalHeader{Attempt: attempt}}}
+	if opt.Production {
+		if err := CheckVaultRefs(src); err != nil {
+			return nil, err
+		}
+		if err := CheckSideStores(src); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := pre.BindingImports(); err != nil {
 		return nil, err
 	}
-	if opt.BatchLines <= 0 {
-		opt.BatchLines = 2000
-	}
-	return &Importer{K: k, Src: src, J: j, Opt: opt, Report: &Report{
-		Attempt: j.Header.Attempt, Manifest: src.Manifest, ClosedList: cl,
-		RoomMap: map[string]string{}, Counts: map[string]map[string]int{},
-	}}, nil
+	return pre.planLinks()
 }
 
 // Alias is the attempt-scoped kernel alias of a Python room (§5.6).
@@ -260,7 +308,10 @@ func (im *Importer) phaseRooms() (int, error) {
 			// fails until it is fixed.
 			im.Report.Refused = append(im.Report.Refused, fmt.Sprintf("room %s: %v", r.ID, err))
 			im.Report.count("rooms", "refused")
-			_ = im.J.Record(JournalUnit{Phase: "rooms", Key: r.ID, Hash: r.RawHash, Outcome: "refused:" + clip(err.Error(), 200)})
+			// Ref names the kernel room when it was created before the refusal,
+			// so a rollback report can list its lines (JournalRoomMap).
+			_ = im.J.Record(JournalUnit{Phase: "rooms", Key: r.ID, Hash: r.RawHash, Outcome: "refused:" + clip(err.Error(), 200),
+				Ref: im.Report.RoomMap[r.ID]})
 			continue
 		}
 		n++
@@ -597,7 +648,7 @@ func (im *Importer) BindingImports() (map[string]engine.ConnectorBindingImport, 
 	for ref, b := range rows {
 		name, ok := vaultName(ref)
 		if !ok {
-			return nil, fmt.Errorf("binding key %.40q is not a vault reference: the export must not carry a raw CW- id", ref)
+			return nil, fmt.Errorf("%w: a binding key is not a vault reference: the export must not carry a raw CW- id", ErrRawKey)
 		}
 		h := im.Src.Refs[name]
 		if !strings.HasPrefix(h, "hmac-sha256:") {
@@ -753,45 +804,41 @@ func (im *Importer) GuestLinks() (map[string]engine.ShareLinkImport, error) {
 	return out, nil
 }
 
+// phaseLinks carries out the plan planLinks made before the first write. A
+// link that moved since (a verified one gone, or the surface of one to import
+// taken) stops the phase: nothing is superseded or revived here.
 func (im *Importer) phaseLinks() (int, error) {
-	exp, err := im.ExpectedLinks()
-	if err != nil {
-		return 0, err
-	}
-	guests, err := im.GuestLinks()
-	if err != nil {
-		return 0, err
-	}
 	n := 0
-	do := func(in engine.ShareLinkImport, verify bool) error {
+	for _, a := range im.linkPlan {
 		n++
-		if l, ok := im.K.Links.ResolveHash(in.IntegrityHash); ok {
-			if l.Surface != in.Surface || l.Kind != in.Kind || l.Actor != in.Actor || l.Role != in.Role {
-				return fmt.Errorf("link %s: live with different metadata (surface %s)", in.Surface, l.Surface)
+		in := a.in
+		if a.act == linkVerified {
+			if l, ok := im.K.Links.ResolveHash(in.IntegrityHash); !ok || l.Surface != in.Surface || l.Kind != in.Kind {
+				return n, fmt.Errorf("%w: %s no longer resolves as verified before the import", ErrLinkConflict, in.Surface)
 			}
 			im.Report.count("links", "verified")
-			return nil
+			continue
 		}
-		// VERIFY: production holds every mirrored key already, so this
-		// writes nothing there; the rehearsal kernel starts empty, so a
-		// missing one is imported by hash (never minted, §5.4).
+		if cur, ok := im.K.Links.LiveOnSurface(in.Surface); ok && cur.IntegrityHash != in.IntegrityHash {
+			return n, fmt.Errorf("%w: %s became live under another key during the import; not superseded", ErrLinkConflict, in.Surface)
+		}
+		// By hash only, never minted (§5.4). The guest link, the one link a
+		// production import writes, is tagged with the attempt so a rollback
+		// retires it (§5.6 parts 1 and 2). A rehearsal's stand-ins for the
+		// mirrored keys (verify-missing) are not the attempt's: the mirror
+		// governs those (§5.6 "Coverage"), so a rollback leaves them.
+		if !a.verify {
+			in.Attempt = im.J.Header.Attempt
+		}
 		if _, err := im.K.Links.Import(in, ""); err != nil {
-			return fmt.Errorf("link %s: %w", in.Surface, err)
+			return n, fmt.Errorf("link %s: %w", in.Surface, err)
 		}
 		outcome := "imported-by-hash"
-		if verify {
+		if a.verify {
 			outcome = "verify-missing-imported"
 		}
 		im.Report.count("links", outcome)
-		return im.J.Record(JournalUnit{Phase: "links", Key: in.Surface, Hash: in.IntegrityHash, Outcome: outcome})
-	}
-	for _, s := range sortedKeys(exp) {
-		if err := do(exp[s], true); err != nil {
-			return n, err
-		}
-	}
-	for _, s := range sortedKeys(guests) {
-		if err := do(guests[s], false); err != nil {
+		if err := im.J.Record(JournalUnit{Phase: "links", Key: in.Surface, Hash: in.IntegrityHash, Outcome: outcome}); err != nil {
 			return n, err
 		}
 	}
@@ -826,6 +873,13 @@ func (im *Importer) phaseSide() (int, error) {
 			}
 			return 0, err
 		}
+		if name == "connector-enroll.json" {
+			// Records only, never byte-exact (§5.6): the token key goes, an
+			// 8-hex id of its hash stays, with state, ts and principal.
+			if raw, err = EnrollRecords(raw); err != nil {
+				return 0, fmt.Errorf("connector-enroll.json: %w", err)
+			}
+		}
 		h, err := im.K.Blobs.Store(raw, engine.ContentTypeFromExt(name), "stage-side:"+name)
 		if err != nil {
 			return 0, err
@@ -850,7 +904,7 @@ func (im *Importer) phaseSide() (int, error) {
 		if json.Unmarshal(raw, &es) == nil {
 			for id, e := range es {
 				if e.State == "pending" {
-					idx.EnrollDead = append(idx.EnrollDead, clip(id, 8))
+					idx.EnrollDead = append(idx.EnrollDead, enrollID8(id))
 				}
 			}
 		}

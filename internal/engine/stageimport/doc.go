@@ -2,12 +2,18 @@
 // (or, in rehearsal, copied) Python Stage STATE directory into the kernel's
 // stores, per the stage-into-the-kernel amendment, §5.6 (draft at 289cb15).
 //
-// REHEARSAL ONLY. Nothing here is wired to a route, a CLI verb, a boot path
-// or the reconcile registry. Every entry point that writes takes a Kernel
-// whose stores live under a workspace root, and NewRehearsalKernel refuses
-// any root that is not inside the OS temp directory, so a rehearsal cannot
-// reach the live kernel's ledger. Merging this package is not running it
-// against anything real; that is a later, separately approved step.
+// Two ways in. Every entry point that writes takes a Kernel whose stores live
+// under a workspace root:
+//
+//   - NewRehearsalKernel opens scratch stores and refuses any root that is
+//     not inside the OS temp directory, so a rehearsal cannot reach the live
+//     kernel's ledger;
+//   - NewProductionKernel (production.go, §13) takes the live Server's own
+//     stores, node key and room map. Its only caller is the operator route in
+//     internal/engine/stageimportop, which runs inside `cogos serve`, is
+//     loopback-only and needs an admin grant. Nothing here is wired to a CLI
+//     verb, a boot path or the reconcile registry, and nothing runs an import
+//     unless an operator asks for one.
 //
 // What it writes, and where (the closed list in closedlist.go is the
 // authority, and the importer refuses to start on any STATE entry or
