@@ -79,13 +79,20 @@
 // as they were.
 //
 // Cross-process safety. Write and Retire re-read the bucket and append under
-// three layers: the instance's own mutex, a process-wide mutex keyed by the
+// three layers: the instance's own writer mutex, a process-wide mutex keyed by the
 // bucket path (two instances on one root in one process), and an exclusive
 // advisory file lock (pkg/filelock: flock on Unix, LockFileEx on Windows) on
 // events.jsonl.lock beside the events file (a second kernel process on the
 // same root). The lock file is separate from events.jsonl, so replay never
 // reads it; the reserved-bucket guard (ledger.go) keys on the bucket name, not
 // its contents. Reads (replay) do not take the lock.
+//
+// Readers never wait on a writer. Lookup and the other readers take only the
+// state lock (mu), which a transition holds just long enough to swap in the
+// state it already appended. The wait for the bucket's locks (up to
+// stageRoomMapLockTimeout when another process holds the file lock), the
+// replay and the append all happen under the writer mutex alone, so a seat's
+// lookup is answered from the current state while a Write or Retire waits.
 package engine
 
 import (
@@ -192,6 +199,13 @@ func (s *stageRoomMapState) applyRetire(attempt string) {
 // NewStageRoomMap or OpenStageRoomMap. A nil *StageRoomMap reads as "no map
 // yet".
 type StageRoomMap struct {
+	// writeMu serialises Write and Retire on this instance. It is held for
+	// the whole transition, the bucket lock wait included. It is taken before
+	// mu and never while mu is held.
+	writeMu sync.Mutex
+	// mu guards st. Readers hold it for one read; a transition holds it only
+	// to check and change an in-memory map, or to swap in a state whose event
+	// is already in the bucket. It is never held across the bucket's locks.
 	mu            sync.RWMutex
 	st            stageRoomMapState
 	workspaceRoot string // "" = in memory only
@@ -391,10 +405,10 @@ func (m *StageRoomMap) Write(attempt string, entries map[string]string, writtenB
 	if len(by) > 200 {
 		by = by[:200]
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	now := m.now()
-	return m.transitionLocked(func(cur *stageRoomMapState) (*EventEnvelope, bool, error) {
+	return m.transition(func(cur *stageRoomMapState) (*EventEnvelope, bool, error) {
 		if err := cur.checkWrite(attempt); err != nil {
 			return nil, false, err
 		}
@@ -425,10 +439,10 @@ func (m *StageRoomMap) Retire(attempt string) error {
 	if err := validateStageRoomMapAttempt(attempt); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	now := m.now()
-	return m.transitionLocked(func(cur *stageRoomMapState) (*EventEnvelope, bool, error) {
+	return m.transition(func(cur *stageRoomMapState) (*EventEnvelope, bool, error) {
 		noop, err := cur.checkRetire(attempt)
 		if err != nil || noop {
 			return nil, noop, err
@@ -438,14 +452,21 @@ func (m *StageRoomMap) Retire(attempt string) error {
 	}, func(cur *stageRoomMapState) { cur.applyRetire(attempt) })
 }
 
-// transitionLocked runs one transition. decide checks the state it is given
+// transition runs one transition. decide checks the state it is given
 // and returns the event to append (or noop, or an error); apply moves the
 // state after the append succeeded. With a workspace root, decide runs on a
 // fresh replay of the bucket, taken under the bucket's locks, and a success
-// replaces this instance's state with that replay plus the transition. The
-// caller holds m.mu.
-func (m *StageRoomMap) transitionLocked(decide func(*stageRoomMapState) (*EventEnvelope, bool, error), apply func(*stageRoomMapState)) error {
+// replaces this instance's state with that replay plus the transition.
+//
+// The caller holds m.writeMu and not m.mu. m.mu is taken here only around the
+// in-memory check-and-apply, or for the final swap, so a reader is never held
+// behind the wait for the bucket's locks; until the swap, readers see the
+// state from before the transition, which is the state the bucket held until
+// the append returned.
+func (m *StageRoomMap) transition(decide func(*stageRoomMapState) (*EventEnvelope, bool, error), apply func(*stageRoomMapState)) error {
 	if m.workspaceRoot == "" {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		if _, noop, err := decide(&m.st); err != nil || noop {
 			return err
 		}
@@ -475,7 +496,9 @@ func (m *StageRoomMap) transitionLocked(decide func(*stageRoomMapState) (*EventE
 		return fmt.Errorf("%w: %v", ErrStageRoomMapLedgerAppendFailed, err)
 	}
 	apply(&cur)
+	m.mu.Lock()
 	m.st = cur
+	m.mu.Unlock()
 	return nil
 }
 
