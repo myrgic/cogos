@@ -278,7 +278,7 @@ func (m *MCPServer) stageAttachRoomText(ctx context.Context, in stageAttachIn) s
 
 	bid, errText := tbl.MintStageBinding(ctx, target.PythonID, strings.TrimFunc(in.Session, pyIsSpace))
 	if errText != "" {
-		return stageErr(errText, errText == stageNotReady || errText == stageImportInProcess)
+		return stageErr(errText, errText == stageNotReady || errText == stageImportInProcess || errText == stageBindingSeatCapText)
 	}
 	rtitle := stageRoomTitle(*target)
 	if brief := strings.TrimFunc(in.Brief, pyIsSpace); brief != "" {
@@ -557,8 +557,10 @@ func stageDigestHistory(owner string, raw []stageHistLine, cursor string, limit 
 	if kinds == stageSyncKindsFinal {
 		hist = stageDropNoise(raw)
 	}
+	// head is room.rev: the whole history's, not the kept lines' (Python's
+	// `getattr(room, "rev", 0) or ...`), so kinds=final ends at the same cursor.
 	var head int64
-	for _, h := range hist {
+	for _, h := range raw {
 		if h.rev > head {
 			head = h.rev
 		}

@@ -199,7 +199,8 @@ func TestConnectorBindings_ResolveValid(t *testing.T) {
 }
 
 // §6 draft 6 seat check, Python's only: a guest caller resolves only the
-// bindings that guest minted; every other caller resolves any binding, and
+// bindings that guest minted, a guest's binding resolves for no one else (§6),
+// every other caller resolves any non-guest binding, and
 // the recorded client is carried as data, never compared (so the 2 live
 // entries with no client keep resolving). Every refusal is the same unknown.
 func TestConnectorBindings_SeatScope(t *testing.T) {
@@ -222,10 +223,10 @@ func TestConnectorBindings_SeatScope(t *testing.T) {
 		caller ConnectorBindingCaller
 		ok     bool
 	}{
-		{"CW-0001", nonGuest, true}, // any client, any non-guest door: client not compared
-		{"CW-0002", nonGuest, true}, // no client: resolves as it does on Python
-		{"CW-0003", nonGuest, true}, // Python: a non-guest caller is not restricted by b.guest
-		{"CW-0001", rook, false},    // a guest only reaches its own bindings
+		{"CW-0001", nonGuest, true},  // any client, any non-guest door: client not compared
+		{"CW-0002", nonGuest, true},  // no client: resolves as it does on Python
+		{"CW-0003", nonGuest, false}, // §6: a guest binding resolves only for that guest (Python let a non-guest through; no live guest binding exists)
+		{"CW-0001", rook, false},     // a guest only reaches its own bindings
 		{"CW-0002", rook, false},
 		{"CW-0003", rook, true},
 		{"CW-0003", stranger, false},

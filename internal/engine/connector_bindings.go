@@ -27,8 +27,9 @@
 //
 // Seat check (§6, draft 6): Python's, and only Python's (_room,
 // mcp_connector.py:644-675). A caller on a guest connector resolves only the
-// bindings that guest minted (b.guest == its person id); any other caller
-// resolves any binding. The recorded client is NOT compared: Python's room
+// bindings that guest minted (b.guest == its person id), and a guest's
+// binding resolves for no one else (§6: "A guest binding resolves only for
+// that guest"); any other caller resolves any non-guest binding. The recorded client is NOT compared: Python's room
 // tools never compare it (only the events subscription path reads it,
 // mcp_events.py:242), so it is carried as data. Draft 5 proposed refusing an
 // OAuth caller whose client differs or is missing; draft 6 withdrew that as
@@ -102,6 +103,11 @@ const connectorBindingTouchPersistEvery = 5 * time.Minute
 // maxConnectorBindings bounds the table. The live Stage holds about 220.
 const maxConnectorBindings = 10000
 
+// maxConnectorBindingsPerSeat bounds the live KB- bindings one seat may hold,
+// so no seat can fill the table (200 seats at the cap are still under
+// maxConnectorBindings).
+const maxConnectorBindingsPerSeat = 50
+
 var (
 	// ErrConnectorBindingUnknown is every refusal of a binding: missing,
 	// expired, or recorded for another seat.
@@ -109,6 +115,8 @@ var (
 	// ErrConnectorBindingExpired refuses an import whose binding is already
 	// idle past the TTL. Nothing is written.
 	ErrConnectorBindingExpired = errors.New("connector binding already expired")
+	// ErrConnectorBindingSeatCap refuses a mint past the seat's live cap.
+	ErrConnectorBindingSeatCap = errors.New("connector binding: this seat holds the most live bindings it may")
 	// ErrConnectorBindingsAtCapacity maps to 429.
 	ErrConnectorBindingsAtCapacity = errors.New("connector binding table at capacity")
 	// ErrConnectorBindingsLedgerAppendFailed maps to 503; memory is untouched.
@@ -188,7 +196,9 @@ func (b *ConnectorBinding) admits(c ConnectorBindingCaller) bool {
 	if b.Minted && (b.Seat == "" || c.Seat != b.Seat || c.ClientID != b.Client) {
 		return false
 	}
-	if c.GuestPID != "" {
+	// A guest's binding resolves only for that guest (§6), and a guest
+	// resolves only its own.
+	if b.Guest != "" || c.GuestPID != "" {
 		return b.Guest == c.GuestPID
 	}
 	return true
@@ -411,6 +421,15 @@ func (st *ConnectorBindingStore) Mint(room, session string, caller ConnectorBind
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := st.now()
+	live := 0
+	for _, r := range st.byHash {
+		if r.Minted && r.Seat == caller.Seat && !r.expired(now) {
+			live++
+		}
+	}
+	if live >= maxConnectorBindingsPerSeat {
+		return "", nil, fmt.Errorf("%w: %d live", ErrConnectorBindingSeatCap, maxConnectorBindingsPerSeat)
+	}
 	if len(st.byHash) >= maxConnectorBindings {
 		st.evictExpiredLocked(now)
 		if len(st.byHash) >= maxConnectorBindings {
@@ -675,37 +694,70 @@ func RebuildConnectorBindingStoreFromLedger(workspaceRoot string, hmacKey []byte
 // now means the wall clock. Tests use it so the clamp and eviction at replay
 // see the same time as the rest of the test.
 func rebuildConnectorBindingStoreAt(workspaceRoot string, hmacKey []byte, clock func() time.Time) (*ConnectorBindingStore, error) {
+	st, _, err := rebuildConnectorBindingStore(workspaceRoot, hmacKey, clock)
+	return st, err
+}
+
+// RebuildConnectorBindingStoreFromLedgerStrict is the server's replay: the
+// same fold, but any line that does not parse, any event of a type this
+// store never writes and any event missing what its type needs is an error,
+// and the store is not returned. The bucket is reserved, so only this store
+// writes it: such a line means corruption or a format this binary does not
+// know, and a partial table could serve a binding that was retired or slid
+// in a line it skipped.
+func RebuildConnectorBindingStoreFromLedgerStrict(workspaceRoot string, hmacKey []byte) (*ConnectorBindingStore, error) {
+	st, bad, err := rebuildConnectorBindingStore(workspaceRoot, hmacKey, nil)
+	if err != nil {
+		return nil, err
+	}
+	if bad != "" {
+		return nil, fmt.Errorf("connector-bindings ledger: %s", bad)
+	}
+	return st, nil
+}
+
+// rebuildConnectorBindingStore folds the bucket and reports the first
+// malformed line ("" when none). The lenient callers skip such lines.
+func rebuildConnectorBindingStore(workspaceRoot string, hmacKey []byte, clock func() time.Time) (*ConnectorBindingStore, string, error) {
+	bad := ""
 	st, err := NewConnectorBindingStore(workspaceRoot, hmacKey)
 	if err == nil && clock != nil {
 		st.now = clock
 	}
 	if err != nil || workspaceRoot == "" {
-		return st, err
+		return st, bad, err
 	}
 	path := filepath.Join(workspaceRoot, ".cog", "ledger", connectorBindingsLedgerSession, "events.jsonl")
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return st, nil
+			return st, bad, nil
 		}
-		return st, fmt.Errorf("open connector-bindings ledger: %w", err)
+		return st, bad, fmt.Errorf("open connector-bindings ledger: %w", err)
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	n := 0
 	for sc.Scan() {
+		n++
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
 		}
 		var env EventEnvelope
 		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			if bad == "" {
+				bad = fmt.Sprintf("line %d does not parse", n)
+			}
 			continue
 		}
-		st.applyLedgerEvent(&env)
+		if why := st.applyLedgerEvent(&env); why != "" && bad == "" {
+			bad = fmt.Sprintf("line %d (%s): %s", n, env.HashedPayload.Type, why)
+		}
 	}
 	if err := sc.Err(); err != nil {
-		return st, fmt.Errorf("scan connector-bindings ledger: %w", err)
+		return st, bad, fmt.Errorf("scan connector-bindings ledger: %w", err)
 	}
 	now := st.now()
 	for h, b := range st.byHash {
@@ -716,11 +768,13 @@ func rebuildConnectorBindingStoreAt(workspaceRoot string, hmacKey []byte, clock 
 		}
 	}
 	st.evictExpiredLocked(now)
-	return st, nil
+	return st, bad, nil
 }
 
 // applyLedgerEvent runs only during rebuild, before the store is published.
-func (st *ConnectorBindingStore) applyLedgerEvent(env *EventEnvelope) {
+// It returns why an event is malformed ("" when it is not); a malformed
+// event changes nothing.
+func (st *ConnectorBindingStore) applyLedgerEvent(env *EventEnvelope) string {
 	d := env.HashedPayload.Data
 	str := func(k string) string { s, _ := d[k].(string); return s }
 	// The retirement events name an attempt or the untagged set, not a row,
@@ -732,7 +786,7 @@ func (st *ConnectorBindingStore) applyLedgerEvent(env *EventEnvelope) {
 	case "connector.binding.attempt_retired":
 		a := str("attempt")
 		if !connectorBindingAttemptRe.MatchString(a) {
-			return
+			return "malformed attempt"
 		}
 		for h, b := range st.byHash {
 			if b.Attempt == a {
@@ -740,25 +794,28 @@ func (st *ConnectorBindingStore) applyLedgerEvent(env *EventEnvelope) {
 			}
 		}
 		st.retiredAttempts[a] = true
-		return
+		return ""
 	case "connector.binding.untagged_retired":
 		for h, b := range st.byHash {
 			if b.Attempt == "" && !b.Minted {
 				delete(st.byHash, h)
 			}
 		}
-		return
+		return ""
+	case "connector.binding.imported", "connector.binding.minted", "connector.binding.board_hash", "connector.binding.touched":
+	default:
+		return "unknown event type"
 	}
 	h := str("id_hmac")
 	if !connectorBindingHashRe.MatchString(h) {
-		return
+		return "malformed id_hmac"
 	}
 	switch env.HashedPayload.Type {
 	case "connector.binding.imported":
 		// An import written under an attempt that was later retired is not
 		// replayed: a retired attempt never holds a row.
 		if st.retiredAttempts[str("attempt")] {
-			return
+			return ""
 		}
 		b := &ConnectorBinding{
 			IDHash: h, Room: str("room_id"), Client: str("client"), Guest: str("guest"),
@@ -767,7 +824,7 @@ func (st *ConnectorBindingStore) applyLedgerEvent(env *EventEnvelope) {
 			LastUsedAt: parseRFC3339NanoLenient(d["last_used_at"]),
 		}
 		if b.Room == "" || b.LastUsedAt.IsZero() {
-			return
+			return "imported row without room_id or last_used_at"
 		}
 		b.persistedAt = b.LastUsedAt
 		st.byHash[h] = b
@@ -781,14 +838,14 @@ func (st *ConnectorBindingStore) applyLedgerEvent(env *EventEnvelope) {
 			LastUsedAt: parseRFC3339NanoLenient(d["last_used_at"]),
 		}
 		if b.Room == "" || b.Seat == "" || b.LastUsedAt.IsZero() {
-			return
+			return "minted row without room_id, seat or last_used_at"
 		}
 		b.persistedAt = b.LastUsedAt
 		st.byHash[h] = b
 	case "connector.binding.board_hash":
 		b, ok := st.byHash[h]
 		if !ok {
-			return
+			return "" // the row was retired or lapsed before this line
 		}
 		next := *b
 		next.BoardHash = str("board_hash")
@@ -796,11 +853,15 @@ func (st *ConnectorBindingStore) applyLedgerEvent(env *EventEnvelope) {
 	case "connector.binding.touched":
 		b, ok := st.byHash[h]
 		t := parseRFC3339NanoLenient(d["last_used_at"])
-		if !ok || t.IsZero() || !t.After(b.LastUsedAt) {
-			return
+		if t.IsZero() {
+			return "touch without last_used_at"
+		}
+		if !ok || !t.After(b.LastUsedAt) {
+			return ""
 		}
 		next := *b
 		next.LastUsedAt, next.persistedAt = t, t
 		st.byHash[h] = &next
 	}
+	return ""
 }

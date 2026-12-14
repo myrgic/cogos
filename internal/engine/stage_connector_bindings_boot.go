@@ -58,25 +58,28 @@ func loadStageRefsHMACKey() []byte {
 }
 
 // openServerConnectorBindings builds the server's table from key, replaying
-// the connector-bindings ledger bucket. It returns nil (every binding
-// unknown) when there is no usable key, after one warning. A ledger that
-// could not be read whole is served as far as it replayed, with a warning,
-// like the other ledger-backed stores at boot.
+// the connector-bindings ledger bucket strictly. It returns nil (every
+// binding unknown) when there is no usable key, after one warning, and when
+// the bucket cannot be replayed whole (a read or scan error, a line that does
+// not parse, a malformed or unknown event), after one error naming the cause.
 func openServerConnectorBindings(workspaceRoot string, key []byte) *ConnectorBindingStore {
 	if len(key) == 0 {
 		slog.Warn("serve: connector binding table not loaded: no binding-HMAC key; every connector binding answers \"unknown binding\"",
 			"vault_item", StageRefsHMACKeyVaultItem, "env", StageRefsHMACKeyEnv)
 		return nil
 	}
-	st, err := RebuildConnectorBindingStoreFromLedger(workspaceRoot, key)
-	if st == nil {
-		// Only a key the store refuses (shorter than 16 bytes) gets here.
+	if _, err := NewConnectorBindingStore("", key); err != nil {
 		slog.Warn("serve: connector binding table not loaded: the binding-HMAC key is unusable; every connector binding answers \"unknown binding\"",
 			"vault_item", StageRefsHMACKeyVaultItem, "err", err)
 		return nil
 	}
+	st, err := RebuildConnectorBindingStoreFromLedgerStrict(workspaceRoot, key)
 	if err != nil {
-		slog.Warn("serve: connector-bindings ledger replay failed; serving the partial table", "err", err)
+		// Fail closed: a table replayed only in part could serve a binding a
+		// skipped line retired. No table means every binding is unknown.
+		slog.Error("serve: connector binding table not loaded: the connector-bindings ledger cannot be replayed whole; every connector binding answers \"unknown binding\" until it is repaired",
+			"err", err)
+		return nil
 	}
 	slog.Info("serve: connector binding table loaded", "bindings", st.Len())
 	return st

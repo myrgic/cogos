@@ -39,9 +39,18 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
+	"sync"
+	"time"
 )
+
+// stageBindingSeatCapText answers an attach_room past the seat's live cap
+// (retryable: a binding lapses after 24 idle hours).
+var stageBindingSeatCapText = fmt.Sprintf("too many live bindings for this connector (at most %d); reuse a binding_id you already hold, "+
+	"or retry once an unused one lapses (24 h idle); nothing was attached", maxConnectorBindingsPerSeat)
 
 type stageAttributionCtxKey struct{}
 
@@ -84,6 +93,90 @@ type stageMappedBindings struct {
 	// owns nothing: every slide and digest update is served as a resolve,
 	// and attach_room mints nothing.
 	mayWrite func(subject string) bool
+	// refusals throttles a seat that keeps presenting unknown bindings (a
+	// CW- id is 16 bits). now is its clock; nil is the wall clock.
+	refusals stageRefusalThrottle
+	now      func() time.Time
+}
+
+// A seat refused this many times within the window is throttled: until its
+// refusals age out, every binding it presents gets the same frozen text
+// without the table being consulted. One log line per window says so.
+const (
+	stageBindingRefusalMax    = 20
+	stageBindingRefusalWindow = time.Minute
+	stageRefusalSeatsMax      = 4096
+)
+
+type stageRefusalSeat struct {
+	times    []time.Time
+	loggedAt time.Time
+}
+
+type stageRefusalThrottle struct {
+	mu    sync.Mutex
+	seats map[string]*stageRefusalSeat
+}
+
+func (t *stageRefusalThrottle) prune(s *stageRefusalSeat, now time.Time) {
+	kept := s.times[:0]
+	for _, at := range s.times {
+		if now.Sub(at) < stageBindingRefusalWindow {
+			kept = append(kept, at)
+		}
+	}
+	s.times = kept
+}
+
+// check reports whether seat is throttled now, and whether this is the
+// window's first throttled call (to be logged).
+func (t *stageRefusalThrottle) check(seat string, now time.Time) (throttled, logIt bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.seats[seat]
+	if s == nil {
+		return false, false
+	}
+	t.prune(s, now)
+	if len(s.times) < stageBindingRefusalMax {
+		return false, false
+	}
+	if now.Sub(s.loggedAt) >= stageBindingRefusalWindow {
+		s.loggedAt = now
+		return true, true
+	}
+	return true, false
+}
+
+// note records one refusal of seat.
+func (t *stageRefusalThrottle) note(seat string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.seats == nil {
+		t.seats = make(map[string]*stageRefusalSeat)
+	}
+	if len(t.seats) >= stageRefusalSeatsMax {
+		for k, s := range t.seats {
+			t.prune(s, now)
+			if len(s.times) == 0 && now.Sub(s.loggedAt) >= stageBindingRefusalWindow {
+				delete(t.seats, k)
+			}
+		}
+	}
+	s := t.seats[seat]
+	if s == nil {
+		s = &stageRefusalSeat{}
+		t.seats[seat] = s
+	}
+	t.prune(s, now)
+	s.times = append(s.times, now)
+}
+
+func (r *stageMappedBindings) clock() time.Time {
+	if r != nil && r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 var _ StageBindingTable = (*stageMappedBindings)(nil)
@@ -158,12 +251,27 @@ func (r *stageMappedBindings) writesAdmitted(pythonRoom string) bool {
 
 // ResolveStageBinding implements StageBindingResolver.
 func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID string) (StageBinding, string) {
+	if r == nil {
+		return StageBinding{}, StageUnknownBinding(bindingID)
+	}
 	tbl := r.table()
+	seat, now := stageSeatOf(ctx), r.clock()
+	if seat == "" {
+		seat = "(no seat)"
+	}
+	if throttled, logIt := r.refusals.check(seat, now); throttled {
+		if logIt {
+			slog.Warn("stage: connector binding refusals throttled for this seat; answering unknown without a lookup",
+				"seat", seat, "refusals", stageBindingRefusalMax, "window", stageBindingRefusalWindow)
+		}
+		return StageBinding{}, StageUnknownBinding(bindingID)
+	}
 	unknown := func(why ConnectorBindingRefusal) (StageBinding, string) {
+		r.refusals.note(seat, now)
 		logStageBindingRefusal(tbl, bindingID, why)
 		return StageBinding{}, StageUnknownBinding(bindingID)
 	}
-	if r == nil || !r.roomMap.Written() || tbl == nil {
+	if !r.roomMap.Written() || tbl == nil {
 		return unknown(ConnectorBindingRefusal{Reason: ConnectorBindingRefusedUnknown})
 	}
 	b, why := tbl.Explain(bindingID, stageBindingCaller(ctx))
@@ -295,6 +403,11 @@ func (r *stageMappedBindings) MintStageBinding(ctx context.Context, pythonRoom, 
 		return "", stageNotReady
 	}
 	id, _, err := tbl.Mint(pythonRoom, session, caller)
+	if errors.Is(err, ErrConnectorBindingSeatCap) {
+		slog.Warn("stage: attach_room refused: the seat holds the most live bindings it may", "seat", caller.Seat,
+			"max", maxConnectorBindingsPerSeat, "room", pythonRoom)
+		return "", stageBindingSeatCapText
+	}
 	if err != nil {
 		slog.Warn("stage: attach_room could not mint a binding", "room", pythonRoom, "err", err)
 		return "", "attach failed: the binding could not be recorded"

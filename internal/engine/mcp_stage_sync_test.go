@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"regexp"
@@ -113,7 +114,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 	f.newTable()
 	m.SetStageBackend(&StageBackend{
 		Rooms:          f.rooms,
-		Bindings:       &stageMappedBindings{bindings: f.table, roomMap: f.rm, rooms: f.rooms, mayWrite: f.own.KernelMayWrite},
+		Bindings:       &stageMappedBindings{bindings: f.table, roomMap: f.rm, rooms: f.rooms, mayWrite: f.own.KernelMayWrite, now: f.clock},
 		Attribute:      stageAttributionFromContext,
 		KernelMayWrite: f.own.KernelMayWrite,
 		Now:            f.clock,
@@ -766,7 +767,7 @@ func newVisFixture(t *testing.T) *visFixture {
 	}
 	f.m.SetStageBackend(&StageBackend{
 		Rooms:          f.rooms,
-		Bindings:       &stageMappedBindings{bindings: f.table, roomMap: f.rm, rooms: f.rooms, mayWrite: f.own.KernelMayWrite},
+		Bindings:       &stageMappedBindings{bindings: f.table, roomMap: f.rm, rooms: f.rooms, mayWrite: f.own.KernelMayWrite, now: f.clock},
 		Attribute:      stageAttributionFromContext,
 		KernelMayWrite: f.own.KernelMayWrite,
 		Now:            f.clock,
@@ -939,5 +940,164 @@ func TestStageRoomMap_AccessReplaysAndFailsClosed(t *testing.T) {
 	}
 	if err := NewStageRoomMap("").WriteWithAccess(testAttemptA, map[string]string{"a": "b"}, map[string]StageRoomAccess{"zz": {}}, "t"); err == nil {
 		t.Error("a record for a room the map does not name must be refused")
+	}
+}
+
+// ─── review follow-ups ───────────────────────────────────────────────────
+
+// A CW- row recorded for a guest resolves only for that guest (§6): not for
+// another guest, not for a non-guest seat, and the refusal is the frozen text.
+func TestConnectorBindingStore_GuestBindingOnlyForThatGuest(t *testing.T) {
+	f := newSyncFixture(t)
+	tbl := f.table()
+	if _, err := tbl.Import(ConnectorBindingImport{IDHash: tbl.IDHash("CW-0C0C"), Room: syncPyRoom, Guest: "vroku", LastUsedAt: f.clock()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []ConnectorBindingCaller{{}, {Seat: "link:l"}, {GuestPID: "other"}} {
+		if _, err := tbl.Resolve("CW-0C0C", c); err != ErrConnectorBindingUnknown {
+			t.Errorf("caller %+v resolves vroku's binding: %v", c, err)
+		}
+	}
+	if _, err := tbl.Resolve("CW-0C0C", ConnectorBindingCaller{GuestPID: "vroku"}); err != nil {
+		t.Errorf("vroku's own binding: %v", err)
+	}
+	if got := f.sync(seat("link-web"), map[string]any{"binding_id": "CW-0C0C"}); got != stageErr(StageUnknownBinding("CW-0C0C"), false) {
+		t.Errorf("a key-door seat presenting a guest's binding = %s", got)
+	}
+}
+
+// After stageBindingRefusalMax refusals in a window a seat gets the frozen
+// text for every id, a valid one included, without a lookup, and one log line
+// per window; other seats are unaffected; the throttle lifts as the refusals
+// age out.
+func TestStageBinding_RefusalThrottle(t *testing.T) {
+	f := newSyncFixture(t)
+	logs := captureLog(t)
+	f.importCW(syncBinding, time.Hour, "")
+	attacker := seat("link-attacker")
+	for i := 0; i < stageBindingRefusalMax; i++ {
+		id := fmt.Sprintf("CW-%04X", 0xA000+i)
+		if got := f.sync(attacker, map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Fatalf("guess %d = %s", i, got)
+		}
+	}
+	if n := len(logs.lines("stage: connector binding refused")); n != stageBindingRefusalMax {
+		t.Fatalf("%d refusal lines before the throttle, want %d", n, stageBindingRefusalMax)
+	}
+	for i := 0; i < 5; i++ {
+		if got := f.sync(attacker, map[string]any{"binding_id": syncBinding}); got != stageErr(StageUnknownBinding(syncBinding), false) {
+			t.Fatalf("throttled seat with a valid id = %s, want the frozen unknown text", got)
+		}
+	}
+	if n := len(logs.lines("stage: connector binding refused")); n != stageBindingRefusalMax {
+		t.Errorf("throttled calls logged %d more refusal lines", n-stageBindingRefusalMax)
+	}
+	if n := len(logs.lines("refusals throttled")); n != 1 {
+		t.Errorf("%d throttle lines in one window, want 1", n)
+	}
+	if o := decodeSync(t, f.sync(seat("link-web"), map[string]any{"binding_id": syncBinding, "cursor": "r10"})); len(o.Inbox) != 1 {
+		t.Errorf("another seat is throttled too: %+v", o)
+	}
+	f.advance(stageBindingRefusalWindow + time.Second)
+	if o := decodeSync(t, f.sync(attacker, map[string]any{"binding_id": syncBinding, "cursor": "r10"})); len(o.Inbox) != 1 {
+		t.Errorf("after the window: %+v", o)
+	}
+}
+
+// One seat holds at most maxConnectorBindingsPerSeat live KB- bindings, so it
+// cannot fill the table; attach_room past the cap answers a retryable error
+// and attaches nothing; other seats are unaffected; a lapsed binding frees a
+// place.
+func TestConnectorBindingStore_SeatCapOnMints(t *testing.T) {
+	f := newSyncFixture(t)
+	f.flip()
+	logs := captureLog(t)
+	web := seat("link-web")
+	for i := 0; i < maxConnectorBindingsPerSeat; i++ {
+		if got := f.attach(web, map[string]any{"room": syncPyRoom}); !kbIDRe.MatchString(got) {
+			t.Fatalf("attach %d = %s", i, got)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if got := f.attach(web, map[string]any{"room": syncPyRoom}); got != stageErr(stageBindingSeatCapText, true) {
+			t.Fatalf("attach past the cap = %s", got)
+		}
+	}
+	if n := f.table().Len(); n != maxConnectorBindingsPerSeat {
+		t.Errorf("table holds %d rows after %d attaches, want %d", n, maxConnectorBindingsPerSeat+10, maxConnectorBindingsPerSeat)
+	}
+	if n := len(logs.lines("holds the most live bindings")); n != 10 {
+		t.Errorf("%d cap log lines, want 10", n)
+	}
+	if got := f.attach(seat("link-other"), map[string]any{"room": syncPyRoom}); !kbIDRe.MatchString(got) {
+		t.Errorf("another seat = %s", got)
+	}
+	f.advance(ConnectorBindingTTL + time.Minute)
+	if got := f.attach(web, map[string]any{"room": syncPyRoom}); !kbIDRe.MatchString(got) {
+		t.Errorf("after the seat's bindings lapsed = %s", got)
+	}
+}
+
+// The server's table fails closed: a bucket with a line that does not parse,
+// an event of an unknown type or an event missing what its type needs leaves
+// no table (every binding unknown), with one error naming the cause. The
+// lenient replay the importer uses still skips such lines.
+func TestServerConnectorBindings_FailClosedOnBadLedger(t *testing.T) {
+	for name, line := range map[string]string{
+		"unparsable":   `{"hashed_payload": {"type": "connector.binding.imp`,
+		"unknown type": `{"hashed_payload": {"type": "connector.binding.bogus", "data": {}}}`,
+		"no room":      `{"hashed_payload": {"type": "connector.binding.imported", "data": {"id_hmac": "` + strings.Repeat("a", 64) + `", "last_used_at": "2026-12-14T00:00:00Z"}}}`,
+		"bad hmac":     `{"hashed_payload": {"type": "connector.binding.touched", "data": {"id_hmac": "CW-1A2B", "last_used_at": "2026-12-14T00:00:00Z"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLog(t)
+			root := t.TempDir()
+			st := openServerConnectorBindings(root, []byte(syncHMACKey))
+			if _, err := st.Import(ConnectorBindingImport{IDHash: st.IDHash(syncBinding), Room: syncPyRoom, LastUsedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			path := root + "/.cog/ledger/connector-bindings/events.jsonl"
+			fh, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = fh.WriteString(line + "\n")
+			fh.Close()
+			if again := openServerConnectorBindings(root, []byte(syncHMACKey)); again != nil {
+				t.Fatal("a bucket that cannot be replayed whole must leave no table")
+			}
+			l := logs.lines("cannot be replayed whole")
+			if len(l) != 1 || !strings.Contains(l[0], "level=ERROR") || !strings.Contains(l[0], "line 2") {
+				t.Errorf("error log = %v", l)
+			}
+			if lenient, err := RebuildConnectorBindingStoreFromLedger(root, []byte(syncHMACKey)); err != nil || lenient.Len() != 1 {
+				t.Errorf("lenient replay: %v rows, %v", lenient.Len(), err)
+			}
+		})
+	}
+}
+
+// kinds=final ends at room.rev even when the newest line is hidden as noise
+// (Python's head is the room's rev, not the kept lines').
+func TestStageSync_FinalCursorIsRoomRev(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	if _, err := f.rooms.AppendStageLine(f.kroom, map[string]any{"kind": "sys", "text": "bare status"}, f.clock(), RoomCaller{Admin: true}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := seat("link-web")
+	for _, args := range []map[string]any{
+		{"binding_id": syncBinding, "kinds": "final"},
+		{"binding_id": syncBinding, "kinds": "final", "cursor": "r11"},
+	} {
+		o := decodeSync(t, f.sync(ctx, args))
+		if o.Cursor != "r12" {
+			t.Errorf("%v: cursor %s, want r12 (room.rev)", args, o.Cursor)
+		}
+		for _, it := range o.Inbox {
+			if it["text"] == "bare status" {
+				t.Errorf("%v: the noise line was shown", args)
+			}
+		}
 	}
 }
