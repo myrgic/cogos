@@ -213,7 +213,11 @@ func CheckClosedList(entries []string, excluded map[string]bool) ClosedListResul
 			continue
 		}
 		switch {
-		case excluded[r.Pattern]:
+		// D7, narrowed after review: excluded.json may excuse only an entry
+		// no importer phase reads (CARRY, SECRET, or a phase-less VERIFY such
+		// as keys-sync.json). An excluded entry the import needs is still a
+		// miss, so an over-broad excluded.json cannot silently drop data.
+		case excluded[r.Pattern] && r.Phase == "" && r.Disposition != Import && r.Disposition != ByHash:
 			res.Excluded = append(res.Excluded, r.Pattern)
 		case r.Disposition == Carry || r.Disposition == Secret:
 			res.Absent = append(res.Absent, r.Pattern)
