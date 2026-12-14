@@ -966,41 +966,101 @@ func TestConnectorBindingStore_GuestBindingOnlyForThatGuest(t *testing.T) {
 	}
 }
 
-// After stageBindingRefusalMax refusals in a window a seat gets the frozen
-// text for every id, a valid one included, without a lookup, and one log line
-// per window; other seats are unaffected; the throttle lifts as the refusals
-// age out.
+// Past stageBindingRefusalMax refusals in a window, each further refusal
+// for that seat is held stageBindingRefusalDelay (a cancelled request returns
+// at once) and still answers the frozen text; a valid binding from the same
+// seat resolves at once throughout; held refusals per seat are capped; one
+// log line per window; other seats are unaffected; the hold ends as the
+// refusals age out.
 func TestStageBinding_RefusalThrottle(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	prev := stageBindingRefusalDelay
+	stageBindingRefusalDelay = delay
+	t.Cleanup(func() { stageBindingRefusalDelay = prev })
+
 	f := newSyncFixture(t)
 	logs := captureLog(t)
 	f.importCW(syncBinding, time.Hour, "")
 	attacker := seat("link-attacker")
+	guess := 0
+	refuse := func(ctx context.Context) (string, time.Duration) {
+		id := fmt.Sprintf("CW-%04X", 0xA000+guess)
+		guess++
+		start := time.Now()
+		got := f.sync(ctx, map[string]any{"binding_id": id})
+		if got != stageErr(StageUnknownBinding(id), false) {
+			t.Fatalf("guess %s = %s, want the frozen text", id, got)
+		}
+		return got, time.Since(start)
+	}
+	valid := func(ctx context.Context) time.Duration {
+		start := time.Now()
+		if o := decodeSync(t, f.sync(ctx, map[string]any{"binding_id": syncBinding, "cursor": "r10"})); len(o.Inbox) != 1 {
+			t.Fatalf("valid binding: %+v", o)
+		}
+		return time.Since(start)
+	}
+
 	for i := 0; i < stageBindingRefusalMax; i++ {
-		id := fmt.Sprintf("CW-%04X", 0xA000+i)
-		if got := f.sync(attacker, map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
-			t.Fatalf("guess %d = %s", i, got)
+		if _, d := refuse(attacker); d >= delay {
+			t.Fatalf("refusal %d below the threshold took %v", i, d)
 		}
 	}
-	if n := len(logs.lines("stage: connector binding refused")); n != stageBindingRefusalMax {
-		t.Fatalf("%d refusal lines before the throttle, want %d", n, stageBindingRefusalMax)
-	}
-	for i := 0; i < 5; i++ {
-		if got := f.sync(attacker, map[string]any{"binding_id": syncBinding}); got != stageErr(StageUnknownBinding(syncBinding), false) {
-			t.Fatalf("throttled seat with a valid id = %s, want the frozen unknown text", got)
+	// Past the threshold: held, same text.
+	for i := 0; i < 2; i++ {
+		if _, d := refuse(attacker); d < delay {
+			t.Errorf("refusal past the threshold took %v, want >= %v", d, delay)
 		}
 	}
-	if n := len(logs.lines("stage: connector binding refused")); n != stageBindingRefusalMax {
-		t.Errorf("throttled calls logged %d more refusal lines", n-stageBindingRefusalMax)
+	// A valid binding from the throttled seat is never held.
+	if d := valid(attacker); d >= delay {
+		t.Errorf("valid binding on a throttled seat took %v", d)
 	}
-	if n := len(logs.lines("refusals throttled")); n != 1 {
-		t.Errorf("%d throttle lines in one window, want 1", n)
+	// A cancelled request returns at once, with the same text.
+	ctx, cancel := context.WithCancel(attacker)
+	cancel()
+	if _, d := refuse(ctx); d >= delay/2 {
+		t.Errorf("cancelled refusal took %v", d)
 	}
-	if o := decodeSync(t, f.sync(seat("link-web"), map[string]any{"binding_id": syncBinding, "cursor": "r10"})); len(o.Inbox) != 1 {
-		t.Errorf("another seat is throttled too: %+v", o)
+	// Held refusals are capped per seat: of cap+3 concurrent refusals, at
+	// least 3 return at once.
+	n := stageBindingRefusalHeldMax + 3
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("CW-%04X", 0xB000+i)
 	}
+	durs := make([]time.Duration, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			start := time.Now()
+			_ = f.sync(attacker, map[string]any{"binding_id": ids[i]})
+			durs[i] = time.Since(start)
+		}(i)
+	}
+	wg.Wait()
+	fast := 0
+	for _, d := range durs {
+		if d < delay/2 {
+			fast++
+		}
+	}
+	if fast < 3 {
+		t.Errorf("%d of %d concurrent refusals returned at once (%v), want >= 3: held refusals must be capped", fast, n, durs)
+	}
+	if l := logs.lines("past the threshold"); len(l) != 1 {
+		t.Errorf("%d throttle log lines in one window, want 1", len(l))
+	}
+	// Another seat is not slowed.
+	if _, d := refuse(seat("link-web")); d >= delay {
+		t.Errorf("another seat's refusal took %v", d)
+	}
+	// The window passes: refusals are prompt again.
 	f.advance(stageBindingRefusalWindow + time.Second)
-	if o := decodeSync(t, f.sync(attacker, map[string]any{"binding_id": syncBinding, "cursor": "r10"})); len(o.Inbox) != 1 {
-		t.Errorf("after the window: %+v", o)
+	if _, d := refuse(attacker); d >= delay {
+		t.Errorf("after the window a refusal took %v", d)
 	}
 }
 

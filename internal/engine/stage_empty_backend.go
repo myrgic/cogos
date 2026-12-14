@@ -93,24 +93,36 @@ type stageMappedBindings struct {
 	// owns nothing: every slide and digest update is served as a resolve,
 	// and attach_room mints nothing.
 	mayWrite func(subject string) bool
-	// refusals throttles a seat that keeps presenting unknown bindings (a
-	// CW- id is 16 bits). now is its clock; nil is the wall clock.
+	// refusals slows a seat that keeps presenting unknown bindings (a CW- id
+	// is 16 bits). now is its window clock; nil is the wall clock.
 	refusals stageRefusalThrottle
 	now      func() time.Time
 }
 
-// A seat refused this many times within the window is throttled: until its
-// refusals age out, every binding it presents gets the same frozen text
-// without the table being consulted. One log line per window says so.
+// Past stageBindingRefusalMax refusals for one seat within the window, each
+// further REFUSAL for that seat is held stageBindingRefusalDelay before the
+// same frozen text is returned (a cancelled request returns at once). A
+// valid binding is never held or refused for it: seats are coarse (every
+// claude.ai chat on the OAuth door shares one), and a burst of bindings that
+// lapsed during the cutover downtime must not lock the seat's live ones out.
+// At most stageBindingRefusalHeldMax refusals per seat are held at a time;
+// past that a refusal returns at once, so held goroutines stay bounded. One
+// WARN per seat per window says the seat is being slowed.
 const (
-	stageBindingRefusalMax    = 20
-	stageBindingRefusalWindow = time.Minute
-	stageRefusalSeatsMax      = 4096
+	stageBindingRefusalMax     = 20
+	stageBindingRefusalWindow  = time.Minute
+	stageBindingRefusalHeldMax = 4
+	stageRefusalSeatsMax       = 4096
 )
+
+// stageBindingRefusalDelay is how long a refusal past the threshold is held
+// (a var so a test can shorten it).
+var stageBindingRefusalDelay = 2 * time.Second
 
 type stageRefusalSeat struct {
 	times    []time.Time
 	loggedAt time.Time
+	held     int // refusals being held right now
 }
 
 type stageRefusalThrottle struct {
@@ -128,28 +140,11 @@ func (t *stageRefusalThrottle) prune(s *stageRefusalSeat, now time.Time) {
 	s.times = kept
 }
 
-// check reports whether seat is throttled now, and whether this is the
-// window's first throttled call (to be logged).
-func (t *stageRefusalThrottle) check(seat string, now time.Time) (throttled, logIt bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	s := t.seats[seat]
-	if s == nil {
-		return false, false
-	}
-	t.prune(s, now)
-	if len(s.times) < stageBindingRefusalMax {
-		return false, false
-	}
-	if now.Sub(s.loggedAt) >= stageBindingRefusalWindow {
-		s.loggedAt = now
-		return true, true
-	}
-	return true, false
-}
-
-// note records one refusal of seat.
-func (t *stageRefusalThrottle) note(seat string, now time.Time) {
+// refuse records one refusal of seat. hold says whether to hold it (the seat
+// is past the threshold and has room for one more held refusal); release
+// must then be called once the hold ends. logIt is true for the window's
+// first held refusal.
+func (t *stageRefusalThrottle) refuse(seat string, now time.Time) (hold, logIt bool, release func()) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.seats == nil {
@@ -158,7 +153,7 @@ func (t *stageRefusalThrottle) note(seat string, now time.Time) {
 	if len(t.seats) >= stageRefusalSeatsMax {
 		for k, s := range t.seats {
 			t.prune(s, now)
-			if len(s.times) == 0 && now.Sub(s.loggedAt) >= stageBindingRefusalWindow {
+			if len(s.times) == 0 && s.held == 0 && now.Sub(s.loggedAt) >= stageBindingRefusalWindow {
 				delete(t.seats, k)
 			}
 		}
@@ -169,7 +164,31 @@ func (t *stageRefusalThrottle) note(seat string, now time.Time) {
 		t.seats[seat] = s
 	}
 	t.prune(s, now)
+	over := len(s.times) >= stageBindingRefusalMax
 	s.times = append(s.times, now)
+	if !over || s.held >= stageBindingRefusalHeldMax {
+		return false, false, nil
+	}
+	s.held++
+	if now.Sub(s.loggedAt) >= stageBindingRefusalWindow {
+		s.loggedAt = now
+		logIt = true
+	}
+	return true, logIt, func() {
+		t.mu.Lock()
+		s.held--
+		t.mu.Unlock()
+	}
+}
+
+// stageRefusalWait holds a refusal for d, or until ctx ends.
+func stageRefusalWait(ctx context.Context, d time.Duration) {
+	tm := time.NewTimer(d)
+	defer tm.Stop()
+	select {
+	case <-ctx.Done():
+	case <-tm.C:
+	}
 }
 
 func (r *stageMappedBindings) clock() time.Time {
@@ -255,20 +274,21 @@ func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID
 		return StageBinding{}, StageUnknownBinding(bindingID)
 	}
 	tbl := r.table()
-	seat, now := stageSeatOf(ctx), r.clock()
-	if seat == "" {
-		seat = "(no seat)"
-	}
-	if throttled, logIt := r.refusals.check(seat, now); throttled {
-		if logIt {
-			slog.Warn("stage: connector binding refusals throttled for this seat; answering unknown without a lookup",
-				"seat", seat, "refusals", stageBindingRefusalMax, "window", stageBindingRefusalWindow)
-		}
-		return StageBinding{}, StageUnknownBinding(bindingID)
-	}
 	unknown := func(why ConnectorBindingRefusal) (StageBinding, string) {
-		r.refusals.note(seat, now)
 		logStageBindingRefusal(tbl, bindingID, why)
+		seat := stageSeatOf(ctx)
+		if seat == "" {
+			seat = "(no seat)"
+		}
+		hold, logIt, release := r.refusals.refuse(seat, r.clock())
+		if logIt {
+			slog.Warn("stage: connector binding refusals past the threshold for this seat; holding each further refusal",
+				"seat", seat, "refusals", stageBindingRefusalMax, "window", stageBindingRefusalWindow, "delay", stageBindingRefusalDelay)
+		}
+		if hold {
+			stageRefusalWait(ctx, stageBindingRefusalDelay)
+			release()
+		}
 		return StageBinding{}, StageUnknownBinding(bindingID)
 	}
 	if !r.roomMap.Written() || tbl == nil {
