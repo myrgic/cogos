@@ -271,6 +271,11 @@ type StageUIConfig struct {
 	// startStageUI to the Server's one counter; nil means the handler builds
 	// its own, so the stats body always carries one.
 	upstreamCounter *stageUpstreamCounter
+
+	// lockouts, when set, is the key-guess lockout table the guard shares
+	// with the other listeners (serve_stage_ui_listeners.go). Set by
+	// startStageUI to the Server's table; nil gives the guard its own.
+	lockouts *stageGuardLockouts
 }
 
 // StageUISupervisorConfig is the resolved stage_ui.supervise block: the command
@@ -520,6 +525,7 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		return nil, nil, err
 	}
 	guard := newStageGuard(c.PublicHost)
+	guard.useLockouts(c.lockouts)
 	upstreamCounter := c.upstreamCounter
 	if upstreamCounter == nil {
 		upstreamCounter = newStageUpstreamCounter(c.Upstream)
@@ -950,11 +956,19 @@ func serveStageUIStatic(w http.ResponseWriter, r *http.Request, dir string) bool
 // stays off. A bad config or a bind failure is logged, never fatal: the kernel
 // must come up either way.
 func (s *Server) startStageUI() {
+	s.startStageUIPrimary()
+	s.startStageUIListeners()
+}
+
+// startStageUIPrimary is startStageUI for the primary stage_ui block, exactly
+// as it ran before stage_ui_listeners existed.
+func (s *Server) startStageUIPrimary() {
 	c := s.cfg.StageUI
 	c.shareLinks = func() *ShareLinkStore { return s.shareLinks }
 	// One G3-P counter per Server: the proxy, the key probe and the
 	// supervisor's health probe all count into it.
 	c.upstreamCounter = s.stageUpstreamCounter()
+	c.lockouts = s.stageGuardLockoutTable()
 
 	// The supervisor comes first: it is what keeps the upstream the listener
 	// proxies to alive, and it does not depend on the listener's addr.
@@ -1043,6 +1057,19 @@ func (s *Server) stageUISupervisorRef() *stageUISupervisor {
 // take it down. Close, not graceful Shutdown: hijacked WebSockets are not
 // tracked by Shutdown and would block it.
 func (s *Server) stopStageUI() {
+	s.stopStageUIPrimary()
+	s.stopStageUIListeners()
+	// A full stop drops the shared lockout table, so a restart starts with a
+	// fresh one, as it did when each guard held its own. Stopping one
+	// listener alone keeps it.
+	s.stageUIMu.Lock()
+	s.stageGuardLocks = nil
+	s.stageUIMu.Unlock()
+}
+
+// stopStageUIPrimary is stopStageUI for the primary stage_ui listener and its
+// supervisor only; stage_ui_listeners entries keep serving.
+func (s *Server) stopStageUIPrimary() {
 	s.stageUIMu.Lock()
 	srv := s.stageUISrv
 	sup := s.stageUISup
