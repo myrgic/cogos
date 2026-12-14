@@ -43,8 +43,10 @@
 // (stageConnectorKeySegment) and the SDK's; the prefix match is case
 // sensitive, as the Stage's is.
 //
-// Sessions. An MCP session is bound to the key that opened it
-// (serve_stage_ui_native_doors_sessions.go).
+// Sessions. An MCP session is bound to the key AND the link that opened it,
+// and a key holds a bounded number of them
+// (serve_stage_ui_native_doors_sessions.go). With no MCP server behind the
+// door, every key, valid or not, gets the same 404, before any key lookup.
 //
 // Nothing here dials: no route builds a transport, and the upstream counter
 // stays at zero.
@@ -140,6 +142,14 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 		d.writeKeyRefusal(w, r)
 		return true
 	}
+	// No MCP server: answer before the key is looked at, the same for a valid
+	// key as for an invalid one, so the status cannot tell a caller which keys
+	// are live.
+	if m == nil {
+		d.tally.noteNoUpstream("/mcp-connector/{key}")
+		writeStageKeyRefusal(w, false)
+		return true
+	}
 	// gone: the key does not (or no longer does) open this door. A session
 	// bound to exactly that key ends with it.
 	gone := func() {
@@ -164,14 +174,17 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 		gone()
 		return true
 	}
-	if m == nil {
-		d.tally.noteNoUpstream("/mcp-connector/{key}")
-		writeStageKeyRefusal(w, false)
-		return true
-	}
 	if sid != "" {
-		switch d.sessions.check(sid, l.IntegrityHash) {
+		switch d.sessions.checkLinkID(sid, l.IntegrityHash, l.LinkID) {
 		case stageSessionMismatch:
+			d.writeKeyRefusal(w, r)
+			return true
+		case stageSessionStaleLink:
+			// The same token, now under another link (the key was revoked and
+			// imported again): the session was opened under the old link and
+			// ends here.
+			d.sessions.drop(sid)
+			closeStageSession(m, sid)
 			d.writeKeyRefusal(w, r)
 			return true
 		case stageSessionUnknown:
@@ -187,12 +200,16 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 	ctx = withStageAttribution(ctx, StageAttribution{
 		Legacy: true, Who: stageClaudeWeb, By: stageClaudeWeb, Source: stageClaudeWeb,
 	})
-	// Which link opened the call, for tests and for the session binding's
-	// proof that a tool call runs as the key that presented it.
+	// The link that admitted this request. The SDK runs a session's tool
+	// handlers with the context of the request that carried initialize, so the
+	// value a backend reads from a tool call is the link the session was OPENED
+	// under, not the link of the call's own request. They are the same link
+	// because the session binding refuses any request whose resolved link id
+	// differs from the one recorded at initialize (sessions.checkLinkID above).
 	ctx = withStageKeyLink(ctx, l.LinkID)
 	if sid == "" && r.Method == http.MethodPost {
 		w = &stageSessionBinder{ResponseWriter: w, bind: func(newSID string) {
-			if evicted := d.sessions.bind(newSID, l.IntegrityHash); evicted != "" {
+			if evicted := d.sessions.bindLink(newSID, l.IntegrityHash, l.LinkID); evicted != "" {
 				closeStageSession(m, evicted)
 			}
 			d.watchStageSession(m, newSID)

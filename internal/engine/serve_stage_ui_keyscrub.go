@@ -8,9 +8,14 @@
 // this file, so the connector door's key is scrubbed at those two places and
 // nowhere else needs to remember it.
 //
-// The fixed segments "guest" and "enroll" are doors, not secrets, and stay
-// readable: an operator reading the log can tell a refused guest call from a
-// refused key call. Anything else under /mcp-connector/ is treated as a key.
+// Everything after the /mcp-connector/ prefix is scrubbed, not just the first
+// segment: a key can hide behind "." or ".." segments, a query or fragment
+// that reached the path through %3F or %23, a doubled slash, or a second
+// segment. The one exception is a first non-empty segment that is exactly
+// "guest" or "enroll" (lower case, as the door matches them): those are doors,
+// not secrets, so an operator reading the log can tell a refused guest call
+// from a refused key call, and that one segment is kept. What follows it is
+// still scrubbed (the enroll token is a secret).
 package engine
 
 import (
@@ -18,34 +23,42 @@ import (
 	"strings"
 )
 
-// stageGuardConnectorLogRe matches the door prefix and its first segment. The
-// match is case-insensitive and tolerates doubled slashes (stageConnectorKeySegment
-// strips them) and is not anchored, so a path the guard saw before cleaning
+// stageGuardConnectorPrefixRe finds the door prefix. The match is
+// case-insensitive and not anchored, so a path the guard saw before cleaning
 // (/x/../mcp-connector//KEY/mcp) is scrubbed too. r.URL.Path is already
 // percent-decoded, so %2F reaches this function as "/".
-var stageGuardConnectorLogRe = regexp.MustCompile(`(?i)(/mcp-connector/+)([^/?#]+)`)
+var stageGuardConnectorPrefixRe = regexp.MustCompile(`(?i)/mcp-connector[/?#]`)
 
 // stageConnectorSegmentIsFixed reports whether seg names a door rather than
-// carrying a key. "{key}" is the label the native doors count a resolved key
-// under (serve_stage_ui_native_doors.go).
+// carrying a key. Exact, lower case: the door treats "GUEST" as a key.
 func stageConnectorSegmentIsFixed(seg string) bool {
-	switch strings.ToLower(seg) {
-	case "guest", "enroll", "{key}":
-		return true
-	}
-	return false
+	return seg == "guest" || seg == "enroll"
 }
 
-// stageScrubConnectorPath replaces the key segment under /mcp-connector/ with
-// "…" in a path destined for a log line.
+// stageScrubConnectorPath replaces everything after the /mcp-connector/ prefix
+// with "…" in a path destined for a log line, keeping only a leading "guest"
+// or "enroll" segment. A path with nothing after the prefix is unchanged.
 func stageScrubConnectorPath(p string) string {
-	return stageGuardConnectorLogRe.ReplaceAllStringFunc(p, func(m string) string {
-		sm := stageGuardConnectorLogRe.FindStringSubmatch(m)
-		if stageConnectorSegmentIsFixed(sm[2]) {
-			return m
+	loc := stageGuardConnectorPrefixRe.FindStringIndex(p)
+	if loc == nil {
+		return p
+	}
+	head := p[:loc[1]-1] // through "/mcp-connector"
+	rest := p[loc[1]-1:]
+	if strings.Trim(rest, "/") == "" {
+		return p
+	}
+	if rest[0] == '/' {
+		trimmed := strings.TrimLeft(rest, "/")
+		seg, after, _ := strings.Cut(trimmed, "/")
+		if stageConnectorSegmentIsFixed(seg) {
+			if strings.Trim(after, "/") == "" {
+				return p
+			}
+			return head + "/" + seg + "/…"
 		}
-		return sm[1] + "…"
-	})
+	}
+	return head + "/…"
 }
 
 // stageConnectorRouteGroup is stageUIRouteGroup's rule for the connector

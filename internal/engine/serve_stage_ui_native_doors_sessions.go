@@ -14,14 +14,20 @@
 //     again after initialize.
 //
 // What the door does about it. At initialize it records, against the new
-// session id, the integrity hash of the link that opened it. On every later
-// request that carries Mcp-Session-Id it re-resolves the presented key (the
-// same Resolve, the same actor and surface rules as the first request) and
-// compares that link's hash with the recorded one:
+// session id, the integrity hash AND the link id of the link that opened it.
+// On every later request that carries Mcp-Session-Id it re-resolves the
+// presented key (the same Resolve, the same actor and surface rules as the
+// first request) and compares that link's hash and link id with the recorded
+// ones:
 //
-//	equal             served.
-//	different, or no  refused with the Stage's own 403 key body (the same
-//	key that resolves bytes as any refused key), whatever the session id.
+//	both equal        served.
+//	hash different,   refused with the Stage's own 403 key body (the same
+//	or no key         bytes as any refused key), whatever the session id.
+//	hash equal, link  refused the same way, and the session ends: the key was
+//	id different      revoked and the same token imported again as a new link.
+//	                  The hash alone cannot tell that apart from the link the
+//	                  session was opened under, and the SDK would go on
+//	                  running the session with the old link's context.
 //	no record         404 "session not found", the SDK's own answer for an
 //	                  unknown id, so a client whose session ended re-initialises
 //	                  instead of reading a 403 as a revoked key.
@@ -30,6 +36,12 @@
 // resolves (revoked, expired, demoted) is refused and also ends the session
 // (the SDK session is closed and the record dropped), so a stale session does
 // not wait for its idle timeout.
+//
+// Because the SDK runs tool handlers with the initialise-time context, the
+// link id a backend reads from a tool call's context (stageKeyLinkFromContext)
+// is the link the session was opened under. It is the presenting link only
+// because of the check above: a request is served only when its resolved link
+// id equals the recorded one.
 //
 // Limitation, stated rather than hidden: nothing runs at the instant of
 // revocation, so an SSE stream already open on a session (the GET stream the
@@ -41,9 +53,13 @@
 //
 // The record is bounded: it is dropped when the SDK session ends (the
 // session's Wait returns: DELETE, idle timeout, transport close, or the
-// door's own close), and capped at stageDoorSessionCap entries, the oldest
-// evicted (its SDK session is closed with it, so no session is left running
-// without a record).
+// door's own close), and capped twice. A key holds at most
+// stageDoorSessionsPerKey live sessions: when it is at its cap, opening
+// another evicts that key's own oldest, so one key opening sessions cannot
+// push another key's out. The table as a whole holds at most
+// stageDoorSessionCap entries, the oldest evicted, as a backstop. An evicted
+// session's SDK session is closed with it, so no session is left running
+// without a record.
 //
 // The table is per listener, not per MCP server. A session id minted through
 // another listener's door is unknown here and answers 404.
@@ -57,66 +73,109 @@ import (
 // stageMCPSessionHeader is the streamable-HTTP session header.
 const stageMCPSessionHeader = "Mcp-Session-Id"
 
-// stageDoorSessionCap bounds the sessions one door tracks.
+// stageDoorSessionCap bounds the sessions one door tracks, over all keys.
 const stageDoorSessionCap = 1024
+
+// stageDoorSessionsPerKey bounds the live sessions one link (by integrity
+// hash) holds on one door.
+const stageDoorSessionsPerKey = 32
 
 type stageSessionVerdict int
 
 const (
-	stageSessionUnknown  stageSessionVerdict = iota // no record for the id
-	stageSessionBound                               // recorded, and the key's link is the one
-	stageSessionMismatch                            // recorded for another link
+	stageSessionUnknown   stageSessionVerdict = iota // no record for the id
+	stageSessionBound                                // recorded, and the key's link is the one
+	stageSessionMismatch                             // recorded for another key
+	stageSessionStaleLink                            // recorded for this key's token under a different link id
 )
 
 type stageSessionRec struct {
 	hash string // IntegrityHash of the link that initialised the session
+	link string // LinkID of that link ("" when bound without one)
 	seq  uint64
 }
 
 type stageSessionTable struct {
-	mu   sync.Mutex
-	byID map[string]stageSessionRec
-	seq  uint64
-	cap  int
+	mu     sync.Mutex
+	byID   map[string]stageSessionRec
+	seq    uint64
+	cap    int // over all keys
+	perKey int // per integrity hash
 }
 
 func newStageSessionTable(capacity int) *stageSessionTable {
 	if capacity <= 0 {
 		capacity = stageDoorSessionCap
 	}
-	return &stageSessionTable{byID: map[string]stageSessionRec{}, cap: capacity}
+	return &stageSessionTable{byID: map[string]stageSessionRec{}, cap: capacity, perKey: stageDoorSessionsPerKey}
 }
 
-// bind records sid against hash and returns the id it evicted to stay within
-// the cap ("" when none).
+// bind records sid against hash with no link id (see bindLink).
 func (t *stageSessionTable) bind(sid, hash string) (evicted string) {
+	return t.bindLink(sid, hash, "")
+}
+
+// bindLink records sid against the integrity hash and link id of the link that
+// opened it, and returns the id it evicted ("" when none). At most one session
+// is evicted: when hash already holds perKey sessions, that key's own oldest;
+// otherwise, when the table is at its cap, the oldest of all. Rebinding a
+// known id evicts nothing.
+func (t *stageSessionTable) bindLink(sid, hash, link string) (evicted string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, replace := t.byID[sid]; !replace && len(t.byID) >= t.cap {
-		var oldest uint64
+	if _, replace := t.byID[sid]; !replace {
+		own, ownOldestID, ownOldest := 0, "", uint64(0)
 		for id, r := range t.byID {
-			if evicted == "" || r.seq < oldest {
-				evicted, oldest = id, r.seq
+			if r.hash == hash {
+				own++
+				if ownOldestID == "" || r.seq < ownOldest {
+					ownOldestID, ownOldest = id, r.seq
+				}
 			}
 		}
-		delete(t.byID, evicted)
+		switch {
+		case t.perKey > 0 && own >= t.perKey:
+			evicted = ownOldestID
+		case len(t.byID) >= t.cap:
+			var oldest uint64
+			for id, r := range t.byID {
+				if evicted == "" || r.seq < oldest {
+					evicted, oldest = id, r.seq
+				}
+			}
+		}
+		if evicted != "" {
+			delete(t.byID, evicted)
+		}
 	}
 	t.seq++
-	t.byID[sid] = stageSessionRec{hash: hash, seq: t.seq}
+	t.byID[sid] = stageSessionRec{hash: hash, link: link, seq: t.seq}
 	return evicted
 }
 
+// check compares sid's record with a presented key's hash only.
 func (t *stageSessionTable) check(sid, hash string) stageSessionVerdict {
+	return t.checkLink(sid, hash, "", false)
+}
+
+// checkLinkID compares sid's record with a presented key's hash and link id.
+func (t *stageSessionTable) checkLinkID(sid, hash, link string) stageSessionVerdict {
+	return t.checkLink(sid, hash, link, true)
+}
+
+func (t *stageSessionTable) checkLink(sid, hash, link string, withLink bool) stageSessionVerdict {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	r, ok := t.byID[sid]
 	switch {
 	case !ok:
 		return stageSessionUnknown
-	case r.hash == hash:
-		return stageSessionBound
+	case r.hash != hash:
+		return stageSessionMismatch
+	case withLink && r.link != link:
+		return stageSessionStaleLink
 	}
-	return stageSessionMismatch
+	return stageSessionBound
 }
 
 // boundTo reports whether sid is recorded for hash.

@@ -6,10 +6,14 @@
 // StageBindingResolver which room it names. This resolver answers only
 // through the room map (stage_room_map.go):
 //
-//   - No map written yet: every binding id answers Python's own "unknown
+//   - No map current (none written yet, or the current attempt's map was
+//     retired by a rollback): every binding id answers Python's own "unknown
 //     binding ...; call attach_room first", whatever the connector binding
-//     table or the generic room store holds. Nothing is looked up.
-//   - Map written: the binding must resolve in the connector binding table for
+//     table or the generic room store holds. Nothing is looked up. The two
+//     cases answer with the same text. The state is read on every call, so a
+//     Retire through the server's cached map (Server.StageRoomMap) empties the
+//     Stage at once.
+//   - Map current: the binding must resolve in the connector binding table for
 //     this caller (a guest resolves only its own), its Python room id must be
 //     named by the map, and the mapped kernel room must exist. Otherwise
 //     "room X is gone; re-attach", Python's text for a room it no longer has.
@@ -88,6 +92,11 @@ func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID
 		return StageBinding{}, StageUnknownBinding(bindingID)
 	}
 	kernelRoom, ok := r.roomMap.Lookup(b.Room)
+	if !ok && !r.roomMap.Written() {
+		// The map was retired between the check above and the lookup: that is
+		// the empty Stage, not a gone room.
+		return StageBinding{}, StageUnknownBinding(bindingID)
+	}
 	if !ok || r.rooms == nil {
 		return StageBinding{}, "room " + b.Room + " is gone; re-attach"
 	}
@@ -130,8 +139,11 @@ func (s *Server) wireStageNativeBackend() {
 
 // StageRoomMap returns the server's room map, opening it from the ledger on
 // first use. A bucket that cannot be trusted leaves it in the "no map yet"
-// state (stage_room_map.go). The importer's operator step writes it, once,
-// in-process.
+// state (stage_room_map.go). The importer's operator step will call Write on
+// it after G2 and Retire on rollback, in-process (candidate only: nothing
+// calls either yet); both act on this one instance, so the resolver above sees
+// them on its next call. The ledger format behind it is one-way: do not run an
+// older binary against a bucket holding retire events.
 func (s *Server) StageRoomMap() *StageRoomMap {
 	s.stageUIMu.Lock()
 	defer s.stageUIMu.Unlock()
