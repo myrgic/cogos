@@ -72,7 +72,7 @@ func TestReap_IdleSessionIsDetachedKeepsItsRecordAndResumesWithItsSettings(t *te
 	if err := s.SetModel(ctx, "model-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetMode(ctx, "dont_ask"); err != nil {
+	if err := s.SetMode(ctx, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	promptAndWait(t, s, "hello")
@@ -106,7 +106,7 @@ func TestReap_IdleSessionIsDetachedKeepsItsRecordAndResumesWithItsSettings(t *te
 		t.Fatalf("prompt on a reaped session = %v, want not found (the client resumes)", err)
 	}
 	rec, err := d.loadRecord(id)
-	if err != nil || rec.Profile != "cog" || rec.Mode != "dont_ask" || rec.Model != "model-a" {
+	if err != nil || rec.Profile != "cog" || rec.Mode != "plan" || rec.Model != "model-a" {
 		t.Fatalf("record after reap = %+v, %v", rec, err)
 	}
 	total, recent := d.reaps.snapshot()
@@ -127,11 +127,11 @@ func TestReap_IdleSessionIsDetachedKeepsItsRecordAndResumesWithItsSettings(t *te
 	if p := profiles(); len(p) != 2 || p[1] != "cog" {
 		t.Fatalf("process profiles = %q, want the recorded profile on resume", p)
 	}
-	if info := r.Info(); info.Profile != "cog" || info.Mode != "dont_ask" || info.Model != "model-a" {
+	if info := r.Info(); info.Profile != "cog" || info.Mode != "plan" || info.Model != "model-a" {
 		t.Fatalf("resumed info = %+v", info)
 	}
 	promptAndWait(t, r, "settings")
-	if txt := agentText(r); !strings.Contains(txt, "replayed history for "+id) || !strings.Contains(txt, "settings:mode=dont_ask:model=model-a") {
+	if txt := agentText(r); !strings.Contains(txt, "replayed history for "+id) || !strings.Contains(txt, "settings:mode=plan:model=model-a") {
 		t.Fatalf("resumed agent text = %q", txt)
 	}
 }
@@ -185,7 +185,7 @@ func TestReap_APermissionParkedSessionIsNeverReaped(t *testing.T) {
 		t.Fatalf("permission lost: %+v", s.Info())
 	}
 	since := s.Events().LastSeq()
-	if err := s.ResolvePermission(req.RequestID, "allow"); err != nil {
+	if err := s.ResolvePermission(req.RequestID, ""); err != nil {
 		t.Fatal(err)
 	}
 	waitEvent(t, s, since, kind(MSEventTurnEnd))
@@ -225,7 +225,7 @@ func TestReap_LeaseExpiryRenewalAndTheIdleBound(t *testing.T) {
 	// A write renews it at its own length.
 	exp := *s.Info().LeaseExpiresAt
 	time.Sleep(20 * time.Millisecond)
-	if err := s.SetMode(ctx, "accept_edits"); err != nil {
+	if err := s.SetMode(ctx, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	if !s.Info().LeaseExpiresAt.After(exp) {

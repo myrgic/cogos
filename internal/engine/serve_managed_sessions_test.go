@@ -134,10 +134,15 @@ func TestManagedSessionHTTP_FullFlowWithReplay(t *testing.T) {
 		RequestID string `json:"request_id"`
 	}
 	_ = json.Unmarshal(permEv.Data, &reqID)
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusOK {
-		t.Fatalf("permission = %d", code)
+	// An allow is refused on this untyped route (approval is typed); a
+	// cancel is the one answer it takes.
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusForbidden {
+		t.Fatalf("untyped allow = %d, want 403", code)
 	}
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusNotFound {
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": ""}, nil); code != http.StatusOK {
+		t.Fatalf("permission cancel = %d", code)
+	}
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": ""}, nil); code != http.StatusNotFound {
 		t.Fatalf("double answer = %d, want 404", code)
 	}
 	// Let the turn finish while nobody is attached.
@@ -178,10 +183,10 @@ func TestManagedSessionHTTP_FullFlowWithReplay(t *testing.T) {
 	}
 
 	// Live tail on the same socket: mode change + cancel.
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/mode", map[string]any{"mode_id": "dont_ask"}, nil); code != http.StatusOK {
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/mode", map[string]any{"mode_id": "plan"}, nil); code != http.StatusOK {
 		t.Fatalf("mode = %d", code)
 	}
-	if f := wsRead(t, c2); f.Kind != MSEventSessionUpdate || !strings.Contains(string(f.Data), "dont_ask") || f.Seq != next {
+	if f := wsRead(t, c2); f.Kind != MSEventSessionUpdate || !strings.Contains(string(f.Data), "plan") || f.Seq != next {
 		t.Fatalf("live frame = %+v", f)
 	}
 	msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/prompt", map[string]any{"prompt": []any{map[string]any{"type": "text", "text": "slow"}}}, nil)

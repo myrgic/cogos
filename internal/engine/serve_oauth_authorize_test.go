@@ -144,6 +144,9 @@ func (e *oauthAuthzEnv) pairDevice(t *testing.T, hash string) *ShareLink {
 	if err != nil {
 		t.Fatalf("pair device: %v", err)
 	}
+	// The test's paired screen is one of the owner's own (a configured root,
+	// approval_device_trust.go), as a real owner screen must be.
+	e.srv.cfg.ApprovalRootDevices = append(e.srv.cfg.ApprovalRootDevices, l.LinkID)
 	return l
 }
 

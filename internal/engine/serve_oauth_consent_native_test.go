@@ -92,6 +92,7 @@ func (e *oauthAuthzEnv) importLink(t *testing.T, token string, in ShareLinkImpor
 	if err != nil {
 		t.Fatalf("import %s link: %v", in.Kind, err)
 	}
+	e.srv.cfg.ApprovalRootDevices = append(e.srv.cfg.ApprovalRootDevices, l.LinkID) // trusted root (approval_device_trust.go)
 	return l
 }
 

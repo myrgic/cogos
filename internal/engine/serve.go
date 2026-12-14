@@ -183,6 +183,9 @@ type Server struct {
 	oauthAS     *oauthASState
 	oauthASOnce sync.Once
 
+	// approvals is the typed approval surface's broker (serve_approval_native.go).
+	approvals approvalNativeState
+
 	// runBoard is the ledger-backed kernel run board (run_board.go), served at
 	// /v1/runs. Non-nil after NewServer.
 	runBoard *RunBoardStore
@@ -385,7 +388,8 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	}
 	idleTimeout, reapInterval := cfg.ManagedSessions.reaperSettings()
 	s.managedSessions = NewHermesACPDriver(HermesACPDriverConfig{Classes: classes, RecordDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "managed-sessions"), JournalDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "sessions"),
-		IdleTimeout: idleTimeout, ReapInterval: reapInterval, Retention: cfg.ManagedSessions.retention()})
+		IdleTimeout: idleTimeout, ReapInterval: reapInterval, Retention: cfg.ManagedSessions.retention(),
+		Approvals: s.ApprovalBroker()})
 
 	mux := http.NewServeMux()
 	s.routeH(mux, "GET /", dashboard.Handler())
@@ -485,6 +489,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.registerStageOwnershipRoutes(mux)
 	s.registerPairingRoutes(mux)
 	s.registerOAuthRoutes(mux)
+	s.registerApprovalRoutes(mux)
 
 	// Phase 1B: peer-awareness packet endpoint (READ side of the 4E
 	// ambient-awareness loop; Phase 1A populates channel.<sid>.activity).

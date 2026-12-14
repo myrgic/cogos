@@ -65,6 +65,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -186,6 +187,15 @@ func (s *Server) oauthConsentDeviceFor(w http.ResponseWriter, token string) (*Sh
 		writeJSONError(w, http.StatusForbidden, "not_the_owner_device", "this device may not approve sign-ins")
 		return nil, false
 	}
+	if !s.ownerDeviceTrusted(l) {
+		// Owner-shaped, but not paired from the owner's own screen
+		// (approval_device_trust.go): a grant-minted or grant-imported owner
+		// device is not the owner, whatever its fields say.
+		slog.Warn("oauth: consent refused, untrusted owner device", "link", l.LinkID)
+		writeJSONError(w, http.StatusForbidden, "untrusted_owner_device",
+			"this device was not paired from the owner's own screen (approval.root_devices); it may not approve sign-ins")
+		return nil, false
+	}
 	return l, true
 }
 
@@ -203,7 +213,7 @@ func oauthConsentDeviceLive(l *ShareLink) bool {
 // into oauth state, so no path takes the two in the opposite order.
 func (s *Server) oauthConsentDeviceRecheck(dev *ShareLink) bool {
 	cur, ok := s.shareLinks.ResolveHash(dev.IntegrityHash)
-	return ok && cur.LinkID == dev.LinkID && oauthConsentDeviceLive(cur)
+	return ok && cur.LinkID == dev.LinkID && oauthConsentDeviceLive(cur) && s.ownerDeviceTrusted(cur)
 }
 
 // ─── text sanitising ─────────────────────────────────────────────────────────

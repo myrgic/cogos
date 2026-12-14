@@ -42,6 +42,36 @@
       "raw": "debugFile"
     },
     {
+      "file": "internal/approval/import.go",
+      "primitive": "os.CreateTemp",
+      "func": "WriteImportedHolds",
+      "pattern": "dirname({root}/.cog/approvals/imported-holds.json)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:approval",
+      "raw": "filepath.Dir(p)"
+    },
+    {
+      "file": "internal/approval/import.go",
+      "primitive": "os.MkdirAll",
+      "func": "WriteImportedHolds",
+      "pattern": "dirname({root}/.cog/approvals/imported-holds.json)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:approval",
+      "raw": "filepath.Dir(p)"
+    },
+    {
+      "file": "internal/approval/import.go",
+      "primitive": "os.Rename",
+      "func": "WriteImportedHolds",
+      "pattern": "{root}/.cog/approvals/imported-holds.json",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:approval",
+      "raw": "p"
+    },
+    {
       "file": "internal/coherence/coherence.go",
       "primitive": "os.CreateTemp",
       "func": "gitCogTreeHash",
@@ -1482,6 +1512,16 @@
       "raw": "\"\""
     },
     {
+      "file": "internal/engine/serve_approval_native.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "func literal",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/approvals/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "ApprovalLedgerBucket"
+    },
+    {
       "file": "internal/engine/serve_attention.go",
       "primitive": "os.OpenFile",
       "func": "(*attentionLog).append",
@@ -2863,21 +2903,21 @@
     }
   ],
   "summary": {
-    "total": 286,
-    "cog": 120,
+    "total": 290,
+    "cog": 124,
     "home": 2,
     "elsewhere": 12,
     "unanchored": 107,
     "dynamic": 45,
     "by_primitive": {
-      "engine.AppendEvent(bucket)": 12,
+      "engine.AppendEvent(bucket)": 13,
       "io.Copy": 7,
       "os.Create": 6,
-      "os.CreateTemp": 11,
-      "os.MkdirAll": 90,
+      "os.CreateTemp": 12,
+      "os.MkdirAll": 91,
       "os.MkdirTemp": 3,
       "os.OpenFile": 36,
-      "os.Rename": 42,
+      "os.Rename": 43,
       "os.Symlink": 1,
       "os.WriteFile": 70,
       "sql.Open(sqlite3)": 8

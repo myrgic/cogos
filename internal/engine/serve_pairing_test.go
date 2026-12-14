@@ -268,7 +268,7 @@ func TestPairing_LongPollWakesOnApproval(t *testing.T) {
 	}()
 	time.Sleep(100 * time.Millisecond)
 	start := time.Now()
-	if s, _, raw := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"}); s != 200 {
+	if s, _, raw := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "collaborator"}); s != 200 {
 		t.Fatalf("approve = %d %s", s, raw)
 	}
 	select {
@@ -289,14 +289,14 @@ func TestPairing_IssuedLinkResolvesAndIsNotAGrant(t *testing.T) {
 	t.Parallel()
 	h := newPairingHarness(t)
 	id, code, secret := h.newRequest(map[string]any{"kind": "device", "name": "tv"})
-	h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"})
+	h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "collaborator"})
 	_, m, _ := h.do("GET", "/v1/pairing/requests/"+id+"?secret="+secret, "", nil)
 	token, _ := m["token"].(string)
 	if len(token) < 40 {
 		t.Fatalf("token too short: %d", len(token))
 	}
 	link, ok := h.srv.shareLinks.Resolve(token)
-	if !ok || link.Kind != ShareLinkKindDevice || link.Actor != "chaz" || link.Role != "owner" {
+	if !ok || link.Kind != ShareLinkKindDevice || link.Actor != "chaz" || link.Role != "collaborator" {
 		t.Fatalf("resolve = %+v ok=%v", link, ok)
 	}
 	if !strings.HasPrefix(link.Surface, "stage/device/dev-") {
@@ -328,7 +328,7 @@ func TestPairing_ApproveWithoutRequestedKindMismatchOrBadBody(t *testing.T) {
 	}
 	// a share request needs a surface; the request stays open after a 400
 	_, scode, _ := h.newRequest(map[string]any{"kind": "share"})
-	if s, _, _ := h.do("POST", "/v1/pairing/requests/"+scode+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"}); s != 400 {
+	if s, _, _ := h.do("POST", "/v1/pairing/requests/"+scode+"/approve", "grant", map[string]any{"actor": "chaz", "role": "collaborator"}); s != 400 {
 		t.Errorf("share without surface/scope = %d, want 400", s)
 	}
 	if s, _, _ := h.do("POST", "/v1/pairing/requests/"+scode+"/approve", "grant", map[string]any{
@@ -445,7 +445,7 @@ func TestPairing_PublicKeyRecordedByFingerprint(t *testing.T) {
 	}
 
 	_, code, _ := h.newRequest(map[string]any{"kind": "device", "public_key": forms["spki-std"]})
-	if s, _, raw := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"}); s != 200 {
+	if s, _, raw := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "collaborator"}); s != 200 {
 		t.Fatalf("approve = %d %s", s, raw)
 	}
 	b, err := os.ReadFile(filepath.Join(h.srv.cfg.WorkspaceRoot, ".cog", "ledger", pairingLedgerSession, "events.jsonl"))
@@ -480,7 +480,7 @@ func TestPairing_ConcurrentApprovalsIssueOneLink(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if s, _, _ := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"}); s == 200 {
+			if s, _, _ := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "collaborator"}); s == 200 {
 				ok.Add(1)
 			}
 		}()
@@ -497,7 +497,7 @@ func TestPairing_UncollectedApprovalIsRevokedOnExpiry(t *testing.T) {
 	h := newPairingHarness(t)
 	_, code, _ := h.newRequest(map[string]any{"kind": "device"})
 	before := h.srv.shareLinks.Len()
-	h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"})
+	h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "collaborator"})
 	if h.srv.shareLinks.Len() != before+1 {
 		t.Fatal("approval did not issue a link")
 	}
@@ -513,7 +513,7 @@ func TestPairing_CodeIsCaseInsensitiveAndIDWorks(t *testing.T) {
 	t.Parallel()
 	h := newPairingHarness(t)
 	id, code, secret := h.newRequest(map[string]any{"kind": "device"})
-	if s, _, _ := h.do("POST", "/v1/pairing/requests/"+strings.ToLower(code)+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"}); s != 200 {
+	if s, _, _ := h.do("POST", "/v1/pairing/requests/"+strings.ToLower(code)+"/approve", "grant", map[string]any{"actor": "chaz", "role": "collaborator"}); s != 200 {
 		t.Errorf("lowercase code approve = %d", s)
 	}
 	if s, _, _ := h.do("GET", "/v1/pairing/requests/"+id+"?secret="+secret, "", nil); s != 200 {

@@ -299,6 +299,16 @@ type Config struct {
 	// OAuth configures the OAuth Authorization Server surface (serve_oauth.go).
 	// Zero value (Enabled false) registers none of it.
 	OAuth OAuthConfig
+
+	// ApprovalNative turns on the owner's typed approval surface
+	// (`approval.native`, serve_approval_native.go). Default off; off, its
+	// routes do not exist.
+	ApprovalNative bool
+	// ApprovalRootDevices are the share-link ids of the owner's own paired
+	// screens (`approval.root_devices`, approval_device_trust.go): the roots
+	// a device's pairing chain must reach for it to answer approvals or OAuth
+	// consent as the owner. Empty: no device is trusted.
+	ApprovalRootDevices []string
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.
@@ -392,6 +402,9 @@ type kernelConfigSection struct {
 
 	// OAuth is the optional `oauth:` block (serve_oauth.go).
 	OAuth *oauthConfigSection `yaml:"oauth"`
+
+	// Approval is the optional `approval:` block (serve_approval_native.go).
+	Approval *approvalConfigSection `yaml:"approval"`
 }
 
 // routingConfig holds the optional `routing:` section of kernel.yaml.
@@ -578,6 +591,7 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	applyStageUIListenersSection(cfg, s.StageUIListeners)
 	applyUISection(cfg, s.UI)
 	applyOAuthSection(cfg, s.OAuth)
+	applyApprovalSection(cfg, s.Approval)
 	if s.MaxToolOutputBytes != 0 {
 		cfg.MaxToolOutputBytes = s.MaxToolOutputBytes
 	}

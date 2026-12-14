@@ -364,7 +364,7 @@ func TestStageKeysFence_PairingApproveStaysOpenUnderKernel(t *testing.T) {
 
 	before := h.srv.shareLinks.Len()
 	id, code, secret := h.newRequest(map[string]any{"kind": "device", "name": "tv"})
-	if s, _, raw := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"}); s != http.StatusOK {
+	if s, _, raw := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "collaborator"}); s != http.StatusOK {
 		t.Fatalf("pairing approve under kernel = %d %s; want 200", s, raw)
 	}
 	if got := h.srv.shareLinks.Len(); got != before+1 {

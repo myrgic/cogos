@@ -13,7 +13,8 @@
 //	POST   /v1/managed-sessions/{id}/cancel        session/cancel
 //	POST   /v1/managed-sessions/{id}/mode          {mode_id}
 //	POST   /v1/managed-sessions/{id}/model         {model_id}  (ACP session/set_model, else set_config_option "model"; re-applied after a crash-restart)
-//	POST   /v1/managed-sessions/{id}/permission    {request_id, option_id}  ("" option_id = cancelled)
+//	POST   /v1/managed-sessions/{id}/permission    {request_id, option_id}  (only "" option_id = cancelled; any option id is
+//	                                                  refused 403 typed_approval_required: the owner answers at /v1/approvals/<hold_id>)
 //	GET    /v1/managed-sessions/{id}/events?since=N
 //	       WebSocket when the request is an upgrade: a "hello" frame, then
 //	       every retained event with seq > N, then the live tail. A plain
@@ -65,6 +66,10 @@ func managedSessionStatus(err error) (int, string) {
 		return http.StatusBadRequest, "invalid_request"
 	case errors.Is(err, ErrManagedSessionForbidden):
 		return http.StatusForbidden, "forbidden"
+	case errors.Is(err, ErrPermissionTypedOnly):
+		return http.StatusForbidden, "typed_approval_required"
+	case errors.Is(err, ErrModeBypassesApproval):
+		return http.StatusForbidden, "mode_bypasses_approval"
 	case errors.Is(err, ErrTurnInFlight), errors.Is(err, ErrSessionNotLive):
 		return http.StatusConflict, "conflict"
 	default:
