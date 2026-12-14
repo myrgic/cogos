@@ -456,7 +456,7 @@ func TestOAuthDoor_ConsentPageAuthority(t *testing.T) {
 			t.Errorf("%s: %d, want 403", tc.name, code)
 		}
 	}
-	if code, _, _ := e.do("POST", p, map[string]string{"Cookie": cookie, "Content-Type": "application/json"}, `{"user_code":"X","decision":"approve"}`); code != 404 {
+	if code, _, _ := e.do("POST", p, map[string]string{"Cookie": cookie, "Content-Type": "application/json", "Origin": doorIssuer}, `{"user_code":"X","decision":"approve"}`); code != 404 {
 		t.Errorf("unknown request: %d, want 404", code)
 	}
 
@@ -533,5 +533,82 @@ func TestOAuthConfig_ClientRedirectURIs(t *testing.T) {
 	}
 	if _, ok := cfg.OAuth.ClientRedirectURIs["nobody"]; ok {
 		t.Error("an unknown client key was kept")
+	}
+}
+
+// Every consent answer must show where it came from: neither Origin nor
+// Sec-Fetch-Site is refused like a cross-site write, and a refused answer
+// leaves the request pending (nothing recorded). Same-origin passes.
+func TestOAuthDoor_ConsentAnswerNeedsOriginOrFetchSite(t *testing.T) {
+	e := newOAuthDoorEnv(t, nil)
+	q := url.Values{
+		"response_type": {"code"}, "client_id": {stageOAuthDotClient}, "redirect_uri": {doorChatGPTCB},
+		"code_challenge": {OAuthPKCEChallengeS256(testVerifier)}, "code_challenge_method": {"S256"},
+		"resource": {doorResource}, "scope": {OAuthScopeMCPConnector},
+	}
+	code, body, _ := e.do("GET", oauthAuthorizePath+"?"+q.Encode(), map[string]string{"Accept": "application/json"}, "")
+	var az authzResult
+	if code != 200 || json.Unmarshal([]byte(body), &az) != nil {
+		t.Fatalf("authorize = %d %s", code, body)
+	}
+	p := oauthConsentPublicPrefix + az.RequestID + oauthConsentAnswerSuffix
+	ans := `{"user_code":"` + az.UserCode + `","decision":"approve"}`
+	base := func() map[string]string {
+		return map[string]string{"Cookie": oauthDeviceCookie + "=" + doorDeviceCook, "Content-Type": "application/json"}
+	}
+	for _, tc := range []struct {
+		name  string
+		extra map[string]string
+	}{
+		{"neither Origin nor Sec-Fetch-Site", nil},
+		{"Origin cross-site", map[string]string{"Origin": "https://evil.example"}},
+		{"Sec-Fetch-Site cross-site", map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		{"Sec-Fetch-Site same-site", map[string]string{"Sec-Fetch-Site": "same-site"}},
+	} {
+		h := base()
+		for k, v := range tc.extra {
+			h[k] = v
+		}
+		if code, body, _ := e.do("POST", p, h, ans); code != 403 || !strings.Contains(body, "cross_site_refused") {
+			t.Errorf("%s: %d %s, want 403 cross_site_refused", tc.name, code, body)
+		}
+		if st := e.s.asState(); func() oauthReqState { st.mu.Lock(); defer st.mu.Unlock(); return st.reqs[az.RequestID].status }() != oauthReqPending {
+			t.Fatalf("%s: the request left pending after a refused answer", tc.name)
+		}
+	}
+	h := base()
+	h["Sec-Fetch-Site"] = "same-origin"
+	if code, body, _ := e.do("POST", p, h, ans); code != 200 || !strings.Contains(body, `"approved"`) {
+		t.Errorf("same-origin (Sec-Fetch-Site only): %d %s, want 200 approved", code, body)
+	}
+}
+
+// An unknown MCP session id gets the same answer, byte for byte, on the OAuth
+// door as on the key door.
+func TestOAuthDoor_UnknownSessionMatchesKeyDoor(t *testing.T) {
+	e := newOAuthDoorEnv(t, nil)
+	tok := e.signIn(stageOAuthDotClient, doorChatGPTCB, testVerifier)
+	key := "DOORTESTCLAUDEWEBHOMEKEY1"
+	if _, err := e.s.shareLinks.Import(ShareLinkImport{Kind: ShareLinkKindShare, Surface: "stage/home/claude-web",
+		Actor: "claude-web", Role: "guest", Scope: []string{"stage:home"}, IntegrityHash: sha256Hex(key)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	hdr := func(extra map[string]string) map[string]string {
+		h := map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+			stageMCPSessionHeader: "no-such-session"}
+		for k, v := range extra {
+			h[k] = v
+		}
+		return h
+	}
+	list := `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
+	oc, ob, oh := e.do("POST", "/mcp", hdr(map[string]string{"Authorization": "Bearer " + tok.AccessToken}), list)
+	kc, kb, kh := e.do("POST", "/mcp-connector/"+key+"/mcp", hdr(nil), list)
+	if oc != 404 || ob != "session not found\n" {
+		t.Errorf("OAuth door: %d %q, want 404 %q", oc, ob, "session not found\n")
+	}
+	if oc != kc || ob != kb || oh.Get("Content-Type") != kh.Get("Content-Type") ||
+		oh.Get("X-Content-Type-Options") != kh.Get("X-Content-Type-Options") {
+		t.Errorf("OAuth door %d %q %v differs from key door %d %q %v", oc, ob, oh, kc, kb, kh)
 	}
 }

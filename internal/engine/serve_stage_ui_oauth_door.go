@@ -248,7 +248,7 @@ func (d *stageNativeDoors) serveOAuthDoor(w http.ResponseWriter, r *http.Request
 			d.writeOAuthDoorRefusal(w, r, &stageOAuthDoorRefusal{http.StatusUnauthorized, "unauthorized: invalid token", "invalid_token", "session-other-grant"})
 			return
 		case stageSessionUnknown:
-			http.Error(w, "session not found", http.StatusNotFound)
+			writeStageUnknownSession(w)
 			return
 		}
 	}

@@ -195,6 +195,15 @@ func (t *stageSessionTable) len() int {
 	return len(t.byID)
 }
 
+// writeStageUnknownSession is the doors' one answer for a session id that has
+// no record: 404, Go's plain-text "session not found". The key door and the
+// OAuth door both answer it, so a client cannot tell the two doors' session
+// tables apart by it. (The Python Stage's SDK answered a JSON-RPC error body
+// instead; the key door's answer predates the OAuth door and is kept.)
+func writeStageUnknownSession(w http.ResponseWriter) {
+	http.Error(w, "session not found", http.StatusNotFound)
+}
+
 // stageSessionBinder watches the response to a request that carried no
 // session id (an initialize) and, when the SDK answers 2xx with a new
 // Mcp-Session-Id, records it before the first byte reaches the client, so the

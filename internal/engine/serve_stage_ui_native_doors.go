@@ -189,7 +189,7 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 			return true
 		case stageSessionUnknown:
 			d.tally.noteKernel("/mcp-connector/{key}")
-			http.Error(w, "session not found", http.StatusNotFound)
+			writeStageUnknownSession(w)
 			return true
 		}
 	}

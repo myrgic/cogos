@@ -29,8 +29,10 @@
 // Cross-site requests. The cookie is SameSite=Strict, so a cross-site page
 // never sends it. The answer route also requires Content-Type
 // application/json (a cross-origin fetch with that type needs a CORS
-// preflight, which this listener never grants), refuses an Origin that is not
-// this host, and refuses Sec-Fetch-Site other than same-origin or none.
+// preflight, which this listener never grants), requires Origin or
+// Sec-Fetch-Site, refuses an Origin that is not this host, and refuses
+// Sec-Fetch-Site other than same-origin or none. A refusal is logged and
+// records nothing.
 //
 // Off (oauth.native_consent false, or oauth disabled) both paths answer 404,
 // exactly what they answered before this file. They are served only where the
@@ -40,6 +42,7 @@ package engine
 
 import (
 	"fmt"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -122,6 +125,9 @@ func (s *Server) handleOAuthConsentPublicAnswer(w http.ResponseWriter, r *http.R
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if reason := oauthConsentCrossSite(r); reason != "" {
+		// Refused before the credential is read or any request is touched:
+		// nothing is recorded. Path and reason only, never a header value.
+		slog.Warn("oauth: consent answer refused as cross-site", "path", r.URL.Path, "reason", reason)
 		writeJSONError(w, http.StatusForbidden, "cross_site_refused", reason)
 		return
 	}
@@ -139,11 +145,16 @@ func (s *Server) handleOAuthConsentPublicAnswer(w http.ResponseWriter, r *http.R
 
 // oauthConsentCrossSite returns why r looks like a cross-site write ("" when
 // it does not): a body type a form can send, an Origin of another host, or a
-// fetch the browser marks cross-site.
+// fetch the browser marks cross-site, or a request that carries neither
+// Origin nor Sec-Fetch-Site (every browser sends at least one on a fetch POST,
+// so a request without both cannot show it came from this page).
 func oauthConsentCrossSite(r *http.Request) string {
 	mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mt != "application/json" {
 		return "the answer must be sent as application/json"
+	}
+	if r.Header.Get("Origin") == "" && r.Header.Get("Sec-Fetch-Site") == "" {
+		return "the answer must carry Origin or Sec-Fetch-Site from this page's own origin"
 	}
 	if o := r.Header.Get("Origin"); o != "" {
 		u, err := url.Parse(o)
