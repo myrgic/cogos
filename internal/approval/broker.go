@@ -311,7 +311,7 @@ func (b *Broker) expireIfDueLocked(h *hold) bool {
 // (beyond marking a hold found past its expiry as expired).
 func (b *Broker) Answer(r Response) (Hold, error) {
 	b.mu.Lock()
-	h, err, refusal := b.answerLocked(r)
+	h, refusal, err := b.answerLocked(r)
 	b.mu.Unlock()
 	// A refusal is recorded outside the lock: a slow ledger write (fsync) must
 	// not stall every other hold. An acceptance is recorded under it, before
@@ -324,13 +324,13 @@ func (b *Broker) Answer(r Response) (Hold, error) {
 	return h, err
 }
 
-func (b *Broker) answerLocked(raw Response) (Hold, error, *Event) {
+func (b *Broker) answerLocked(raw Response) (Hold, *Event, error) {
 	now := b.cfg.Now().UTC()
 	r := raw
 	shown := boundResponse(raw) // what a refusal records and says: bounded, never the raw input
-	refuse := func(code Code, reason string) (Hold, error, *Event) {
+	refuse := func(code Code, reason string) (Hold, *Event, error) {
 		ev := b.event(shown, now, OutcomeRefused, code, reason)
-		return Hold{}, &RefusalError{Code: code, HoldID: shown.HoldID, Reason: reason}, &ev
+		return Hold{}, &ev, &RefusalError{Code: code, HoldID: shown.HoldID, Reason: reason}
 	}
 
 	// Authority first: a caller that may not answer learns nothing about the
@@ -373,7 +373,7 @@ func (b *Broker) answerLocked(raw Response) (Hold, error, *Event) {
 	if b.cfg.Recorder != nil {
 		if err := b.cfg.Recorder.RecordApproval(ev); err != nil {
 			b.cfg.Log.Error("approval: refused, record failed", "hold", r.HoldID, "err", err)
-			return Hold{}, &RefusalError{Code: CodeRecordFailed, HoldID: r.HoldID, Reason: "the answer could not be recorded; nothing was approved"}, nil
+			return Hold{}, nil, &RefusalError{Code: CodeRecordFailed, HoldID: r.HoldID, Reason: "the answer could not be recorded; nothing was approved"}
 		}
 	}
 	h.State, h.ended = StateConsumed, now
