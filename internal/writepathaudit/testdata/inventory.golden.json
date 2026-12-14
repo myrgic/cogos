@@ -1732,6 +1732,46 @@
       "raw": "path"
     },
     {
+      "file": "internal/engine/stageimport/journal.go",
+      "primitive": "os.OpenFile",
+      "func": "OpenJournal",
+      "pattern": "{journalPath}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/stageimport/journal.go",
+      "primitive": "os.OpenFile",
+      "func": "OpenJournal",
+      "pattern": "{journalPath}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/stageimport/kernel.go",
+      "primitive": "os.MkdirAll",
+      "func": "NewRehearsalKernel",
+      "pattern": "\u003ccall:rehearsalRoot\u003e/node-key",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "certDir"
+    },
+    {
+      "file": "internal/engine/stageimport/kernel.go",
+      "primitive": "os.MkdirAll",
+      "func": "rehearsalRoot",
+      "pattern": "\u003cmax-depth\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "abs"
+    },
+    {
       "file": "internal/engine/turn_storage.go",
       "primitive": "os.Create",
       "func": "PatchTurnSpeculative",
@@ -2803,20 +2843,20 @@
     }
   ],
   "summary": {
-    "total": 280,
+    "total": 284,
     "cog": 119,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 103,
-    "dynamic": 44,
+    "unanchored": 106,
+    "dynamic": 45,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 12,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 11,
-      "os.MkdirAll": 88,
+      "os.MkdirAll": 90,
       "os.MkdirTemp": 3,
-      "os.OpenFile": 33,
+      "os.OpenFile": 35,
       "os.Rename": 41,
       "os.Symlink": 1,
       "os.WriteFile": 70,

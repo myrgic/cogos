@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,19 +280,47 @@ func TestClosedList(t *testing.T) {
 	}
 }
 
+// The refusal must hold on any machine: it assumes no particular home
+// directory exists, it judges absent and dangling targets without following
+// them, and it never creates a directory outside its own temp root (the
+// pre-fix code ran MkdirAll before resolving symlinks, so a link to an
+// existing outside directory plus a missing child built that child outside
+// the temp directory, and a dangling link failed with a mkdir error instead
+// of ErrNotRehearsal).
 func TestRehearsalRootRefusesOutsideTemp(t *testing.T) {
-	for _, p := range []string{"/home/cog/workspaces/cog", os.TempDir(), "/"} {
+	nonce := fmt.Sprintf("stageimport-absent-%d-%d", os.Getpid(), time.Now().UnixNano())
+	outside := filepath.Join(string(os.PathSeparator), nonce) // absent, outside the temp dir
+	t.Cleanup(func() {
+		if _, err := os.Lstat(outside); err == nil {
+			t.Errorf("the test created %s outside the temp directory", outside)
+		}
+	})
+	for _, p := range []string{"/home/cog/workspaces/cog", os.TempDir(), "/", outside, filepath.Join(outside, "kernel")} {
 		if _, err := NewRehearsalKernel(p, testHMACKey); !errors.Is(err, ErrNotRehearsal) {
 			t.Errorf("NewRehearsalKernel(%s) = %v, want ErrNotRehearsal", p, err)
 		}
 	}
-	// A symlink inside the temp directory that points outside it.
-	link := filepath.Join(t.TempDir(), "escape")
-	if err := os.Symlink("/home/cog", link); err != nil {
+	dir := t.TempDir()
+	// A symlink inside the temp directory to a directory that exists outside
+	// it (the filesystem root always does), used as the root itself and as
+	// the parent of a root that does not exist yet.
+	link := filepath.Join(dir, "escape")
+	if err := os.Symlink(string(os.PathSeparator), link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewRehearsalKernel(link, testHMACKey); !errors.Is(err, ErrNotRehearsal) {
-		t.Errorf("symlink escape = %v, want ErrNotRehearsal", err)
+	// A dangling symlink whose target is absent and outside the temp dir.
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink(outside, dangling); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{link, filepath.Join(link, nonce), filepath.Join(link, nonce, "kernel"), dangling, filepath.Join(dangling, "kernel")} {
+		if _, err := NewRehearsalKernel(p, testHMACKey); !errors.Is(err, ErrNotRehearsal) {
+			t.Errorf("symlink escape %s = %v, want ErrNotRehearsal", p, err)
+		}
+	}
+	// And a root inside the temp dir whose parents do not exist yet is fine.
+	if _, err := NewRehearsalKernel(filepath.Join(dir, "a", "b", "kernel"), testHMACKey); err != nil {
+		t.Errorf("nested fresh root: %v", err)
 	}
 }
 

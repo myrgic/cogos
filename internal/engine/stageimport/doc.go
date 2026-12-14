@@ -63,4 +63,11 @@
 //	   tasks stay inert: TestImportedTasksAreNeverDecodedOrRun serves a full
 //	   kernel over an imported work_queue and finds no run, no session, no
 //	   board entry and no copy.
+//	D10 every imported binding row carries the attempt id; Rollback retires
+//	   them by attempt (ConnectorBindingStore.RetireAttempt), and a new
+//	   attempt refuses while another attempt's rows are live.
+//	D11 the Stage room map (#794) is reached only through Server.StageRoomMap,
+//	   via Kernel.AttachServer (roommap.go). PublishRoomMap writes the
+//	   attempt's map after G2 passes; Rollback retires it first; a new attempt
+//	   refuses while another attempt's map is current.
 package stageimport

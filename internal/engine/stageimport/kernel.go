@@ -27,6 +27,10 @@ type Kernel struct {
 	// Caller is the node's own authority (Admin), as CreateRoom's import
 	// path uses it.
 	Caller engine.RoomCaller
+	// RoomMap is the Stage room map, set only by AttachServer (D11): the
+	// server's one instance, never a second one opened here. Nil means no
+	// Stage is attached; the import phases never need it.
+	RoomMap *engine.StageRoomMap
 }
 
 // NewRehearsalKernel opens (or creates) a scratch kernel store set under
@@ -82,11 +86,39 @@ func rehearsalRoot(root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Judged before anything is created, and again after symlinks resolve,
-	// so a link inside the temp directory cannot point the stores elsewhere.
+	// Judged three times: lexically, then on the deepest part of the path
+	// that already exists with its symlinks resolved (BEFORE anything is
+	// created, so a link inside the temp directory cannot make MkdirAll build
+	// directories elsewhere, and a dangling link is refused, not followed),
+	// then on the created root itself.
 	rawTmp := filepath.Clean(os.TempDir())
-	if c := filepath.Clean(abs); !inside(c) && !(c != rawTmp && strings.HasPrefix(c, rawTmp+string(os.PathSeparator))) {
+	abs = filepath.Clean(abs)
+	if !inside(abs) && !(abs != rawTmp && strings.HasPrefix(abs, rawTmp+string(os.PathSeparator))) {
 		return "", fmt.Errorf("%w: %s is not inside %s", ErrNotRehearsal, abs, tmp)
+	}
+	existing := abs
+	for {
+		if _, err := os.Lstat(existing); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return "", fmt.Errorf("%w: no part of %s exists", ErrNotRehearsal, abs)
+		}
+		existing = parent
+	}
+	resolved, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		// A dangling symlink: where it would lead cannot be judged.
+		return "", fmt.Errorf("%w: %s does not resolve: %v", ErrNotRehearsal, existing, err)
+	}
+	if resolved != tmp && !inside(resolved) {
+		return "", fmt.Errorf("%w: %s resolves to %s, not inside %s", ErrNotRehearsal, existing, resolved, tmp)
+	}
+	if existing == abs && resolved == tmp {
+		return "", fmt.Errorf("%w: %s is the temp directory itself", ErrNotRehearsal, abs)
 	}
 	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return "", err

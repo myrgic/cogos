@@ -110,7 +110,11 @@ func TestImportedTasksAreNeverDecodedOrRun(t *testing.T) {
 	}
 	pre := snapshot()
 
-	// Boot and serve a full kernel over the imported root.
+	// Boot and serve a full kernel over the imported root. NewProcess mints
+	// a node identity under $HOME/.cog (etc/, node/); point HOME at a fresh
+	// temp dir so the test creates nothing outside its own temp roots, and
+	// does not depend on any real home existing.
+	t.Setenv("HOME", t.TempDir())
 	cfg := &engine.Config{WorkspaceRoot: k.Root, CogDir: filepath.Join(k.Root, ".cog"), Port: 0,
 		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90,
 		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: true}

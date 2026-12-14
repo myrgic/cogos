@@ -470,7 +470,19 @@ func StaleGlobalUnits(k *Kernel, journals []string, now time.Time) ([]GlobalUnit
 // imported by hash is revoked. It returns how many of each. Untagged
 // binding rows are NOT touched: they were never this attempt's, they still
 // count as stale, and only RetireUntagged clears them.
+//
+// D11: with a Stage room map attached (Kernel.AttachServer), the attempt's
+// map is retired FIRST, through the server's instance, so the Stage is empty
+// before anything else of the attempt goes; an attempt that never wrote its
+// map is retired too, which fences a late Write. If another attempt's map is
+// current the retire is refused (ErrStageRoomMapNotCurrent) and Rollback
+// returns before any binding or link is touched.
 func Rollback(k *Kernel, journal, attempt string) (bindings, links int, err error) {
+	if k.RoomMap != nil {
+		if err := k.RoomMap.Retire(attempt); err != nil {
+			return 0, 0, fmt.Errorf("stageimport: retire room map of attempt %s: %w", attempt, err)
+		}
+	}
 	if bindings, err = k.Bindings.RetireAttempt(attempt); err != nil {
 		return 0, 0, fmt.Errorf("stageimport: retire bindings of attempt %s: %w", attempt, err)
 	}

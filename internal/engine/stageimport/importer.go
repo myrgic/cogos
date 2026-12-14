@@ -97,6 +97,9 @@ func NewImporter(k *Kernel, src *Source, journalPath, attempt string, opt Option
 			"roll back with RetireAttempt, or RetireUntagged for untagged rows, first",
 			ErrStaleGlobalUnits, n, k.Bindings.LiveByAttempt())
 	}
+	if err := staleRoomMap(k, attempt); err != nil {
+		return nil, err
+	}
 	if len(opt.PriorJournals) > 0 {
 		now := time.Now().UTC()
 		if opt.Now != nil {
