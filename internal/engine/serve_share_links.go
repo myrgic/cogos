@@ -35,6 +35,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -618,6 +619,52 @@ func (s *Server) shareLinkStoreOr503(w http.ResponseWriter) *ShareLinkStore {
 	return s.shareLinks
 }
 
+// StageKeysSubject is the ownership subject that fences the three mutating
+// key routes (amendment §5.1 item 1, group:stage-keys).
+const StageKeysSubject = "group:stage-keys"
+
+// stageKeysFenceOpen is the group:stage-keys fence on the import, mint and
+// revoke routes. When the record names the kernel as the owner, every caller
+// is refused with 409 kernel_owns_keys and nothing is written: from then on
+// the kernel is the only writer of the key store, and its own importer and
+// stage tools call the store in-process, past this check. When the record
+// cannot be read (the log failed to replay, or a write to it failed), the
+// route answers 503 and writes nothing, and the refusal is logged at error
+// level with a fixed marker, because it means the fence itself may be broken
+// and no key write can be admitted until it is repaired. A subject never
+// written is python's, so the routes stay open. list and resolve do not call
+// this: they stay open under the fence.
+func (s *Server) stageKeysFenceOpen(w http.ResponseWriter, r *http.Request) bool {
+	var (
+		rec StageOwnership
+		err error
+	)
+	if s.stageOwnership == nil {
+		err = errors.New("the stage ownership record is not loaded (its log failed to replay at boot)")
+	} else {
+		rec, err = s.stageOwnership.Get(StageKeysSubject)
+	}
+	if err != nil {
+		slog.Error("STAGE KEY FENCE UNREADABLE: refusing a key-store write because the ownership record for "+
+			StageKeysSubject+" cannot be read; the fence itself may be broken, nothing was written, "+
+			"and every import, mint and revoke will be refused until the record is repaired and the kernel restarted",
+			"alert", "stage_key_fence_unreadable",
+			"subject", StageKeysSubject,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"err", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "ownership_unavailable",
+			"the "+StageKeysSubject+" ownership record cannot be read; nothing was written: "+err.Error())
+		return false
+	}
+	if rec.Owner == StageOwnerKernel {
+		writeJSONError(w, http.StatusConflict, "kernel_owns_keys",
+			"the kernel owns the key store ("+StageKeysSubject+" is kernel); this route writes nothing")
+		return false
+	}
+	return true
+}
+
 type shareLinkImportRequest struct {
 	Links []ShareLinkImport `json:"links"`
 }
@@ -625,6 +672,9 @@ type shareLinkImportRequest struct {
 // handleShareLinkImport imports one or many links by hash. The batch is
 // validated whole before anything is written, so a bad record imports nothing.
 func (s *Server) handleShareLinkImport(w http.ResponseWriter, r *http.Request) {
+	if !s.stageKeysFenceOpen(w, r) {
+		return
+	}
 	st := s.shareLinkStoreOr503(w)
 	if st == nil {
 		return
@@ -682,6 +732,9 @@ type shareLinkMintResponse struct {
 // regenerated here. The value comes back once, with the same record fields
 // import returns; capacity and supersede errors map exactly as import's do.
 func (s *Server) handleShareLinkMint(w http.ResponseWriter, r *http.Request) {
+	if !s.stageKeysFenceOpen(w, r) {
+		return
+	}
 	st := s.shareLinkStoreOr503(w)
 	if st == nil {
 		return
@@ -754,6 +807,9 @@ func (s *Server) handleShareLinkList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleShareLinkRevoke(w http.ResponseWriter, r *http.Request) {
+	if !s.stageKeysFenceOpen(w, r) {
+		return
+	}
 	st := s.shareLinkStoreOr503(w)
 	if st == nil {
 		return
