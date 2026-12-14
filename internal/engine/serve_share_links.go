@@ -634,6 +634,13 @@ const StageKeysSubject = "group:stage-keys"
 // and no key write can be admitted until it is repaired. A subject never
 // written is python's, so the routes stay open. list and resolve do not call
 // this: they stay open under the fence.
+//
+// Deliberate exemption: pairing (serve_pairing.go) writes the key store
+// in-process, not through these routes. POST /v1/pairing/requests/{code}/approve
+// calls ShareLinkStore.Import, and Revoke when its own ledger append fails;
+// pairing expiry (pruneLocked) revokes an uncollected link. Pairing is a
+// kernel-native writer, so it stays open under the fence, as the importer and
+// the native stage tools do.
 func (s *Server) stageKeysFenceOpen(w http.ResponseWriter, r *http.Request) bool {
 	var (
 		rec StageOwnership

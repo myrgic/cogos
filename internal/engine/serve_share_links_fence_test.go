@@ -261,3 +261,118 @@ func TestStageKeysFence_ReadsAndInProcessWritesStayOpen(t *testing.T) {
 		t.Fatalf("in-process revoke under kernel: %v", err)
 	}
 }
+
+// shareDoRaw posts raw bytes, so a test can send a body that is not JSON.
+func shareDoRaw(t *testing.T, ts *httptest.Server, path, grant, body string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(GrantHeaderName, grant)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+// The fence runs before the body is parsed: under kernel, a malformed or
+// invalid body to import or mint answers 409 kernel_owns_keys, not 400, and
+// writes nothing. With the subject unset the same bodies answer 400, which
+// shows the 409 comes from the fence and not from validation.
+func TestStageKeysFence_KernelRefusesBadBodiesBeforeParse(t *testing.T) {
+	for _, c := range []struct{ name, path, body string }{
+		{"import/not-json", "/v1/stage/keys/import", `{not json`},
+		{"import/empty-links", "/v1/stage/keys/import", `{"links":[]}`},
+		{"import/invalid-record", "/v1/stage/keys/import", `{"links":[{"kind":"share"}]}`},
+		{"mint/not-json", "/v1/stage/keys/mint", `{not json`},
+		{"mint/invalid-record", "/v1/stage/keys/mint", `{"kind":"nope"}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newStageKeysFenceFixture(t)
+			open := shareDoRaw(t, f.ts, c.path, f.grant, c.body)
+			open.Body.Close()
+			if open.StatusCode != http.StatusBadRequest {
+				t.Fatalf("control (subject unset): status %d; want 400", open.StatusCode)
+			}
+			f.setStageKeysOwner(t, StageOwnerKernel)
+			before, appendsBefore := f.storeIDs(), f.appends.Load()
+			resp := shareDoRaw(t, f.ts, c.path, f.grant, c.body)
+			if resp.StatusCode != http.StatusConflict {
+				resp.Body.Close()
+				t.Fatalf("under kernel: status %d; want 409", resp.StatusCode)
+			}
+			if kind := stageKeysErrorType(t, resp); kind != "kernel_owns_keys" {
+				t.Fatalf("under kernel: error type %q; want kernel_owns_keys", kind)
+			}
+			if after := f.storeIDs(); after != before {
+				t.Errorf("store changed: %q -> %q", before, after)
+			}
+			if got := f.appends.Load(); got != appendsBefore {
+				t.Errorf("%d key-store appends; want 0", got-appendsBefore)
+			}
+		})
+	}
+}
+
+// Under kernel, revoking an id that does not exist answers 409, not 404: the
+// fence answers before the store is asked. With the subject unset it is 404.
+func TestStageKeysFence_KernelRevokeUnknownIDIs409(t *testing.T) {
+	f := newStageKeysFenceFixture(t)
+	const path = "/v1/stage/keys/no-such-link/revoke"
+	open := shareDo(t, f.ts, "POST", path, GrantHeaderName, f.grant, nil)
+	open.Body.Close()
+	if open.StatusCode != http.StatusNotFound {
+		t.Fatalf("control (subject unset): status %d; want 404", open.StatusCode)
+	}
+	f.setStageKeysOwner(t, StageOwnerKernel)
+	before, appendsBefore := f.storeIDs(), f.appends.Load()
+	resp := shareDo(t, f.ts, "POST", path, GrantHeaderName, f.grant, nil)
+	if resp.StatusCode != http.StatusConflict {
+		resp.Body.Close()
+		t.Fatalf("under kernel: status %d; want 409", resp.StatusCode)
+	}
+	if kind := stageKeysErrorType(t, resp); kind != "kernel_owns_keys" {
+		t.Fatalf("under kernel: error type %q; want kernel_owns_keys", kind)
+	}
+	if after := f.storeIDs(); after != before {
+		t.Errorf("store changed: %q -> %q", before, after)
+	}
+	if got := f.appends.Load(); got != appendsBefore {
+		t.Errorf("%d key-store appends; want 0", got-appendsBefore)
+	}
+}
+
+// Pairing is a kernel-native writer of the key store and is deliberately
+// exempt from the fence: under kernel ownership, approving a pairing request
+// still issues a live link, while the HTTP import route is refused.
+func TestStageKeysFence_PairingApproveStaysOpenUnderKernel(t *testing.T) {
+	h := newPairingHarness(t)
+	cur, err := h.srv.stageOwnership.Get(StageKeysSubject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.stageOwnership.Set(StageKeysSubject, StageOwnerKernel, cur.Fence, "test", "fence test"); err != nil {
+		t.Fatal(err)
+	}
+	keys := mintScopedTestGrant(t, h.srv, "stage-keys-fence-pairing", ScopeStageKeys)
+	refused := shareDo(t, h.ts, "POST", "/v1/stage/keys/import", GrantHeaderName, keys,
+		shareLinkImportRequest{Links: []ShareLinkImport{shareImport("fence-pairing-http", "stage/room/r9/owner")}})
+	refused.Body.Close()
+	if refused.StatusCode != http.StatusConflict {
+		t.Fatalf("HTTP import under kernel: status %d; want 409", refused.StatusCode)
+	}
+
+	before := h.srv.shareLinks.Len()
+	id, code, secret := h.newRequest(map[string]any{"kind": "device", "name": "tv"})
+	if s, _, raw := h.do("POST", "/v1/pairing/requests/"+code+"/approve", "grant", map[string]any{"actor": "chaz", "role": "owner"}); s != http.StatusOK {
+		t.Fatalf("pairing approve under kernel = %d %s; want 200", s, raw)
+	}
+	if got := h.srv.shareLinks.Len(); got != before+1 {
+		t.Fatalf("store holds %d links after approve; want %d", got, before+1)
+	}
+	_, m, _ := h.do("GET", "/v1/pairing/requests/"+id+"?secret="+secret, "", nil)
+	token, _ := m["token"].(string)
+	if l, ok := h.srv.shareLinks.Resolve(token); !ok || l.Kind != ShareLinkKindDevice {
+		t.Fatalf("approved link does not resolve under kernel: %+v ok=%v", l, ok)
+	}
+}
