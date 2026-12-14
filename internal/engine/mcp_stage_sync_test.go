@@ -1161,3 +1161,97 @@ func TestStageSync_FinalCursorIsRoomRev(t *testing.T) {
 		}
 	}
 }
+
+// A torn final fragment (an append cut short: no trailing newline, not
+// JSON) is skipped with one warning, the table loads with every prior row,
+// and the next append cuts the fragment off so the bucket stays whole. A bad
+// line anywhere else still leaves no table (the room map's rule, #797).
+func TestServerConnectorBindings_TornFinalLine(t *testing.T) {
+	logs := captureLog(t)
+	root := t.TempDir()
+	st := openServerConnectorBindings(root, []byte(syncHMACKey))
+	for _, id := range []string{"CW-0D01", "CW-0D02", "CW-0D03"} {
+		if _, err := st.Import(ConnectorBindingImport{IDHash: st.IDHash(id), Room: syncPyRoom, LastUsedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := connectorBindingsLedgerPath(root)
+	whole, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	torn := `{"hashed_payload": {"type": "connector.binding.impor`
+	if err := os.WriteFile(path, append(append([]byte(nil), whole...), torn...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	again := openServerConnectorBindings(root, []byte(syncHMACKey))
+	if again == nil {
+		t.Fatal("a torn final fragment must not drop the table")
+	}
+	for _, id := range []string{"CW-0D01", "CW-0D02", "CW-0D03"} {
+		if _, err := again.Resolve(id, ConnectorBindingCaller{}); err != nil {
+			t.Errorf("%s after a torn tail: %v", id, err)
+		}
+	}
+	if l := logs.lines("torn final fragment (no trailing newline"); len(l) != 1 || !strings.Contains(l[0], "level=WARN") || !strings.Contains(l[0], "line=4") {
+		t.Errorf("torn-tail warning = %v", l)
+	}
+	// The next append cuts the fragment, so the bucket replays whole again.
+	if _, err := again.Import(ConnectorBindingImport{IDHash: again.IDHash("CW-0D04"), Room: syncPyRoom, LastUsedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	if bytes.Contains(raw, []byte("connector.binding.impor\"")) || bytes.Contains(raw, []byte(torn)) {
+		t.Error("the torn fragment is still in the bucket after the next append")
+	}
+	third := openServerConnectorBindings(root, []byte(syncHMACKey))
+	if third == nil || third.Len() != 4 {
+		t.Fatalf("after the cut and an append: table %v", third)
+	}
+
+	// The same fragment in the middle (newline-terminated, a whole line after
+	// it): fail closed.
+	mid := append(append(append([]byte(nil), whole...), torn+"\n"...), whole[bytes.IndexByte(whole, '\n')+1:]...)
+	if err := os.WriteFile(path, mid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if bad := openServerConnectorBindings(root, []byte(syncHMACKey)); bad != nil {
+		t.Error("a bad line before the end must leave no table")
+	}
+	if l := logs.lines("cannot be replayed whole"); len(l) != 1 || !strings.Contains(l[0], "line 4 does not parse") {
+		t.Errorf("fail-closed error = %v", l)
+	}
+}
+
+// The per-seat refusal record holds at most stageBindingRefusalMax times,
+// however many refusals arrive in one window, and the threshold behaves the
+// same as with every time kept.
+func TestStageBinding_RefusalRecordIsBounded(t *testing.T) {
+	var th stageRefusalThrottle
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	held := 0
+	for i := 0; i < 1000; i++ {
+		hold, _, release := th.refuse("s", now.Add(time.Duration(i)*time.Millisecond))
+		if hold {
+			held++
+			release()
+		}
+	}
+	if n := len(th.seats["s"].times); n != stageBindingRefusalMax {
+		t.Fatalf("record holds %d times, want %d", n, stageBindingRefusalMax)
+	}
+	if held != 1000-stageBindingRefusalMax {
+		t.Errorf("%d refusals held, want %d", held, 1000-stageBindingRefusalMax)
+	}
+	// 59 s after the last refusal the seat is still past the threshold; a
+	// window after it, it is not.
+	if hold, _, release := th.refuse("s", now.Add(time.Second+59*time.Second)); !hold {
+		t.Error("still inside the window of the newest refusals: want held")
+	} else {
+		release()
+	}
+	if hold, _, _ := th.refuse("s", now.Add(3*stageBindingRefusalWindow)); hold {
+		t.Error("a window after the last refusal: want not held")
+	}
+}

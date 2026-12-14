@@ -74,7 +74,7 @@
 package engine
 
 import (
-	"bufio"
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -82,10 +82,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 )
@@ -267,7 +267,10 @@ type ConnectorBindingStore struct {
 	hmacKey         []byte
 	workspaceRoot   string
 	appendEvent     identityGrantAppendFunc
-	now             func() time.Time
+	// tornAt is where a torn final fragment found at replay starts (cut
+	// before the next append); -1 when there is none.
+	tornAt int64
+	now    func() time.Time
 }
 
 // NewConnectorBindingStore returns an empty table. hmacKey is the vaulted
@@ -286,6 +289,7 @@ func NewConnectorBindingStore(workspaceRoot string, hmacKey []byte) (*ConnectorB
 		// Events are not published: they carry nothing a subscriber reads.
 		appendEvent: appendReservedLedgerEvent,
 		now:         func() time.Time { return time.Now().UTC() },
+		tornAt:      -1,
 	}, nil
 }
 
@@ -659,6 +663,16 @@ func (st *ConnectorBindingStore) appendLocked(eventType string, data map[string]
 	if st.workspaceRoot == "" {
 		return nil
 	}
+	if st.tornAt >= 0 {
+		// A torn final fragment found at replay goes before the ledger's
+		// newline can bury it mid-file. st.mu is held: no other append of
+		// this store is in flight.
+		if err := connectorBindingsCutTornTail(connectorBindingsLedgerPath(st.workspaceRoot), st.tornAt); err != nil {
+			return fmt.Errorf("cut torn final fragment: %w", err)
+		}
+		slog.Warn("connector-bindings: cut a torn final fragment off the bucket before appending", "bytes_kept", st.tornAt)
+		st.tornAt = -1
+	}
 	env := &EventEnvelope{
 		HashedPayload: EventPayload{
 			Type:      eventType,
@@ -669,6 +683,27 @@ func (st *ConnectorBindingStore) appendLocked(eventType string, data map[string]
 		Metadata: EventMetadata{Source: "connector-bindings"},
 	}
 	return st.appendEvent(st.workspaceRoot, connectorBindingsLedgerSession, env)
+}
+
+func connectorBindingsLedgerPath(workspaceRoot string) string {
+	return filepath.Join(workspaceRoot, ".cog", "ledger", connectorBindingsLedgerSession, "events.jsonl")
+}
+
+// connectorBindingsCutTornTail truncates the bucket to bodyLen and fsyncs it.
+func connectorBindingsCutTornTail(path string, bodyLen int64) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(bodyLen); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func parseRFC3339NanoLenient(v interface{}) time.Time {
@@ -727,26 +762,46 @@ func rebuildConnectorBindingStore(workspaceRoot string, hmacKey []byte, clock fu
 	if err != nil || workspaceRoot == "" {
 		return st, bad, err
 	}
-	path := filepath.Join(workspaceRoot, ".cog", "ledger", connectorBindingsLedgerSession, "events.jsonl")
-	f, err := os.Open(path)
+	path := connectorBindingsLedgerPath(workspaceRoot)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return st, bad, nil
 		}
-		return st, bad, fmt.Errorf("open connector-bindings ledger: %w", err)
+		return st, bad, fmt.Errorf("read connector-bindings ledger: %w", err)
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	n := 0
-	for sc.Scan() {
-		n++
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	// The torn-tail rule of the room map (stage_room_map.go): bytes after the
+	// last newline that are not JSON are the trace of an append cut short by
+	// a crash. That append never returned success and no reader saw it, so
+	// the fragment is skipped with one warning and cut off before this
+	// store's next append (the ledger would otherwise end it with a newline
+	// and leave an unreadable line mid-file). Every other bad line is
+	// reported as malformed, final ones included.
+	body, tail := raw, []byte(nil)
+	if i := bytes.LastIndexByte(raw, '\n'); i < len(raw)-1 {
+		body, tail = raw[:i+1], raw[i+1:]
+	}
+	lines := bytes.Split(body, []byte("\n"))
+	if len(body) > 0 {
+		lines = lines[:len(lines)-1] // Split yields one empty element after the final newline
+	}
+	if trimmed := bytes.TrimSpace(tail); len(trimmed) > 0 {
+		if json.Valid(trimmed) {
+			lines = append(lines, trimmed) // a whole event still waiting for its newline
+		} else {
+			st.tornAt = int64(len(body))
+			slog.Warn("connector-bindings: ignoring a torn final fragment (no trailing newline, not JSON); the next append cuts it off",
+				"path", path, "line", len(lines)+1, "bytes", len(tail))
+		}
+	}
+	for i, rawLine := range lines {
+		n := i + 1
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
 			continue
 		}
 		var env EventEnvelope
-		if err := json.Unmarshal([]byte(line), &env); err != nil {
+		if err := json.Unmarshal(line, &env); err != nil {
 			if bad == "" {
 				bad = fmt.Sprintf("line %d does not parse", n)
 			}
@@ -755,9 +810,6 @@ func rebuildConnectorBindingStore(workspaceRoot string, hmacKey []byte, clock fu
 		if why := st.applyLedgerEvent(&env); why != "" && bad == "" {
 			bad = fmt.Sprintf("line %d (%s): %s", n, env.HashedPayload.Type, why)
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return st, bad, fmt.Errorf("scan connector-bindings ledger: %w", err)
 	}
 	now := st.now()
 	for h, b := range st.byHash {

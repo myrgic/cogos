@@ -120,7 +120,7 @@ const (
 var stageBindingRefusalDelay = 2 * time.Second
 
 type stageRefusalSeat struct {
-	times    []time.Time
+	times    []time.Time // the newest refusals, oldest first, at most stageBindingRefusalMax
 	loggedAt time.Time
 	held     int // refusals being held right now
 }
@@ -165,7 +165,15 @@ func (t *stageRefusalThrottle) refuse(seat string, now time.Time) (hold, logIt b
 	}
 	t.prune(s, now)
 	over := len(s.times) >= stageBindingRefusalMax
-	s.times = append(s.times, now)
+	// Only the newest stageBindingRefusalMax refusals are kept: "at least Max
+	// refusals in the window" is "the Max-th newest is in the window", so
+	// dropping the oldest changes nothing and bounds the slice (and prune).
+	if over {
+		copy(s.times, s.times[1:])
+		s.times[len(s.times)-1] = now
+	} else {
+		s.times = append(s.times, now)
+	}
 	if !over || s.held >= stageBindingRefusalHeldMax {
 		return false, false, nil
 	}
