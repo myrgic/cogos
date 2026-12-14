@@ -54,6 +54,13 @@
 // _BINDINGS_REFRESH_SAVE_S. A restart can therefore lose up to five minutes
 // of sliding on a binding, which shortens its life and never lengthens it.
 //
+// Attempt lifecycle (Amendment 1 §5.6): every imported row carries the id of
+// the import attempt that wrote it ("" when untagged). An importer that
+// rolls back calls RetireAttempt, which removes that attempt's rows and
+// refuses it any further import. A new attempt calls StaleUnits first and
+// must see 0; live rows of other attempts, and untagged rows, block it.
+// RetireUntagged clears the untagged rows. Expired rows are never counted.
+//
 // Candidate only: nothing in the server constructs this store yet. Minting
 // new (KB-) bindings is a later slice (§6, "New bindings"); CW- ids are never
 // minted again, so this table only imports, resolves and slides.
@@ -99,12 +106,23 @@ var (
 	ErrConnectorBindingsAtCapacity = errors.New("connector binding table at capacity")
 	// ErrConnectorBindingsLedgerAppendFailed maps to 503; memory is untouched.
 	ErrConnectorBindingsLedgerAppendFailed = errors.New("connector-bindings ledger append failed")
+	// ErrConnectorBindingStaleAttempt refuses an import whose id is held live
+	// by a different import attempt. Nothing is written.
+	ErrConnectorBindingStaleAttempt = errors.New("connector binding held live by another import attempt")
+	// ErrConnectorBindingAttemptRetired refuses an import under an attempt
+	// that was rolled back. Nothing is written.
+	ErrConnectorBindingAttemptRetired = errors.New("connector binding import attempt was retired")
+	// ErrConnectorBindingAttemptInvalid refuses a malformed attempt id.
+	ErrConnectorBindingAttemptInvalid = errors.New("connector binding attempt id must be 8 to 64 lowercase hex characters")
 )
 
 var (
 	connectorBindingHashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	// The Python Stage's ids: f"CW-{secrets.token_hex(2).upper()}".
 	connectorBindingIDRe = regexp.MustCompile(`^CW-[0-9A-F]{4}$`)
+	// Import attempt ids are lowercase hex. Empty means "no attempt" and is
+	// accepted by Import but never retired.
+	connectorBindingAttemptRe = regexp.MustCompile(`^[0-9a-f]{8,64}$`)
 )
 
 // ConnectorBinding is one row. IDHash is the HMAC of the id, never the id.
@@ -116,6 +134,7 @@ type ConnectorBinding struct {
 	Guest      string // guest person id when a guest connector attached; "" otherwise
 	Session    string // the attach call's optional session label
 	BoardHash  string // last board digest sent to this binding (stage_sync), carried as data
+	Attempt    string // the import attempt that wrote the row; "" = untagged (§5.6)
 	CreatedAt  time.Time
 	LastUsedAt time.Time
 	// persistedAt is the LastUsedAt the ledger last recorded.
@@ -158,11 +177,17 @@ type ConnectorBindingImport struct {
 	// LastUsedAt is Python's `ts`, the last use (or the attach, if never
 	// used since). Its expiry is LastUsedAt + TTL, carried over unchanged.
 	LastUsedAt time.Time `json:"last_used_at"`
+	// Attempt is the importer's attempt id (§5.6). "" for callers that do not
+	// track attempts; otherwise lowercase hex, 8 to 64 characters.
+	Attempt string `json:"attempt,omitempty"`
 }
 
 func (in *ConnectorBindingImport) validate() error {
 	if !connectorBindingHashRe.MatchString(in.IDHash) {
 		return fmt.Errorf("id_hmac must be 64 lowercase hex characters (HMAC-SHA256 of the binding id)")
+	}
+	if in.Attempt != "" && !connectorBindingAttemptRe.MatchString(in.Attempt) {
+		return fmt.Errorf("attempt: %w", ErrConnectorBindingAttemptInvalid)
 	}
 	// The shared Stage room-id rule (stage_ownership.go); every room_id in the
 	// live snapshot matches it.
@@ -183,12 +208,13 @@ func (in *ConnectorBindingImport) validate() error {
 
 // ConnectorBindingStore is the in-memory, ledger-backed table.
 type ConnectorBindingStore struct {
-	mu            sync.RWMutex
-	byHash        map[string]*ConnectorBinding
-	hmacKey       []byte
-	workspaceRoot string
-	appendEvent   identityGrantAppendFunc
-	now           func() time.Time
+	mu              sync.RWMutex
+	byHash          map[string]*ConnectorBinding
+	retiredAttempts map[string]bool // attempts rolled back by RetireAttempt; never written again
+	hmacKey         []byte
+	workspaceRoot   string
+	appendEvent     identityGrantAppendFunc
+	now             func() time.Time
 }
 
 // NewConnectorBindingStore returns an empty table. hmacKey is the vaulted
@@ -199,9 +225,10 @@ func NewConnectorBindingStore(workspaceRoot string, hmacKey []byte) (*ConnectorB
 		return nil, fmt.Errorf("connector bindings: the HMAC key must be at least 16 bytes")
 	}
 	return &ConnectorBindingStore{
-		byHash:        make(map[string]*ConnectorBinding),
-		hmacKey:       append([]byte(nil), hmacKey...),
-		workspaceRoot: workspaceRoot,
+		byHash:          make(map[string]*ConnectorBinding),
+		retiredAttempts: make(map[string]bool),
+		hmacKey:         append([]byte(nil), hmacKey...),
+		workspaceRoot:   workspaceRoot,
 		// The bucket is reserved (ledger.go), so only this path writes it.
 		// Events are not published: they carry nothing a subscriber reads.
 		appendEvent: appendReservedLedgerEvent,
@@ -221,14 +248,30 @@ func (st *ConnectorBindingStore) IDHash(id string) string {
 // digest and last use unchanged, so its expiry is the one it had on Python.
 // A binding already idle past the TTL is refused with
 // ErrConnectorBindingExpired and nothing is written (§6: "A binding already
-// expired at the stop is not imported"). Idempotent by HMAC: re-importing a
-// live binding returns the row already held and writes nothing, so an
-// interrupted import re-runs as is (§5.6).
+// expired at the stop is not imported"). An import under a retired attempt
+// is refused with ErrConnectorBindingAttemptRetired before the expiry check,
+// so it gets that error even when the row would also be expired.
+//
+// Re-importing a live row under the same attempt returns the row already
+// held and writes nothing, so an interrupted import re-runs as is (§5.6).
+// An import whose attempt differs from a live row's attempt is refused with
+// ErrConnectorBindingStaleAttempt. This includes an import with an empty
+// attempt over a live tagged row: that used to be idempotent before attempt
+// tags existed, and is refused now.
 func (st *ConnectorBindingStore) Import(in ConnectorBindingImport) (*ConnectorBinding, error) {
 	if err := in.validate(); err != nil {
 		return nil, err
 	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	now := st.now()
+	// A rolled-back attempt can never write again. This check comes before
+	// the expiry check. The empty attempt is never in this set (RetireAttempt
+	// refuses it).
+	if st.retiredAttempts[in.Attempt] {
+		return nil, ErrConnectorBindingAttemptRetired
+	}
 	lastUsed := in.LastUsedAt.UTC()
 	if now.Sub(lastUsed) > ConnectorBindingTTL {
 		return nil, ErrConnectorBindingExpired
@@ -239,9 +282,12 @@ func (st *ConnectorBindingStore) Import(in ConnectorBindingImport) (*ConnectorBi
 		lastUsed = now
 	}
 
-	st.mu.Lock()
-	defer st.mu.Unlock()
 	if cur, ok := st.byHash[in.IDHash]; ok && !cur.expired(now) {
+		// The same attempt (both empty included) keeps the idempotent
+		// behaviour; another attempt's live row is not silently reused (§5.6).
+		if cur.Attempt != in.Attempt {
+			return nil, ErrConnectorBindingStaleAttempt
+		}
 		return cur, nil
 	}
 	if _, ok := st.byHash[in.IDHash]; !ok && len(st.byHash) >= maxConnectorBindings {
@@ -252,7 +298,7 @@ func (st *ConnectorBindingStore) Import(in ConnectorBindingImport) (*ConnectorBi
 	}
 	b := &ConnectorBinding{
 		IDHash: in.IDHash, Room: in.Room, Client: in.Client, Guest: in.Guest,
-		Session: in.Session, BoardHash: in.BoardHash,
+		Session: in.Session, BoardHash: in.BoardHash, Attempt: in.Attempt,
 		CreatedAt: now, LastUsedAt: lastUsed,
 	}
 	b.persistedAt = b.LastUsedAt
@@ -326,6 +372,122 @@ func (st *ConnectorBindingStore) evictExpiredLocked(now time.Time) {
 	}
 }
 
+// RetireAttempt rolls back one import attempt: every row it wrote, live or
+// expired, leaves the table, and the attempt can never import again. The
+// ledger keeps its history. Retirement is a state event, not a rewrite.
+//
+// Write-ahead: ONE connector.binding.attempt_retired event is appended first,
+// and memory changes only if that append succeeds (otherwise the error wraps
+// ErrConnectorBindingsLedgerAppendFailed and nothing changes). Retiring an
+// attempt already retired returns 0 and writes nothing.
+//
+// The returned count, and the event's "count", include expired rows still in
+// the table. After a crash between the append and the memory change, a retry
+// returns 0, so a caller must not read 0 as "this attempt wrote nothing".
+// Retiring an attempt that has no rows still appends the event and marks the
+// attempt retired, on purpose, so a write still in flight for that attempt is
+// refused.
+//
+// One-way ledger format: a binary older than this change ignores
+// connector.binding.attempt_retired, connector.binding.untagged_retired and
+// the "attempt" field. If the kernel is downgraded after a retire, retired
+// rows replay as live. Do not run an older binary against a connector-bindings
+// ledger that holds a retire event; roll forward instead.
+func (st *ConnectorBindingStore) RetireAttempt(attempt string) (int, error) {
+	if !connectorBindingAttemptRe.MatchString(attempt) {
+		return 0, fmt.Errorf("retire: %w", ErrConnectorBindingAttemptInvalid)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.retiredAttempts[attempt] {
+		return 0, nil
+	}
+	n := 0
+	for _, b := range st.byHash {
+		if b.Attempt == attempt {
+			n++
+		}
+	}
+	now := st.now()
+	data := map[string]interface{}{"attempt": attempt, "count": n}
+	if err := st.appendLocked("connector.binding.attempt_retired", data, now); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrConnectorBindingsLedgerAppendFailed, err)
+	}
+	for h, b := range st.byHash {
+		if b.Attempt == attempt {
+			delete(st.byHash, h)
+		}
+	}
+	st.retiredAttempts[attempt] = true
+	return n, nil
+}
+
+// RetireUntagged removes every untagged row ("" attempt), live or expired,
+// and returns how many it removed. Write-ahead like RetireAttempt: one
+// connector.binding.untagged_retired event with {"count": n} is appended
+// first, and memory changes only if that append succeeds. With no untagged
+// rows it appends nothing and returns 0, nil.
+//
+// Unlike RetireAttempt it marks nothing: later untagged imports are still
+// accepted. The one-way ledger note on RetireAttempt applies here too.
+func (st *ConnectorBindingStore) RetireUntagged() (int, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	n := 0
+	for _, b := range st.byHash {
+		if b.Attempt == "" {
+			n++
+		}
+	}
+	if n == 0 {
+		return 0, nil
+	}
+	now := st.now()
+	data := map[string]interface{}{"count": n}
+	if err := st.appendLocked("connector.binding.untagged_retired", data, now); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrConnectorBindingsLedgerAppendFailed, err)
+	}
+	for h, b := range st.byHash {
+		if b.Attempt == "" {
+			delete(st.byHash, h)
+		}
+	}
+	return n, nil
+}
+
+// StaleUnits counts the LIVE rows (not expired) whose attempt differs from
+// attempt. Untagged rows count as different from any non-empty attempt, so
+// they block every attempt until RetireUntagged removes them. This is this
+// store's contribution to stage_global_units.stale_global_units: an importer
+// starting attempt attempt must find 0.
+func (st *ConnectorBindingStore) StaleUnits(attempt string) int {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := st.now()
+	n := 0
+	for _, b := range st.byHash {
+		if !b.expired(now) && b.Attempt != attempt {
+			n++
+		}
+	}
+	return n
+}
+
+// LiveByAttempt counts the live rows per attempt, for reporting. Untagged
+// rows are under the key "".
+func (st *ConnectorBindingStore) LiveByAttempt() map[string]int {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := st.now()
+	out := make(map[string]int)
+	for _, b := range st.byHash {
+		if !b.expired(now) {
+			out[b.Attempt]++
+		}
+	}
+	return out
+}
+
 // ─── ledger ──────────────────────────────────────────────────────────────────
 
 func bindingData(b *ConnectorBinding) map[string]interface{} {
@@ -336,6 +498,7 @@ func bindingData(b *ConnectorBinding) map[string]interface{} {
 		"guest":        b.Guest,
 		"session":      b.Session,
 		"board_hash":   b.BoardHash,
+		"attempt":      b.Attempt,
 		"created_at":   b.CreatedAt.Format(time.RFC3339Nano),
 		"last_used_at": b.LastUsedAt.Format(time.RFC3339Nano),
 	}
@@ -373,7 +536,17 @@ func parseRFC3339NanoLenient(v interface{}) time.Time {
 // missing file is an empty table; malformed lines are skipped. Rows already
 // expired are dropped, and a last use later than now is clamped to now.
 func RebuildConnectorBindingStoreFromLedger(workspaceRoot string, hmacKey []byte) (*ConnectorBindingStore, error) {
+	return rebuildConnectorBindingStoreAt(workspaceRoot, hmacKey, nil)
+}
+
+// rebuildConnectorBindingStoreAt is the replay with an injectable clock. A nil
+// now means the wall clock. Tests use it so the clamp and eviction at replay
+// see the same time as the rest of the test.
+func rebuildConnectorBindingStoreAt(workspaceRoot string, hmacKey []byte, clock func() time.Time) (*ConnectorBindingStore, error) {
 	st, err := NewConnectorBindingStore(workspaceRoot, hmacKey)
+	if err == nil && clock != nil {
+		st.now = clock
+	}
 	if err != nil || workspaceRoot == "" {
 		return st, err
 	}
@@ -418,15 +591,46 @@ func RebuildConnectorBindingStoreFromLedger(workspaceRoot string, hmacKey []byte
 func (st *ConnectorBindingStore) applyLedgerEvent(env *EventEnvelope) {
 	d := env.HashedPayload.Data
 	str := func(k string) string { s, _ := d[k].(string); return s }
+	// The retirement events name an attempt or the untagged set, not a row,
+	// so they are handled before the id_hmac check. attempt_retired removes
+	// the rows that attempt had at this point in the log and marks it retired
+	// for later imports. untagged_retired removes the untagged rows present
+	// at this point; it marks nothing.
+	switch env.HashedPayload.Type {
+	case "connector.binding.attempt_retired":
+		a := str("attempt")
+		if !connectorBindingAttemptRe.MatchString(a) {
+			return
+		}
+		for h, b := range st.byHash {
+			if b.Attempt == a {
+				delete(st.byHash, h)
+			}
+		}
+		st.retiredAttempts[a] = true
+		return
+	case "connector.binding.untagged_retired":
+		for h, b := range st.byHash {
+			if b.Attempt == "" {
+				delete(st.byHash, h)
+			}
+		}
+		return
+	}
 	h := str("id_hmac")
 	if !connectorBindingHashRe.MatchString(h) {
 		return
 	}
 	switch env.HashedPayload.Type {
 	case "connector.binding.imported":
+		// An import written under an attempt that was later retired is not
+		// replayed: a retired attempt never holds a row.
+		if st.retiredAttempts[str("attempt")] {
+			return
+		}
 		b := &ConnectorBinding{
 			IDHash: h, Room: str("room_id"), Client: str("client"), Guest: str("guest"),
-			Session: str("session"), BoardHash: str("board_hash"),
+			Session: str("session"), BoardHash: str("board_hash"), Attempt: str("attempt"),
 			CreatedAt:  parseRFC3339NanoLenient(d["created_at"]),
 			LastUsedAt: parseRFC3339NanoLenient(d["last_used_at"]),
 		}
