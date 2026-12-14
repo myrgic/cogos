@@ -1069,6 +1069,15 @@ func TestStageBinding_RefusalThrottle(t *testing.T) {
 // and attaches nothing; other seats are unaffected; a lapsed binding frees a
 // place.
 func TestConnectorBindingStore_SeatCapOnMints(t *testing.T) {
+	// CN-C9: the cap must sit well above one client's real daily use (62
+	// bindings in 24 h for cog-duet, 41 live for ChatGPT), and several seats
+	// at the cap must still fit in the table.
+	if maxConnectorBindingsPerSeat < 8*62 {
+		t.Fatalf("per-seat cap %d is too close to cog-duet's 62 bindings a day", maxConnectorBindingsPerSeat)
+	}
+	if maxConnectorBindings/maxConnectorBindingsPerSeat < 10 {
+		t.Fatalf("only %d seats at the cap fit in the table", maxConnectorBindings/maxConnectorBindingsPerSeat)
+	}
 	f := newSyncFixture(t)
 	f.flip()
 	logs := captureLog(t)

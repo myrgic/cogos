@@ -104,9 +104,15 @@ const connectorBindingTouchPersistEvery = 5 * time.Minute
 const maxConnectorBindings = 10000
 
 // maxConnectorBindingsPerSeat bounds the live KB- bindings one seat may hold,
-// so no seat can fill the table (200 seats at the cap are still under
-// maxConnectorBindings).
-const maxConnectorBindingsPerSeat = 50
+// so no seat can fill the table. A seat is coarse: every chat of one OAuth
+// client shares client:<client_id>, and on the Python Stage cog-duet minted
+// 62 bindings in 24 h and ChatGPT peaked at 41 live (cutover readiness audit,
+// CN-C9), so a cap of 50 would have refused attach_room within a day of the
+// flip. 500 is about 8x the busiest client. Twenty seats at the cap fill
+// maxConnectorBindings; the Stage has a handful of seats (claude-web's key
+// link and OAuth seat, cog-duet, ChatGPT, the guest), and expired rows are
+// evicted when the table is full.
+const maxConnectorBindingsPerSeat = 500
 
 var (
 	// ErrConnectorBindingUnknown is every refusal of a binding: missing,
