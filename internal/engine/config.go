@@ -304,6 +304,11 @@ type Config struct {
 	// (`approval.native`, serve_approval_native.go). Default off; off, its
 	// routes do not exist.
 	ApprovalNative bool
+	// ApprovalRootDevices are the share-link ids of the owner's own paired
+	// screens (`approval.root_devices`, approval_device_trust.go): the roots
+	// a device's pairing chain must reach for it to answer approvals or OAuth
+	// consent as the owner. Empty: no device is trusted.
+	ApprovalRootDevices []string
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.

@@ -231,10 +231,10 @@ func TestHermesACPDriver_CancelAndSingleTurn(t *testing.T) {
 	if !strings.Contains(string(end.Data), `"stop_reason":"cancelled"`) {
 		t.Fatalf("turn_end = %s", end.Data)
 	}
-	if err := s.SetMode(context.Background(), "accept_edits"); err != nil {
+	if err := s.SetMode(context.Background(), "plan"); err != nil {
 		t.Fatal(err)
 	}
-	if s.Info().Mode != "accept_edits" {
+	if s.Info().Mode != "plan" {
 		t.Fatalf("mode = %q", s.Info().Mode)
 	}
 }
@@ -291,7 +291,7 @@ func TestHermesACPDriver_SetModelSurvivesCrashRestart(t *testing.T) {
 	if err := s.SetModel(context.Background(), "custom:cogos:sentinel-model-777"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetMode(context.Background(), "accept_edits"); err != nil {
+	if err := s.SetMode(context.Background(), "plan"); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.Info().Model; got != "custom:cogos:sentinel-model-777" {
@@ -316,7 +316,7 @@ func TestHermesACPDriver_SetModelSurvivesCrashRestart(t *testing.T) {
 	}
 	waitEvent(t, s, ev.Seq, func(ev ManagedSessionEvent) bool {
 		return ev.Kind == MSEventSessionUpdate &&
-			strings.Contains(string(ev.Data), "settings:mode=accept_edits:model=custom:cogos:sentinel-model-777")
+			strings.Contains(string(ev.Data), "settings:mode=plan:model=custom:cogos:sentinel-model-777")
 	})
 }
 

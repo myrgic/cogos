@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	acp "github.com/coder/acp-go-sdk"
 )
@@ -324,5 +325,91 @@ func TestImportPythonHolds(t *testing.T) {
 	}
 	if _, err := ImportPythonHolds([]byte(`[]`)); err == nil {
 		t.Fatal("non-object accepted")
+	}
+}
+
+// L4: a refusal records bounded values, and is recorded without the broker
+// lock (a slow ledger does not stall other holds).
+func TestRefusalBoundedAndRecordedOutsideTheLock(t *testing.T) {
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	var evs []Event
+	rec := RecorderFunc(func(e Event) error {
+		if e.Outcome == OutcomeRefused {
+			<-gate
+		}
+		mu.Lock()
+		evs = append(evs, e)
+		mu.Unlock()
+		return nil
+	})
+	b := NewBroker(Config{Owner: owner, Recorder: rec, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h, _ := b.Raise(json.RawMessage(sampleRequest))
+	huge := strings.Repeat("x", 1<<20)
+	done := make(chan error, 1)
+	go func() {
+		r := ownerAnswer(h, huge)
+		r.ContentHash = huge
+		_, err := b.Answer(r)
+		done <- err
+	}()
+	// While the refusal's record is blocked, the broker still answers.
+	got := make(chan bool, 1)
+	go func() { _, ok := b.Get(h.ID); got <- ok }()
+	select {
+	case ok := <-got:
+		if !ok {
+			t.Fatal("hold vanished")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the broker lock was held across a refusal's ledger write")
+	}
+	close(gate)
+	err := <-done
+	var re *RefusalError
+	if !errors.As(err, &re) || re.Code != CodeHashMismatch || len(re.Reason) > 512 {
+		t.Fatalf("err = %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	last := evs[len(evs)-1]
+	if len(last.OptionID) > 200 || len(last.ContentHash) > 200 || !strings.Contains(last.ContentHash, "1048576 bytes, sha256:") {
+		t.Fatalf("recorded unbounded values: option %d bytes, hash %d bytes", len(last.OptionID), len(last.ContentHash))
+	}
+	if bounded("short") != "short" {
+		t.Fatal("bounded changed a short value")
+	}
+	if b := bounded(string([]byte{0xff, 'a'})); !strings.Contains(b, "sha256:") || !utf8.ValidString(b) {
+		t.Fatalf("invalid UTF-8 not bounded: %q", b)
+	}
+}
+
+// N5: an accepted answer that did not reach the agent is recorded once with
+// released=false; a hold that was not consumed records nothing.
+func TestNoteUnreleased(t *testing.T) {
+	b, rec, _ := newTestBroker(t)
+	h, _ := b.Raise(json.RawMessage(sampleRequest))
+	before := len(rec.evs)
+	b.NoteUnreleased(h.ID, "x") // held: nothing
+	if len(rec.evs) != before {
+		t.Fatal("recorded for a hold that was not consumed")
+	}
+	if _, err := b.Answer(ownerAnswer(h, "allow")); err != nil {
+		t.Fatal(err)
+	}
+	b.NoteUnreleased(h.ID, "the request was cancelled before the answer reached the agent")
+	b.NoteUnreleased(h.ID, "again")
+	ev := rec.last()
+	if ev.Outcome != OutcomeUnreleased || ev.Released == nil || *ev.Released || ev.HoldID != h.ID {
+		t.Fatalf("event = %+v", ev)
+	}
+	n := 0
+	for _, e := range rec.evs {
+		if e.Outcome == OutcomeUnreleased {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d unreleased events, want 1", n)
 	}
 }

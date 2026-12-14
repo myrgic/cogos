@@ -183,10 +183,10 @@ func TestManagedSessionHTTP_FullFlowWithReplay(t *testing.T) {
 	}
 
 	// Live tail on the same socket: mode change + cancel.
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/mode", map[string]any{"mode_id": "dont_ask"}, nil); code != http.StatusOK {
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/mode", map[string]any{"mode_id": "plan"}, nil); code != http.StatusOK {
 		t.Fatalf("mode = %d", code)
 	}
-	if f := wsRead(t, c2); f.Kind != MSEventSessionUpdate || !strings.Contains(string(f.Data), "dont_ask") || f.Seq != next {
+	if f := wsRead(t, c2); f.Kind != MSEventSessionUpdate || !strings.Contains(string(f.Data), "plan") || f.Seq != next {
 		t.Fatalf("live frame = %+v", f)
 	}
 	msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/prompt", map[string]any{"prompt": []any{map[string]any{"type": "text", "text": "slow"}}}, nil)

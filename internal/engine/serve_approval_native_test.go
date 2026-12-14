@@ -30,17 +30,19 @@ const (
 	approvalOtherToken  = "approval-other-person-device"
 	approvalGuestToken  = "approval-owner-guest-role-device"
 	approvalShareToken  = "approval-room-share-link"
+	approvalMirrorToken = "approval-owner-device-imported-under-a-grant"
 	approvalSampleParam = `{"sessionId":"sess-1","toolCall":{"toolCallId":"tc-1","title":"write file"},` +
 		`"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}`
 )
 
 type approvalEnv struct {
-	srv   *Server
-	ts    *httptest.Server
-	root  string
-	owner *ShareLink
-	other *ShareLink
-	guest *ShareLink
+	srv    *Server
+	ts     *httptest.Server
+	root   string
+	owner  *ShareLink // a configured root (approval.root_devices)
+	other  *ShareLink
+	guest  *ShareLink
+	mirror *ShareLink // owner-shaped, imported under a grant: not trusted
 }
 
 func newApprovalEnv(t *testing.T, on bool) *approvalEnv {
@@ -51,6 +53,12 @@ func newApprovalEnv(t *testing.T, on bool) *approvalEnv {
 // newApprovalEnvWith runs pre on the workspace root before the server boots.
 func newApprovalEnvWith(t *testing.T, on bool, pre func(root string)) *approvalEnv {
 	t.Helper()
+	return newApprovalEnvCfg(t, on, pre, nil)
+}
+
+// newApprovalEnvCfg also lets the caller change the config before boot.
+func newApprovalEnvCfg(t *testing.T, on bool, pre func(root string), mut func(*Config)) *approvalEnv {
+	t.Helper()
 	root := makeWorkspace(t)
 	if pre != nil {
 		pre(root)
@@ -58,6 +66,9 @@ func newApprovalEnvWith(t *testing.T, on bool, pre func(root string)) *approvalE
 	cfg := makeConfig(t, root)
 	cfg.WriteRouteGrantAuthDisabled = false
 	cfg.ApprovalNative = on
+	if mut != nil {
+		mut(cfg)
+	}
 	srv := NewServer(cfg, makeNucleus("Test", "unit-tester"), NewProcess(cfg, makeNucleus("Test", "unit-tester")))
 	e := &approvalEnv{srv: srv, root: root}
 	imp := func(token string, in ShareLinkImport) *ShareLink {
@@ -71,10 +82,22 @@ func newApprovalEnvWith(t *testing.T, on bool, pre func(root string)) *approvalE
 		}
 		return l
 	}
-	e.owner = imp(approvalOwnerToken, ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/owner", Actor: oauthActor, Role: "owner"})
+	e.owner = imp(approvalOwnerToken, ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/owner", Actor: oauthActor, Role: "owner",
+		Scope: append([]string(nil), defaultDeviceLinkScope...)})
 	e.other = imp(approvalOtherToken, ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/other", Actor: "vroku", Role: "owner"})
 	e.guest = imp(approvalGuestToken, ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/guest", Actor: oauthActor, Role: "guest"})
 	imp(approvalShareToken, ShareLinkImport{Kind: ShareLinkKindShare, Surface: "stage/room/r1", Actor: oauthActor, Role: "owner", Room: "r1", Scope: []string{"stage:room"}})
+	in := ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/mirror", Actor: oauthActor, Role: "owner",
+		Scope: []string{"stage:device", ScopePairingApprove, ScopeApprovalAnswer}, IntegrityHash: sha256Hex(approvalMirrorToken)}
+	var err error
+	if e.mirror, err = srv.shareLinks.Import(in, "grant-stage-mirror"); err != nil {
+		t.Fatal(err)
+	}
+	srv.cfg.ApprovalRootDevices = []string{e.owner.LinkID}
+	if on {
+		// The refusal tests send far more answers than a person would.
+		srv.approvalState().lim = newOAuthConsentLimiter(10000, time.Minute)
+	}
 	e.ts = httptest.NewServer(srv.Handler())
 	t.Cleanup(e.ts.Close)
 	return e
@@ -93,6 +116,9 @@ func (e *approvalEnv) call(t *testing.T, method, path, cred string, body any) (i
 	}
 	req, _ := http.NewRequest(method, e.ts.URL+path, rd)
 	req.Header.Set("Content-Type", "application/json")
+	if method == http.MethodPost {
+		req.Header.Set("Sec-Fetch-Site", "same-origin") // what the page's own fetch sends
+	}
 	if cred != "" {
 		req.Header.Set(GrantHeaderName, cred)
 	}
@@ -108,6 +134,12 @@ func (e *approvalEnv) call(t *testing.T, method, path, cred string, body any) (i
 		out = map[string]any{"_raw": string(raw)}
 	}
 	return resp.StatusCode, out
+}
+
+// csrfFor mints a page token for (id, hash, link) as the card would.
+func (e *approvalEnv) csrfFor(id approval.HoldID, hash string, l *ShareLink) string {
+	st := e.srv.approvalState()
+	return st.csrf(id, hash, l.LinkID, st.now().Add(approvalCSRFTTL))
 }
 
 func errCode(m map[string]any) string {
@@ -351,23 +383,57 @@ func TestApprovalNative_Refusals(t *testing.T) {
 			t.Errorf("%s answer = %d %v", tc.name, code, out)
 		}
 	}
-	// Another person's device, and the owner's actor on a lesser role: they
-	// may not see the card, and an answer (even with a valid CSRF for that
-	// device) reaches the broker and is refused as not the owner.
+	// Another person's device, the owner's actor on a lesser role, and an
+	// owner-shaped device imported under a grant (the H1 shape): none is the
+	// owner's approval screen, so none sees the card or reaches the broker,
+	// even with a valid token minted for it.
 	for _, l := range []struct {
 		tok  string
 		link *ShareLink
-	}{{approvalOtherToken, e.other}, {approvalGuestToken, e.guest}} {
-		if code, out := e.call(t, "GET", "/v1/approvals/"+string(h.ID), l.tok, nil); code != http.StatusForbidden || errCode(out) != string(approval.CodeNotOwner) {
+	}{{approvalOtherToken, e.other}, {approvalGuestToken, e.guest}, {approvalMirrorToken, e.mirror}} {
+		if code, out := e.call(t, "GET", "/v1/approvals/"+string(h.ID), l.tok, nil); code != http.StatusForbidden || errCode(out) != "device_not_approval_capable" {
 			t.Errorf("%s card = %d %v", l.tok, code, out)
 		}
-		code, out := e.answer(t, l.tok, h.ID, h.ContentHash, "allow", st.csrf(h.ID, l.link.LinkID))
-		if code != http.StatusForbidden || errCode(out) != string(approval.CodeNotOwner) {
+		code, out := e.answer(t, l.tok, h.ID, h.ContentHash, "allow", e.csrfFor(h.ID, h.ContentHash, l.link))
+		if code != http.StatusForbidden || errCode(out) != "device_not_approval_capable" {
 			t.Errorf("%s answer = %d %v", l.tok, code, out)
 		}
-		// The owner's CSRF value does not transfer to another device.
-		if code, out := e.answer(t, l.tok, h.ID, h.ContentHash, "allow", csrf); code != http.StatusForbidden || errCode(out) != "csrf_mismatch" {
-			t.Errorf("%s with the owner's csrf = %d %v", l.tok, code, out)
+	}
+	// Cross-site: no Origin and no Sec-Fetch-Site, a foreign Origin, a
+	// cross-site fetch, a form body. Refused before the credential is read.
+	for name, hdr := range map[string]map[string]string{
+		"no origin headers": {},
+		"foreign origin":    {"Origin": "https://evil.example"},
+		"cross-site fetch":  {"Sec-Fetch-Site": "cross-site"},
+		"form body":         {"Sec-Fetch-Site": "same-origin", "Content-Type": "application/x-www-form-urlencoded"},
+	} {
+		raw, _ := json.Marshal(map[string]string{"content_hash": h.ContentHash, "option_id": "allow", "csrf": csrf})
+		req, _ := http.NewRequest("POST", e.ts.URL+"/v1/approvals/"+string(h.ID)+"/answer", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(GrantHeaderName, approvalOwnerToken)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s = %d, want 403 cross_site_refused", name, resp.StatusCode)
+		}
+	}
+	// A token for another hold, another hash, another device, or an expired
+	// one is refused.
+	for name, tok := range map[string]string{
+		"other hold":   e.csrfFor("ap-ffffff", h.ContentHash, e.owner),
+		"other hash":   e.csrfFor(h.ID, "sha256:"+strings.Repeat("1", 64), e.owner),
+		"other device": e.csrfFor(h.ID, h.ContentHash, e.mirror),
+		"expired":      st.csrf(h.ID, h.ContentHash, e.owner.LinkID, time.Now().Add(-time.Second)),
+		"far future":   st.csrf(h.ID, h.ContentHash, e.owner.LinkID, time.Now().Add(time.Hour)),
+	} {
+		if code, out := e.answer(t, approvalOwnerToken, h.ID, h.ContentHash, "allow", tok); code != http.StatusForbidden || errCode(out) != "csrf_mismatch" {
+			t.Errorf("csrf %s = %d %v", name, code, out)
 		}
 	}
 	// The principal and source are never read from the body.
@@ -393,12 +459,12 @@ func TestApprovalNative_Refusals(t *testing.T) {
 		}
 	}
 	// Unknown hold (a CSRF for that id from this device, so the broker decides).
-	if code, out := e.answer(t, approvalOwnerToken, "ap-ffffff", h.ContentHash, "allow", st.csrf("ap-ffffff", e.owner.LinkID)); code != http.StatusNotFound || errCode(out) != string(approval.CodeUnknownHold) {
+	if code, out := e.answer(t, approvalOwnerToken, "ap-ffffff", h.ContentHash, "allow", e.csrfFor("ap-ffffff", "", e.owner)); code != http.StatusNotFound || errCode(out) != string(approval.CodeUnknownHold) {
 		t.Errorf("unknown hold = %d %v", code, out)
 	}
 	// An imported Python hold that died at the cutover says why.
 	st.broker.LoadImported([]approval.ImportedHold{{ID: "ap-00dead", State: approval.StateExpired, DiedAtCutover: true, Line: approval.CutoverLine("ap-00dead")}})
-	if code, out := e.answer(t, approvalOwnerToken, "ap-00dead", h.ContentHash, "allow", st.csrf("ap-00dead", e.owner.LinkID)); code != http.StatusGone ||
+	if code, out := e.answer(t, approvalOwnerToken, "ap-00dead", h.ContentHash, "allow", e.csrfFor("ap-00dead", "", e.owner)); code != http.StatusGone ||
 		errCode(out) != string(approval.CodeExpiredHold) || !strings.Contains(errMessage(out), "died at the cutover") {
 		t.Errorf("imported hold = %d %v", code, out)
 	}
@@ -437,7 +503,7 @@ func TestApprovalNative_Refusals(t *testing.T) {
 			}
 		}
 	}
-	for _, c := range []approval.Code{approval.CodeNotOwner, approval.CodeHashMismatch, approval.CodeOptionNotOffered,
+	for _, c := range []approval.Code{approval.CodeHashMismatch, approval.CodeOptionNotOffered,
 		approval.CodeUnknownHold, approval.CodeExpiredHold} {
 		if !codes[string(c)] {
 			t.Errorf("no ledgered refusal %s (have %v)", c, codes)
@@ -514,12 +580,11 @@ func TestApprovalNative_ImportedHoldsLoadedAtBoot(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	st := e.srv.approvalState()
-	code, out := e.answer(t, approvalOwnerToken, "ap-0d0d0d", "sha256:x", "allow", st.csrf("ap-0d0d0d", e.owner.LinkID))
+	code, out := e.answer(t, approvalOwnerToken, "ap-0d0d0d", "sha256:x", "allow", e.csrfFor("ap-0d0d0d", "", e.owner))
 	if code != http.StatusGone || errCode(out) != string(approval.CodeExpiredHold) || errMessage(out) != approval.CutoverLine("ap-0d0d0d") {
 		t.Fatalf("answer to a died-at-cutover hold = %d %v", code, out)
 	}
-	code, out = e.answer(t, approvalOwnerToken, "ap-0c0c0c", "sha256:x", "allow", st.csrf("ap-0c0c0c", e.owner.LinkID))
+	code, out = e.answer(t, approvalOwnerToken, "ap-0c0c0c", "sha256:x", "allow", e.csrfFor("ap-0c0c0c", "", e.owner))
 	if code != http.StatusGone || !strings.Contains(errMessage(out), "Python Stage request (consumed)") {
 		t.Fatalf("answer to an imported consumed hold = %d %v", code, out)
 	}

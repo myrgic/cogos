@@ -762,7 +762,12 @@ func (s *HermesACPSession) setState(st ManagedSessionState, err error) {
 		data["error"] = err.Error()
 	}
 	s.ring.Append(MSEventState, data)
-	if st == StateCrashed || st == StateDetached {
+	// A parked permission belongs to the agent process that asked. It is
+	// cancelled (and its approval hold ended) whenever that process is gone:
+	// a crash (terminal), a detach, and a restart (Starting with the exit
+	// error), where the reloaded session never re-sends the request, so an
+	// owner answer to the old hold would reach nobody.
+	if st == StateCrashed || st == StateDetached || (st == StateStarting && err != nil) {
 		s.cancelAllPermissions("session " + st.String())
 	}
 }
@@ -1157,8 +1162,43 @@ func (s *HermesACPSession) Cancel() error {
 	return s.proc.currentConn().Notify("session/cancel", map[string]any{"sessionId": s.id})
 }
 
-// SetMode calls session/set_mode (Hermes: default | accept_edits | dont_ask).
+// permissionKeepingModes are the session modes known to keep every guarded
+// action behind session/request_permission. Hermes offers default |
+// accept_edits | dont_ask: accept_edits applies file edits without asking and
+// dont_ask asks nothing, so either would take an action around the typed
+// approval. "plan" (no actions at all) is allowed for agents that offer it.
+// Anything not listed is refused, so a new or renamed bypass mode
+// (bypassPermissions, yolo, auto-approve, ...) fails closed.
+var permissionKeepingModes = map[string]bool{"default": true, "plan": true}
+
+// ErrModeBypassesApproval: the mode would let the agent act without asking.
+var ErrModeBypassesApproval = errors.New("managed session: mode would bypass permission requests")
+
+// ModeRefusedError is SetMode's refusal of a mode outside
+// permissionKeepingModes. errors.Is(err, ErrModeBypassesApproval) holds.
+type ModeRefusedError struct{ Mode string }
+
+func (e *ModeRefusedError) Error() string {
+	return fmt.Sprintf("mode %q is refused: only modes that keep every action behind a permission request "+
+		"(default, plan) may be set; approval is a typed answer from the owner, and a mode may not skip it", e.Mode)
+}
+
+func (e *ModeRefusedError) Is(target error) bool { return target == ErrModeBypassesApproval }
+
+func checkPermissionMode(modeID string) error {
+	if permissionKeepingModes[modeID] {
+		return nil
+	}
+	return &ModeRefusedError{Mode: modeID}
+}
+
+// SetMode calls session/set_mode with a mode from permissionKeepingModes;
+// any other mode is refused (typed, logged) before it reaches the agent.
 func (s *HermesACPSession) SetMode(ctx context.Context, modeID string) error {
+	if err := checkPermissionMode(modeID); err != nil {
+		log.Printf("managed session %s: set_mode refused: %v", s.id, err)
+		return err
+	}
 	if err := s.live(); err != nil {
 		return err
 	}
@@ -1222,6 +1262,16 @@ func (s *HermesACPSession) reapplySettings(ctx context.Context, conn *acprpc.Con
 		}
 	}
 	if mode != "" {
+		if err := checkPermissionMode(mode); err != nil {
+			// A mode recorded before the allowlist (or edited on disk) is not
+			// put back: the agent restarts in its default mode.
+			log.Printf("managed session %s: restart: recorded mode not re-applied: %v", s.id, err)
+			s.ring.Append(MSEventState, map[string]any{"state": s.State().String(), "error": "restart: re-apply mode: " + err.Error()})
+			s.mu.Lock()
+			s.mode = ""
+			s.mu.Unlock()
+			return
+		}
 		if err := conn.Call(ctx, "session/set_mode", map[string]any{"sessionId": s.id, "modeId": mode}, nil); err != nil {
 			s.ring.Append(MSEventState, map[string]any{"state": s.State().String(), "error": "restart: re-apply mode: " + err.Error()})
 		}
@@ -1287,11 +1337,19 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 	case opt := <-pp.answer: // cancelled (ResolvePermission "", cancelAllPermissions)
 		if broker != nil {
 			broker.Cancel(approval.HoldID(pp.HoldID))
+			// An owner answer accepted in the same instant lost the race: the
+			// agent is told cancelled, and the record says so.
+			broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request was cancelled before the answer reached the agent")
 		}
 		return opt
 	case o := <-typed:
 		if s.takePermission(pp.ID) == nil {
-			return "" // cancelled at the same moment: the cancel path already answered the ring
+			// Cancelled at the same moment: the cancel path already answered
+			// the ring, and the agent is told cancelled.
+			if o.option != "" {
+				broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request was cancelled before the answer reached the agent")
+			}
+			return ""
 		}
 		if o.option == "" {
 			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "timeout", "hold_id": pp.HoldID})
@@ -1304,6 +1362,7 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 	case <-timer.C:
 		if broker != nil {
 			broker.Expire(approval.HoldID(pp.HoldID))
+			broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request timed out before the answer reached the agent")
 		}
 		if s.takePermission(pp.ID) != nil {
 			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "timeout"})

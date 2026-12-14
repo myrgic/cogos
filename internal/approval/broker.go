@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	acp "github.com/coder/acp-go-sdk"
 )
@@ -71,6 +73,8 @@ type hold struct {
 	Hold
 	answer chan acp.RequestPermissionResponse // buffered 1; written once
 	ended  time.Time
+	// unreleased: NoteUnreleased already recorded for this consumed hold.
+	unreleased bool
 }
 
 // Broker holds permission requests and resolves them from typed Responses.
@@ -307,32 +311,51 @@ func (b *Broker) expireIfDueLocked(h *hold) bool {
 // (beyond marking a hold found past its expiry as expired).
 func (b *Broker) Answer(r Response) (Hold, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	h, err, refusal := b.answerLocked(r)
+	b.mu.Unlock()
+	// A refusal is recorded outside the lock: a slow ledger write (fsync) must
+	// not stall every other hold. An acceptance is recorded under it, before
+	// the release, so it stays single use.
+	if refusal != nil {
+		b.cfg.Log.Warn("approval: refused", "code", string(refusal.Code), "hold", string(refusal.HoldID),
+			"principal", refusal.Principal, "source", refusal.Source, "reason", refusal.Reason)
+		b.record(*refusal)
+	}
+	return h, err
+}
+
+func (b *Broker) answerLocked(raw Response) (Hold, error, *Event) {
 	now := b.cfg.Now().UTC()
+	r := raw
+	shown := boundResponse(raw) // what a refusal records and says: bounded, never the raw input
+	refuse := func(code Code, reason string) (Hold, error, *Event) {
+		ev := b.event(shown, now, OutcomeRefused, code, reason)
+		return Hold{}, &RefusalError{Code: code, HoldID: shown.HoldID, Reason: reason}, &ev
+	}
 
 	// Authority first: a caller that may not answer learns nothing about the
 	// hold, not even whether it exists.
 	if !b.allowed[r.Source] {
-		return Hold{}, b.refuseLocked(r, CodeSourceNotAllowed, fmt.Sprintf("%q is not an allowed human capture surface", r.Source))
+		return refuse(CodeSourceNotAllowed, fmt.Sprintf("%q is not an allowed human capture surface", shown.Source))
 	}
 	if !b.isOwner(r.Principal) {
-		return Hold{}, b.refuseLocked(r, CodeNotOwner, fmt.Sprintf("%q is not the owner; no agent or other person approves", r.Principal))
+		return refuse(CodeNotOwner, fmt.Sprintf("%q is not the owner; no agent or other person approves", shown.Principal))
 	}
 	h := b.holds[r.HoldID]
 	if h == nil {
-		return Hold{}, b.refuseLocked(r, CodeUnknownHold, "no such request; nothing happened")
+		return refuse(CodeUnknownHold, "no such request; nothing happened")
 	}
 	if h.Imported {
-		return Hold{}, b.refuseLocked(r, CodeExpiredHold, h.Line)
+		return refuse(CodeExpiredHold, h.Line)
 	}
 	if b.expireIfDueLocked(h) || h.State == StateExpired || h.State == StateCancelled {
-		return Hold{}, b.refuseLocked(r, CodeExpiredHold, fmt.Sprintf("%s is %s; it stays denied. The agent must ask again.", h.ID, h.State))
+		return refuse(CodeExpiredHold, fmt.Sprintf("%s is %s; it stays denied. The agent must ask again.", h.ID, h.State))
 	}
 	if h.State != StateHeld {
-		return Hold{}, b.refuseLocked(r, CodeConsumedHold, fmt.Sprintf("%s was already answered (%s); an answer is single use", h.ID, h.State))
+		return refuse(CodeConsumedHold, fmt.Sprintf("%s was already answered (%s); an answer is single use", h.ID, h.State))
 	}
 	if subtle.ConstantTimeCompare([]byte(r.ContentHash), []byte(h.ContentHash)) != 1 {
-		return Hold{}, b.refuseLocked(r, CodeHashMismatch, "the answer is for a different request than the one held")
+		return refuse(CodeHashMismatch, "the answer is for a different request than the one held")
 	}
 	offered := false
 	for _, o := range h.Options {
@@ -342,7 +365,7 @@ func (b *Broker) Answer(r Response) (Hold, error) {
 		}
 	}
 	if !offered {
-		return Hold{}, b.refuseLocked(r, CodeOptionNotOffered, fmt.Sprintf("option %q was not offered by %s", r.OptionID, h.ID))
+		return refuse(CodeOptionNotOffered, fmt.Sprintf("option %q was not offered by %s", shown.OptionID, h.ID))
 	}
 	// Record before release: an approval the ledger does not hold did not happen.
 	ev := b.event(r, now, OutcomeSelected, "", "")
@@ -350,14 +373,61 @@ func (b *Broker) Answer(r Response) (Hold, error) {
 	if b.cfg.Recorder != nil {
 		if err := b.cfg.Recorder.RecordApproval(ev); err != nil {
 			b.cfg.Log.Error("approval: refused, record failed", "hold", r.HoldID, "err", err)
-			return Hold{}, &RefusalError{Code: CodeRecordFailed, HoldID: r.HoldID, Reason: "the answer could not be recorded; nothing was approved"}
+			return Hold{}, &RefusalError{Code: CodeRecordFailed, HoldID: r.HoldID, Reason: "the answer could not be recorded; nothing was approved"}, nil
 		}
 	}
 	h.State, h.ended = StateConsumed, now
 	h.answer <- acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{
 		Selected: &acp.RequestPermissionOutcomeSelected{OptionId: r.OptionID},
 	}}
-	return h.snapshot(), nil
+	return h.snapshot(), nil, nil
+}
+
+// NoteUnreleased records that a consumed (accepted) hold's answer never
+// reached the agent: the waiting request was cancelled or timed out first, so
+// the agent was told cancelled. The event carries released=false. It is
+// recorded once per hold; a hold that is not consumed is left alone.
+func (b *Broker) NoteUnreleased(id HoldID, why string) {
+	b.mu.Lock()
+	h := b.holds[id]
+	if h == nil || h.State != StateConsumed || h.unreleased {
+		b.mu.Unlock()
+		return
+	}
+	h.unreleased = true
+	released := false
+	ev := Event{At: b.cfg.Now().UTC(), HoldID: h.ID, ContentHash: h.ContentHash, Outcome: OutcomeUnreleased,
+		Reason: why, SessionID: h.SessionID, Released: &released}
+	b.mu.Unlock()
+	b.cfg.Log.Warn("approval: accepted answer not released to the agent", "hold", string(id), "why", why)
+	b.record(ev)
+}
+
+// maxShown bounds a caller-supplied string a refusal records or quotes.
+const maxShown = 128
+
+// bounded returns s if it is short, valid UTF-8; otherwise its first 64 bytes
+// (cut at a rune boundary) and a digest of the whole, so a refusal can never
+// write an attacker-sized value to the ledger.
+func bounded(s string) string {
+	if len(s) <= maxShown && utf8.ValidString(s) {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	keep := strings.ToValidUTF8(s[:min(len(s), 64)], "")
+	for len(keep) > 0 && !utf8.ValidString(keep) {
+		keep = keep[:len(keep)-1]
+	}
+	return fmt.Sprintf("%s…(%d bytes, sha256:%s)", keep, len(s), hex.EncodeToString(sum[:8]))
+}
+
+func boundResponse(r Response) Response {
+	r.HoldID = HoldID(bounded(string(r.HoldID)))
+	r.ContentHash = bounded(r.ContentHash)
+	r.OptionID = acp.PermissionOptionId(bounded(string(r.OptionID)))
+	r.Source = Source(bounded(string(r.Source)))
+	r.Principal = Principal{Kind: PrincipalKind(bounded(string(r.Principal.Kind))), ID: bounded(r.Principal.ID), Role: bounded(r.Principal.Role)}
+	return r
 }
 
 func (b *Broker) isOwner(p Principal) bool {
@@ -376,14 +446,11 @@ func (b *Broker) event(r Response, now time.Time, outcome string, code Code, rea
 		Principal: r.Principal.String(), Source: string(r.Source), Outcome: outcome, Code: code, Reason: reason}
 }
 
-func (b *Broker) refuseLocked(r Response, code Code, reason string) error {
-	b.cfg.Log.Warn("approval: refused", "code", string(code), "hold", string(r.HoldID),
-		"principal", r.Principal.String(), "source", string(r.Source), "reason", reason)
-	b.recordLocked(b.event(r, b.cfg.Now().UTC(), OutcomeRefused, code, reason))
-	return &RefusalError{Code: code, HoldID: r.HoldID, Reason: reason}
-}
+// recordLocked records with the lock held (raise, expiry, cancel: events whose
+// order with the state change matters). record is the same call without it.
+func (b *Broker) recordLocked(e Event) { b.record(e) }
 
-func (b *Broker) recordLocked(e Event) {
+func (b *Broker) record(e Event) {
 	if b.cfg.Recorder == nil {
 		return
 	}

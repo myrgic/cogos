@@ -84,10 +84,13 @@ func newOAuthDoorEnv(t *testing.T, tune func(*Config)) *oauthDoorEnv {
 	// The paired screen, mirrored into the share-link store as Python's
 	// keys_sync (and the importer) do: a device link whose hash is the
 	// sha256 of its stage_dev cookie.
-	if _, err := s.shareLinks.Import(ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/door1",
-		Actor: oauthActor, Role: "owner", Scope: []string{"stage:device"}, IntegrityHash: sha256Hex(doorDeviceCook)}, ""); err != nil {
+	door, err := s.shareLinks.Import(ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/door1",
+		Actor: oauthActor, Role: "owner", Scope: []string{"stage:device"}, IntegrityHash: sha256Hex(doorDeviceCook)}, "")
+	if err != nil {
 		t.Fatal(err)
 	}
+	// It is one of the owner's own screens: a configured root (approval_device_trust.go).
+	s.cfg.ApprovalRootDevices = append(s.cfg.ApprovalRootDevices, door.LinkID)
 	st := s.asState()
 	st.pollWait = testPollWaitFast
 	// No test notify hook: the real notifyStage would dial StageNotifyURL,

@@ -68,6 +68,8 @@ func managedSessionStatus(err error) (int, string) {
 		return http.StatusForbidden, "forbidden"
 	case errors.Is(err, ErrPermissionTypedOnly):
 		return http.StatusForbidden, "typed_approval_required"
+	case errors.Is(err, ErrModeBypassesApproval):
+		return http.StatusForbidden, "mode_bypasses_approval"
 	case errors.Is(err, ErrTurnInFlight), errors.Is(err, ErrSessionNotLive):
 		return http.StatusConflict, "conflict"
 	default:

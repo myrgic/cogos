@@ -15,28 +15,37 @@
 //
 // When true:
 //
-//   - GET  /v1/approvals/pending      the held requests, oldest first.
-//   - GET  /v1/approvals/{id}         one hold as the owner sees it: the held
-//     request (canonical JSON), its options, its content hash, and a CSRF
-//     token bound to (hold, device, content hash).
-//   - POST /v1/approvals/{id}/answer  {"content_hash", "option_id", "csrf"}.
+//   - GET  /v1/approvals/{id}         the page: with Accept text/html, an HTML
+//     page that shows the held request (canonical JSON), its options and its
+//     content hash, with one button per option; otherwise the same card as
+//     JSON. Either carries a short-lived CSRF token.
+//   - GET  /v1/approvals/pending      the held requests, oldest first (JSON).
+//   - POST /v1/approvals/{id}/answer  {"content_hash", "option_id", "csrf"},
+//     sent by the page's own script.
 //
 // Authority. Like the native OAuth consent surface
 // (serve_oauth_consent_native.go), these routes do not take a grant: agents
 // hold grants. They take a PAIRED-DEVICE credential, verified live against the
-// share-link store on every call (X-Cogos-Grant / Authorization: Bearer /
-// x-api-key). It must be a "device" link; the principal handed to the broker
-// is Principal{person, link actor, link role}, and the broker accepts only the
-// owner (oauthActor, role owner). A share, connector or guest key, a grant, an
-// OAuth token, a missing, expired or revoked credential never reaches the
-// broker.
+// share-link store on every call: the paired screen's `stage_dev` cookie, or
+// the same value in the headers every kernel credential travels in. The device
+// must be approval-capable (approval_device_trust.go): an owner device of the
+// owner, paired from the owner's own screen (its parent chain reaches a link
+// in approval.root_devices), carrying stage:approval:answer or itself a root. A
+// grant-minted or grant-imported device, another person's device, a share,
+// connector or guest key, a grant, an OAuth token, or a missing, expired or
+// revoked credential never reaches the broker. The principal handed to the
+// broker is Principal{person, link actor, link role}, from the link, never the
+// body.
 //
-// CSRF. The card's csrf value is an HMAC (per-process key) over the hold id
-// and the device link id. The answer must carry it, so a POST that did not
-// come from a card this device fetched for this hold is refused before the
-// broker sees it. The content hash is checked by the broker itself, so a card
-// answered after the request changed is refused as a hash mismatch (and
-// recorded), not as a CSRF failure.
+// CSRF and same origin. The page's token is "<expiry>.<mac>": an HMAC
+// (per-process key) over the hold id, the hold's content hash, the device link
+// id and an expiry five minutes out. The answer must carry an unexpired token
+// minted for this hold, this content hash and this device. It must also be
+// sent as application/json with an Origin of this host or Sec-Fetch-Site
+// same-origin (oauthConsentCrossSite, the rule the consent page uses), so a
+// form or a fetch from another site is refused before the credential is read.
+// The broker then checks the answer's own content hash against the hold, so a
+// mismatch is refused as content_hash_mismatch and recorded.
 //
 // Where it listens. API mux only (:6932, loopback), like native consent.
 //
@@ -47,12 +56,14 @@
 package engine
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"io"
 	"log/slog"
 	"net/http"
@@ -85,7 +96,11 @@ type approvalNativeState struct {
 	broker  *approval.Broker
 	csrfKey []byte
 	lim     *oauthConsentLimiter
+	now     func() time.Time
 }
+
+// approvalCSRFTTL is how long a page's answer token stays good.
+const approvalCSRFTTL = 5 * time.Minute
 
 // approvalNativeOn reports whether the typed approval surface exists.
 func (s *Server) approvalNativeOn() bool {
@@ -99,6 +114,7 @@ func (s *Server) approvalState() *approvalNativeState {
 		if _, err := rand.Read(st.csrfKey); err != nil {
 			panic("approval: no randomness for the CSRF key: " + err.Error())
 		}
+		st.now = time.Now
 		st.lim = newOAuthConsentLimiter(oauthConsentAnswerLimit, oauthConsentAnswerWindow)
 		root := ""
 		if s.cfg != nil {
@@ -159,6 +175,9 @@ func approvalLedgerRecorder(root string) approval.Recorder {
 		if e.SessionID != "" {
 			data["acp_session_id"] = e.SessionID
 		}
+		if e.Released != nil {
+			data["released"] = *e.Released
+		}
 		env := &EventEnvelope{
 			HashedPayload: EventPayload{Type: approvalEventType, Timestamp: e.At.UTC().Format(time.RFC3339Nano),
 				SessionID: ApprovalLedgerBucket, Data: data},
@@ -203,13 +222,13 @@ func (s *Server) registerApprovalRoutes(mux *http.ServeMux) {
 	s.route(mux, "POST "+approvalPrefix+"{id}"+approvalAnswerSuffix, s.handleApprovalAnswer)
 }
 
-// approvalDevice authenticates the caller as a live paired device and returns
-// the link and the principal it resolves to.
+// approvalDevice authenticates the caller as a live, approval-capable paired
+// device and returns the link and the principal it resolves to.
 func (s *Server) approvalDevice(w http.ResponseWriter, r *http.Request) (*ShareLink, approval.Principal, bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-	token := grantTokenFromRequest(r)
+	token := oauthConsentPublicCredential(r) // header credential, else the paired screen's cookie
 	if token == "" {
 		writeJSONError(w, http.StatusUnauthorized, "missing_device_credential",
 			GrantHeaderName+" (a paired-device credential) is required")
@@ -229,6 +248,13 @@ func (s *Server) approvalDevice(w http.ResponseWriter, r *http.Request) (*ShareL
 		writeJSONError(w, http.StatusForbidden, "not_a_paired_device", "only the owner's paired device may answer an approval")
 		return nil, approval.Principal{}, false
 	}
+	if !s.approvalCapableDevice(l) {
+		slog.Warn("approval: refused, device not approval-capable", "device", l.LinkID, "actor", l.Actor, "role", l.Role)
+		writeJSONError(w, http.StatusForbidden, "device_not_approval_capable",
+			"this device is not the owner's approval screen: it must be the owner's device, paired from the owner's own screen "+
+				"(approval.root_devices), with "+ScopeApprovalAnswer)
+		return nil, approval.Principal{}, false
+	}
 	return l, approval.Principal{Kind: approval.PrincipalPerson, ID: l.Actor, Role: l.Role}, true
 }
 
@@ -243,10 +269,30 @@ func (s *Server) approvalOwnerView(w http.ResponseWriter, b *approval.Broker, p 
 	return true
 }
 
-func (st *approvalNativeState) csrf(id approval.HoldID, linkID string) string {
+// csrf mints the page's answer token for (hold, content hash, device), good
+// until exp.
+func (st *approvalNativeState) csrf(id approval.HoldID, contentHash, linkID string, exp time.Time) string {
+	e := strconv.FormatInt(exp.Unix(), 10)
+	return e + "." + st.csrfMAC(id, contentHash, linkID, e)
+}
+
+func (st *approvalNativeState) csrfMAC(id approval.HoldID, contentHash, linkID, exp string) string {
 	m := hmac.New(sha256.New, st.csrfKey)
-	m.Write([]byte("cogos-approval-csrf\x00" + string(id) + "\x00" + linkID))
+	m.Write([]byte("cogos-approval-csrf\x00" + string(id) + "\x00" + contentHash + "\x00" + linkID + "\x00" + exp))
 	return hex.EncodeToString(m.Sum(nil))
+}
+
+// csrfOK checks a token against (hold, content hash, device) and the clock.
+func (st *approvalNativeState) csrfOK(tok string, id approval.HoldID, contentHash, linkID string) bool {
+	e, mac, ok := strings.Cut(tok, ".")
+	if !ok || len(e) > 20 {
+		return false
+	}
+	n, err := strconv.ParseInt(e, 10, 64)
+	if err != nil || st.now().After(time.Unix(n, 0)) || time.Unix(n, 0).Sub(st.now()) > approvalCSRFTTL+time.Minute {
+		return false
+	}
+	return hmac.Equal([]byte(mac), []byte(st.csrfMAC(id, contentHash, linkID, e)))
 }
 
 type approvalOptionView struct {
@@ -311,7 +357,11 @@ func (s *Server) handleApprovalCard(w http.ResponseWriter, r *http.Request) {
 	}
 	c := approvalCardOf(h)
 	if h.State == approval.StateHeld {
-		c.CSRF = st.csrf(h.ID, l.LinkID)
+		c.CSRF = st.csrf(h.ID, h.ContentHash, l.LinkID, st.now().Add(approvalCSRFTTL))
+	}
+	if strings.Contains(r.Header.Get("Accept"), "text/html") {
+		s.writeApprovalPage(w, c)
+		return
 	}
 	writeJSONResp(w, http.StatusOK, c)
 }
@@ -323,6 +373,13 @@ type approvalAnswerBody struct {
 }
 
 func (s *Server) handleApprovalAnswer(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if reason := oauthConsentCrossSite(r); reason != "" {
+		// Refused before the credential is read: nothing is recorded.
+		slog.Warn("approval: answer refused as cross-site", "path", r.URL.Path, "reason", reason)
+		writeJSONError(w, http.StatusForbidden, "cross_site_refused", reason)
+		return
+	}
 	l, p, ok := s.approvalDevice(w, r)
 	if !ok {
 		return
@@ -345,15 +402,21 @@ func (s *Server) handleApprovalAnswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := approval.HoldID(r.PathValue("id"))
-	want := st.csrf(id, l.LinkID)
-	if !hmac.Equal([]byte(want), []byte(body.CSRF)) {
-		slog.Warn("approval: refused, csrf mismatch", "hold", string(id), "device", l.LinkID)
-		writeJSONError(w, http.StatusForbidden, "csrf_mismatch", "the answer did not come from this device's card for this request")
+	// The token is checked against the hold's OWN content hash (the one the
+	// page showed), not the body's; the broker compares the body's.
+	held := ""
+	if h, ok := st.broker.Get(id); ok {
+		held = h.ContentHash
+	}
+	if !st.csrfOK(body.CSRF, id, held, l.LinkID) {
+		slog.Warn("approval: refused, csrf mismatch or expired", "hold", string(id), "device", l.LinkID)
+		writeJSONError(w, http.StatusForbidden, "csrf_mismatch",
+			"the answer did not come from this device's page for this request, or the page is more than five minutes old: reload it")
 		return
 	}
 	// Re-check the device right before answering: a revoke since the first
 	// check must not let it answer.
-	if cur, ok := s.shareLinks.ResolveHash(l.IntegrityHash); !ok || cur.LinkID != l.LinkID || cur.Kind != ShareLinkKindDevice {
+	if cur, ok := s.shareLinks.ResolveHash(l.IntegrityHash); !ok || cur.LinkID != l.LinkID || !s.approvalCapableDevice(cur) {
 		writeJSONError(w, http.StatusUnauthorized, "invalid_device_credential",
 			"the credential is not a live paired device (missing, expired or revoked)")
 		return
@@ -399,6 +462,9 @@ func approvalRefusalStatus(c approval.Code) int {
 // approvalConfigSection is the `approval:` block as written in kernel.yaml.
 type approvalConfigSection struct {
 	Native bool `yaml:"native"`
+	// RootDevices are the share-link ids of the owner's own paired screens
+	// (approval_device_trust.go). Also read by native OAuth consent.
+	RootDevices []string `yaml:"root_devices"`
 }
 
 // applyApprovalSection overlays a kernel.yaml approval block onto cfg.
@@ -407,4 +473,62 @@ func applyApprovalSection(cfg *Config, s *approvalConfigSection) {
 		return
 	}
 	cfg.ApprovalNative = s.Native
+	cfg.ApprovalRootDevices = append([]string(nil), s.RootDevices...)
 }
+
+// ─── the page ────────────────────────────────────────────────────────────────
+
+type approvalPageData struct {
+	approvalCard
+	RequestPretty string
+}
+
+// writeApprovalPage renders one hold for the owner. Every value is escaped by
+// html/template; the script (nonce'd, the only one the CSP allows) reads the
+// card from data attributes and posts the chosen option as JSON.
+func (s *Server) writeApprovalPage(w http.ResponseWriter, c approvalCard) {
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, c.Request, "", "  "); err != nil {
+		pretty.Write(c.Request)
+	}
+	nonce, _ := randomURLToken(12)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	oauthPageHeaders(w, nonce)
+	var buf bytes.Buffer
+	if err := approvalPageTmpl.Execute(&buf, struct {
+		approvalPageData
+		Nonce string
+		Style template.HTML
+	}{approvalPageData{c, pretty.String()}, nonce, template.HTML(oauthPageStyle)}); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal_error", "the page could not be rendered")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+var approvalPageTmpl = template.Must(template.New("approval").Parse(`<!doctype html><meta charset="utf-8">` +
+	`<meta name="viewport" content="width=device-width,initial-scale=1"><title>Approval {{.HoldID}}</title>{{.Style}}` +
+	`<h1>An agent asks: {{.Title}}</h1>` +
+	`<p class="dim">Request {{.HoldID}}, session {{.SessionID}}, state {{.State}}, expires {{.ExpiresAt}}.</p>` +
+	`<p>Content hash (what you answer is bound to exactly this):</p><p><code>{{.ContentHash}}</code></p>` +
+	`<details open><summary>The request, exactly as the agent sent it</summary><pre>{{.RequestPretty}}</pre></details>` +
+	`<div id="hold" data-id="{{.HoldID}}" data-hash="{{.ContentHash}}" data-csrf="{{.CSRF}}">` +
+	`{{if .CSRF}}{{range .Options}}<p><button data-option="{{.OptionID}}">{{.Name}}</button> <span class="dim">{{.Kind}} ({{.OptionID}})</span></p>{{end}}` +
+	`{{else}}<p>This request is no longer waiting; nothing can be answered here.</p>{{end}}</div>` +
+	`<p id="line" class="dim"></p>` +
+	`<script nonce="{{.Nonce}}">
+const box=document.getElementById("hold"),line=document.getElementById("line");
+for(const b of box.querySelectorAll("button[data-option]")){
+  b.onclick=async()=>{
+    line.textContent="Sending…";
+    let r;
+    try{ r=await fetch("/v1/approvals/"+encodeURIComponent(box.dataset.id)+"/answer",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",cache:"no-store",
+      body:JSON.stringify({content_hash:box.dataset.hash,option_id:b.dataset.option,csrf:box.dataset.csrf})}); }
+    catch(e){ line.textContent="Could not reach the kernel. Try again."; return; }
+    let j={}; try{ j=await r.json(); }catch(e){}
+    line.textContent = r.status===200 ? "Answered: "+b.dataset.option+"." : ((j.error&&j.error.message)||("Refused ("+r.status+")."));
+    if(r.status===200){ for(const x of box.querySelectorAll("button")) x.disabled=true; }
+  };
+}
+</script>`))

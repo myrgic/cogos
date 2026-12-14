@@ -170,6 +170,9 @@ const (
 	OutcomeRaised    = "raised"
 	OutcomeExpired   = "expired"
 	OutcomeCancelled = "cancelled"
+	// OutcomeUnreleased: an accepted answer that never reached the agent
+	// (its request was cancelled or timed out first). Released is false.
+	OutcomeUnreleased = "unreleased"
 )
 
 // Event is one record of what happened to a hold. For an answer it carries all
@@ -185,6 +188,8 @@ type Event struct {
 	Code        Code
 	Reason      string
 	SessionID   string
+	// Released is set (false) only on OutcomeUnreleased.
+	Released *bool
 }
 
 // Recorder persists Events (the kernel's: the hash-chained ledger). Record is
