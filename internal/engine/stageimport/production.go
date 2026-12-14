@@ -190,39 +190,11 @@ func CheckVaultRefs(src *Source) error {
 // the source. Nothing is written and the journal is not opened for append. A
 // journal built from another manifest is refused (ErrJournalStale).
 func OpenAttemptForVerify(k *Kernel, src *Source, journalPath string, opt Options) (*Importer, error) {
-	f, err := os.Open(journalPath)
+	hdr, units, err := readJournalFile(journalPath)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	j := &Journal{Path: journalPath, done: map[string]string{}, rooms: map[string]bool{}}
-	var units []JournalUnit
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	first := true
-	for sc.Scan() {
-		if len(sc.Bytes()) == 0 {
-			continue
-		}
-		if first {
-			first = false
-			if err := json.Unmarshal(sc.Bytes(), &j.Header); err != nil || j.Header.Kind != "attempt" {
-				return nil, fmt.Errorf("stageimport: journal %s: bad header", journalPath)
-			}
-			continue
-		}
-		var u JournalUnit
-		if json.Unmarshal(sc.Bytes(), &u) != nil {
-			continue
-		}
-		units = append(units, u)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if first {
-		return nil, fmt.Errorf("stageimport: journal %s is empty", journalPath)
-	}
+	j := &Journal{Path: journalPath, Header: hdr, done: map[string]string{}, rooms: map[string]bool{}}
 	if j.Header.Manifest != src.Manifest {
 		return nil, fmt.Errorf("%w: journal attempt %s was built from manifest %.12s, STATE is now %.12s",
 			ErrJournalStale, j.Header.Attempt, j.Header.Manifest, src.Manifest)
@@ -251,4 +223,61 @@ func OpenAttemptForVerify(k *Kernel, src *Source, journalPath string, opt Option
 		return nil, err
 	}
 	return im, nil
+}
+
+// readJournalFile reads a journal without opening it for append: the header
+// and every unit line (a torn line is skipped, as a resume would redo it).
+func readJournalFile(path string) (JournalHeader, []JournalUnit, error) {
+	var hdr JournalHeader
+	f, err := os.Open(path)
+	if err != nil {
+		return hdr, nil, err
+	}
+	defer f.Close()
+	var units []JournalUnit
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	first := true
+	for sc.Scan() {
+		if len(sc.Bytes()) == 0 {
+			continue
+		}
+		if first {
+			first = false
+			if err := json.Unmarshal(sc.Bytes(), &hdr); err != nil || hdr.Kind != "attempt" || hdr.Attempt == "" {
+				return hdr, nil, fmt.Errorf("stageimport: journal %s: bad header", path)
+			}
+			continue
+		}
+		var u JournalUnit
+		if json.Unmarshal(sc.Bytes(), &u) != nil {
+			continue
+		}
+		units = append(units, u)
+	}
+	if err := sc.Err(); err != nil {
+		return hdr, nil, err
+	}
+	if first {
+		return hdr, nil, fmt.Errorf("stageimport: journal %s is empty", path)
+	}
+	return hdr, units, nil
+}
+
+// JournalRoomMap is the attempt id and the rooms an attempt created (Python
+// id -> kernel room), read from its journal on disk. It needs no run record,
+// so a rollback works after a kernel restart. A room the importer refused
+// part-way is included when the journal names its kernel room.
+func JournalRoomMap(path string) (attempt string, rooms map[string]string, err error) {
+	hdr, units, err := readJournalFile(path)
+	if err != nil {
+		return "", nil, err
+	}
+	rooms = map[string]string{}
+	for _, u := range units {
+		if u.Kind == "unit" && u.Phase == "rooms" && u.Ref != "" {
+			rooms[u.Key] = u.Ref
+		}
+	}
+	return hdr.Attempt, rooms, nil
 }

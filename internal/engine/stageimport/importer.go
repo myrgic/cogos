@@ -308,7 +308,10 @@ func (im *Importer) phaseRooms() (int, error) {
 			// fails until it is fixed.
 			im.Report.Refused = append(im.Report.Refused, fmt.Sprintf("room %s: %v", r.ID, err))
 			im.Report.count("rooms", "refused")
-			_ = im.J.Record(JournalUnit{Phase: "rooms", Key: r.ID, Hash: r.RawHash, Outcome: "refused:" + clip(err.Error(), 200)})
+			// Ref names the kernel room when it was created before the refusal,
+			// so a rollback report can list its lines (JournalRoomMap).
+			_ = im.J.Record(JournalUnit{Phase: "rooms", Key: r.ID, Hash: r.RawHash, Outcome: "refused:" + clip(err.Error(), 200),
+				Ref: im.Report.RoomMap[r.ID]})
 			continue
 		}
 		n++

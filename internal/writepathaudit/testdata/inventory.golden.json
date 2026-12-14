@@ -1782,6 +1782,16 @@
       "raw": "abs"
     },
     {
+      "file": "internal/engine/stageimportop/service.go",
+      "primitive": "os.Rename",
+      "func": "renameImportedHolds",
+      "pattern": "{k.Root}/{ImportedHoldsFile}.retired-{attempt}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dst"
+    },
+    {
       "file": "internal/engine/turn_storage.go",
       "primitive": "os.Create",
       "func": "PatchTurnSpeculative",
@@ -2853,11 +2863,11 @@
     }
   ],
   "summary": {
-    "total": 285,
+    "total": 286,
     "cog": 120,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 106,
+    "unanchored": 107,
     "dynamic": 45,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 12,
@@ -2867,7 +2877,7 @@
       "os.MkdirAll": 90,
       "os.MkdirTemp": 3,
       "os.OpenFile": 36,
-      "os.Rename": 41,
+      "os.Rename": 42,
       "os.Symlink": 1,
       "os.WriteFile": 70,
       "sql.Open(sqlite3)": 8

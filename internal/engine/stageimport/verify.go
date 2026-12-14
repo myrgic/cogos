@@ -506,9 +506,16 @@ func Rollback(k *Kernel, journal, attempt string) (bindings, links int, err erro
 	return bindings, links + n, err
 }
 
-// RetireLinks revokes every share link the attempt's journal records as
-// imported by hash (the guest connector link). Rollback calls it.
+// RetireLinks revokes the share links the attempt's journal records as
+// imported by hash (the guest connector link) that are still tagged with
+// THIS attempt. A link on the same hash that a later attempt imported (after
+// this one was rolled back) is that attempt's, and is left alone (#804).
+// Rollback calls it after ShareLinkStore.RetireAttempt.
 func RetireLinks(k *Kernel, journal string) (int, error) {
+	attempt, ok := peekJournalAttempt(journal)
+	if !ok {
+		return 0, fmt.Errorf("stageimport: journal %s has no attempt header", journal)
+	}
 	f, err := os.Open(journal)
 	if err != nil {
 		return 0, err
@@ -522,7 +529,7 @@ func RetireLinks(k *Kernel, journal string) (int, error) {
 		if json.Unmarshal(sc.Bytes(), &u) != nil || u.Phase != "links" || u.Outcome != "imported-by-hash" {
 			continue
 		}
-		if l, ok := k.Links.ResolveHash(u.Hash); ok {
+		if l, ok := k.Links.ResolveHash(u.Hash); ok && l.Attempt == attempt {
 			if _, err := k.Links.Revoke(l.LinkID); err != nil {
 				return n, fmt.Errorf("retire %s: %w", u.Key, err)
 			}

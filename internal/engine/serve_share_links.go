@@ -425,6 +425,24 @@ func (st *ShareLinkStore) LiveOnSurface(surface string) (*ShareLink, bool) {
 	return l, true
 }
 
+// LiveByAttempt counts the live (unexpired) links tagged with attempt. The
+// empty attempt counts nothing: untagged links are no attempt's.
+func (st *ShareLinkStore) LiveByAttempt(attempt string) int {
+	if attempt == "" {
+		return 0
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := time.Now().UTC()
+	n := 0
+	for _, l := range st.byID {
+		if l.Attempt == attempt && !l.expired(now) {
+			n++
+		}
+	}
+	return n
+}
+
 // RetireAttempt revokes every live link the Stage import attempt wrote
 // (§5.6 part 2, retire by attempt id), one revoke event each, and returns how
 // many. The empty attempt is refused: untagged links are never an attempt's.

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -967,4 +968,169 @@ func TestLookAlikeMentionsImport(t *testing.T) {
 		`{"holds":{"ap-000001":{"id":"ap-000001","state":"consumed","hunk":"@@ -3 +3 @@\n-old CW-ABCDEFG\n+new"}}}`)
 	writeFile(t, filepath.Join(e.src, "approvals.jsonl"), `{"command":"grep -E \"CW-WXYZ\" bindings.json"}`+"\n")
 	e.importOK(t, nil)
+}
+
+// ─── rollback (RB-01) ───────────────────────────────────────────────────
+
+// restart replaces the Server and the service with fresh ones on the same
+// root, as a kernel restart does: every store is rebuilt from the ledger and
+// the in-memory run records are gone.
+func (e *env) restart(t *testing.T) {
+	t.Helper()
+	cfg := &engine.Config{WorkspaceRoot: e.root, CogDir: filepath.Join(e.root, ".cog"), Port: 0,
+		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90, ToolCallValidationEnabled: true}
+	nuc := &engine.Nucleus{Name: "Test", Role: "tester", Card: "# Test\n", WorkspaceRoot: e.root, LoadedAt: time.Now()}
+	bindings, err := engine.RebuildConnectorBindingStoreFromLedger(e.root, testHMACKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var svc *Service
+	prev := engine.RegisterHTTPExtensions
+	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
+		svc = New(s)
+		svc.Bindings = func() *engine.ConnectorBindingStore { return bindings }
+		svc.StageWritesKernel = func() bool { return false }
+		svc.Routes(mux)
+	}
+	srv := engine.NewServer(cfg, nuc, engine.NewProcess(cfg, nuc))
+	engine.RegisterHTTPExtensions = prev
+	e.srv, e.svc, e.bindings, e.handler = srv, svc, bindings, srv.Handler()
+}
+
+func (e *env) rollback(t *testing.T, attempt, sourceDir string) (int, map[string]any) {
+	t.Helper()
+	return e.do(t, "POST", "/v1/stage/import/"+attempt+"/rollback", map[string]any{"source_dir": sourceDir})
+}
+
+// T-k shape: attempt A imports and publishes; the rollback retires its map,
+// bindings, guest link and imported holds; a fresh attempt B on a new copy
+// then starts with stale_global_units 0, passes G2 and publishes.
+func TestRollbackThenFreshAttempt(t *testing.T) {
+	e := newEnv(t)
+	a := e.importOK(t, nil)["attempt"].(string)
+	if code, out := e.do(t, "POST", "/v1/stage/import/"+a+"/publish-room-map", nil); code != http.StatusOK {
+		t.Fatalf("publish A: %d %v", code, out)
+	}
+	holds := filepath.Join(e.root, ImportedHoldsFile)
+	writeFile(t, holds, `{"holds":{}}`)
+	code, out := e.rollback(t, a, e.src)
+	if code != http.StatusOK {
+		t.Fatalf("rollback A: %d %v", code, out)
+	}
+	if out["bindings_live"] != 0.0 || out["links_live"] != 0.0 || out["room_map_current"] != "" || out["holds_renamed"] != true {
+		t.Fatalf("after rollback: %v", out)
+	}
+	if out["bindings_retired"] != 1.0 || out["links_retired"] != 1.0 {
+		t.Fatalf("retired counts: %v", out)
+	}
+	if _, err := os.Stat(holds); !os.IsNotExist(err) {
+		t.Fatal("the imported holds file is still in place")
+	}
+	if _, err := os.Stat(holds + ".retired-" + a); err != nil {
+		t.Fatalf("no retired holds file: %v", err)
+	}
+	if e.srv.StageRoomMap().Written() {
+		t.Fatal("the Stage still has a room map")
+	}
+	// A second rollback is a no-op, not an error.
+	if code, out := e.rollback(t, a, e.src); code != http.StatusOK || out["holds_renamed"] != false {
+		t.Fatalf("second rollback: %d %v", code, out)
+	}
+	// A fresh attempt B on a new copy.
+	writeState(t, filepath.Join(e.base, "copy2"))
+	src2 := filepath.Join(e.base, "copy2", "state")
+	b := e.importOK(t, map[string]any{"source_dir": src2})
+	if b["attempt"] == a {
+		t.Fatal("attempt B reused A's id")
+	}
+	if g2 := b["g2"].(map[string]any); g2["bindings_stale_units"] != 0.0 {
+		t.Fatalf("B stale units %v", g2["bindings_stale_units"])
+	}
+	if code, out := e.do(t, "POST", "/v1/stage/import/"+b["attempt"].(string)+"/publish-room-map", nil); code != http.StatusOK {
+		t.Fatalf("publish B: %d %v", code, out)
+	}
+	if e.srv.StageRoomMap().CurrentAttempt() != b["attempt"] {
+		t.Fatal("B's map is not current")
+	}
+}
+
+// The rollback resolves the attempt from its journal on disk, so it works
+// after a restart that dropped the run records.
+func TestRollbackAfterRestart(t *testing.T) {
+	e := newEnv(t)
+	a := e.importOK(t, nil)["attempt"].(string)
+	e.restart(t)
+	if code, _ := e.do(t, "GET", "/v1/stage/import/"+a, nil); code != http.StatusNotFound {
+		t.Fatalf("run record survived the restart: %d", code)
+	}
+	if n := e.bindings.LiveByAttempt()[a]; n != 1 {
+		t.Fatalf("rebuilt binding table holds %d rows of A, want 1", n)
+	}
+	code, out := e.rollback(t, a, e.src)
+	if code != http.StatusOK || out["bindings_live"] != 0.0 || out["links_live"] != 0.0 || out["room_map_current"] != "" {
+		t.Fatalf("rollback after restart: %d %v", code, out)
+	}
+	if e.srv.ShareLinks().HasLiveSurface("stage/guest/vroku") {
+		t.Fatal("the guest link survived the rollback")
+	}
+	for s := range mirroredLinks() {
+		if !e.srv.ShareLinks().HasLiveSurface(s) {
+			t.Errorf("the rollback revoked the mirrored key on %s", s)
+		}
+	}
+}
+
+// The rollback refuses once group:stage-writes is kernel, and for an attempt
+// the journal beside the source does not name; nothing is retired.
+func TestRollbackRefusals(t *testing.T) {
+	e := newEnv(t)
+	a := e.importOK(t, nil)["attempt"].(string)
+	e.svc.StageWritesKernel = func() bool { return true }
+	if code, out := e.rollback(t, a, e.src); code != http.StatusConflict || out["error"] != CodeStageWritesKernel {
+		t.Fatalf("stage-writes kernel: %d %v", code, out)
+	}
+	e.svc.StageWritesKernel = func() bool { return false }
+	if code, out := e.rollback(t, "0123456789ab", e.src); code != http.StatusConflict || out["error"] != CodeAttemptMismatch {
+		t.Fatalf("other attempt: %d %v", code, out)
+	}
+	writeState(t, filepath.Join(e.base, "copy3"))
+	if code, out := e.rollback(t, a, filepath.Join(e.base, "copy3", "state")); code != http.StatusNotFound {
+		t.Fatalf("no journal: %d %v", code, out)
+	}
+	if code, _ := e.rollback(t, "NOT-HEX", e.src); code != http.StatusBadRequest {
+		t.Fatalf("bad attempt id: %d", code)
+	}
+	if n := e.bindings.LiveByAttempt()[a]; n != 1 || !e.srv.ShareLinks().HasLiveSurface("stage/guest/vroku") {
+		t.Fatal("a refused rollback retired something")
+	}
+}
+
+// The rollback report lists a kernel line written after the import exactly
+// once, before and after a restart, and nothing the source copy already
+// shows.
+func TestRollbackReportListsKernelLineOnce(t *testing.T) {
+	e := newEnv(t)
+	st := e.importOK(t, nil)
+	a := st["attempt"].(string)
+	kid := st["report"].(map[string]any)["room_map"].(map[string]any)["r1"].(string)
+	if _, err := e.srv.RoomBoard().AppendLine(kid, map[string]any{"id": "k-tl-" + a, "text": "a kernel-only write"},
+		engine.RoomCaller{Admin: true}); err != nil {
+		t.Fatal(err)
+	}
+	report := func() map[string]any {
+		code, out := e.do(t, "GET", "/v1/stage/import/"+a+"/rollback-report?source_dir="+url.QueryEscape(e.src), nil)
+		if code != http.StatusOK {
+			t.Fatalf("report: %d %v", code, out)
+		}
+		return out
+	}
+	for i := 0; i < 2; i++ {
+		out := report()
+		entries := out["entries"].([]any)
+		if out["count"] != 1.0 || len(entries) != 1 || entries[0].(map[string]any)["line_id"] != "k-tl-"+a ||
+			entries[0].(map[string]any)["kind"] != "python-cannot-show" {
+			t.Fatalf("report %d: %v", i, out)
+		}
+		e.restart(t)
+	}
 }

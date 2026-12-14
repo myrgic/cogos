@@ -7,6 +7,12 @@
 //	GET  /v1/stage/import                              every run this process knows
 //	GET  /v1/stage/import/{id}                         one run's status and report
 //	POST /v1/stage/import/{attempt}/publish-room-map   write the attempt's room map
+//	POST /v1/stage/import/{attempt}/rollback           retire everything the attempt wrote
+//	GET  /v1/stage/import/{attempt}/rollback-report    kernel lines Python cannot show
+//
+// Rollback and its report resolve the attempt from its journal on disk
+// (source_dir names it), so they work after a kernel restart, when the
+// in-memory run records are gone.
 //
 // An import is LoadSource, then the importer's Run, then G2 (Verify) and the
 // manifest comparison, with the journal written next to the source as
@@ -85,6 +91,9 @@ const (
 	CodeGrantGateDisabled = "grant_gate_disabled"
 	CodeAdminGrant        = "admin_grant_required"
 	CodeLinkConflict      = "link_conflict"
+	CodeRollbackRefused   = "rollback_refused"
+	CodeRollbackFailed    = "rollback_failed"
+	CodeRolledBack        = "rolled_back"
 )
 
 // Run is one import or dry run, as the status route shows it.
@@ -114,6 +123,10 @@ type Run struct {
 	RoomMapPublished bool      `json:"room_map_published"`
 	PublishedAt      time.Time `json:"published_at,omitempty"`
 	PublishedBy      string    `json:"published_by,omitempty"`
+
+	RolledBack   bool      `json:"rolled_back"`
+	RolledBackAt time.Time `json:"rolled_back_at,omitempty"`
+	RolledBackBy string    `json:"rolled_back_by,omitempty"`
 
 	im *stageimport.Importer
 }
@@ -182,6 +195,8 @@ func (svc *Service) Routes(mux *http.ServeMux) {
 	svc.srv.Route(mux, "GET "+p, svc.guard(svc.handleList))
 	svc.srv.Route(mux, "GET "+p+"/{id}", svc.guard(svc.handleStatus))
 	svc.srv.Route(mux, "POST "+p+"/{attempt}/publish-room-map", svc.guard(svc.handlePublish))
+	svc.srv.Route(mux, "POST "+p+"/{attempt}/rollback", svc.guard(svc.handleRollback))
+	svc.srv.Route(mux, "GET "+p+"/{attempt}/rollback-report", svc.guard(svc.handleRollbackReport))
 }
 
 // guard runs before every handler. The admin grant is the authentication:
@@ -613,6 +628,13 @@ func (svc *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, CodeAlreadyPublished, "this attempt's room map is already published")
 		return
 	}
+	svc.mu.Lock()
+	rolledBack := run.RolledBack
+	svc.mu.Unlock()
+	if rolledBack {
+		writeError(w, http.StatusConflict, CodeRolledBack, "this attempt was rolled back; it can never publish")
+		return
+	}
 	if state != StateDone || im == nil {
 		writeError(w, http.StatusConflict, CodeG2NotPassed, "this attempt has not finished G2")
 		return
@@ -759,4 +781,223 @@ func randHex(n int) string {
 		panic(err)
 	}
 	return hex.EncodeToString(b)
+}
+
+// ---------------------------------------------------------------- rollback (§5.7)
+
+// ImportedHoldsFile is where the holds importer writes the imported approval
+// holds (amendment §5.6 "Approval holds"), relative to the workspace root. A
+// rollback renames it to "<file>.retired-<attempt>".
+var ImportedHoldsFile = filepath.Join(".cog", "approvals", "imported-holds.json")
+
+type httpErr struct {
+	status int
+	code   string
+	msg    string
+}
+
+func (e *httpErr) write(w http.ResponseWriter) { writeError(w, e.status, e.code, e.msg) }
+
+// journalFor finds attempt's journal beside sourceDir and checks it is that
+// attempt's, from the header on disk (no run record needed).
+func (svc *Service) journalFor(sourceDir, attempt string) (string, *httpErr) {
+	if !stageimport.ValidAttemptID(attempt) {
+		return "", &httpErr{http.StatusBadRequest, CodeInvalidRequest, "attempt must be 8 to 64 lowercase hex characters"}
+	}
+	if !filepath.IsAbs(sourceDir) {
+		return "", &httpErr{http.StatusBadRequest, CodeInvalidRequest, "source_dir must be an absolute path"}
+	}
+	sourceDir = filepath.Clean(sourceDir)
+	if err := svc.checkPrivateDir(sourceDir); err != nil {
+		return "", &httpErr{http.StatusForbidden, CodeSourcePermissions, err.Error()}
+	}
+	if err := svc.checkParentDir(filepath.Dir(sourceDir)); err != nil {
+		return "", &httpErr{http.StatusForbidden, CodeSourcePermissions, err.Error()}
+	}
+	journal := JournalPath(sourceDir)
+	if _, err := os.Lstat(journal); os.IsNotExist(err) {
+		return "", &httpErr{http.StatusNotFound, CodeNotFound, "no import journal beside this source"}
+	}
+	if err := svc.checkOwnedFile(journal); err != nil {
+		return "", &httpErr{http.StatusForbidden, CodeSourcePermissions, err.Error()}
+	}
+	have, ok := stageimport.JournalAttempt(journal)
+	if !ok {
+		return "", &httpErr{http.StatusConflict, CodeAttemptMismatch, "the journal beside this source has no readable header"}
+	}
+	if have != attempt {
+		return "", &httpErr{http.StatusConflict, CodeAttemptMismatch,
+			fmt.Sprintf("the journal beside this source is attempt %s, not %s", have, attempt)}
+	}
+	return journal, nil
+}
+
+// RollbackRequest is the POST /v1/stage/import/{attempt}/rollback body.
+type RollbackRequest struct {
+	SourceDir string `json:"source_dir"`
+}
+
+// handleRollback retires everything attempt wrote into a global store: the
+// room map first (Rollback refuses, before touching anything, while another
+// attempt's map is current), then its connector bindings and its share links
+// by attempt, then the imported holds file. Refused once group:stage-writes
+// is kernel: writes may have been admitted, which this rollback does not
+// cover (§5.7).
+func (svc *Service) handleRollback(w http.ResponseWriter, r *http.Request) {
+	attempt := r.PathValue("attempt")
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var req RollbackRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, CodeInvalidRequest, "body must be JSON {source_dir}")
+		return
+	}
+	journal, herr := svc.journalFor(req.SourceDir, attempt)
+	if herr != nil {
+		herr.write(w)
+		return
+	}
+	if svc.StageWritesKernel() {
+		writeError(w, http.StatusConflict, CodeStageWritesKernel,
+			"group:stage-writes is kernel: writes may have been admitted, and this rollback does not cover them")
+		return
+	}
+	bindings := svc.Bindings()
+	if bindings == nil {
+		writeError(w, http.StatusServiceUnavailable, CodeBindingStore, "the server has no connector binding table")
+		return
+	}
+	if !svc.run.TryLock() {
+		writeError(w, http.StatusConflict, CodeImportInProgress, "an import or publish is running")
+		return
+	}
+	defer svc.run.Unlock()
+	k, err := svc.kernelFor(bindings, false)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, CodeKernelUnavailable, err.Error())
+		return
+	}
+	by := engine.StageOperatorCaller(r)
+	nb, nl, rerr := stageimport.Rollback(k, journal, attempt)
+	out := map[string]any{"attempt": attempt, "bindings_retired": nb, "links_retired": nl}
+	holdsRenamed := false
+	if rerr == nil {
+		var herr error
+		holdsRenamed, herr = renameImportedHolds(k.Root, attempt)
+		if herr != nil {
+			out["holds_error"] = herr.Error()
+		}
+		svc.mu.Lock()
+		if run, ok := svc.runs[attempt]; ok {
+			run.RolledBack, run.RolledBackAt, run.RolledBackBy, run.im = true, time.Now().UTC(), by, nil
+		}
+		svc.mu.Unlock()
+	}
+	out["holds_renamed"] = holdsRenamed
+	out["bindings_live"] = k.Bindings.LiveByAttempt()[attempt]
+	out["links_live"] = k.Links.LiveByAttempt(attempt)
+	out["room_map_current"] = ""
+	if k.RoomMap != nil {
+		out["room_map_current"] = k.RoomMap.CurrentAttempt()
+	}
+	switch {
+	case errors.Is(rerr, engine.ErrStageRoomMapNotCurrent):
+		out["error"], out["message"] = CodeRollbackRefused, rerr.Error()
+		writeJSON(w, http.StatusConflict, out)
+		return
+	case rerr != nil:
+		out["error"], out["message"] = CodeRollbackFailed, rerr.Error()
+		writeJSON(w, http.StatusInternalServerError, out)
+		return
+	}
+	slog.Info("stage import: rolled back", "attempt", attempt, "bindings", nb, "links", nl, "holds_renamed", holdsRenamed, "by", by)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// renameImportedHolds moves the imported holds file aside for attempt. It
+// never overwrites an earlier retired copy.
+func renameImportedHolds(root, attempt string) (bool, error) {
+	src := filepath.Join(root, ImportedHoldsFile)
+	if _, err := os.Lstat(src); os.IsNotExist(err) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	dst := src + ".retired-" + attempt
+	if _, err := os.Lstat(dst); err == nil {
+		return false, fmt.Errorf("%s already exists; the holds file was left in place", filepath.Base(dst))
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// handleRollbackReport serves GET /v1/stage/import/{attempt}/rollback-report
+// ?source_dir=...&python_state_dir=...: every kernel line in the attempt's
+// rooms that the Python Stage restarted on python_state_dir (default: the
+// source copy) cannot show (§5.7, T-l). Read-only.
+func (svc *Service) handleRollbackReport(w http.ResponseWriter, r *http.Request) {
+	attempt := r.PathValue("attempt")
+	q := r.URL.Query()
+	journal, herr := svc.journalFor(q.Get("source_dir"), attempt)
+	if herr != nil {
+		herr.write(w)
+		return
+	}
+	py := filepath.Clean(q.Get("source_dir"))
+	if p := q.Get("python_state_dir"); p != "" {
+		if !filepath.IsAbs(p) {
+			writeError(w, http.StatusBadRequest, CodeInvalidRequest, "python_state_dir must be an absolute path")
+			return
+		}
+		py = filepath.Clean(p)
+		if err := svc.checkOwnedDir(py); err != nil {
+			writeError(w, http.StatusForbidden, CodeSourcePermissions, err.Error())
+			return
+		}
+	}
+	_, rooms, err := stageimport.JournalRoomMap(journal)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeImportFailed, err.Error())
+		return
+	}
+	src, err := stageimport.LoadSource(py, stageimport.LoadOptions{})
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, CodeInvalidRequest, "python_state_dir: "+err.Error())
+		return
+	}
+	root, err := filepath.EvalSymlinks(svc.srv.WorkspaceRoot())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeKernelUnavailable, err.Error())
+		return
+	}
+	k := &stageimport.Kernel{Root: root, Rooms: svc.srv.RoomBoard()}
+	entries, err := stageimport.RollbackReport(k, rooms, src)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, CodeImportFailed, err.Error())
+		return
+	}
+	if entries == nil {
+		entries = []stageimport.RollbackEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"attempt": attempt, "python_state_dir": py, "rooms": len(rooms),
+		"count": len(entries), "entries": entries})
+}
+
+// checkOwnedDir: a directory of the kernel user, not a symlink, not world
+// writable (the Python STATE a report compares against; read only).
+func (svc *Service) checkOwnedDir(p string) error {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return fmt.Errorf("python_state_dir: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return errors.New("python_state_dir must be a directory, not a symlink")
+	}
+	if fi.Mode().Perm()&0o002 != 0 {
+		return errors.New("python_state_dir is world writable")
+	}
+	return svc.checkOwner("python_state_dir", fi)
 }

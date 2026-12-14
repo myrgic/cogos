@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Fixture values only: none of these is a real id or key. The shapes follow
@@ -106,5 +107,57 @@ func TestCheckSideStoresErrorPathSanitised(t *testing.T) {
 	}))
 	if err == nil || !strings.Contains(err.Error(), "pending.pairing.pair_token") {
 		t.Fatalf("schema words should stay in the path: %v", err)
+	}
+}
+
+// RetireLinks revokes only links tagged with the journal's own attempt: after
+// A is rolled back and B re-imports the same guest key, retiring A's links
+// again leaves B's link alone (#804 low #5).
+func TestRetireLinksLeavesAnotherAttemptsLink(t *testing.T) {
+	f := newFixture(t)
+	k := newKernel(t)
+	shift := time.Since(f.snap)
+	jdir := t.TempDir()
+	jA, jB := filepath.Join(jdir, "a.jsonl"), filepath.Join(jdir, "b.jsonl")
+	_, repA := runImport(t, k, f.load(t), jA, "", Options{TimeShift: shift})
+	if _, nl, err := Rollback(k, jA, repA.Attempt); err != nil || nl != 1 {
+		t.Fatalf("rollback A: links %d err %v", nl, err)
+	}
+	_, repB := runImport(t, k, f.load(t), jB, "", Options{TimeShift: shift, PriorJournals: []string{jA}})
+	guest, ok := k.Links.LiveOnSurface("stage/guest/vroku")
+	if !ok || guest.Attempt != repB.Attempt {
+		t.Fatalf("B's guest link %+v, want live and tagged %s", guest, repB.Attempt)
+	}
+	if n, err := RetireLinks(k, jA); err != nil || n != 0 {
+		t.Fatalf("RetireLinks(A) = %d %v, want 0", n, err)
+	}
+	if l, ok := k.Links.LiveOnSurface("stage/guest/vroku"); !ok || l.LinkID != guest.LinkID {
+		t.Fatal("RetireLinks for A revoked B's guest link")
+	}
+	if n := k.Links.LiveByAttempt(repB.Attempt); n != 1 {
+		t.Fatalf("LiveByAttempt(B) = %d, want 1", n)
+	}
+	if n := k.Links.LiveByAttempt(repA.Attempt); n != 0 {
+		t.Fatalf("LiveByAttempt(A) = %d, want 0", n)
+	}
+}
+
+// JournalRoomMap reads the attempt and its rooms from the journal alone.
+func TestJournalRoomMap(t *testing.T) {
+	f := newFixture(t)
+	k := newKernel(t)
+	j := filepath.Join(t.TempDir(), "a.jsonl")
+	_, rep := runImport(t, k, f.load(t), j, "", Options{TimeShift: time.Since(f.snap)})
+	attempt, rooms, err := JournalRoomMap(j)
+	if err != nil || attempt != rep.Attempt {
+		t.Fatalf("JournalRoomMap: %q %v, want %s", attempt, err, rep.Attempt)
+	}
+	for rid, kid := range rep.RoomMap {
+		if rooms[rid] != kid {
+			t.Errorf("room %s: journal %q, report %q", rid, rooms[rid], kid)
+		}
+	}
+	if _, _, err := JournalRoomMap(filepath.Join(t.TempDir(), "missing.jsonl")); err == nil {
+		t.Fatal("a missing journal was read")
 	}
 }
