@@ -42,18 +42,23 @@ func (c RoomCheck) ok() bool {
 // checks a rehearsal store can answer. The vault read-back and the keyscan
 // are separate tools (they read secrets) and are not run here.
 type G2 struct {
-	Rooms          []RoomCheck    `json:"rooms"`
-	RoomsFailed    []string       `json:"rooms_failed"`
-	RoomsMissing   []string       `json:"rooms_missing"`
-	ClosedListOK   bool           `json:"closed_list_ok"`
-	JournalFresh   bool           `json:"journal_manifest_matches"`
-	BlobsMissing   int            `json:"blobs_missing"`
-	LinksExpected  int            `json:"links_expected"`
-	LinksResolved  int            `json:"links_resolved"`
-	GuestResolved  []string       `json:"guest_resolved"` // surfaces
-	BindingsValid  int            `json:"bindings_valid"`
-	BindingsLive   int            `json:"bindings_live"` // the table's row count
-	BindingsLapsed int            `json:"bindings_lapsed"`
+	Rooms          []RoomCheck `json:"rooms"`
+	RoomsFailed    []string    `json:"rooms_failed"`
+	RoomsMissing   []string    `json:"rooms_missing"`
+	ClosedListOK   bool        `json:"closed_list_ok"`
+	JournalFresh   bool        `json:"journal_manifest_matches"`
+	BlobsMissing   int         `json:"blobs_missing"`
+	LinksExpected  int         `json:"links_expected"`
+	LinksResolved  int         `json:"links_resolved"`
+	GuestResolved  []string    `json:"guest_resolved"` // surfaces
+	BindingsValid  int         `json:"bindings_valid"`
+	BindingsLive   int         `json:"bindings_live"` // the table's row count
+	BindingsLapsed int         `json:"bindings_lapsed"`
+	// D10: rows tagged with this attempt (LiveByAttempt) must equal the
+	// bindings imported, and no live row of another attempt or untagged row
+	// may remain (StaleUnits(attempt) == 0).
+	BindingsTagged int            `json:"bindings_tagged"`
+	BindingsStale  int            `json:"bindings_stale_units"`
 	WorkQueueItems int            `json:"work_queue_tasks"` // tasks held inert in the legacy bag
 	WorkQueueOnBrd int            `json:"work_queue_on_board"`
 	Manifest       []ManifestDiff `json:"manifest_diffs,omitempty"`
@@ -62,7 +67,8 @@ type G2 struct {
 // OK is every check passing.
 func (g *G2) OK() bool {
 	return len(g.RoomsFailed) == 0 && len(g.RoomsMissing) == 0 && g.ClosedListOK && g.JournalFresh &&
-		g.BlobsMissing == 0 && g.LinksResolved == g.LinksExpected && g.WorkQueueOnBrd == 0
+		g.BlobsMissing == 0 && g.LinksResolved == g.LinksExpected && g.WorkQueueOnBrd == 0 &&
+		g.BindingsStale == 0 && g.BindingsTagged == g.BindingsValid
 }
 
 // Verify runs G2 against what im imported.
@@ -137,6 +143,8 @@ func (im *Importer) Verify() (*G2, error) {
 	g.BindingsValid = im.Report.Counts["bindings"]["imported"]
 	g.BindingsLapsed = im.Report.Counts["bindings"]["refused:expired"]
 	g.BindingsLive = im.K.Bindings.Len()
+	g.BindingsTagged = im.K.Bindings.LiveByAttempt()[im.J.Header.Attempt]
+	g.BindingsStale = im.K.Bindings.StaleUnits(im.J.Header.Attempt)
 	return g, nil
 }
 
@@ -409,16 +417,13 @@ type GlobalUnit struct {
 }
 
 // StaleGlobalUnits reads the journals of earlier attempts and reports every
-// global-store unit they wrote that is still live in k (part 3 of §5.6's
-// fix: a new attempt refuses to start while this is not empty). A link is
-// live when its hash still resolves; a binding is live while its last use
-// plus the TTL is in the future (the table has no lookup by HMAC, so the
-// last use is read from the binding ledger).
+// share link they imported by hash that still resolves in k (part 3 of
+// §5.6's fix: a new attempt refuses to start while this is not empty).
+// Bindings are not judged here: since #789 the binding store answers that
+// itself (StaleUnits, which sees retire events and untagged rows), and
+// NewImporter checks it on every attempt, with or without prior journals.
 func StaleGlobalUnits(k *Kernel, journals []string, now time.Time) ([]GlobalUnit, error) {
-	lastUse, err := bindingLastUse(k)
-	if err != nil {
-		return nil, err
-	}
+	_ = now // links have no TTL; kept for the signature's callers
 	var out []GlobalUnit
 	for _, p := range journals {
 		f, err := os.Open(p)
@@ -444,9 +449,6 @@ func StaleGlobalUnits(k *Kernel, journals []string, now time.Time) ([]GlobalUnit
 			switch {
 			case u.Phase == "links" && u.Outcome == "imported-by-hash":
 				_, gu.Live = k.Links.ResolveHash(u.Hash)
-			case u.Phase == "bindings" && u.Outcome == "imported":
-				t, ok := lastUse[u.Hash]
-				gu.Live = ok && now.Sub(t) <= engine.ConnectorBindingTTL
 			default:
 				continue
 			}
@@ -462,41 +464,22 @@ func StaleGlobalUnits(k *Kernel, journals []string, now time.Time) ([]GlobalUnit
 	return out, nil
 }
 
-func bindingLastUse(k *Kernel) (map[string]time.Time, error) {
-	out := map[string]time.Time{}
-	f, err := os.Open(filepath.Join(k.Root, ".cog", "ledger", "connector-bindings", "events.jsonl"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return out, nil
-		}
-		return nil, err
+// Rollback is §5.7's rollback of one attempt's global-store units: every
+// connector binding the attempt wrote is retired (RetireAttempt, one ledger
+// event; the attempt can never import again), and every share link it
+// imported by hash is revoked. It returns how many of each. Untagged
+// binding rows are NOT touched: they were never this attempt's, they still
+// count as stale, and only RetireUntagged clears them.
+func Rollback(k *Kernel, journal, attempt string) (bindings, links int, err error) {
+	if bindings, err = k.Bindings.RetireAttempt(attempt); err != nil {
+		return 0, 0, fmt.Errorf("stageimport: retire bindings of attempt %s: %w", attempt, err)
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	for sc.Scan() {
-		var env struct {
-			HashedPayload struct {
-				Data map[string]any `json:"data"`
-			} `json:"hashed_payload"`
-		}
-		if json.Unmarshal(sc.Bytes(), &env) != nil {
-			continue
-		}
-		h, _ := env.HashedPayload.Data["id_hmac"].(string)
-		ts, _ := env.HashedPayload.Data["last_used_at"].(string)
-		if t, err := time.Parse(time.RFC3339Nano, ts); err == nil && h != "" && t.After(out[h]) {
-			out[h] = t
-		}
-	}
-	return out, sc.Err()
+	links, err = RetireLinks(k, journal)
+	return bindings, links, err
 }
 
-// RetireLinks is the part of §5.7's full rollback that the stores support
-// today: every share link an attempt imported by hash (the guest connector
-// link) is revoked in-process. The binding table has no retire operation;
-// the bindings an attempt imported stay live until they lapse, which keeps
-// StaleGlobalUnits non-empty for up to 24 h (see the PR's open decision).
+// RetireLinks revokes every share link the attempt's journal records as
+// imported by hash (the guest connector link). Rollback calls it.
 func RetireLinks(k *Kernel, journal string) (int, error) {
 	f, err := os.Open(journal)
 	if err != nil {

@@ -55,6 +55,30 @@ func NewAttemptID() string {
 	return hex.EncodeToString(b)
 }
 
+// peekJournalAttempt returns the attempt id in an existing journal's header,
+// so NewImporter can run the stale-units gate against a resumed attempt's
+// own id before anything is written.
+func peekJournalAttempt(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		if len(sc.Bytes()) == 0 {
+			continue
+		}
+		var h JournalHeader
+		if json.Unmarshal(sc.Bytes(), &h) != nil || h.Kind != "attempt" || h.Attempt == "" {
+			return "", false
+		}
+		return h.Attempt, true
+	}
+	return "", false
+}
+
 // OpenJournal opens the journal at path for manifest. A missing file starts
 // a fresh attempt (attempt "" = a new id). An existing file resumes when its
 // header's manifest equals manifest, and is refused with ErrJournalStale

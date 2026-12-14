@@ -261,6 +261,15 @@ func TestClosedList(t *testing.T) {
 	if cl := CheckClosedList(src.Entries, src.Excluded); cl.OK() || cl.AbsentNeeded[0] != "mcp_events.json" {
 		t.Fatalf("absent IMPORT entry: %+v", cl)
 	}
+	// D7 narrowed (review finding): excluded.json cannot excuse an entry the
+	// import reads. Naming mcp_events.json there still leaves it a miss.
+	ex := map[string]bool{"mcp_events.json": true}
+	for k := range src.Excluded {
+		ex[k] = true
+	}
+	if cl := CheckClosedList(src.Entries, ex); cl.OK() || len(cl.AbsentNeeded) != 1 || cl.AbsentNeeded[0] != "mcp_events.json" {
+		t.Fatalf("excluded IMPORT entry: %+v, want still absent-needed", cl)
+	}
 	// A room field off the 43-field table refuses the load.
 	if err := CheckRoomFields("r1", []string{"id", "history", "brand_new"}); !errors.Is(err, ErrClosedList) {
 		t.Errorf("unknown field: %v", err)
@@ -548,8 +557,26 @@ func TestRollbackRetryAndExactlyOnce(t *testing.T) {
 			}
 		}
 	}
-	if n, err := RetireLinks(k, jA); err != nil || n != 1 {
-		t.Fatalf("retire attempt A's guest link: %d %v", n, err)
+	// Before rollback, attempt B refuses before any write: A's binding row
+	// is live (StaleUnits), and nothing of B's reaches any store.
+	jB := filepath.Join(jdir, "attempt-b.jsonl")
+	_, ledgerBefore, _ := k.LedgerCounts()
+	if _, err := NewImporter(k, f.load(t), jB, "", Options{}); !errors.Is(err, ErrStaleGlobalUnits) {
+		t.Fatalf("attempt B with A's binding live = %v, want stale_global_units", err)
+	}
+	if _, err := os.Stat(jB); !os.IsNotExist(err) {
+		t.Fatal("a refused attempt B created its journal")
+	}
+	if _, n, _ := k.LedgerCounts(); n != ledgerBefore {
+		t.Fatalf("a refused attempt B wrote %d ledger events", n-ledgerBefore)
+	}
+	// D10 rollback: A's bindings retired by attempt, its guest link revoked.
+	nb, nl, err := Rollback(k, jA, repA.Attempt)
+	if err != nil || nb != 1 || nl != 1 {
+		t.Fatalf("rollback attempt A: bindings %d links %d err %v", nb, nl, err)
+	}
+	if n := k.Bindings.StaleUnits("ffffffffffff"); n != 0 {
+		t.Fatalf("after rollback %d stale units remain", n)
 	}
 	// T-e, second half: a guest key revoked in the rehearsal kernel is refused.
 	if _, ok := k.Links.ResolveConnector(f.guestKey); ok {
@@ -574,20 +601,21 @@ func TestRollbackRetryAndExactlyOnce(t *testing.T) {
 	if _, err := NewImporter(k, f.load(t), jA, repA.Attempt, Options{}); !errors.Is(err, ErrJournalStale) {
 		t.Fatalf("T-k: re-running attempt A = %v, want journal_stale", err)
 	}
-	// A fresh attempt B refuses to start while A's bindings are live: the
-	// binding table has no retire operation (the gap this build reports).
-	jB := filepath.Join(jdir, "attempt-b.jsonl")
-	if _, err := NewImporter(k, f.load(t), jB, "", Options{PriorJournals: []string{jA}}); !errors.Is(err, ErrStaleGlobalUnits) {
-		t.Fatalf("T-k: attempt B with A's binding live = %v, want stale_global_units", err)
+	// A retired attempt can never import again.
+	if _, err := k.Bindings.Import(engine.ConnectorBindingImport{IDHash: strings.Repeat("a", 64), Room: repA.RoomMap["r1"],
+		LastUsedAt: time.Now(), Attempt: repA.Attempt}); !errors.Is(err, engine.ErrConnectorBindingAttemptRetired) {
+		t.Fatalf("import under retired attempt A = %v", err)
 	}
-	// Once A's binding has lapsed (simulated: the gate's clock 25 h on), B
-	// starts and serves Python's new state, with nothing of A's routed.
-	late := func() time.Time { return time.Now().Add(25 * time.Hour) }
-	imB, repB := runImport(t, k, f.load(t), jB, "", Options{TimeShift: shift, PriorJournals: []string{jA}, Now: late})
+	// After rollback B starts at once (no 24 h wait), passes the journal
+	// gate too, and serves Python's new state, with nothing of A's routed.
+	imB, repB := runImport(t, k, f.load(t), jB, "", Options{TimeShift: shift, PriorJournals: []string{jA}})
 	if repB.Attempt == repA.Attempt || repB.RoomMap["r1"] == repA.RoomMap["r1"] {
 		t.Fatal("T-k: attempt B reused attempt A's rooms")
 	}
 	gB, _ := imB.Verify()
+	if gB.BindingsTagged != 1 || gB.BindingsStale != 0 {
+		t.Errorf("attempt B bindings tagged %d stale %d, want 1 and 0", gB.BindingsTagged, gB.BindingsStale)
+	}
 	if !gB.OK() {
 		b, _ := json.MarshalIndent(gB, "", " ")
 		t.Fatalf("T-k: attempt B G2: %s", b)

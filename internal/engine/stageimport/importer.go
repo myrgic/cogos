@@ -77,6 +77,23 @@ func NewImporter(k *Kernel, src *Source, journalPath, attempt string, opt Option
 	if !cl.OK() {
 		return nil, fmt.Errorf("%w: unnamed %v, absent %v", ErrClosedList, cl.Unnamed, cl.AbsentNeeded)
 	}
+	// D10: attempt B refuses before any write while the binding table holds
+	// a live row of any other attempt, or an untagged row (StaleUnits). A
+	// resume of the same attempt passes: its own rows are not stale. The
+	// attempt id is fixed here, before the journal is created, so the check
+	// runs against the id the rows would carry.
+	if attempt == "" {
+		if h, ok := peekJournalAttempt(journalPath); ok {
+			attempt = h
+		} else {
+			attempt = NewAttemptID()
+		}
+	}
+	if n := k.Bindings.StaleUnits(attempt); n > 0 {
+		return nil, fmt.Errorf("%w: %d live connector binding(s) from another attempt or untagged (by attempt %v); "+
+			"roll back with RetireAttempt, or RetireUntagged for untagged rows, first",
+			ErrStaleGlobalUnits, n, k.Bindings.LiveByAttempt())
+	}
 	if len(opt.PriorJournals) > 0 {
 		now := time.Now().UTC()
 		if opt.Now != nil {
@@ -555,6 +572,7 @@ type pyBinding struct {
 	Client    *string     `json:"client"`
 	Session   *string     `json:"session"`
 	BoardHash *string     `json:"board_hash"`
+	Guest     string      `json:"guest,omitempty"` // mcp_connector.py's guest pid, when guest-bound
 }
 
 // BindingImports turns the export's bindings into kernel imports. Each key is
@@ -584,8 +602,11 @@ func (im *Importer) BindingImports() (map[string]engine.ConnectorBindingImport, 
 			return nil, fmt.Errorf("binding %s: ts: %w", name, err)
 		}
 		last := time.Unix(0, int64(ts*1e9)).UTC().Add(im.Opt.TimeShift)
+		// D10: every row carries this attempt's id, so a rollback can retire
+		// exactly the rows this attempt wrote (RetireAttempt).
 		out[name] = engine.ConnectorBindingImport{IDHash: strings.TrimPrefix(h, "hmac-sha256:"), Room: b.RoomID,
-			Client: deref(b.Client), Session: deref(b.Session), BoardHash: deref(b.BoardHash), LastUsedAt: last}
+			Client: deref(b.Client), Session: deref(b.Session), BoardHash: deref(b.BoardHash), LastUsedAt: last,
+			Guest: b.Guest, Attempt: im.J.Header.Attempt}
 	}
 	return out, nil
 }
