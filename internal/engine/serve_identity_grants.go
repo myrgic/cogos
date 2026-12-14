@@ -887,11 +887,10 @@ func RebuildIdentityGrantRegistryFromLedger(workspaceRoot string) (*IdentityGran
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	// Ledger lines can carry sizeable Data payloads; match the default
-	// growth ceiling other ledger scanners in this package tolerate rather
-	// than the bufio.Scanner default (64KiB), which is plenty here but kept
-	// explicit so a future larger scope list doesn't silently truncate.
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	// Ledger lines can carry sizeable Data payloads; use the ledger line cap
+	// rather than the bufio.Scanner default (64KiB), so a future larger scope
+	// list doesn't stop the rebuild with "token too long".
+	scanner.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {

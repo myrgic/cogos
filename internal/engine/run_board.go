@@ -719,7 +719,7 @@ func RebuildRunBoardStoreFromLedger(workspaceRoot string) (*RunBoardStore, error
 	if err == nil {
 		defer f.Close()
 		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+		sc.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line == "" {

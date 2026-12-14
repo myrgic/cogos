@@ -80,7 +80,7 @@ type LedgerQueryResult struct {
 const (
 	defaultLedgerLimit = 100
 	maxLedgerLimit     = 1000
-	ledgerScanBufSize  = 1 << 20 // 1 MiB per line, matches readLastJSONLEntries
+	ledgerScanBufSize  = ledgerLineMaxBytes
 )
 
 // QueryLedger reads the hash-chained ledger under workspaceRoot and returns

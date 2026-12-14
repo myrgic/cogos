@@ -10,6 +10,7 @@ package engine
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
@@ -353,7 +354,22 @@ func setCachedLastEvent(sessionID string, env *EventEnvelope) {
 	lastEventCache.bySession[sessionID] = &cp
 }
 
+// ledgerLineMaxBytes caps one events.jsonl line for the bufio.Scanner readers
+// of a ledger bucket. bufio.Scanner's default is 64 KiB and ledger lines run
+// far longer (a Stage import room entry ~250 KiB, room-meta ~1 MiB,
+// room-archive ~4 MiB); a scanner that meets a longer line stops with
+// "bufio.Scanner: token too long". The buffer grows on demand from its
+// initial size, so ordinary files pay nothing for the high ceiling.
+const ledgerLineMaxBytes = 256 << 20
+
 // GetLastEvent returns the last event in a session ledger, or nil if empty.
+//
+// It reads the file backwards from the end and returns the last line that
+// parses as an EventEnvelope, skipping blank and unparseable lines, so a torn
+// final fragment falls back to the previous complete event. Lines may be of
+// any length: this was a default bufio.Scanner (64 KiB per line), and after a
+// restart (empty lastEventCache) the first append to a bucket holding a longer
+// line failed with "bufio.Scanner: token too long" and wrote nothing.
 func GetLastEvent(workspaceRoot, sessionID string) (*EventEnvelope, error) {
 	eventsFile := filepath.Join(workspaceRoot, ".cog", "ledger", pathsafe.SanitizeComponent(sessionID), "events.jsonl")
 
@@ -362,21 +378,68 @@ func GetLastEvent(workspaceRoot, sessionID string) (*EventEnvelope, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return lastEnvelopeInFile(f)
+}
 
-	var last *EventEnvelope
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
-		var env EventEnvelope
-		if err := json.Unmarshal([]byte(line), &env); err != nil {
-			continue
-		}
-		last = &env
+// lastEventReadChunk is how many bytes lastEnvelopeInFile reads per step back
+// from the end of the file.
+const lastEventReadChunk = 64 << 10
+
+// lastEnvelopeInFile returns the last line of f that parses as an
+// EventEnvelope, or nil when there is none. It reads backwards in chunks, so
+// the cost follows the length of the tail it looks at, not the size of the
+// file; a line longer than a chunk is read whole once its start is found.
+func lastEnvelopeInFile(f *os.File) (*EventEnvelope, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
 	}
-	return last, scanner.Err()
+	end := info.Size() // exclusive end of the line being looked at
+	pos := end         // file offset of chunk
+	buf := make([]byte, min(end, lastEventReadChunk))
+	var chunk []byte
+	for pos > 0 {
+		n := min(pos, int64(len(buf)))
+		pos -= n
+		chunk = buf[:n]
+		if _, err := f.ReadAt(chunk, pos); err != nil {
+			return nil, err
+		}
+		for i := bytes.LastIndexByte(chunk, '\n'); i >= 0; i = bytes.LastIndexByte(chunk[:i], '\n') {
+			nl := pos + int64(i)
+			if env, err := envelopeInRange(f, chunk, pos, nl+1, end); env != nil || err != nil {
+				return env, err
+			}
+			end = nl
+		}
+	}
+	// The first line of the file, which has no newline before it.
+	return envelopeInRange(f, chunk, pos, 0, end)
+}
+
+// envelopeInRange parses the file bytes [start, end) as one ledger line,
+// taking them from chunk (the file bytes at offset chunkOff) when it holds
+// them all and reading them otherwise. A blank or unparseable line yields
+// nil, nil: the caller skips it, as the forward scanner did.
+func envelopeInRange(f *os.File, chunk []byte, chunkOff, start, end int64) (*EventEnvelope, error) {
+	var line []byte
+	if start >= chunkOff && end <= chunkOff+int64(len(chunk)) {
+		line = chunk[start-chunkOff : end-chunkOff]
+	} else {
+		line = make([]byte, end-start)
+		if _, err := f.ReadAt(line, start); err != nil {
+			return nil, err
+		}
+	}
+	line = bytes.TrimSuffix(line, []byte{'\r'}) // bufio.ScanLines dropped a trailing CR too
+	if len(line) == 0 {
+		return nil, nil
+	}
+	var env EventEnvelope
+	if json.Unmarshal(line, &env) != nil {
+		return nil, nil
+	}
+	return &env, nil
 }
 
 // GetLastGlobalEvent returns the last event from the most-recently-modified
@@ -436,6 +499,7 @@ func GetHashAlgorithm(workspaceRoot string) string {
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 	if scanner.Scan() {
 		var env EventEnvelope
 		if err := json.Unmarshal(scanner.Bytes(), &env); err == nil {
