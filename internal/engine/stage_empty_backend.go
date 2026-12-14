@@ -18,18 +18,29 @@
 //     named by the map, and the mapped kernel room must exist. Otherwise
 //     "room X is gone; re-attach", Python's text for a room it no longer has.
 //
-// The resolver never slides a binding's expiry (Touch): while
-// group:stage-writes is python a read must not move an imported binding
-// (§5.1 rule b), and the slide belongs with the write flip.
+// Resolving never slides a binding's expiry. The tools call
+// TouchStageBinding after a successful resolve (Python's _room slides in the
+// same place), and that slide, like the board digest stage_sync records, is
+// served as a plain resolve while group:stage-writes is python: a pre-flip
+// read never moves an imported binding's expiry or digest (§5.1 rule b). The
+// one exception is a room whose own subject room:<python id> is kernel (§5.1
+// rule a, the G3 canary).
 //
-// The connector binding table is not constructed by the server yet (its HMAC
-// key is the vaulted stage/refs-hmac-key, and nothing loads it), so the
-// provider returns nil and every binding is unknown. That is the empty state;
-// the table's constructor lands with the importer's step that fills it.
+// Every refusal of a binding (missing, malformed, expired, another seat's, or
+// no table or no map at all) answers the same frozen text, byte for byte
+// (T-b), and is logged once: the id's HMAC prefix (never the id), the reason
+// (expired or unknown) and the Python room when a row named one.
+//
+// The connector binding table is the server's (Server.connectorBindings),
+// built at boot from the vaulted stage/refs-hmac-key
+// (stage_connector_bindings_boot.go). Without the key it is nil and every
+// binding is unknown: the empty state.
 package engine
 
 import (
 	"context"
+	"log/slog"
+	"strconv"
 )
 
 type stageAttributionCtxKey struct{}
@@ -69,33 +80,96 @@ type stageMappedBindings struct {
 	bindings func() *ConnectorBindingStore
 	roomMap  *StageRoomMap
 	rooms    *RoomBoardStore
+	// mayWrite is the ownership record's KernelMayWrite. nil means the kernel
+	// owns nothing: every slide and digest update is served as a resolve,
+	// and attach_room mints nothing.
+	mayWrite func(subject string) bool
+}
+
+var _ StageBindingTable = (*stageMappedBindings)(nil)
+
+func (r *stageMappedBindings) table() *ConnectorBindingStore {
+	if r == nil || r.bindings == nil {
+		return nil
+	}
+	return r.bindings()
+}
+
+// stageBindingCaller is the seat presenting a binding, from what the door
+// recorded on the context: the guest's person id, the seat (stageSeatOf) and
+// the OAuth client_id.
+func stageBindingCaller(ctx context.Context) ConnectorBindingCaller {
+	c := ConnectorBindingCaller{Seat: stageSeatOf(ctx)}
+	if a, ok := stageAttributionFromContext(ctx); ok {
+		c.GuestPID = a.Guest
+		c.ClientID = a.ClientID
+	}
+	return c
+}
+
+// stageSeatOf names the seat a door admitted, for the (seat, client_id)
+// binding of a KB- id: the guest's person id on the guest door, the share
+// link on the key door, the OAuth client otherwise. "" when the door recorded
+// none (no KB- binding is minted for it).
+func stageSeatOf(ctx context.Context) string {
+	a, ok := stageAttributionFromContext(ctx)
+	if !ok {
+		return ""
+	}
+	if a.Guest != "" {
+		return "guest:" + a.Guest
+	}
+	if id, ok := stageKeyLinkFromContext(ctx); ok && id != "" {
+		return "link:" + id
+	}
+	if a.ClientID != "" {
+		return "client:" + a.ClientID
+	}
+	return ""
+}
+
+// logStageBindingRefusal is the T-b log line: one per refusal, the id's HMAC
+// prefix only (with no table there is no key, and a 16-bit id's plain hash
+// would give the id away, so no hash at all), the reason and the room.
+func logStageBindingRefusal(tbl *ConnectorBindingStore, bindingID string, why ConnectorBindingRefusal) {
+	args := []any{"reason", why.Reason}
+	if tbl != nil {
+		args = append(args, "binding_hmac", tbl.IDHash(bindingID)[:16])
+	}
+	if why.Room != "" {
+		args = append(args, "room", why.Room)
+	}
+	slog.Warn("stage: connector binding refused", args...)
+}
+
+// writesAdmitted is the fence on what a read may change: group:stage-writes
+// kernel, or the room's own subject kernel (§5.1 rules a and b).
+func (r *stageMappedBindings) writesAdmitted(pythonRoom string) bool {
+	if r == nil || r.mayWrite == nil {
+		return false
+	}
+	return r.mayWrite(StageWritesSubject) || (pythonRoom != "" && r.mayWrite("room:"+pythonRoom))
 }
 
 // ResolveStageBinding implements StageBindingResolver.
 func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID string) (StageBinding, string) {
-	if r == nil || !r.roomMap.Written() {
+	tbl := r.table()
+	unknown := func(why ConnectorBindingRefusal) (StageBinding, string) {
+		logStageBindingRefusal(tbl, bindingID, why)
 		return StageBinding{}, StageUnknownBinding(bindingID)
 	}
-	var tbl *ConnectorBindingStore
-	if r.bindings != nil {
-		tbl = r.bindings()
+	if r == nil || !r.roomMap.Written() || tbl == nil {
+		return unknown(ConnectorBindingRefusal{Reason: ConnectorBindingRefusedUnknown})
 	}
-	if tbl == nil {
-		return StageBinding{}, StageUnknownBinding(bindingID)
-	}
-	caller := ConnectorBindingCaller{}
-	if a, ok := stageAttributionFromContext(ctx); ok {
-		caller.GuestPID = a.Guest
-	}
-	b, err := tbl.Resolve(bindingID, caller)
-	if err != nil {
-		return StageBinding{}, StageUnknownBinding(bindingID)
+	b, why := tbl.Explain(bindingID, stageBindingCaller(ctx))
+	if b == nil {
+		return unknown(why)
 	}
 	kernelRoom, ok := r.roomMap.Lookup(b.Room)
 	if !ok && !r.roomMap.Written() {
 		// The map was retired between the check above and the lookup: that is
 		// the empty Stage, not a gone room.
-		return StageBinding{}, StageUnknownBinding(bindingID)
+		return unknown(ConnectorBindingRefusal{Reason: ConnectorBindingRefusedUnknown, Room: b.Room})
 	}
 	if !ok || r.rooms == nil {
 		return StageBinding{}, "room " + b.Room + " is gone; re-attach"
@@ -103,7 +177,73 @@ func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID
 	if _, exists := r.rooms.Heads(kernelRoom); !exists {
 		return StageBinding{}, "room " + b.Room + " is gone; re-attach"
 	}
-	return StageBinding{RoomID: kernelRoom, Session: b.Session}, ""
+	return StageBinding{RoomID: kernelRoom, Session: b.Session, PythonRoom: b.Room, BoardHash: b.BoardHash}, ""
+}
+
+// TouchStageBinding implements StageBindingTable: Python's _touch_binding,
+// served as a resolve (nothing moves) unless writes are admitted for the
+// binding's room.
+func (r *stageMappedBindings) TouchStageBinding(ctx context.Context, bindingID string, b StageBinding) {
+	tbl := r.table()
+	if tbl == nil || !r.writesAdmitted(b.PythonRoom) {
+		return
+	}
+	_, _ = tbl.Touch(bindingID, stageBindingCaller(ctx))
+}
+
+// SetStageBindingBoardHash implements StageBindingTable, under the same
+// fence as TouchStageBinding.
+func (r *stageMappedBindings) SetStageBindingBoardHash(ctx context.Context, bindingID string, b StageBinding, hash string) {
+	tbl := r.table()
+	if tbl == nil || !r.writesAdmitted(b.PythonRoom) {
+		return
+	}
+	_ = tbl.SetBoardHash(bindingID, stageBindingCaller(ctx), hash)
+}
+
+// StageRooms implements StageBindingTable: every room the map names whose
+// kernel room exists, in the map's order (sorted Python ids), with the title
+// it was created under.
+func (r *stageMappedBindings) StageRooms(context.Context) []StageRoomRef {
+	if r == nil || r.rooms == nil || !r.roomMap.Written() {
+		return nil
+	}
+	var out []StageRoomRef
+	for _, py := range r.roomMap.PythonRoomIDs() {
+		k, ok := r.roomMap.Lookup(py)
+		if !ok {
+			continue
+		}
+		spec, ok := r.rooms.Spec(k)
+		if !ok {
+			continue
+		}
+		out = append(out, StageRoomRef{PythonID: py, KernelID: k, Title: spec.Name})
+	}
+	return out
+}
+
+// MintStageBinding implements StageBindingTable: a new KB- binding for the
+// caller's seat on a mapped room. It writes the binding table, so it is
+// refused while writes are not admitted for that room.
+func (r *stageMappedBindings) MintStageBinding(ctx context.Context, pythonRoom, session string) (string, string) {
+	tbl := r.table()
+	if tbl == nil || !r.roomMap.Written() {
+		return "", stageNotReady
+	}
+	if !r.writesAdmitted(pythonRoom) {
+		return "", stageImportInProcess
+	}
+	caller := stageBindingCaller(ctx)
+	if caller.Seat == "" {
+		return "", stageNotReady
+	}
+	id, _, err := tbl.Mint(pythonRoom, session, caller)
+	if err != nil {
+		slog.Warn("stage: attach_room could not mint a binding", "room", pythonRoom, "err", err)
+		return "", "attach failed: the binding could not be recorded"
+	}
+	return id, ""
 }
 
 // newStageEmptyBackend builds the backend of a listener with native doors.
@@ -114,12 +254,15 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	b := &StageBackend{
 		Rooms: s.roomBoard,
 		Bindings: &stageMappedBindings{
-			bindings: func() *ConnectorBindingStore { return nil },
+			bindings: s.ConnectorBindings,
 			roomMap:  s.StageRoomMap(),
 			rooms:    s.roomBoard,
+			mayWrite: s.stageOwnership.KernelMayWrite,
 		},
 		Attribute:      stageAttributionFromContext,
 		KernelMayWrite: s.stageOwnership.KernelMayWrite,
+		// await_run's cursor is Python's str(room.rev): the room's head rev.
+		Cursor: func(roomID string) string { return strconv.FormatInt(stageRoomHeadRev(s.roomBoard, roomID), 10) },
 	}
 	// The front turner (stage_front_backend.go). Assigned only when built: a
 	// nil *KernelStageFrontTurner in the interface would read as a turner.

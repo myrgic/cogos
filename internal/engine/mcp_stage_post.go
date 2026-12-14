@@ -128,6 +128,11 @@ func (a StageAttribution) stageRateCap() int {
 type StageBinding struct {
 	RoomID  string // the kernel room id the binding names
 	Session string // the attaching session, "" when none
+	// PythonRoom is the room id the seat knows (the Python id the room map
+	// names), "" when the resolver has none. BoardHash is the board digest
+	// last sent to this binding by stage_sync.
+	PythonRoom string
+	BoardHash  string
 }
 
 // StageBindingResolver resolves a binding id for the caller in ctx
@@ -178,6 +183,7 @@ type stageWiring struct {
 	b     *StageBackend
 	posts *stagePostLimiter
 	runs  *stageFrontRuns
+	now   func() time.Time
 }
 
 // SetStageBackend wires the native connector tools. Call it at wiring time;
@@ -191,7 +197,7 @@ func (m *MCPServer) SetStageBackend(b *StageBackend) {
 	if now == nil {
 		now = time.Now
 	}
-	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), runs: newStageFrontRuns(now)})
+	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), runs: newStageFrontRuns(now), now: now})
 }
 
 func (m *MCPServer) stageWiring() *atomic.Pointer[stageWiring] { return &m.stage }
@@ -616,6 +622,7 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	if errText != "" {
 		return stageErr(errText, false)
 	}
+	w.touch(ctx, in.BindingID, binding) // _room slides the binding before the tool's own checks
 	if in.Turn != "reply" && in.Turn != "none" {
 		return stageErr(`turn must be "reply" or "none"`, false)
 	}
@@ -675,7 +682,9 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	if binding.Session != "" {
 		body["session"] = binding.Session
 	}
-	if _, err := b.Rooms.AppendLine(binding.RoomID, body, RoomCaller{Admin: true}); err != nil {
+	// The line takes the room's next rev (and a ts), as Python's Room.msg
+	// stamps them, so a stage_sync cursor sees it.
+	if _, err := b.Rooms.AppendStageLine(binding.RoomID, body, w.now(), RoomCaller{Admin: true}); err != nil {
 		return stageErr(fmt.Sprintf("submit failed: %v", err), true)
 	}
 	if noTurn {
@@ -752,6 +761,7 @@ func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) stri
 	if errText != "" {
 		return stageErr(errText, false)
 	}
+	w.touch(ctx, in.BindingID, binding)
 	if strings.TrimFunc(in.RunID, pyIsSpace) == "" {
 		return stageErr("run_id required", false)
 	}

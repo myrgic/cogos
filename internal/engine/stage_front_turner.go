@@ -53,6 +53,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 )
 
@@ -187,6 +188,8 @@ type stageFrontRoomQ struct {
 	queue   []StageTurnItem
 	running bool
 	busy    bool
+	// busySince is when busy last went on (Python's _fl["t0"]).
+	busySince time.Time
 	// live is the room's open front session (Python's self.acp while its
 	// process runs). Only the room's own loop goroutine touches it.
 	live stageFrontSession
@@ -260,8 +263,23 @@ func (t *KernelStageFrontTurner) FrontBusy(roomID string) bool {
 	return q != nil && q.busy
 }
 
+// FrontTurnAge is how long the room's front turn has been running (Python's
+// front_turn_age_s); ok is false while the front is idle.
+func (t *KernelStageFrontTurner) FrontTurnAge(roomID string) (time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	q := t.rooms[roomID]
+	if q == nil || !q.busy {
+		return 0, false
+	}
+	return time.Since(q.busySince), true
+}
+
 func (t *KernelStageFrontTurner) setBusy(q *stageFrontRoomQ, on bool) {
 	t.mu.Lock()
+	if on && !q.busy {
+		q.busySince = time.Now()
+	}
 	q.busy = on
 	t.mu.Unlock()
 }

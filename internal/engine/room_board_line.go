@@ -17,6 +17,8 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"time"
 
 	"github.com/myrgic/cogos/internal/providers/room"
 )
@@ -26,14 +28,84 @@ import (
 // "to" (a line addressed to named agents is arbitrated differently, and no
 // kernel caller needs that yet). It returns the stored entry.
 func (st *RoomBoardStore) AppendLine(roomID string, body map[string]any, caller RoomCaller) (RoomEntryView, error) {
-	if _, ok := body["text"].(string); !ok {
-		return RoomEntryView{}, fmt.Errorf("%w: a line needs a string text", ErrRoomInvalid)
-	}
-	if _, ok := body["to"]; ok {
-		return RoomEntryView{}, fmt.Errorf("%w: AppendLine does not write addressed lines", ErrRoomInvalid)
+	if err := checkLineBody(body); err != nil {
+		return RoomEntryView{}, err
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	return st.appendLineLocked(roomID, body, caller)
+}
+
+// AppendStageLine is AppendLine for a Stage room line the kernel itself
+// writes (a connector post, a front reply). Like Python's Room.msg
+// (rooms.py:803-814) it stamps the line with the room's next revision,
+// "rev" = the highest rev any stored line carries, plus one, and with "ts"
+// (whole seconds) when the body has none. The rev is chosen under the
+// store's lock, so two concurrent lines never share one: a stage_sync
+// cursor r<N> then misses nothing and repeats nothing. body is not modified.
+func (st *RoomBoardStore) AppendStageLine(roomID string, body map[string]any, now time.Time, caller RoomCaller) (RoomEntryView, error) {
+	if err := checkLineBody(body); err != nil {
+		return RoomEntryView{}, err
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	own := make(map[string]any, len(body)+2)
+	for k, v := range body {
+		own[k] = v
+	}
+	var head int64
+	if rec := st.rooms[roomID]; rec != nil {
+		for _, e := range rec.entries {
+			if e.Kind != room.KindLine {
+				continue
+			}
+			if r, ok := stageLineRev(e.Body["rev"]); ok && r > head {
+				head = r
+			}
+		}
+	}
+	own["rev"] = head + 1
+	if _, ok := own["ts"]; !ok {
+		own["ts"] = now.Unix()
+	}
+	return st.appendLineLocked(roomID, own, caller)
+}
+
+func checkLineBody(body map[string]any) error {
+	if _, ok := body["text"].(string); !ok {
+		return fmt.Errorf("%w: a line needs a string text", ErrRoomInvalid)
+	}
+	if _, ok := body["to"]; ok {
+		return fmt.Errorf("%w: AppendLine does not write addressed lines", ErrRoomInvalid)
+	}
+	return nil
+}
+
+// stageLineRev reads a line's "rev" as an integer. Python's `h.get("rev") or
+// 0`: a missing, null or non-numeric rev reads as absent.
+func stageLineRev(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case float64:
+		if x != math.Trunc(x) || math.IsInf(x, 0) || math.IsNaN(x) {
+			return 0, false
+		}
+		return int64(x), true
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := x.Float64(); err == nil && f == math.Trunc(f) {
+			return int64(f), true
+		}
+	}
+	return 0, false
+}
+
+func (st *RoomBoardStore) appendLineLocked(roomID string, body map[string]any, caller RoomCaller) (RoomEntryView, error) {
 	if st.key == nil || st.key.priv == nil {
 		return RoomEntryView{}, ErrRoomUnavailable
 	}

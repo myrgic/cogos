@@ -125,7 +125,8 @@ func (r *stageFrontRoomSource) appendKind(roomID, kind, text string) error {
 		return err
 	}
 	body := map[string]any{"id": "m-" + stageRandHex(4), "kind": kind, "text": text, "ts": r.now().Unix()}
-	_, err := r.rooms.AppendLine(roomID, body, RoomCaller{Admin: true})
+	// The room's next rev, as Python's Room.msg stamps it (stage_sync reads it).
+	_, err := r.rooms.AppendStageLine(roomID, body, r.now(), RoomCaller{Admin: true})
 	return err
 }
 
