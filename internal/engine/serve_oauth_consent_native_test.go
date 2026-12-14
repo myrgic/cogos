@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -92,6 +93,14 @@ func (e *oauthAuthzEnv) importLink(t *testing.T, token string, in ShareLinkImpor
 		t.Fatalf("import %s link: %v", in.Kind, err)
 	}
 	return l
+}
+
+// expireLink moves an imported link's ExpiresAt an hour into the past, on the
+// stored record, under the store lock (as the share-link tests do).
+func (e *oauthAuthzEnv) expireLink(l *ShareLink) {
+	e.srv.shareLinks.mu.Lock()
+	defer e.srv.shareLinks.mu.Unlock()
+	l.ExpiresAt = time.Now().UTC().Add(-time.Hour)
 }
 
 func (e *oauthAuthzEnv) reqStatus(id string) oauthReqState {
@@ -447,8 +456,10 @@ func TestOAuthNativeConsent_RefusedCredentials(t *testing.T) {
 	if _, err := env.srv.shareLinks.Revoke(rev.LinkID); err != nil {
 		t.Fatal(err)
 	}
-	env.importLink(t, expiredTok, ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/dev-exp", Actor: oauthActor, Role: "owner", TTLHours: 0.00002})
-	time.Sleep(150 * time.Millisecond)
+	// Expire by moving ExpiresAt into the past on the stored record (the pointer
+	// Import returns is the stored one), not by sleeping on the wall clock.
+	expired := env.importLink(t, expiredTok, ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/dev-exp", Actor: oauthActor, Role: "owner", TTLHours: 1})
+	env.expireLink(expired)
 
 	consent := env.consentToken(t)
 	admin := mintScopedTestGrant(t, env.srv, "native-admin", ScopeAdmin)
@@ -862,6 +873,276 @@ func TestOAuthNativeConsent_DeviceRevokedBeforeApprove(t *testing.T) {
 	if env.srv.oauth.Len() != 1 {
 		t.Fatalf("grants = %d, want 1 from the live device", env.srv.oauth.Len())
 	}
+}
+
+// ─── device replaced or demoted between the check and the answer ─────────────
+
+// reimportDevice mirrors the answering credential back in as a device link of
+// the given role. It runs inside the consentAfterCheck seam, on the server's
+// goroutine, so it reports with t.Errorf and never t.Fatal.
+func (e *oauthAuthzEnv) reimportDevice(t *testing.T, token, role string) {
+	t.Helper()
+	in := ShareLinkImport{
+		Kind: ShareLinkKindDevice, Surface: "stage/device/" + testDeviceHash[:8], Actor: oauthActor,
+		Role: role, Scope: []string{"stage:device"}, IntegrityHash: sha256Hex(token),
+	}
+	if _, err := e.srv.shareLinks.Import(in, ""); err != nil {
+		t.Errorf("reimport %s device: %v", role, err)
+	}
+}
+
+// demoteInPlace changes the stored link's role without changing its LinkID: the
+// only way to make the liveness condition fail while the identity check passes.
+func (e *oauthAuthzEnv) demoteInPlace(t *testing.T, token, role string) {
+	t.Helper()
+	cur, ok := e.srv.shareLinks.Resolve(token)
+	if !ok {
+		t.Errorf("demote: device not resolvable before the change")
+		return
+	}
+	e.srv.shareLinks.mu.Lock()
+	defer e.srv.shareLinks.mu.Unlock()
+	cur.Role = role
+}
+
+// Between the first check and the answer, the answering device is replaced or
+// demoted. Each case must answer 401 invalid_device_credential and leave the
+// request pending: a re-check that compares only the hash, or that ignores the
+// liveness rule, would approve (or deny) here.
+func TestOAuthNativeConsent_DeviceReplacedBeforeAnswer(t *testing.T) {
+	cases := []struct {
+		name, decision, code string
+		swap                 func(t *testing.T, env *oauthAuthzEnv)
+	}{
+		{"approve, device revoked and re-imported as a NEW owner link", "approve", "", func(t *testing.T, env *oauthAuthzEnv) {
+			if _, err := env.srv.shareLinks.Revoke(env.deviceLink.LinkID); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+			env.reimportDevice(t, nativeDeviceToken, "owner")
+		}},
+		{"approve, device revoked and re-imported as a NEW guest link", "approve", "", func(t *testing.T, env *oauthAuthzEnv) {
+			if _, err := env.srv.shareLinks.Revoke(env.deviceLink.LinkID); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+			env.reimportDevice(t, nativeDeviceToken, "guest")
+		}},
+		{"approve, same link demoted to guest in place", "approve", "", func(t *testing.T, env *oauthAuthzEnv) {
+			env.demoteInPlace(t, nativeDeviceToken, "guest")
+		}},
+		{"deny, device revoked and re-imported as a NEW owner link", "deny", "", func(t *testing.T, env *oauthAuthzEnv) {
+			if _, err := env.srv.shareLinks.Revoke(env.deviceLink.LinkID); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+			env.reimportDevice(t, nativeDeviceToken, "owner")
+		}},
+		{"approve with a wrong code, device revoked and re-imported as a NEW owner link", "approve", "WRONGCODE", func(t *testing.T, env *oauthAuthzEnv) {
+			if _, err := env.srv.shareLinks.Revoke(env.deviceLink.LinkID); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+			env.reimportDevice(t, nativeDeviceToken, "owner")
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			env := newNativeConsentEnv(t, true)
+			res := env.startFlow(t)
+			code := c.code
+			if code == "" {
+				code = res.UserCode
+			}
+			env.state.consentAfterCheck = func() { c.swap(t, env) }
+			sc, body := env.answer(t, nativeDeviceToken, res.RequestID, code, c.decision)
+			env.state.consentAfterCheck = nil
+			if sc != http.StatusUnauthorized || tokenGrantErr(t, body) != "invalid_device_credential" {
+				t.Fatalf("answer = %d %s, want 401 invalid_device_credential", sc, body)
+			}
+			if env.reqStatus(res.RequestID) != oauthReqPending || env.srv.oauth.Len() != 0 {
+				t.Fatal("a replaced or demoted device changed the request or minted a grant")
+			}
+		})
+	}
+}
+
+// ─── answer body: exactly one JSON value ─────────────────────────────────────
+
+func TestOAuthNativeConsent_AnswerBodyTrailingDataRefused(t *testing.T) {
+	env := newNativeConsentEnv(t, true)
+	for _, bad := range []string{
+		`{"user_code":"ABCDEF","decision":"deny"} {"decision":"approve"}`,
+		`{"user_code":"ABCDEF","decision":"deny"}garbage`,
+		`{"user_code":"ABCDEF","decision":"deny"}}`,
+	} {
+		res := env.startFlow(t)
+		req := strings.Replace(bad, "ABCDEF", res.UserCode, 1)
+		sc, body := postRawAnswer(t, env, res.RequestID, req)
+		if sc != http.StatusBadRequest || tokenGrantErr(t, body) != "invalid_request" {
+			t.Errorf("body %q = %d %s, want 400 invalid_request", req, sc, body)
+		}
+		if env.reqStatus(res.RequestID) != oauthReqPending {
+			t.Errorf("body %q changed the request", req)
+		}
+	}
+	// Trailing whitespace is not data: the same object with a newline answers.
+	res := env.startFlow(t)
+	if sc, body := postRawAnswer(t, env, res.RequestID,
+		`{"user_code":"`+res.UserCode+`","decision":"deny"}`+"\n  "); sc != http.StatusOK {
+		t.Errorf("object followed by whitespace = %d %s, want 200", sc, body)
+	}
+}
+
+// postRawAnswer sends raw bytes as the answer body with a live device credential.
+func postRawAnswer(t *testing.T, env *oauthAuthzEnv, id, raw string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest("POST", env.ts.URL+"/v1/oauth/consent/"+id+"/answer", strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(GrantHeaderName, nativeDeviceToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+// ─── the gate predicate: no panic, exact truth table, and a fuzz target ──────
+
+type nativeGateCase struct {
+	method, path string
+	want         bool
+}
+
+func nativeGateCases() []nativeGateCase {
+	long64 := strings.Repeat("a", 64)
+	long65 := strings.Repeat("a", 65)
+	return []nativeGateCase{
+		{"GET", "/v1/oauth/consent/pending", true},
+		{"GET", "/v1/oauth/consent/pending/", false},
+		{"POST", "/v1/oauth/consent/pending", false},
+		{"HEAD", "/v1/oauth/consent/pending", false},
+		{"POST", "/v1/oauth/consent/oar-1/answer", true},
+		{"POST", "/v1/oauth/consent/ab_-9/answer", true},
+		{"POST", "/v1/oauth/consent/" + long64 + "/answer", true},
+		{"POST", "/v1/oauth/consent/" + long65 + "/answer", false},
+		{"POST", "/v1/oauth/consent/answer/answer", true}, // the id "answer" is well formed
+		{"POST", "", false},
+		{"POST", "/", false},
+		{"POST", "/v1/oauth/consent", false},
+		{"POST", "/v1/oauth/consent/", false},
+		{"POST", "/v1/oauth/consent/answer", false},
+		{"POST", "/v1/oauth/consent//answer", false},
+		{"POST", "/answer", false},
+		{"POST", "..", false},
+		{"POST", ".", false},
+		{"POST", "%2e%2e", false},
+		{"POST", "/v1/oauth/consent/%2e%2e/answer", false},
+		{"POST", "/v1/oauth/consent/a%2Fb/answer", false},
+		{"POST", "/v1/oauth/consent/a/b/answer", false},
+		{"POST", "/v1/oauth/consent/a\x00b/answer", false},
+		{"POST", "/v1/oauth/consent/a b/answer", false},
+		{"GET", "/v1/oauth/consent/oar-1/answer", false},
+		{"PUT", "/v1/oauth/consent/oar-1/answer", false},
+		{"DELETE", "/v1/oauth/consent/oar-1/answer", false},
+		{"HEAD", "/v1/oauth/consent/oar-1/answer", false},
+		{"PUT", "/v1/oauth/consent/answer/answer", false},
+		{"DELETE", "/v1/oauth/consent/answer/answer", false},
+		{"HEAD", "/v1/oauth/consent/answer/answer", false},
+	}
+}
+
+func TestOAuthNativeConsent_GatePredicateTable(t *testing.T) {
+	env := newNativeConsentEnv(t, true)
+	for _, c := range nativeGateCases() {
+		r := &http.Request{Method: c.method, URL: &url.URL{Path: c.path}}
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					t.Fatalf("predicate panicked on %s %q: %v", c.method, c.path, v)
+				}
+			}()
+			if got := env.srv.isOAuthNativeConsentRequest(r); got != c.want {
+				t.Errorf("predicate(%s %q) = %v, want %v", c.method, c.path, got, c.want)
+			}
+		}()
+	}
+}
+
+// The same shapes over real in-process HTTP with the switch on. A no-id form
+// must be refused by the gate (or the mux answers); the handler is never
+// reached, so none of its error types may appear. No request may drop the
+// connection (rawCallNoRedirect fails the test on a transport error).
+func TestOAuthNativeConsent_AnswerPathsOverHTTP(t *testing.T) {
+	env := newNativeConsentEnv(t, true)
+	answer := map[string]string{"user_code": "ABCDEF", "decision": "approve"}
+	noID := []string{"/v1/oauth/consent/answer", "/v1/oauth/consent//answer"}
+	for _, p := range noID {
+		for _, cred := range []struct {
+			name, tok, errType string
+			want               int
+		}{
+			{"no credential", "", "missing_grant", http.StatusUnauthorized},
+			{"device credential", nativeDeviceToken, "share_link_not_grant", http.StatusForbidden},
+		} {
+			code, body, _ := env.rawCallNoRedirect(t, "POST", p, cred.tok, answer)
+			switch {
+			case code == cred.want:
+				if got := tokenGrantErr(t, body); got != cred.errType {
+					t.Errorf("%s / %s: %d %s, want the gate's %s", p, cred.name, code, body, cred.errType)
+				}
+			case code == http.StatusMovedPermanently || code == http.StatusTemporaryRedirect ||
+				code == http.StatusPermanentRedirect || code == http.StatusNotFound:
+				// the mux's own answer
+			default:
+				t.Errorf("%s / %s: %d %s, want the gate's refusal or the mux's redirect/404", p, cred.name, code, body)
+			}
+		}
+	}
+	// "/answer/answer" IS a well-formed id ("answer"): the handler is reached, so
+	// it answers as the handler does, and a device credential approves nothing.
+	const p = "/v1/oauth/consent/answer/answer"
+	if code, body, _ := env.rawCallNoRedirect(t, "POST", p, "", answer); code != http.StatusUnauthorized ||
+		tokenGrantErr(t, body) != "missing_device_credential" {
+		t.Errorf("%s no credential = %d %s, want the handler's 401 missing_device_credential", p, code, body)
+	}
+	if code, body, _ := env.rawCallNoRedirect(t, "POST", p, nativeDeviceToken, answer); code >= 500 {
+		t.Errorf("%s with a device = %d %s", p, code, body)
+	}
+	if env.srv.oauth != nil && env.srv.oauth.Len() != 0 {
+		t.Fatal("a probe created a grant")
+	}
+}
+
+var nativeAnswerPathRe = regexp.MustCompile(`^/v1/oauth/consent/[A-Za-z0-9_-]{1,64}/answer$`)
+
+// FuzzOAuthNativeConsentGatePredicate: the gate predicate never panics, and it
+// exempts a request only for the pending path with GET or the answer path with
+// POST and a well-formed id.
+func FuzzOAuthNativeConsentGatePredicate(f *testing.F) {
+	s := &Server{cfg: &Config{OAuth: OAuthConfig{Enabled: true, NativeConsent: true}}}
+	for _, c := range nativeGateCases() {
+		f.Add(c.method, c.path)
+	}
+	f.Fuzz(func(t *testing.T, method, path string) {
+		r := &http.Request{Method: method, URL: &url.URL{Path: path}}
+		if !s.isOAuthNativeConsentRequest(r) {
+			return
+		}
+		switch method {
+		case http.MethodGet:
+			if path != "/v1/oauth/consent/pending" {
+				t.Errorf("GET %q exempted", path)
+			}
+		case http.MethodPost:
+			if !nativeAnswerPathRe.MatchString(path) {
+				t.Errorf("POST %q exempted", path)
+			}
+		default:
+			t.Errorf("%s %q exempted", method, path)
+		}
+	})
 }
 
 // ─── credential transports and precedence ────────────────────────────────────

@@ -115,10 +115,18 @@ func (s *Server) isOAuthNativeConsentRequest(r *http.Request) bool {
 	case http.MethodGet:
 		return p == oauthConsentPendingPath
 	case http.MethodPost:
-		if !strings.HasPrefix(p, oauthConsentAnswerPrefix) || !strings.HasSuffix(p, oauthConsentAnswerSuffix) {
+		// CutPrefix then CutSuffix on the remainder, never index arithmetic: the
+		// prefix and the suffix may share a slash ("/v1/oauth/consent/answer"
+		// matches both), and slicing on their summed lengths panicked here, before
+		// any auth check.
+		rest, ok := strings.CutPrefix(p, oauthConsentAnswerPrefix)
+		if !ok {
 			return false
 		}
-		id := p[len(oauthConsentAnswerPrefix) : len(p)-len(oauthConsentAnswerSuffix)]
+		id, ok := strings.CutSuffix(rest, oauthConsentAnswerSuffix)
+		if !ok {
+			return false
+		}
 		return id != "" && oauthRequestIDRe.MatchString(id)
 	}
 	return false
@@ -331,6 +339,12 @@ func (s *Server) handleOAuthConsentAnswer(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", `body must be JSON {"user_code": "...", "decision": "approve"|"deny"}`)
 		return
 	}
+	// Exactly one JSON value: anything after the object (a second object, stray
+	// bytes) is refused. Only whitespace may follow, which reads as io.EOF.
+	if dec.Decode(&struct{}{}) != io.EOF {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "body must be a single JSON object with nothing after it")
+		return
+	}
 	if body.Decision != oauthConsentDecisionApprove && body.Decision != oauthConsentDecisionDeny {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", `decision must be "approve" or "deny"`)
 		return
@@ -345,6 +359,8 @@ func (s *Server) handleOAuthConsentAnswer(w http.ResponseWriter, r *http.Request
 	// or a deny). The credential was verified a moment ago, outside the lock; a
 	// revoke or expiry in between must not let it change the request. A failed
 	// re-check answers like an unknown credential and leaves the request pending.
+	// A revocation landing after this check and before the grant is created is
+	// closed at token time by ApproverDeviceLive.
 	if !s.oauthConsentDeviceRecheck(dev) {
 		writeJSONError(w, http.StatusUnauthorized, "invalid_device_credential",
 			"the credential is not a live paired device (missing, expired or revoked)")
