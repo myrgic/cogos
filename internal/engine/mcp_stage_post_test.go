@@ -253,9 +253,10 @@ func TestStageBackendHasNoProductionCaller(t *testing.T) {
 // assertWireCallSite parses every non-test file that mentions
 // wireStageNativeBackend and requires: its definition in stage_empty_backend.go,
 // and exactly one other use anywhere, a call, in serve_stage_ui.go, inside the
-// method startStageUI of *Server, with an enclosing if whose condition names
-// NativeDoors. It reads syntax, so a comment, a string or a rename of the
-// local variable cannot satisfy or defeat it.
+// helper wireStageNativeDoors of *Server, with an enclosing if whose condition
+// names NativeDoors; assertWireHelperCallers then pins that helper's callers
+// to the named stage_ui start paths. It reads syntax, so a comment, a string
+// or a rename of the local variable cannot satisfy or defeat it.
 func assertWireCallSite(t *testing.T, root string, files []string) {
 	t.Helper()
 	const name = "wireStageNativeBackend"
@@ -329,11 +330,78 @@ func assertWireCallSite(t *testing.T, root string, files []string) {
 		t.Fatalf("%s is defined %d times, want 1", name, defs)
 	}
 	if len(sites) != 1 {
-		t.Fatalf("%s has %d non-test uses %+v, want exactly 1 (the call in startStageUI)", name, len(sites), sites)
+		t.Fatalf("%s has %d non-test uses %+v, want exactly 1 (the call in %s)", name, len(sites), sites, stageNativeWireFunc)
 	}
 	got := sites[0]
-	if got.file != "internal/engine/serve_stage_ui.go" || got.fn != "startStageUI" || !got.call || !got.inNative {
-		t.Fatalf("%s is used at %+v: want a call inside startStageUI of serve_stage_ui.go, under an if that tests NativeDoors", name, got)
+	if got.file != "internal/engine/serve_stage_ui.go" || got.fn != stageNativeWireFunc || !got.call || !got.inNative {
+		t.Fatalf("%s is used at %+v: want a call inside %s of serve_stage_ui.go, under an if that tests NativeDoors", name, got, stageNativeWireFunc)
+	}
+	assertWireHelperCallers(t, root)
+}
+
+// stageNativeWireFunc is the one helper that calls wireStageNativeBackend
+// (#793 split startStageUI into a primary and per-listener start paths; both
+// wire through this helper, so the call site stays single).
+const stageNativeWireFunc = "wireStageNativeDoors"
+
+// stageNativeWireCallers are the only functions allowed to call
+// stageNativeWireFunc: the start path of the primary stage_ui listener and the
+// start path of a stage_ui_listeners entry. The list is closed on purpose.
+var stageNativeWireCallers = map[string]bool{"startStageUIPrimary": true, "startStageUIListener": true}
+
+// assertWireHelperCallers requires that the wiring helper is called, in
+// non-test code, only from the named start paths, and from each of them.
+func assertWireHelperCallers(t *testing.T, root string) {
+	t.Helper()
+	seen := map[string]int{}
+	for _, rel := range []string{"internal/engine/serve_stage_ui.go", "internal/engine/serve_stage_ui_listeners.go"} {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == stageNativeWireFunc {
+					if !stageNativeWireCallers[fd.Name.Name] {
+						t.Errorf("%s:%d: %s called from %s; only %v may", rel, fset.Position(sel.Pos()).Line, stageNativeWireFunc, fd.Name.Name, stageNativeWireCallers)
+					}
+					seen[fd.Name.Name]++
+				}
+				return true
+			})
+		}
+	}
+	for fn := range stageNativeWireCallers {
+		if seen[fn] != 1 {
+			t.Errorf("%s calls %s %d times, want exactly 1", fn, stageNativeWireFunc, seen[fn])
+		}
+	}
+	// No caller elsewhere in the repo (a grep, so a new file is caught too).
+	err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		if rel == "internal/engine/serve_stage_ui.go" || rel == "internal/engine/serve_stage_ui_listeners.go" {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(src), stageNativeWireFunc+"(") {
+			t.Errorf("%s calls %s; only the stage_ui start paths may", rel, stageNativeWireFunc)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -31,6 +31,12 @@
 // is not used at /authorize: the stage's device cookie is SameSite=Strict, so
 // a cross-site navigation from claude.ai never carries it (plan F4).
 //
+// Native consent (oauth.native_consent, default off): the kernel can answer
+// step 2 and 3 itself. The notice is delivered in-process instead of POSTed,
+// and a paired-device credential that the kernel verifies (never a body-supplied
+// hash) lists and answers pending requests through GET /v1/oauth/consent/pending
+// and POST /v1/oauth/consent/{id}/answer. See serve_oauth_consent_native.go.
+//
 // Pending requests live in memory only. They are 10-minute, capped and
 // rate-limited; nothing is durable until approve creates the grant, and that
 // write goes through the ledger-backed OAuthStore.
@@ -147,6 +153,14 @@ type oauthASState struct {
 	// upstream is the Server's G3-P counter: the HTTP POST of notifyStage
 	// counts toward it (oauth_notify). Set by asState; nil counts nothing.
 	upstream *stageUpstreamCounter
+	// consentLim is the per-device limiter of the native answer surface
+	// (serve_oauth_consent_native.go); built on first use, guarded by mu.
+	consentLim *oauthConsentLimiter
+	// consentAfterCheck is a TEST-ONLY seam, nil in production: the native
+	// answer handler calls it after the device credential is first verified and
+	// before it takes mu, so a test can revoke the device in that window and
+	// prove the re-check under the lock (serve_oauth_consent_native.go).
+	consentAfterCheck func()
 }
 
 func newOAuthASState() *oauthASState {
@@ -505,7 +519,19 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	// Tell the stage so it can raise the paired item. Per the plan, an
 	// unreachable stage means no one can approve: drop the request and say so.
-	if err := st.notifyStage(r.Context(), set.StageNotifyURL, notice); err != nil {
+	//
+	// oauth.native_consent (default off) swaps that one step for in-process
+	// delivery: the pending request already sits in st.reqs, which is exactly what
+	// the kernel-native answer surface lists (serve_oauth_consent_native.go), so
+	// there is nothing to send. No HTTP request is made and the oauth_notify
+	// upstream counter does not move. Off, this is the unchanged POST.
+	var notifyErr error
+	if s.nativeConsentOn() {
+		slog.Info("oauth: consent notice delivered in-process", "request_id", req.id)
+	} else {
+		notifyErr = st.notifyStage(r.Context(), set.StageNotifyURL, notice)
+	}
+	if err := notifyErr; err != nil {
 		slog.Error("oauth: stage consent notify failed; request dropped", "request_id", req.id, "url", set.StageNotifyURL, "err", err)
 		st.mu.Lock()
 		delete(st.reqs, req.id)
@@ -740,25 +766,83 @@ func (s *Server) handleOAuthRequestApprove(w http.ResponseWriter, r *http.Reques
 	st := s.asState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.pruneLocked(s.oauthRevokeUnredeemed)
-	req := st.reqs[r.PathValue("id")]
-	if req == nil {
-		writeJSONError(w, http.StatusNotFound, "not_found", "unknown request")
+	req, derr := s.oauthPendingLocked(st, r.PathValue("id"))
+	if derr != nil {
+		derr.write(w)
 		return
+	}
+	out, derr := s.oauthApproveLocked(st, req, body.ApprovedVia, body.DeviceHash, caller.GrantID)
+	if derr != nil {
+		derr.write(w)
+		return
+	}
+	// The raw code is NOT in this response: it goes to the browser poller only.
+	writeJSONResp(w, http.StatusOK, out)
+}
+
+func (s *Server) handleOAuthRequestDeny(w http.ResponseWriter, r *http.Request) {
+	caller, ok := s.oauthConsentCaller(w, r)
+	if !ok {
+		return
+	}
+	st := s.asState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	req, derr := s.oauthPendingLocked(st, r.PathValue("id"))
+	if derr != nil {
+		derr.write(w)
+		return
+	}
+	writeJSONResp(w, http.StatusOK, s.oauthDenyLocked(st, req, caller.GrantID))
+}
+
+// ─── shared decision logic ───────────────────────────────────────────────────
+//
+// Approve and deny are one piece of logic with two front doors: the
+// grant-gated routes above (oauth:consent, the stage's studio grant) and the
+// kernel-native answer surface (serve_oauth_consent_native.go, a paired-device
+// credential the kernel verifies itself). Both run these functions under
+// st.mu, so the state machine, the grant creation and the code minting cannot
+// drift apart.
+
+// oauthDecisionError is a refusal from the shared decision logic: an HTTP
+// status and the writeJSONError kind and message.
+type oauthDecisionError struct {
+	status int
+	kind   string
+	msg    string
+}
+
+func (e *oauthDecisionError) write(w http.ResponseWriter) {
+	writeJSONError(w, e.status, e.kind, e.msg)
+}
+
+// oauthPendingLocked looks up the request and requires it to be pending:
+// unknown is 404, expired 410, already decided 409. st.mu must be held.
+func (s *Server) oauthPendingLocked(st *oauthASState, id string) (*oauthAuthRequest, *oauthDecisionError) {
+	st.pruneLocked(s.oauthRevokeUnredeemed)
+	req := st.reqs[id]
+	if req == nil {
+		return nil, &oauthDecisionError{http.StatusNotFound, "not_found", "unknown request"}
 	}
 	if req.status == oauthReqExpired {
-		writeJSONError(w, http.StatusGone, "expired", "the request expired")
-		return
+		return nil, &oauthDecisionError{http.StatusGone, "expired", "the request expired"}
 	}
 	if req.status != oauthReqPending {
-		writeJSONError(w, http.StatusConflict, "not_pending", "the request is already "+req.status.String())
-		return
+		return nil, &oauthDecisionError{http.StatusConflict, "not_pending", "the request is already " + req.status.String()}
 	}
+	return req, nil
+}
 
+// oauthApproveLocked approves a pending request: creates the OAuth grant bound
+// to deviceHash, mints the single-use authorization code and settles the
+// request. approverID is recorded for audit only (a grant id on the gated
+// route, a device link id on the native one). The caller has validated
+// approvedVia and deviceHash. st.mu must be held and req must be pending.
+func (s *Server) oauthApproveLocked(st *oauthASState, req *oauthAuthRequest, approvedVia, deviceHash, approverID string) (map[string]any, *oauthDecisionError) {
 	rawCode, err := newOAuthToken(OAuthAuthCodePrefix)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "server_error", "entropy unavailable")
-		return
+		return nil, &oauthDecisionError{http.StatusInternalServerError, "server_error", "entropy unavailable"}
 	}
 	codeHash := sha256Hex(rawCode)
 	grant, err := s.oauth.CreateGrant(OAuthGrantInput{
@@ -770,8 +854,8 @@ func (s *Server) handleOAuthRequestApprove(w http.ResponseWriter, r *http.Reques
 		Consent: OAuthConsent{
 			RequestID:      req.id,
 			CodeHash:       codeHash,
-			ApprovedVia:    body.ApprovedVia,
-			ApproverDevice: body.DeviceHash,
+			ApprovedVia:    approvedVia,
+			ApproverDevice: deviceHash,
 		},
 	})
 	if err != nil {
@@ -782,8 +866,7 @@ func (s *Server) handleOAuthRequestApprove(w http.ResponseWriter, r *http.Reques
 		case errors.Is(err, ErrOAuthLedgerAppendFailed):
 			status = http.StatusServiceUnavailable
 		}
-		writeJSONError(w, status, "grant_failed", err.Error())
-		return
+		return nil, &oauthDecisionError{status, "grant_failed", err.Error()}
 	}
 
 	now := st.now()
@@ -792,56 +875,36 @@ func (s *Server) handleOAuthRequestApprove(w http.ResponseWriter, r *http.Reques
 	req.codeHash = codeHash
 	req.codeExpires = now.Add(oauthCodeLifetime)
 	req.grantID = grant.GrantID
-	req.device = body.DeviceHash
-	req.approver = caller.GrantID
+	req.device = deviceHash
+	req.approver = approverID
 	req.decidedAt = now
 	req.purgeAt = req.codeExpires.Add(oauthRequestRetain)
 	st.byCode[codeHash] = req
 	close(req.done)
-	slog.Info("oauth: authorization request approved", "request_id", req.id, "grant_id", grant.GrantID, "approver", caller.GrantID)
+	slog.Info("oauth: authorization request approved", "request_id", req.id, "grant_id", grant.GrantID, "approver", approverID)
 
-	// The raw code is NOT in this response: it goes to the browser poller only.
-	writeJSONResp(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"request_id":      req.id,
 		"status":          "approved",
 		"grant_id":        grant.GrantID,
-		"approved_via":    body.ApprovedVia,
-		"approver_device": body.DeviceHash,
+		"approved_via":    approvedVia,
+		"approver_device": deviceHash,
 		"device_live":     grant.ApproverDeviceLive(s.shareLinks),
 		"code_expires_at": req.codeExpires.Format(time.RFC3339),
-	})
+	}, nil
 }
 
-func (s *Server) handleOAuthRequestDeny(w http.ResponseWriter, r *http.Request) {
-	caller, ok := s.oauthConsentCaller(w, r)
-	if !ok {
-		return
-	}
-	st := s.asState()
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.pruneLocked(s.oauthRevokeUnredeemed)
-	req := st.reqs[r.PathValue("id")]
-	if req == nil {
-		writeJSONError(w, http.StatusNotFound, "not_found", "unknown request")
-		return
-	}
-	if req.status == oauthReqExpired {
-		writeJSONError(w, http.StatusGone, "expired", "the request expired")
-		return
-	}
-	if req.status != oauthReqPending {
-		writeJSONError(w, http.StatusConflict, "not_pending", "the request is already "+req.status.String())
-		return
-	}
+// oauthDenyLocked settles a pending request as denied. st.mu must be held and
+// req must be pending.
+func (s *Server) oauthDenyLocked(st *oauthASState, req *oauthAuthRequest, approverID string) map[string]any {
 	now := st.now()
 	req.status = oauthReqDenied
-	req.approver = caller.GrantID
+	req.approver = approverID
 	req.decidedAt = now
 	req.purgeAt = now.Add(oauthRequestRetain)
 	close(req.done)
-	slog.Info("oauth: authorization request denied", "request_id", req.id, "by", caller.GrantID)
-	writeJSONResp(w, http.StatusOK, map[string]any{"request_id": req.id, "status": "denied"})
+	slog.Info("oauth: authorization request denied", "request_id", req.id, "by", approverID)
+	return map[string]any{"request_id": req.id, "status": "denied"}
 }
 
 // ─── for /token (K4) ─────────────────────────────────────────────────────────

@@ -46,8 +46,14 @@
 // process starts. A restart between the two reads of the gate would make any
 // delta read 0, a false pass. So the reading carries the process id and the
 // time the counter started (since); the runbook's two reads are comparable only
-// when both match. The counter is created once per Server (not per listener
-// start), so stopping and starting the listener does not reset it.
+// when both match. The Server counter is created once per Server (not per
+// listener start), and each stage_ui_listeners entry's counter once per entry
+// name, so stopping and starting a listener does not reset either.
+//
+// With stage_ui_listeners entries, proxy and key_probe are per listener and
+// every listener's body also carries "kernel": the kernel-wide sum (each
+// listener's own dials plus the shared callers once). The G3-P read is then
+// kernel.total, never one listener's total.
 //
 // Where it is read: GET /v1/stage-ui/stats on the listener (loopback,
 // unforwarded callers only, like the rest of that body), as "stage_upstream":
@@ -80,16 +86,47 @@ const (
 // stageUpstreamCounter counts the kernel's requests toward the Python Stage by
 // caller. Safe for concurrent use; a nil counter counts nothing (handler-only
 // tests that do not care).
+//
+// Per listener vs Server-wide (serve_stage_ui_listeners.go). proxy and
+// key_probe belong to the listener that dialled: each stage_ui_listeners entry
+// has its own counter for them, so traffic on one listener never shows on
+// another's stats. oauth_notify and supervisor_health are not a listener's:
+// OAuth authorization is wired at the authorize level (whichever listener
+// served the request, the notice goes to oauth.stage_notify_url), and the
+// supervisor watches the Python process. A listener counter built with a
+// shared counter reads and writes those two there, so every listener's body
+// shows the same Server-wide numbers for them, and a G3-P read on any
+// listener still fails loud on an OAuth dependency.
 type stageUpstreamCounter struct {
 	target string // the configured upstream host:port, for the reader
 	since  time.Time
 	pid    int
+
+	// listener names a stage_ui_listeners entry; "" for the primary
+	// stage_ui block (the Server counter), whose stats body is unchanged.
+	listener string
+	// shared, when set, holds oauth_notify and supervisor_health (see above).
+	shared *stageUpstreamCounter
 
 	proxy            atomic.Int64
 	keyProbe         atomic.Int64
 	oauthNotify      atomic.Int64
 	supervisorHealth atomic.Int64
 }
+
+// newStageListenerUpstreamCounter starts the counter of a stage_ui_listeners
+// entry: its own proxy and key_probe, oauth_notify and supervisor_health in
+// shared (the Server counter).
+func newStageListenerUpstreamCounter(name, upstream string, shared *stageUpstreamCounter) *stageUpstreamCounter {
+	c := newStageUpstreamCounter(upstream)
+	c.listener = name
+	c.shared = shared
+	return c
+}
+
+// stageUpstreamSharedCallers are the callers a listener counter delegates to
+// its shared counter, in the stats body's order.
+var stageUpstreamSharedCallers = []string{stageUpstreamOAuthNotify, stageUpstreamSupervisorHealth}
 
 // newStageUpstreamCounter starts a counter for the given upstream URL (empty
 // means the default upstream).
@@ -115,8 +152,14 @@ func (c *stageUpstreamCounter) slot(caller string) *atomic.Int64 {
 	case stageUpstreamKeyProbe:
 		return &c.keyProbe
 	case stageUpstreamOAuthNotify:
+		if c.shared != nil {
+			return c.shared.slot(caller)
+		}
 		return &c.oauthNotify
 	case stageUpstreamSupervisorHealth:
+		if c.shared != nil {
+			return c.shared.slot(caller)
+		}
 		return &c.supervisorHealth
 	}
 	return nil
@@ -162,30 +205,99 @@ type stageUpstreamStats struct {
 	Since    string           `json:"since"`
 	Total    int64            `json:"total"`
 	Requests map[string]int64 `json:"requests"`
+	// Listener and Shared are set only on a stage_ui_listeners entry's body:
+	// its name, and the callers whose numbers are the Server-wide ones
+	// (oauth_notify, supervisor_health), the same on every listener. The
+	// primary stage_ui block's body is unchanged (both omitted).
+	Listener string   `json:"listener,omitempty"`
+	Shared   []string `json:"shared,omitempty"`
+	// Kernel is the kernel-wide G3-P reading: every request the kernel sent
+	// toward the Python Stage through ANY listener (review of #793, M1).
+	// Present on every listener's body only when stage_ui_listeners has
+	// entries; absent otherwise, so a single-listener body is unchanged.
+	// The G3-P gate reads Kernel.Total when it is present, never one
+	// listener's total.
+	Kernel *stageUpstreamKernelStats `json:"kernel,omitempty"`
 }
 
-// snapshot reads the counters. Every caller key is present.
+// stageUpstreamKernelStats sums every listener's counter. ByListener is each
+// listener's own proxy + key_probe ("primary" is the stage_ui block); the
+// shared callers are counted once, in Shared. Total = sum(ByListener) +
+// sum(Shared).
+type stageUpstreamKernelStats struct {
+	Total      int64            `json:"total"`
+	ByListener map[string]int64 `json:"by_listener"`
+	Shared     map[string]int64 `json:"shared"`
+}
+
+// stageUIPrimaryListenerName is the primary stage_ui block's name in
+// kernel-wide readings. An entry may not take it.
+const stageUIPrimaryListenerName = "primary"
+
+// ownDials is a counter's own proxy + key_probe (never the shared callers).
+func (c *stageUpstreamCounter) ownDials() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.proxy.Load() + c.keyProbe.Load()
+}
+
+// stageUpstreamKernel is the kernel-wide reading, or nil when there are no
+// stage_ui_listeners entries (the primary's own counter is then the whole
+// kernel, as before). Counters of stopped entries are included: what they
+// sent still went to Python.
+func (s *Server) stageUpstreamKernel() *stageUpstreamKernelStats {
+	if s.cfg == nil || len(s.cfg.StageUIListeners) == 0 {
+		return nil
+	}
+	server := s.stageUpstreamCounter()
+	k := &stageUpstreamKernelStats{
+		ByListener: map[string]int64{stageUIPrimaryListenerName: server.ownDials()},
+		Shared:     map[string]int64{},
+	}
+	for _, caller := range stageUpstreamSharedCallers {
+		k.Shared[caller] = server.slot(caller).Load()
+	}
+	s.stageUIMu.Lock()
+	for name, c := range s.stageUIListenerCounters {
+		k.ByListener[name] = c.ownDials()
+	}
+	s.stageUIMu.Unlock()
+	for _, v := range k.ByListener {
+		k.Total += v
+	}
+	for _, v := range k.Shared {
+		k.Total += v
+	}
+	return k
+}
+
+// snapshot reads the counters. Every caller key is present. On a listener
+// counter, oauth_notify and supervisor_health are read from the shared one.
 func (c *stageUpstreamCounter) snapshot() *stageUpstreamStats {
 	if c == nil {
 		return nil
 	}
-	req := map[string]int64{
-		stageUpstreamProxy:            c.proxy.Load(),
-		stageUpstreamKeyProbe:         c.keyProbe.Load(),
-		stageUpstreamOAuthNotify:      c.oauthNotify.Load(),
-		stageUpstreamSupervisorHealth: c.supervisorHealth.Load(),
+	req := map[string]int64{}
+	for _, k := range []string{stageUpstreamProxy, stageUpstreamKeyProbe, stageUpstreamOAuthNotify, stageUpstreamSupervisorHealth} {
+		req[k] = c.slot(k).Load()
 	}
 	var total int64
 	for _, v := range req {
 		total += v
 	}
-	return &stageUpstreamStats{
+	s := &stageUpstreamStats{
 		Target:   c.target,
 		PID:      c.pid,
 		Since:    c.since.Format(time.RFC3339Nano),
 		Total:    total,
 		Requests: req,
+		Listener: c.listener,
 	}
+	if c.shared != nil {
+		s.Shared = append([]string(nil), stageUpstreamSharedCallers...)
+	}
+	return s
 }
 
 // stageUpstreamCounter returns the Server's counter, created on first use from
