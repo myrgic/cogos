@@ -34,9 +34,11 @@
 // heartbeat_note, guest/collab notes, presence line, app note, skill
 // prefilter, repo rooms).
 //
-// Inert by construction: nothing outside tests constructs one, and the
-// connector half (mcp_stage_post.go) is itself unwired. Room turn state goes
-// through StageFrontStateStore so this PR picks no permanent store.
+// Wired, not live: the one production constructor is stageFrontTurnerFor
+// (stage_front_backend.go), reached only from the native Stage backend, whose
+// binding table, room map and group:stage-writes fence still refuse every
+// real turn until the cutover opens them. Room turn state goes through
+// StageFrontStateStore; the wiring holds it in memory.
 //
 // The note constants are generated into stage_front_notes.go from
 // stage-python 611027f's venv (json-quoted); regenerate the same way.
@@ -192,7 +194,8 @@ type stageFrontRoomQ struct {
 
 var _ StageFrontTurner = (*KernelStageFrontTurner)(nil)
 
-// NewKernelStageFrontTurner builds a turner. Nothing outside tests calls it yet.
+// NewKernelStageFrontTurner builds a turner. Its one production caller is
+// Server.stageFrontTurnerFor.
 func NewKernelStageFrontTurner(cfg StageFrontTurnerConfig) (*KernelStageFrontTurner, error) {
 	if cfg.sessions == nil {
 		if cfg.Driver == nil {
@@ -349,8 +352,10 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 	res, err := stageFrontPromptAndWait(ctx, sess, blocks)
 	t.setBusy(q, false) // front_turn_end: when it returns or raises
 	accepted = res.accepted
-	if errors.Is(err, errStageFrontSessionEnded) {
-		q.live = nil // the process is gone: the next turn re-ensures
+	if errors.Is(err, errStageFrontSessionEnded) || errors.Is(err, ErrManagedSessionNotFound) || errors.Is(err, ErrSessionNotLive) {
+		// The process is gone, or the session was reaped/detached under us:
+		// the next turn re-ensures instead of reusing a dead session forever.
+		q.live = nil
 	}
 	if err != nil {
 		fail(err)
@@ -371,11 +376,11 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 // it); otherwise load the room's front session, or start a fresh one when
 // there is none or the load fails.
 func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *stageFrontRoomQ, st *StageFrontTurnState) (stageFrontSession, error) {
-	if q.live != nil && q.live.ID() == st.ACPSession {
+	if q.live != nil && q.live.ID() == st.ACPSession && stageFrontSessionLive(q.live) {
 		return q.live, nil
 	}
 	q.live = nil
-	opts := HermesACPOpts{Profile: t.cfg.Profile, Cwd: t.cfg.Workspace}
+	opts := HermesACPOpts{Profile: t.cfg.Profile, Cwd: t.cfg.Workspace, Owner: "stage:room:" + roomID}
 	if validRoomID(roomID) {
 		opts.Room = roomID
 	}
@@ -404,6 +409,17 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 
 // errStageFrontSessionEnded: the session's event ring closed with no turn_end.
 var errStageFrontSessionEnded = errors.New("session ended without a turn_end")
+
+// stageFrontSessionLive reports whether a held session can still take a
+// prompt. A *HermesACPSession that was reaped (idle timeout), detached or
+// crashed answers its live() check with an error; reusing it would fail every
+// later turn in the room. A session without the check (a test fake) is live.
+func stageFrontSessionLive(s stageFrontSession) bool {
+	if l, ok := s.(interface{ live() error }); ok {
+		return l.live() == nil
+	}
+	return true
+}
 
 // stageFrontSettle is Room._settle_turn.
 func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {

@@ -10,10 +10,10 @@
 // What this file does NOT do: generate the reply. post_message records the
 // line and, for turn="reply", hands the turn to a StageFrontTurner. The
 // turner runs the room-scoped agent turn (read the room's own history,
-// answer, append the answer to the same room). No turner exists in the
-// kernel yet: it is the named follow-up. Until one is wired, turn="reply"
-// is refused BEFORE anything is written, so no line is ever recorded that
-// nobody will answer.
+// answer, append the answer to the same room). The native backend's turner is
+// KernelStageFrontTurner (stage_front_backend.go). A backend with no turner
+// refuses turn="reply" BEFORE anything is written, so no line is ever
+// recorded that nobody will answer.
 //
 // Inert by construction. Every tool here needs a StageBackend
 // (SetStageBackend), and the only non-test caller is wireStageNativeBackend
