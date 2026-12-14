@@ -116,6 +116,9 @@ func newNativeFixtureWith(t *testing.T, upstream string, native bool, tune func(
 		t.Fatal(err)
 	}
 	s := &Server{cfg: cfg, mcpServer: m, roomBoard: rooms, shareLinks: links, stageOwnership: own, oauth: oauth}
+	if nativeFixtureServerTune != nil {
+		nativeFixtureServerTune(s)
+	}
 	var doorSet *stageNativeDoors
 	stageNativeDoorsTestHook = func(d *stageNativeDoors) { doorSet = d }
 	addr := startListener(t, s)

@@ -604,6 +604,13 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			native = newStageNativeDoors(c, tally)
 		} else if !noUpstream {
 			slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
+		} else {
+			// native_doors + upstream: none with no MCP server wired in: the
+			// listener would come up with NO doors and say nothing. Every
+			// start path sets nativeMCP (prepareStageNativeDoors); reaching
+			// here means one did not.
+			slog.Error("stage-ui: native_doors set with upstream: none but no MCP server is wired; this listener serves NO native doors",
+				"addr", c.Addr, "public_host", c.PublicHost)
 		}
 	}
 	var oauthPublic http.Handler
@@ -1019,14 +1026,7 @@ func (s *Server) startStageUIPrimary() {
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()
-	if c.NativeDoors {
-		if isStageUIUpstreamNone(c.Upstream) {
-			c.nativeMCP = func() *MCPServer { return s.mcpServer }
-		} else {
-			slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
-			c.NativeDoors = false
-		}
-	}
+	c = s.prepareStageNativeDoors(c)
 	// newStageUIHandlerG validates OwnedPrefixes and refuses to start on a
 	// bad list, so the set is only used when the list is valid.
 	c.ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
@@ -1043,9 +1043,7 @@ func (s *Server) startStageUIPrimary() {
 	// Only now, with the config validated and the port bound, is the shared
 	// MCP server given its stage backend (c.NativeDoors is still true only for
 	// an upstream: none listener, see above).
-	if c.NativeDoors {
-		s.wireStageNativeBackend()
-	}
+	s.wireStageNativeDoors(c)
 	// No Read/WriteTimeout: WebSocket and SSE connections are long-lived.
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second}
 	s.stageUIMu.Lock()
@@ -1061,6 +1059,35 @@ func (s *Server) startStageUIPrimary() {
 			slog.Error("stage-ui: serve ended", "err", err)
 		}
 	}()
+}
+
+// prepareStageNativeDoors honours native_doors on a listener config, for the
+// primary block and every stage_ui_listeners entry alike: under upstream: none
+// it gives the doors the shared MCP server; with an upstream it turns the flag
+// off and says so. The one place both start paths share, so an added listener
+// cannot silently come up with no doors (review of #793 rebase).
+func (s *Server) prepareStageNativeDoors(c StageUIConfig) StageUIConfig {
+	if !c.NativeDoors {
+		return c
+	}
+	if isStageUIUpstreamNone(c.Upstream) {
+		c.nativeMCP = func() *MCPServer { return s.mcpServer }
+	} else {
+		slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
+		c.NativeDoors = false
+	}
+	return c
+}
+
+// wireStageNativeDoors gives the shared MCP server its stage backend, once a
+// native_doors listener has validated and bound. It is the only caller of
+// wireStageNativeBackend (TestStageBackendHasNoProductionCaller pins it), and
+// both start paths (startStageUIPrimary, startStageUIListener) call it, with
+// exactly the primary's previous behaviour: wire after a successful bind.
+func (s *Server) wireStageNativeDoors(c StageUIConfig) {
+	if c.NativeDoors {
+		s.wireStageNativeBackend()
+	}
 }
 
 // stageUISupervisorRef returns the running supervisor for the listener's status

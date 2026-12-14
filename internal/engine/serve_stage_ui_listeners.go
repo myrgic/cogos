@@ -320,6 +320,10 @@ func (s *Server) startStageUIListener(name string) error {
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()
+	// native_doors on an entry: the same honouring and wiring as the primary
+	// (prepareStageNativeDoors before the handler, wireStageNativeDoors after
+	// the bind), so stage-next's native_doors + upstream: none builds doors.
+	c = s.prepareStageNativeDoors(c)
 	// The supervisor is the Python process's. An entry reports its status
 	// only to an operator on the box, never on its public hostname.
 	c.supervisor = s.stageUISupervisorRef
@@ -356,8 +360,11 @@ func (s *Server) startStageUIListener(name string) error {
 	}
 	s.stageUIListeners[name] = l
 	s.stageUIMu.Unlock()
+	// Validated, bound and registered: only now the shared MCP server gets
+	// its stage backend, as the primary does (stage-next's config).
+	s.wireStageNativeDoors(c)
 	slog.Info("stage-ui: listening", "listener", name, "addr", l.addr, "upstream", c.Upstream,
-		"public_host", c.PublicHost, "owned_prefixes", c.OwnedPrefixes)
+		"public_host", c.PublicHost, "owned_prefixes", c.OwnedPrefixes, "native_doors", c.NativeDoors)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("stage-ui: serve ended", "listener", name, "err", err)
