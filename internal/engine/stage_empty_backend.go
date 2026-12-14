@@ -36,6 +36,20 @@ func withStageAttribution(ctx context.Context, a StageAttribution) context.Conte
 	return context.WithValue(ctx, stageAttributionCtxKey{}, a)
 }
 
+type stageKeyLinkCtxKey struct{}
+
+// withStageKeyLink records which share link (by LinkID, never the token) the
+// door resolved for this request.
+func withStageKeyLink(ctx context.Context, linkID string) context.Context {
+	return context.WithValue(ctx, stageKeyLinkCtxKey{}, linkID)
+}
+
+// stageKeyLinkFromContext is the LinkID of the key the door admitted.
+func stageKeyLinkFromContext(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(stageKeyLinkCtxKey{}).(string)
+	return id, ok
+}
+
 // stageAttributionFromContext is StageBackend.Attribute for the native doors.
 // A request that came through no door (an operator on the main listener) has
 // none.
@@ -102,9 +116,11 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 
 // wireStageNativeBackend is the one production call of SetStageBackend. It is
 // reached only from startStageUI, for a listener with stage_ui.native_doors on
-// and upstream: none (serve_stage_ui.go), so a kernel without that block never
-// wires the tools. TestStageBackendHasNoProductionCaller pins this file as the
-// only caller.
+// and upstream: none (serve_stage_ui.go), and only after that listener's
+// config validated and its port bound, so a bad owned_prefixes list or a bind
+// failure leaves the shared MCP server unwired, as does a kernel without that
+// block. TestStageBackendHasNoProductionCaller pins this file as the only
+// caller, and the call as the one inside startStageUI's NativeDoors branch.
 func (s *Server) wireStageNativeBackend() {
 	if s.mcpServer == nil {
 		return

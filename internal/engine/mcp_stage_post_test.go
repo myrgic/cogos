@@ -6,6 +6,10 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"math"
 	"os"
 	"path/filepath"
@@ -169,11 +173,15 @@ func TestStagePostUnwiredIsInert(t *testing.T) {
 	}
 }
 
-// Exactly one production file wires the backend, on purpose:
-// stage_empty_backend.go (wireStageNativeBackend), reached only for a stage_ui
-// listener with native_doors on and upstream: none. Any other use of the name
-// (a call, a method value), in any non-test .go file in the repository, still
-// fails, and so does a second use in that file or none at all.
+// Exactly one production file wires the backend, on purpose: the file with
+// the exact repo-relative path internal/engine/stage_empty_backend.go
+// (wireStageNativeBackend). Any other use of SetStageBackend (a call, a method
+// value), in any non-test .go file in the repository, fails, and so does a
+// second use in that file or none at all. And wireStageNativeBackend itself has
+// exactly one use outside tests, and it is a call inside Server.startStageUI,
+// under an if whose condition tests NativeDoors (the native-doors branch), in
+// internal/engine/serve_stage_ui.go: a call from Serve(), an init path or a
+// helper fails.
 func TestStageBackendHasNoProductionCaller(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -184,7 +192,9 @@ func TestStageBackendHasNoProductionCaller(t *testing.T) {
 	}
 	use := regexp.MustCompile(`\bSetStageBackend\b`)
 	def := regexp.MustCompile(`^func \(m \*MCPServer\) SetStageBackend\(`)
+	const wireFile = "internal/engine/stage_empty_backend.go"
 	scanned, defs, wired := 0, 0, 0
+	var wireUsers []string // files that mention wireStageNativeBackend
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -203,6 +213,14 @@ func TestStageBackendHasNoProductionCaller(t *testing.T) {
 			return err
 		}
 		scanned++
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		rel = filepath.ToSlash(rel)
+		if strings.Contains(string(src), "wireStageNativeBackend") {
+			wireUsers = append(wireUsers, rel)
+		}
 		for i, line := range strings.Split(string(src), "\n") {
 			code, _, _ := strings.Cut(line, "//")
 			if !use.MatchString(code) {
@@ -212,7 +230,7 @@ func TestStageBackendHasNoProductionCaller(t *testing.T) {
 				defs++
 				continue
 			}
-			if filepath.Base(path) == "stage_empty_backend.go" {
+			if rel == wireFile {
 				wired++
 				continue
 			}
@@ -224,10 +242,98 @@ func TestStageBackendHasNoProductionCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	if wired != 1 {
-		t.Fatalf("stage_empty_backend.go uses SetStageBackend %d times, want exactly 1", wired)
+		t.Fatalf("%s uses SetStageBackend %d times, want exactly 1", wireFile, wired)
 	}
 	if scanned < 100 || defs != 1 {
 		t.Fatalf("scanned %d files and found %d definitions: the guard is not looking at the repository", scanned, defs)
+	}
+	assertWireCallSite(t, root, wireUsers)
+}
+
+// assertWireCallSite parses every non-test file that mentions
+// wireStageNativeBackend and requires: its definition in stage_empty_backend.go,
+// and exactly one other use anywhere, a call, in serve_stage_ui.go, inside the
+// method startStageUI of *Server, with an enclosing if whose condition names
+// NativeDoors. It reads syntax, so a comment, a string or a rename of the
+// local variable cannot satisfy or defeat it.
+func assertWireCallSite(t *testing.T, root string, files []string) {
+	t.Helper()
+	const name = "wireStageNativeBackend"
+	type site struct {
+		file, fn string
+		call     bool
+		inNative bool
+		line     int
+	}
+	var sites []site
+	defs := 0
+	for _, rel := range files {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		var stack []ast.Node
+		ast.Inspect(f, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			stack = append(stack, n)
+			if fd, ok := n.(*ast.FuncDecl); ok && fd.Name.Name == name {
+				defs++
+				return true
+			}
+			var id *ast.Ident
+			switch x := n.(type) {
+			case *ast.SelectorExpr:
+				if x.Sel.Name == name {
+					id = x.Sel
+				}
+			case *ast.Ident:
+				// A bare identifier (a method value written without a
+				// receiver is not valid Go, but a package-level func would be);
+				// the Sel of a selector and a declaration's name are not uses.
+				if x.Name == name && len(stack) >= 2 {
+					switch stack[len(stack)-2].(type) {
+					case *ast.SelectorExpr, *ast.FuncDecl:
+					default:
+						id = x
+					}
+				}
+			}
+			if id == nil {
+				return true
+			}
+			st := site{file: rel, line: fset.Position(id.Pos()).Line}
+			if _, isSel := n.(*ast.SelectorExpr); isSel && len(stack) >= 2 {
+				if c, ok := stack[len(stack)-2].(*ast.CallExpr); ok && c.Fun == n {
+					st.call = true
+				}
+			}
+			for _, a := range stack {
+				switch x := a.(type) {
+				case *ast.FuncDecl:
+					st.fn = x.Name.Name
+				case *ast.IfStmt:
+					if strings.Contains(types.ExprString(x.Cond), "NativeDoors") {
+						st.inNative = true
+					}
+				}
+			}
+			sites = append(sites, st)
+			return true
+		})
+	}
+	if defs != 1 {
+		t.Fatalf("%s is defined %d times, want 1", name, defs)
+	}
+	if len(sites) != 1 {
+		t.Fatalf("%s has %d non-test uses %+v, want exactly 1 (the call in startStageUI)", name, len(sites), sites)
+	}
+	got := sites[0]
+	if got.file != "internal/engine/serve_stage_ui.go" || got.fn != "startStageUI" || !got.call || !got.inNative {
+		t.Fatalf("%s is used at %+v: want a call inside startStageUI of serve_stage_ui.go, under an if that tests NativeDoors", name, got)
 	}
 }
 

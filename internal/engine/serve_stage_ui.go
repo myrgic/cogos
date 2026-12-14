@@ -849,6 +849,9 @@ func stageUIRouteGroup(clean string) string {
 	if len(segs) < 2 {
 		return "/" + segs[0]
 	}
+	if g, ok := stageConnectorRouteGroup(segs[0], segs[1]); ok {
+		return g
+	}
 	if stageUIKeyedGroup[segs[0]] {
 		// The second segment of a keyed path is a room, member or home key
 		// (or a pairing code): a bearer secret. A counter key is shown by
@@ -985,7 +988,6 @@ func (s *Server) startStageUI() {
 	if c.NativeDoors {
 		if isStageUIUpstreamNone(c.Upstream) {
 			c.nativeMCP = func() *MCPServer { return s.mcpServer }
-			s.wireStageNativeBackend()
 		} else {
 			slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
 			c.NativeDoors = false
@@ -1003,6 +1005,12 @@ func (s *Server) startStageUI() {
 	if err != nil {
 		slog.Error("stage-ui: listen failed", "addr", c.Addr, "err", err)
 		return
+	}
+	// Only now, with the config validated and the port bound, is the shared
+	// MCP server given its stage backend (c.NativeDoors is still true only for
+	// an upstream: none listener, see above).
+	if c.NativeDoors {
+		s.wireStageNativeBackend()
 	}
 	// No Read/WriteTimeout: WebSocket and SSE connections are long-lived.
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second}

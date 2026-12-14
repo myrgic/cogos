@@ -34,6 +34,18 @@
 //	                           kernel does not hold until the import carries them.
 //	/mcp-connector/enroll/...  NOT SERVED (404). No kernel enroll door exists.
 //
+// Paths. The door reads the key from the cleaned path. A request whose raw
+// path and cleaned path name different key segments (dot-dot segments, a
+// door prefix reached only after cleaning) is refused with the Stage's 403,
+// so the key resolved here is always the one the edge check read. Doubled
+// slashes after the prefix, %2F-encoded slashes (decoded before the path is
+// seen), trailing segments and any method are left to the Stage's own rules
+// (stageConnectorKeySegment) and the SDK's; the prefix match is case
+// sensitive, as the Stage's is.
+//
+// Sessions. An MCP session is bound to the key that opened it
+// (serve_stage_ui_native_doors_sessions.go).
+//
 // Nothing here dials: no route builds a transport, and the upstream counter
 // stays at zero.
 package engine
@@ -52,7 +64,15 @@ type stageNativeDoors struct {
 	// token verdict and challenge text, never for its shadow bookkeeping.
 	challenge *connectorAuth
 	tally     *stageUITally
+	// sessions binds MCP session ids to the key that opened them
+	// (serve_stage_ui_native_doors_sessions.go).
+	sessions *stageSessionTable
 }
+
+// stageNativeDoorsTestHook, when set by a test, is handed each door set as it
+// is built, so a test can read the door's session table. Never set in
+// production.
+var stageNativeDoorsTestHook func(*stageNativeDoors)
 
 func newStageNativeDoors(c StageUIConfig, tally *stageUITally) *stageNativeDoors {
 	links := c.shareLinks
@@ -60,15 +80,19 @@ func newStageNativeDoors(c StageUIConfig, tally *stageUITally) *stageNativeDoors
 		links = func() *ShareLinkStore { return nil }
 	}
 	d := &stageNativeDoors{
-		actor: strings.TrimSpace(c.ConnectorActor),
-		links: links,
-		mcp:   c.nativeMCP,
-		tally: tally,
+		actor:    strings.TrimSpace(c.ConnectorActor),
+		links:    links,
+		mcp:      c.nativeMCP,
+		tally:    tally,
+		sessions: newStageSessionTable(stageDoorSessionCap),
 	}
 	if d.actor == "" {
 		d.actor = DefaultStageConnectorActor
 	}
 	d.challenge = newConnectorAuth(StageUIConnectorAuthEnforce, d.actor, links, c.oauth, c.oauthResource)
+	if stageNativeDoorsTestHook != nil {
+		stageNativeDoorsTestHook(d)
+	}
 	return d
 }
 
@@ -94,6 +118,19 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 	if !ok {
 		return false
 	}
+	// The edge check (serve_stage_ui_connector.go) reads the key from the raw
+	// request path, this door from the cleaned one. A path where the two
+	// disagree ("/mcp-connector/A/../B/mcp", "/x/../mcp-connector/B/mcp") is
+	// refused, so the key this door resolves is always the key the edge saw.
+	if rawSeg, rawOK := stageConnectorKeySegment(r.URL.Path); !rawOK || rawSeg != seg {
+		d.writeKeyRefusal(w, r)
+		return true
+	}
+	sid := r.Header.Get(stageMCPSessionHeader)
+	var m *MCPServer
+	if d.mcp != nil {
+		m = d.mcp()
+	}
 	switch seg {
 	case "guest", "enroll":
 		d.tally.noteNoUpstream("/mcp-connector/" + seg)
@@ -103,29 +140,45 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 		d.writeKeyRefusal(w, r)
 		return true
 	}
+	// gone: the key does not (or no longer does) open this door. A session
+	// bound to exactly that key ends with it.
+	gone := func() {
+		if sid != "" && d.sessions.boundTo(sid, sha256Hex(seg)) {
+			d.sessions.drop(sid)
+			closeStageSession(m, sid)
+		}
+		d.writeKeyRefusal(w, r)
+	}
 	st := d.links()
 	if st == nil {
-		d.writeKeyRefusal(w, r)
+		gone()
 		return true
 	}
 	l, found := st.Resolve(seg)
 	if !found {
-		d.writeKeyRefusal(w, r)
+		gone()
 		return true
 	}
 	set, admitted := stageNativeToolSetFor(l, d.actor)
 	if !admitted {
-		d.writeKeyRefusal(w, r)
+		gone()
 		return true
-	}
-	var m *MCPServer
-	if d.mcp != nil {
-		m = d.mcp()
 	}
 	if m == nil {
 		d.tally.noteNoUpstream("/mcp-connector/{key}")
 		writeStageKeyRefusal(w, false)
 		return true
+	}
+	if sid != "" {
+		switch d.sessions.check(sid, l.IntegrityHash) {
+		case stageSessionMismatch:
+			d.writeKeyRefusal(w, r)
+			return true
+		case stageSessionUnknown:
+			d.tally.noteKernel("/mcp-connector/{key}")
+			http.Error(w, "session not found", http.StatusNotFound)
+			return true
+		}
 	}
 	d.tally.noteKernel("/mcp-connector/{key}")
 	ctx := WithMCPToolSet(r.Context(), set)
@@ -134,7 +187,21 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 	ctx = withStageAttribution(ctx, StageAttribution{
 		Legacy: true, Who: stageClaudeWeb, By: stageClaudeWeb, Source: stageClaudeWeb,
 	})
+	// Which link opened the call, for tests and for the session binding's
+	// proof that a tool call runs as the key that presented it.
+	ctx = withStageKeyLink(ctx, l.LinkID)
+	if sid == "" && r.Method == http.MethodPost {
+		w = &stageSessionBinder{ResponseWriter: w, bind: func(newSID string) {
+			if evicted := d.sessions.bind(newSID, l.IntegrityHash); evicted != "" {
+				closeStageSession(m, evicted)
+			}
+			d.watchStageSession(m, newSID)
+		}}
+	}
 	m.Handler().ServeHTTP(w, r.WithContext(ctx))
+	if sid != "" && r.Method == http.MethodDelete {
+		d.sessions.drop(sid)
+	}
 	return true
 }
 

@@ -25,6 +25,7 @@ import (
 
 const (
 	nativeKeyWeb   = "NATIVECLAUDEWEBHOMEKEY01"
+	nativeKeyWebB  = "NATIVECLAUDEWEBHOMEKEY02" // a second live claude-web key
 	nativeKeyOther = "NATIVEOTHERPERSONHOMEKY1"
 	nativeKeyGuest = "gk_NATIVEGUESTKEY000000001"
 	nativeKeyBad   = "NATIVENOTAKEY000000000000"
@@ -44,15 +45,27 @@ type nativeFixture struct {
 	roomB string
 	base  map[string]int // each room's entry count before any call (its creation entry)
 	live  string         // a live cgat_ access token on this kernel's authorization server
+	// native is the listener's door set (nil when the listener serves none).
+	native *stageNativeDoors
 }
 
 // newNativeFixture builds a Server with a real stage_ui listener. upstream is
 // the stage_ui.upstream string; native is stage_ui.native_doors.
 func newNativeFixture(t *testing.T, upstream string, native bool) *nativeFixture {
 	t.Helper()
+	return newNativeFixtureWith(t, upstream, native, nil)
+}
+
+// newNativeFixtureWith is newNativeFixture with a hook on the listener's
+// config (for example to turn the edge check to enforce).
+func newNativeFixtureWith(t *testing.T, upstream string, native bool, tune func(*StageUIConfig)) *nativeFixture {
+	t.Helper()
 	root := makeWorkspace(t)
 	cfg := makeConfig(t, root)
 	cfg.StageUI = StageUIConfig{Addr: "127.0.0.1:0", Upstream: upstream, PublicHost: k5PublicHost, NativeDoors: native}
+	if tune != nil {
+		tune(&cfg.StageUI)
+	}
 	nuc := makeNucleus("Cog", "tester")
 	m := NewMCPServer(cfg, nuc, NewProcess(cfg, nuc))
 
@@ -80,6 +93,7 @@ func newNativeFixture(t *testing.T, upstream string, native bool) *nativeFixture
 		}
 	}
 	imp(ShareLinkKindShare, "stage/home/claude-web", "claude-web", nativeKeyWeb)
+	imp(ShareLinkKindShare, "stage/home/claude-web-b", "claude-web", nativeKeyWebB)
 	imp(ShareLinkKindShare, "stage/home/vroku", "vroku", nativeKeyOther)
 	imp(ShareLinkKindDevice, "stage/device/d1", "chaz", nativeDevCook)
 	imp(ShareLinkKindConnector, "stage/guest/vroku", "vroku", nativeKeyGuest)
@@ -102,10 +116,13 @@ func newNativeFixture(t *testing.T, upstream string, native bool) *nativeFixture
 		t.Fatal(err)
 	}
 	s := &Server{cfg: cfg, mcpServer: m, roomBoard: rooms, shareLinks: links, stageOwnership: own, oauth: oauth}
+	var doorSet *stageNativeDoors
+	stageNativeDoorsTestHook = func(d *stageNativeDoors) { doorSet = d }
 	addr := startListener(t, s)
+	stageNativeDoorsTestHook = nil
 	base := map[string]int{roomA: len(rooms.Entries(roomA)), roomB: len(rooms.Entries(roomB))}
 	return &nativeFixture{t: t, base: base, root: root, s: s, m: m, rooms: rooms, links: links, own: own, addr: addr,
-		roomA: roomA, roomB: roomB, live: pair.AccessToken}
+		roomA: roomA, roomB: roomB, live: pair.AccessToken, native: doorSet}
 }
 
 // publicRT sends every request the way the tunnel does: the public Host and a

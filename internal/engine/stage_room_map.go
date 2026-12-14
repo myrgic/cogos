@@ -11,11 +11,16 @@
 // through the stage tool set at all, whatever the generic store holds. That
 // also keeps a failed import attempt inert: nothing routes to its rooms.
 //
-// Write once. The map is written after import verification (G2) and before
-// G3-P, by the importer's operator step, in-process: there is no HTTP route
-// that writes it. A second Write is refused (ErrStageRoomMapAlreadyWritten),
-// because a retry after a rollback is a fresh attempt with its own aliases
-// and a restart of the kernel process, not an edit of a live map.
+// Write once, per bucket. The map is written after import verification (G2)
+// and before G3-P, by the importer's operator step, in-process: there is no
+// HTTP route that writes it. A second Write is refused
+// (ErrStageRoomMapAlreadyWritten), because a retry after a rollback is a
+// fresh attempt with its own aliases and a restart of the kernel process, not
+// an edit of a live map. "Once" is a property of the bucket, not of one
+// StageRoomMap value: Write re-reads the bucket under a process-wide lock
+// keyed by the bucket's path (stageRoomMapBucketLock) and refuses unless the
+// bucket is absent or empty, so two instances on one workspace root cannot
+// both write.
 //
 // Durability follows the other stores: the one write is an event in the
 // reserved ledger bucket .cog/ledger/stage-room-map/events.jsonl, appended
@@ -175,10 +180,37 @@ func validateStageRoomMapEntries(entries map[string]string) error {
 	return nil
 }
 
-// Write records the map, once. entries maps each Python room id to the
-// kernel room it was imported as. writtenBy is a short label for the ledger
-// (the operator step's name). The ledger append happens first; on failure the
-// map stays unwritten and the error wraps ErrStageRoomMapLedgerAppendFailed.
+// stageRoomMapBucketPath is the bucket file of the one write.
+func stageRoomMapBucketPath(workspaceRoot string) string {
+	return filepath.Join(workspaceRoot, ".cog", "ledger", StageRoomMapLedgerBucket, "events.jsonl")
+}
+
+// stageRoomMapBucketLocks holds one mutex per bucket path, for the life of
+// the process. A process-wide mutex keyed by path, not an exclusive file lock
+// (flock / LockFileEx), because the kernel is one process per workspace and
+// the only racers are goroutines holding separate StageRoomMap values on the
+// same root; a mutex is portable (the repository builds for Windows too),
+// cannot be left held by a crashed process, and needs no new file in the
+// ledger tree. It does not stop a second kernel process on the same root; a
+// file lock would, and is the alternative if that ever becomes a supported
+// deployment. The set of paths is tiny and never shrinks.
+var stageRoomMapBucketLocks sync.Map // cleaned bucket path -> *sync.Mutex
+
+func stageRoomMapBucketLock(path string) *sync.Mutex {
+	mu, _ := stageRoomMapBucketLocks.LoadOrStore(filepath.Clean(path), new(sync.Mutex))
+	return mu.(*sync.Mutex)
+}
+
+// Write records the map, once per bucket. entries maps each Python room id to
+// the kernel room it was imported as. writtenBy is a short label for the
+// ledger (the operator step's name). Under the bucket's lock it re-reads the
+// bucket and refuses with ErrStageRoomMapAlreadyWritten unless the bucket is
+// absent or empty, and with ErrStageRoomMapInvalid when the bucket holds
+// anything that cannot be replayed. The ledger append happens first; on
+// failure the map stays unwritten and the error wraps
+// ErrStageRoomMapLedgerAppendFailed. Write does not publish the event to live
+// subscribers: nothing subscribes to this bucket, and a reader learns of the
+// map by replaying it at boot (OpenStageRoomMap).
 func (m *StageRoomMap) Write(entries map[string]string, writtenBy string) error {
 	if m == nil {
 		return fmt.Errorf("%w: no store", ErrStageRoomMapInvalid)
@@ -200,6 +232,16 @@ func (m *StageRoomMap) Write(entries map[string]string, writtenBy string) error 
 	}
 	now := m.now()
 	if m.workspaceRoot != "" {
+		bucket := stageRoomMapBucketLock(stageRoomMapBucketPath(m.workspaceRoot))
+		bucket.Lock()
+		defer bucket.Unlock()
+		// The bucket decides, not this instance: another StageRoomMap on the
+		// same root may have written since this one was opened.
+		if cur, err := OpenStageRoomMap(m.workspaceRoot); err != nil {
+			return fmt.Errorf("%w: the ledger bucket cannot be replayed: %v", ErrStageRoomMapInvalid, err)
+		} else if cur.Written() {
+			return ErrStageRoomMapAlreadyWritten
+		}
 		by := strings.TrimSpace(writtenBy)
 		if len(by) > 200 {
 			by = by[:200]
@@ -234,7 +276,7 @@ func OpenStageRoomMap(workspaceRoot string) (*StageRoomMap, error) {
 	if workspaceRoot == "" {
 		return m, nil
 	}
-	path := filepath.Join(workspaceRoot, ".cog", "ledger", StageRoomMapLedgerBucket, "events.jsonl")
+	path := stageRoomMapBucketPath(workspaceRoot)
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
