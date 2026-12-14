@@ -1,0 +1,136 @@
+[
+ {
+  "item": {
+   "id": "b-1",
+   "section": "tasks",
+   "text": "plain ascii",
+   "author": "cog",
+   "ts": 1791304026,
+   "by": {
+    "role": "work",
+    "session": null
+   },
+   "turn": 0,
+   "state": "done"
+  },
+  "enc": {
+   "section": "tasks",
+   "text": "plain ascii",
+   "stage_author": "cog",
+   "ts": "1791304026",
+   "by": "{\"role\":\"work\",\"session\":null}",
+   "turn": "0",
+   "state": "done"
+  }
+ },
+ {
+  "item": {
+   "id": "b-2",
+   "section": "questions",
+   "text": "caf\u00e9 \u2014 \ud83d\ude00 \"quoted\" back\\slash\ttab\nnl",
+   "author": "chaz",
+   "ts": 1791304026.5,
+   "options": [
+    "yes",
+    "no",
+    {
+     "k": 1.25,
+     "z": [
+      true,
+      false,
+      null
+     ]
+    }
+   ],
+   "pending": true,
+   "unread": [
+    "chaz"
+   ]
+  },
+  "enc": {
+   "section": "questions",
+   "text": "caf\u00e9 \u2014 \ud83d\ude00 \"quoted\" back\\slash\ttab\nnl",
+   "stage_author": "chaz",
+   "ts": "1791304026.5",
+   "options": "[\"yes\",\"no\",{\"k\":1.25,\"z\":[true,false,null]}]",
+   "pending": "true",
+   "unread": "[\"chaz\"]"
+  }
+ },
+ {
+  "item": {
+   "id": "b-3",
+   "section": "tasks",
+   "text": "x",
+   "author": "work",
+   "created": 12.0,
+   "set_by": {
+    "b": 2,
+    "a": 1
+   },
+   "report": "text report",
+   "executor": "[\"a\",\"b\"]",
+   "notes": null,
+   "brief": ""
+  },
+  "enc": {
+   "section": "tasks",
+   "text": "x",
+   "stage_author": "work",
+   "created": "12.0",
+   "set_by": "{\"a\":1,\"b\":2}",
+   "report": "text report",
+   "executor": "[\"a\",\"b\"]"
+  }
+ },
+ {
+  "item": {
+   "id": "b-4",
+   "section": "tasks",
+   "text": "",
+   "author": "",
+   "answer": {
+    "text": "\u00fcml\u00e4ut",
+    "ts": 1e-07
+   },
+   "acked_at": 1797000000.123456,
+   "model": "opus",
+   "level": 3,
+   "action": {
+    "done": false
+   }
+  },
+  "enc": {
+   "section": "tasks",
+   "answer": "{\"text\":\"\\u00fcml\\u00e4ut\",\"ts\":1e-07}",
+   "acked_at": "1797000000.123456",
+   "model": "opus",
+   "level": "3",
+   "action": "{\"done\":false}"
+  }
+ },
+ {
+  "item": {
+   "id": "b-5",
+   "section": "tasks",
+   "text": "ctrl \u0001\u001f\u007f",
+   "author": "cog",
+   "origin": {
+    "room": "a1b2c3",
+    "line": "m-1"
+   },
+   "dispatched": 1e+21,
+   "truncated": false,
+   "title": "t"
+  },
+  "enc": {
+   "section": "tasks",
+   "text": "ctrl \u0001\u001f\u007f",
+   "stage_author": "cog",
+   "origin": "{\"line\":\"m-1\",\"room\":\"a1b2c3\"}",
+   "dispatched": "1e+21",
+   "truncated": "false",
+   "title": "t"
+  }
+ }
+]

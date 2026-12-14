@@ -770,6 +770,70 @@ func (st *RoomMetaStore) Legacy(roomID, key string) ([]byte, bool, error) {
 	return append([]byte(nil), rec.legacy[key]...), true, nil
 }
 
+// LegacyEqual reports whether the bytes stored under key are exactly want.
+// It is a compare, not a read: the stored bytes never leave this file, and
+// the caller learns only match (true), mismatch or absent (false), or a
+// broken store (error).
+func (st *RoomMetaStore) LegacyEqual(roomID, key string, want []byte) (bool, error) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if err := st.readLocked(); err != nil {
+		return false, err
+	}
+	rec := st.rooms[roomID]
+	if rec == nil || rec.legacy[key] == nil {
+		return false, nil
+	}
+	return bytes.Equal(rec.legacy[key], want), nil
+}
+
+// ImportStageRoom is Import for a caller that holds only StageImportMeta:
+// same validation, same never-un-archive and add-only rules, same ledger
+// write.
+func (st *RoomMetaStore) ImportStageRoom(roomID string, archived bool, bag map[string][]byte, files []RoomFile, changedBy, reason string) error {
+	_, err := st.Import(roomID, RoomMetaImport{Archived: archived, Legacy: bag, Files: files}, changedBy, reason)
+	return err
+}
+
+// StageImportMeta is the Stage importer's view of the room metadata store
+// (internal/engine/stageimport). It can write an import, read the archived
+// flag and the files index, and COMPARE a legacy value against expected
+// bytes. It has no method that returns legacy bytes: Legacy is not in this
+// interface, and the importer cannot reach it, because naming the concrete
+// store outside this file fails TestRoomMeta_LegacyBagHasNoReaders_Static.
+type StageImportMeta interface {
+	ImportStageRoom(roomID string, archived bool, bag map[string][]byte, files []RoomFile, changedBy, reason string) error
+	IsArchived(roomID string) (bool, error)
+	Files(roomID string) ([]RoomFile, error)
+	LegacyEqual(roomID, key string, want []byte) (bool, error)
+	RequireBlobs(exists func(hash string) bool)
+}
+
+// OpenStageImportMeta opens the store under workspaceRoot (as the metadata
+// log replay does for the kernel) and returns only the importer's view. The
+// view is a struct holding the store in an unexported field, so a type
+// assertion on the interface value reaches only these five methods, never
+// Legacy, SetLegacy or the rest of *RoomMetaStore.
+func OpenStageImportMeta(workspaceRoot string) (StageImportMeta, error) {
+	st, err := OpenRoomMetaStore(workspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	return stageImportMetaView{st: st}, nil
+}
+
+type stageImportMetaView struct{ st *RoomMetaStore }
+
+func (v stageImportMetaView) ImportStageRoom(roomID string, archived bool, bag map[string][]byte, files []RoomFile, changedBy, reason string) error {
+	return v.st.ImportStageRoom(roomID, archived, bag, files, changedBy, reason)
+}
+func (v stageImportMetaView) IsArchived(roomID string) (bool, error)     { return v.st.IsArchived(roomID) }
+func (v stageImportMetaView) Files(roomID string) ([]RoomFile, error)    { return v.st.Files(roomID) }
+func (v stageImportMetaView) RequireBlobs(exists func(hash string) bool) { v.st.RequireBlobs(exists) }
+func (v stageImportMetaView) LegacyEqual(roomID, key string, want []byte) (bool, error) {
+	return v.st.LegacyEqual(roomID, key, want)
+}
+
 // Files returns the room's file records in the order they were recorded.
 func (st *RoomMetaStore) Files(roomID string) ([]RoomFile, error) {
 	m, err := st.Get(roomID)
