@@ -348,7 +348,7 @@ func TestNativeDoors_MapNamesOnlyItsRooms(t *testing.T) {
 	}
 
 	// The map names r-one (-> roomA) and r-three (-> a kernel room that does not exist).
-	if err := f.s.StageRoomMap().Write(map[string]string{"r-one": f.roomA, "r-three": "no-such-room"}, "test"); err != nil {
+	if err := f.s.StageRoomMap().Write(testAttemptA, map[string]string{"r-one": f.roomA, "r-three": "no-such-room"}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if got := post("CW-1A2B"); !strings.Contains(got, stageImportInProcess) {
@@ -528,7 +528,7 @@ func TestStageRoomMap_WriteOnceAndReplay(t *testing.T) {
 		"padded id":     {" r": "k1"},
 		"duplicate dst": {"a": "k1", "b": "k1"},
 	} {
-		if err := m.Write(entries, "t"); err == nil {
+		if err := m.Write(testAttemptA, entries, "t"); err == nil {
 			t.Errorf("%s: invalid map accepted", name)
 		}
 	}
@@ -536,14 +536,14 @@ func TestStageRoomMap_WriteOnceAndReplay(t *testing.T) {
 		t.Fatal("an invalid write left the map written")
 	}
 	entries := map[string]string{"r-one": "kernel-1", "r-two": "kernel-2"}
-	if err := m.Write(entries, "test"); err != nil {
+	if err := m.Write(testAttemptA, entries, "test"); err != nil {
 		t.Fatal(err)
 	}
 	entries["r-three"] = "kernel-3" // the caller's map is not aliased
 	if m.Len() != 2 {
 		t.Fatalf("map aliased the caller's: len %d", m.Len())
 	}
-	if err := m.Write(map[string]string{"x": "y"}, "again"); err != ErrStageRoomMapAlreadyWritten {
+	if err := m.Write(testAttemptA, map[string]string{"x": "y"}, "again"); err != ErrStageRoomMapAlreadyWritten {
 		t.Fatalf("second write = %v, want ErrStageRoomMapAlreadyWritten", err)
 	}
 	if k, ok := m.Lookup("r-two"); !ok || k != "kernel-2" {
@@ -573,7 +573,7 @@ func TestStageRoomMap_WriteOnceAndReplay(t *testing.T) {
 func TestStageRoomMap_BadBucketFailsClosed(t *testing.T) {
 	root := t.TempDir()
 	good := NewStageRoomMap(root)
-	if err := good.Write(map[string]string{"r-one": "kernel-1"}, "test"); err != nil {
+	if err := good.Write(testAttemptA, map[string]string{"r-one": "kernel-1"}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, ".cog", "ledger", StageRoomMapLedgerBucket, "events.jsonl")
@@ -590,7 +590,7 @@ func TestStageRoomMap_BadBucketFailsClosed(t *testing.T) {
 	if err == nil || m.Written() {
 		t.Fatalf("a bucket with two writes: err %v written %v, want an error and no map", err, m.Written())
 	}
-	if werr := m.Write(map[string]string{"r-two": "kernel-2"}, "t"); werr == nil {
+	if werr := m.Write(testAttemptA, map[string]string{"r-two": "kernel-2"}, "t"); werr == nil {
 		t.Error("a map replayed from a bad bucket accepted a write")
 	}
 

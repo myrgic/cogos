@@ -33,10 +33,10 @@ func stageRoomMapBucketLines(t *testing.T, root string) int {
 func TestStageRoomMap_TwoInstancesOneRoot(t *testing.T) {
 	root := t.TempDir()
 	a, b := NewStageRoomMap(root), NewStageRoomMap(root)
-	if err := a.Write(map[string]string{"r-one": "kernel-1"}, "first"); err != nil {
+	if err := a.Write(testAttemptA, map[string]string{"r-one": "kernel-1"}, "first"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Write(map[string]string{"r-two": "kernel-2"}, "second"); !errors.Is(err, ErrStageRoomMapAlreadyWritten) {
+	if err := b.Write(testAttemptB, map[string]string{"r-two": "kernel-2"}, "second"); !errors.Is(err, ErrStageRoomMapAlreadyWritten) {
 		t.Fatalf("second instance Write = %v, want ErrStageRoomMapAlreadyWritten", err)
 	}
 	if b.Written() {
@@ -72,7 +72,7 @@ func TestStageRoomMap_ConcurrentInstancesExactlyOneWins(t *testing.T) {
 			defer wg.Done()
 			m := NewStageRoomMap(root)
 			<-start
-			errs[i] = m.Write(map[string]string{fmt.Sprintf("r-%d", i): fmt.Sprintf("kernel-%d", i)}, fmt.Sprintf("w%d", i))
+			errs[i] = m.Write(fmt.Sprintf("%08x", i+1), map[string]string{fmt.Sprintf("r-%d", i): fmt.Sprintf("kernel-%d", i)}, fmt.Sprintf("w%d", i))
 			if errs[i] == nil {
 				wins.Add(1)
 			}
@@ -102,7 +102,7 @@ func TestStageRoomMap_ConcurrentInstancesExactlyOneWins(t *testing.T) {
 func TestStageRoomMap_WriteChecksTheBucketItself(t *testing.T) {
 	root := t.TempDir()
 	m := NewStageRoomMap(root)
-	if err := m.Write(map[string]string{"r-one": "kernel-1"}, "t"); err != nil {
+	if err := m.Write(testAttemptA, map[string]string{"r-one": "kernel-1"}, "t"); err != nil {
 		t.Fatal(err)
 	}
 	path := stageRoomMapBucketPath(root)
@@ -111,7 +111,7 @@ func TestStageRoomMap_WriteChecksTheBucketItself(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewStageRoomMap(root).Write(map[string]string{"r-two": "kernel-2"}, "t"); err != nil {
+	if err := NewStageRoomMap(root).Write(testAttemptA, map[string]string{"r-two": "kernel-2"}, "t"); err != nil {
 		t.Fatalf("write into an empty bucket file: %v", err)
 	}
 
@@ -120,7 +120,7 @@ func TestStageRoomMap_WriteChecksTheBucketItself(t *testing.T) {
 		t.Fatal(err)
 	}
 	fresh := NewStageRoomMap(root) // never saw the bucket
-	if err := fresh.Write(map[string]string{"r-three": "kernel-3"}, "t"); !errors.Is(err, ErrStageRoomMapInvalid) {
+	if err := fresh.Write(testAttemptA, map[string]string{"r-three": "kernel-3"}, "t"); !errors.Is(err, ErrStageRoomMapInvalid) {
 		t.Fatalf("write over a torn bucket = %v, want ErrStageRoomMapInvalid", err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "{not json\n" {
