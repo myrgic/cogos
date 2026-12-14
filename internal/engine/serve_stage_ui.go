@@ -271,6 +271,20 @@ type StageUIConfig struct {
 	// startStageUI to the Server's one counter; nil means the handler builds
 	// its own, so the stats body always carries one.
 	upstreamCounter *stageUpstreamCounter
+
+	// lockouts, when set, is the key-guess lockout table the guard shares
+	// with the other listeners (serve_stage_ui_listeners.go). Set by
+	// startStageUI to the Server's table; nil gives the guard its own.
+	lockouts *stageGuardLockouts
+
+	// kernelUpstream, when set, supplies the kernel-wide G3-P reading added
+	// to the stats body (nil result = omitted). Set by startStageUI.
+	kernelUpstream func() *stageUpstreamKernelStats
+	// supervisorStatusSelfOnly answers GET /v1/stage-ui/supervisor only to
+	// an unforwarded loopback caller, like stats (set on stage_ui_listeners
+	// entries: the supervisor's state is the Python process's, not theirs to
+	// publish on a second hostname).
+	supervisorStatusSelfOnly bool
 }
 
 // StageUISupervisorConfig is the resolved stage_ui.supervise block: the command
@@ -520,6 +534,7 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		return nil, nil, err
 	}
 	guard := newStageGuard(c.PublicHost)
+	guard.useLockouts(c.lockouts)
 	upstreamCounter := c.upstreamCounter
 	if upstreamCounter == nil {
 		upstreamCounter = newStageUpstreamCounter(c.Upstream)
@@ -589,6 +604,13 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			native = newStageNativeDoors(c, tally)
 		} else if !noUpstream {
 			slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
+		} else {
+			// native_doors + upstream: none with no MCP server wired in: the
+			// listener would come up with NO doors and say nothing. Every
+			// start path sets nativeMCP (prepareStageNativeDoors); reaching
+			// here means one did not.
+			slog.Error("stage-ui: native_doors set with upstream: none but no MCP server is wired; this listener serves NO native doors",
+				"addr", c.Addr, "public_host", c.PublicHost)
 		}
 	}
 	var oauthPublic http.Handler
@@ -698,10 +720,16 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 				writeStageKeyRefusal(w, false)
 				return
 			}
-			serveStageUIStats(w, r, tally, upstreamCounter)
+			serveStageUIStats(w, r, tally, upstreamCounter, c.kernelUpstream)
 			return
 		}
 		if clean == stageUISupervisorPath {
+			if c.supervisorStatusSelfOnly {
+				if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info == nil || !info.self || stageUIForwarded(r) {
+					writeStageKeyRefusal(w, false)
+					return
+				}
+			}
 			serveStageUISupervisorStatus(w, r, stageUIInjectedSupervisor(c))
 			return
 		}
@@ -878,7 +906,7 @@ var stageUIKeyedGroup = map[string]bool{"r": true, "k": true, "h": true, "pair":
 
 // serveStageUIStats answers GET /v1/stage-ui/stats from the counters. It runs
 // behind the guard like every other request, and touches no counter itself.
-func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally, up *stageUpstreamCounter) {
+func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally, up *stageUpstreamCounter, kernel func() *stageUpstreamKernelStats) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "stage-ui: stats is GET only", http.StatusMethodNotAllowed)
@@ -886,6 +914,9 @@ func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally, 
 	}
 	s := t.snapshot()
 	s.StageUpstream = up.snapshot()
+	if s.StageUpstream != nil && kernel != nil {
+		s.StageUpstream.Kernel = kernel()
+	}
 	writeJSONResp(w, http.StatusOK, s)
 }
 
@@ -950,11 +981,21 @@ func serveStageUIStatic(w http.ResponseWriter, r *http.Request, dir string) bool
 // stays off. A bad config or a bind failure is logged, never fatal: the kernel
 // must come up either way.
 func (s *Server) startStageUI() {
+	s.startStageUIPrimary()
+	s.startStageUIListeners()
+}
+
+// startStageUIPrimary is startStageUI for the primary stage_ui block, exactly
+// as it ran before stage_ui_listeners existed.
+func (s *Server) startStageUIPrimary() {
 	c := s.cfg.StageUI
 	c.shareLinks = func() *ShareLinkStore { return s.shareLinks }
-	// One G3-P counter per Server: the proxy, the key probe and the
-	// supervisor's health probe all count into it.
+	// The Server counter: the primary's proxy and key probe, and the
+	// Server-wide oauth_notify and supervisor health. With
+	// stage_ui_listeners entries the body also carries the kernel-wide sum.
 	c.upstreamCounter = s.stageUpstreamCounter()
+	c.kernelUpstream = s.stageUpstreamKernel
+	c.lockouts = s.stageGuardLockoutTable()
 
 	// The supervisor comes first: it is what keeps the upstream the listener
 	// proxies to alive, and it does not depend on the listener's addr.
@@ -985,14 +1026,7 @@ func (s *Server) startStageUI() {
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()
-	if c.NativeDoors {
-		if isStageUIUpstreamNone(c.Upstream) {
-			c.nativeMCP = func() *MCPServer { return s.mcpServer }
-		} else {
-			slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
-			c.NativeDoors = false
-		}
-	}
+	c = s.prepareStageNativeDoors(c)
 	// newStageUIHandlerG validates OwnedPrefixes and refuses to start on a
 	// bad list, so the set is only used when the list is valid.
 	c.ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
@@ -1009,9 +1043,7 @@ func (s *Server) startStageUI() {
 	// Only now, with the config validated and the port bound, is the shared
 	// MCP server given its stage backend (c.NativeDoors is still true only for
 	// an upstream: none listener, see above).
-	if c.NativeDoors {
-		s.wireStageNativeBackend()
-	}
+	s.wireStageNativeDoors(c)
 	// No Read/WriteTimeout: WebSocket and SSE connections are long-lived.
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second}
 	s.stageUIMu.Lock()
@@ -1029,6 +1061,35 @@ func (s *Server) startStageUI() {
 	}()
 }
 
+// prepareStageNativeDoors honours native_doors on a listener config, for the
+// primary block and every stage_ui_listeners entry alike: under upstream: none
+// it gives the doors the shared MCP server; with an upstream it turns the flag
+// off and says so. The one place both start paths share, so an added listener
+// cannot silently come up with no doors (review of #793 rebase).
+func (s *Server) prepareStageNativeDoors(c StageUIConfig) StageUIConfig {
+	if !c.NativeDoors {
+		return c
+	}
+	if isStageUIUpstreamNone(c.Upstream) {
+		c.nativeMCP = func() *MCPServer { return s.mcpServer }
+	} else {
+		slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
+		c.NativeDoors = false
+	}
+	return c
+}
+
+// wireStageNativeDoors gives the shared MCP server its stage backend, once a
+// native_doors listener has validated and bound. It is the only caller of
+// wireStageNativeBackend (TestStageBackendHasNoProductionCaller pins it), and
+// both start paths (startStageUIPrimary, startStageUIListener) call it, with
+// exactly the primary's previous behaviour: wire after a successful bind.
+func (s *Server) wireStageNativeDoors(c StageUIConfig) {
+	if c.NativeDoors {
+		s.wireStageNativeBackend()
+	}
+}
+
 // stageUISupervisorRef returns the running supervisor for the listener's status
 // route, or nil when none is running.
 func (s *Server) stageUISupervisorRef() *stageUISupervisor {
@@ -1043,6 +1104,19 @@ func (s *Server) stageUISupervisorRef() *stageUISupervisor {
 // take it down. Close, not graceful Shutdown: hijacked WebSockets are not
 // tracked by Shutdown and would block it.
 func (s *Server) stopStageUI() {
+	s.stopStageUIPrimary()
+	s.stopStageUIListeners()
+	// A full stop drops the shared lockout table, so a restart starts with a
+	// fresh one, as it did when each guard held its own. Stopping one
+	// listener alone keeps it.
+	s.stageUIMu.Lock()
+	s.stageGuardLocks = nil
+	s.stageUIMu.Unlock()
+}
+
+// stopStageUIPrimary is stopStageUI for the primary stage_ui listener and its
+// supervisor only; stage_ui_listeners entries keep serving.
+func (s *Server) stopStageUIPrimary() {
 	s.stageUIMu.Lock()
 	srv := s.stageUISrv
 	sup := s.stageUISup

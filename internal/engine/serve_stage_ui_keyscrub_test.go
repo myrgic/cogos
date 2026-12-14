@@ -28,20 +28,42 @@ func requireNoKeyPart(t *testing.T, what, s, key string) {
 
 func TestStageGuard_ConnectorKeyLogScrub(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{"/mcp-connector/" + scrubKey + "/mcp", "/mcp-connector/…/mcp"},
+		// Everything after the prefix goes, tail included.
+		{"/mcp-connector/" + scrubKey + "/mcp", "/mcp-connector/…"},
 		{"/mcp-connector/" + scrubKey, "/mcp-connector/…"},
-		{"/mcp-connector//" + scrubKey + "/mcp", "/mcp-connector//…/mcp"},
-		{"/MCP-Connector/" + scrubKey + "/mcp", "/MCP-Connector/…/mcp"},
-		{"/x/../mcp-connector/" + scrubKey + "/mcp", "/x/../mcp-connector/…/mcp"},
-		{"/mcp-connector/short/mcp", "/mcp-connector/…/mcp"}, // not a length rule: every segment
-		{"/mcp-connector/guest/mcp", "/mcp-connector/guest/mcp"},
-		{"/mcp-connector/enroll/tok123/mcp", "/mcp-connector/enroll/tok123/mcp"},
-		{"/mcp-connector/GUEST/mcp", "/mcp-connector/GUEST/mcp"},
+		{"/mcp-connector//" + scrubKey + "/mcp", "/mcp-connector/…"},
+		{"/MCP-Connector/" + scrubKey + "/mcp", "/MCP-Connector/…"},
+		{"/x/../mcp-connector/" + scrubKey + "/mcp", "/x/../mcp-connector/…"},
+		{"/mcp-connector/short/mcp", "/mcp-connector/…"}, // not a length rule: every segment
+		// Shapes that used to leak.
+		{"/mcp-connector/./" + scrubKey + "/mcp", "/mcp-connector/…"},
+		{"/mcp-connector/../" + scrubKey, "/mcp-connector/…"},
+		{"/mcp-connector/a?" + scrubKey, "/mcp-connector/…"},
+		{"/mcp-connector/a#" + scrubKey, "/mcp-connector/…"},
+		{"/mcp-connector/guest/" + scrubKey, "/mcp-connector/guest/…"},
+		{"/mcp-connector/{key}/" + scrubKey, "/mcp-connector/…"},
+		{"/mcp-connector//guest//" + scrubKey, "/mcp-connector/guest/…"},
+		{"/mcp-connector/guest/../" + scrubKey, "/mcp-connector/guest/…"},
+		{"/mcp-connector/guest?" + scrubKey, "/mcp-connector/…"},
+		{"/mcp-connector/guest" + scrubKey, "/mcp-connector/…"},
+		{"/mcp-connector?" + scrubKey, "/mcp-connector/…"},
+		{"/mcp-connector/a/mcp-connector/" + scrubKey, "/mcp-connector/…"},
+		// The two doors keep their name, and only it.
+		{"/mcp-connector/guest/mcp", "/mcp-connector/guest/…"},
+		{"/mcp-connector/enroll/tok123/mcp", "/mcp-connector/enroll/…"},
+		{"/mcp-connector/guest", "/mcp-connector/guest"},
+		{"/mcp-connector/guest/", "/mcp-connector/guest/"},
+		{"/mcp-connector/GUEST/mcp", "/mcp-connector/…"}, // the door matches "guest" exactly, so GUEST is a key
+		{"/mcp-connector/", "/mcp-connector/"},
 		{"/mcp", "/mcp"},
 		{"/r/abcdefghijklmnopqrstuvwx", "/r/…"}, // the old rules still apply
 	} {
 		if got := stageGuardLogPath(tc.in); got != tc.want {
 			t.Errorf("stageGuardLogPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		// Whatever the expected text, no 6-character window of the key survives.
+		if strings.Contains(tc.in, scrubKey) {
+			requireNoKeyPart(t, "scrubbed "+tc.in, stageGuardLogPath(tc.in), scrubKey)
 		}
 	}
 	// A path the guard cut at 80 characters is scrubbed first, then cut.
@@ -64,7 +86,7 @@ func TestStageGuard_ConnectorKeyNeverLogged(t *testing.T) {
 		t.Fatalf("wrong Host = %d, want 421", rec.Code)
 	}
 	log := buf.String()
-	if !strings.Contains(log, "guard-refused") || !strings.Contains(log, "/mcp-connector/…/mcp") {
+	if !strings.Contains(log, "guard-refused") || !strings.Contains(log, "/mcp-connector/…") {
 		t.Fatalf("the refusal was not logged with the scrubbed path: %s", log)
 	}
 	requireNoKeyPart(t, "guard-refused (wrong Host) log", log, scrubKey)
@@ -102,7 +124,7 @@ func TestStageGuard_ConnectorKeyOtherLogSites(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("owned fallthrough = %d, want 502", rec.Code)
 	}
-	if log := buf.String(); !strings.Contains(log, "owned-fallthrough") || !strings.Contains(log, "/mcp-connector/…/mcp") {
+	if log := buf.String(); !strings.Contains(log, "owned-fallthrough") || !strings.Contains(log, "/mcp-connector/…") {
 		t.Fatalf("owned-fallthrough not logged scrubbed: %s", log)
 	}
 

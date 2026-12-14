@@ -177,9 +177,14 @@ func (s *Server) stageUINoteKeyMiss(r *http.Request) {
 	if info == nil || info.self {
 		return
 	}
-	s.stageUIMu.Lock()
-	g := s.stageUIGuard
-	s.stageUIMu.Unlock()
+	// The guard that served the request: on a stage_ui_listeners entry that
+	// is its own guard (whose table is shared with the primary's).
+	g := info.guard
+	if g == nil {
+		s.stageUIMu.Lock()
+		g = s.stageUIGuard
+		s.stageUIMu.Unlock()
+	}
 	if g != nil {
 		g.noteMiss(info.ip, info.path)
 	}

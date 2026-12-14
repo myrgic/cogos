@@ -180,10 +180,14 @@ func (m *MCPServer) newScopedHandler(srv *mcp.Server) http.Handler {
 			// A scoped handler is reached only by a listener route that marks
 			// its callers with WithMCPToolSet, and such a route (the stage_ui
 			// listener) has already admitted the request's Host (loopback or its
-			// public_host) and Origin in its own guard. The SDK's loopback
-			// check would refuse every call that arrives through the tunnel:
-			// the listener binds 127.0.0.1 and the Host is the public name.
-			// The operator handler keeps the SDK's protection.
+			// public_host) in its own guard. That guard checks Origin only for
+			// WebSocket upgrades and /local, not for MCP calls: for those the
+			// SDK's own cross-origin protection (CrossOriginProtection, left at
+			// its default here) still checks Origin. What this option turns off
+			// is only the SDK's loopback Host check, which would refuse every
+			// call that arrives through the tunnel: the listener binds
+			// 127.0.0.1 and the Host is the public name. The operator handler
+			// keeps the SDK's protection.
 			DisableLocalhostProtection: true,
 		},
 	)

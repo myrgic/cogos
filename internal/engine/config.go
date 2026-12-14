@@ -288,6 +288,10 @@ type Config struct {
 	// Zero value (empty Addr) means no listener.
 	StageUI StageUIConfig
 
+	// StageUIListeners are the additional, simultaneous stage_ui listeners
+	// (`stage_ui_listeners:`, serve_stage_ui_listeners.go). Empty (the
+	// default) means only the primary StageUI listener, exactly as before.
+	StageUIListeners []StageUIListenerConfig
 	// UIRoots is the optional `ui.roots:` list of artifact directories
 	// (serve_ui_artifacts.go). Empty means the single root $WORKSPACE/ui.
 	UIRoots []UIRootConfig
@@ -376,6 +380,12 @@ type kernelConfigSection struct {
 
 	// StageUI is the optional `stage_ui:` block (serve_stage_ui.go).
 	StageUI *stageUISection `yaml:"stage_ui"`
+
+	// StageUIListeners is the optional `stage_ui_listeners:` list: more
+	// stage_ui listeners alongside the primary one (serve_stage_ui_listeners.go).
+	// Held as a raw node and decoded entry by entry, so a malformed entry is
+	// refused alone instead of making LoadConfig drop the whole file.
+	StageUIListeners yaml.Node `yaml:"stage_ui_listeners"`
 
 	// UI is the optional `ui:` block (serve_ui_artifacts.go).
 	UI *uiConfigSection `yaml:"ui"`
@@ -565,6 +575,7 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 		cfg.Mod3URL = s.Mod3URL
 	}
 	applyStageUISection(cfg, s.StageUI)
+	applyStageUIListenersSection(cfg, s.StageUIListeners)
 	applyUISection(cfg, s.UI)
 	applyOAuthSection(cfg, s.OAuth)
 	if s.MaxToolOutputBytes != 0 {

@@ -661,6 +661,16 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// The kernel-native consent routes (oauth.native_consent, default off)
+		// authenticate inside their handlers with a paired-device credential,
+		// which this gate would refuse by name (a device link is a leaf, not a
+		// grant). Exempt only while the switch is on; off, this is false and the
+		// path is gated exactly as before.
+		if s.isOAuthNativeConsentRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		token := grantTokenFromRequest(r)
 		if token == "" {
 			// The room surface is member-only: a request with no credential
