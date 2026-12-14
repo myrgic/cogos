@@ -72,6 +72,12 @@ type OAuthConfig struct {
 	// StageNotifyURL is where the kernel POSTs a consent request so the stage
 	// can raise a pending item (K3). Empty means http://127.0.0.1:7872/local/oauth-consent.
 	StageNotifyURL string
+	// NativeConsent turns on the kernel-native consent step
+	// (serve_oauth_consent_native.go): the consent notice is delivered
+	// in-process instead of POSTed to StageNotifyURL, and the paired-device
+	// answer routes under /v1/oauth/consent/ exist. Default off; off, behaviour
+	// is unchanged and those routes do not exist.
+	NativeConsent bool
 }
 
 // oauthConfigSection is the `oauth:` block as written in kernel.yaml.
@@ -82,6 +88,7 @@ type oauthConfigSection struct {
 	AllowedClientHosts []string `yaml:"allowed_client_hosts"`
 	RedirectURIs       []string `yaml:"redirect_uris"`
 	StageNotifyURL     string   `yaml:"stage_notify_url"`
+	NativeConsent      bool     `yaml:"native_consent"`
 }
 
 // applyOAuthSection overlays a kernel.yaml oauth block onto cfg.
@@ -105,6 +112,7 @@ func applyOAuthSection(cfg *Config, s *oauthConfigSection) {
 	if s.StageNotifyURL != "" {
 		cfg.OAuth.StageNotifyURL = s.StageNotifyURL
 	}
+	cfg.OAuth.NativeConsent = s.NativeConsent
 }
 
 // oauthSettings is OAuthConfig with every default filled in.
@@ -114,6 +122,7 @@ type oauthSettings struct {
 	AllowedClientHosts []string
 	RedirectURIs       []string
 	StageNotifyURL     string
+	NativeConsent      bool
 }
 
 // oauthSettings resolves the effective settings from the config.
@@ -128,6 +137,7 @@ func (s *Server) oauthSettings() oauthSettings {
 		AllowedClientHosts: c.AllowedClientHosts,
 		RedirectURIs:       c.RedirectURIs,
 		StageNotifyURL:     c.StageNotifyURL,
+		NativeConsent:      c.NativeConsent,
 	}
 	if out.Issuer == "" {
 		switch {
@@ -205,6 +215,10 @@ func (s *Server) registerOAuthRoutes(mux *http.ServeMux) {
 	s.route(mux, "POST "+oauthInternalPrefix+"/introspect", s.handleOAuthIntrospect)                // K4
 	s.route(mux, "GET "+oauthInternalPrefix+"/grants", s.handleOAuthGrantList)                      // K4
 	s.route(mux, "POST "+oauthInternalPrefix+"/grants/{id}/revoke", s.handleOAuthGrantRevoke)       // K4
+
+	// Kernel-native consent answer surface: only when oauth.native_consent is
+	// true. Off, these paths are not registered at all (404).
+	s.registerOAuthNativeConsentRoutes(mux)
 }
 
 // handleOAuthASMetadata serves GET /.well-known/oauth-authorization-server.
