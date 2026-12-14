@@ -254,7 +254,7 @@ func (m *MCPServer) stageAttachRoomText(ctx context.Context, in stageAttachIn) s
 	if target == nil && ttl != "" {
 		var hits []StageRoomRef
 		for _, r := range rooms {
-			if strings.ToLower(strings.TrimFunc(r.Title, pyIsSpace)) == strings.ToLower(ttl) {
+			if strings.EqualFold(strings.TrimFunc(r.Title, pyIsSpace), ttl) {
 				hits = append(hits, r)
 			}
 		}

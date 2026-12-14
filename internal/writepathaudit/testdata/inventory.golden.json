@@ -832,6 +832,16 @@
       "raw": "path"
     },
     {
+      "file": "internal/engine/connector_bindings.go",
+      "primitive": "os.OpenFile",
+      "func": "connectorBindingsCutTornTail",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/connector-bindings/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
       "file": "internal/engine/daemon_detach_unix.go",
       "primitive": "os.MkdirAll",
       "func": "detachProcess",
@@ -2843,8 +2853,8 @@
     }
   ],
   "summary": {
-    "total": 284,
-    "cog": 119,
+    "total": 285,
+    "cog": 120,
     "home": 2,
     "elsewhere": 12,
     "unanchored": 106,
@@ -2856,7 +2866,7 @@
       "os.CreateTemp": 11,
       "os.MkdirAll": 90,
       "os.MkdirTemp": 3,
-      "os.OpenFile": 35,
+      "os.OpenFile": 36,
       "os.Rename": 41,
       "os.Symlink": 1,
       "os.WriteFile": 70,
