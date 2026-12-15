@@ -85,7 +85,7 @@ func (p *Provider) observeEvent(cfg *Config, f frame) bool {
 	if err := json.Unmarshal(f.Payload, &pl); err != nil {
 		return true
 	}
-	if pl.EventID != "" && p.recent.has(pl.EventID) {
+	if pl.EventID != "" && (p.recent.has(pl.EventID) || (p.replay != nil && p.replay.has(eventKey(pl.EventID)))) {
 		return true
 	}
 	var ev slackEvent
@@ -137,6 +137,11 @@ func (p *Provider) observeEvent(cfg *Config, f frame) bool {
 	}
 	if eventType == EventMessageReceived && ev.TS != "" && p.replay != nil {
 		p.replay.recorded(channel, ev.TS)
+	}
+	if pl.EventID != "" && p.replay != nil {
+		// Kept on disk too, so a reaction retried after a restart is
+		// recognised; a message is also known by its channel + ts.
+		p.replay.noted(eventKey(pl.EventID))
 	}
 	return true
 }

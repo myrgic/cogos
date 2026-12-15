@@ -75,13 +75,14 @@ func (p *Provider) Post(ctx context.Context, req PostRequest) (PostResult, error
 	if len(text) > cfg.maxTextBytes() {
 		return PostResult{}, fmt.Errorf("message is %d bytes, limit %d", len(text), cfg.maxTextBytes())
 	}
-	if !p.posts.allow(p.now(), cfg.postsPerMinute()) {
+	slot, ok := p.posts.allow(p.now(), cfg.postsPerMinute())
+	if !ok {
 		return PostResult{}, ErrRateLimited
 	}
 	posted := false
 	defer func() {
 		if !posted {
-			p.posts.release()
+			p.posts.release(slot)
 		}
 	}()
 	record := map[string]interface{}{
@@ -92,8 +93,13 @@ func (p *Provider) Post(ctx context.Context, req PostRequest) (PostResult, error
 		"text":         text,
 		"sender":       cfg.BotUserID,
 	}
+	// Every send names who asked: the HTTP route always has a resolved
+	// caller (it refuses otherwise), so a record without one came from code
+	// inside the kernel.
 	if req.caller != nil {
 		record["caller"] = req.caller
+	} else {
+		record["caller"] = map[string]string{"kind": "in-process"}
 	}
 	if err := p.emit(EventMessageSending, record); err != nil {
 		return PostResult{}, fmt.Errorf("record before send failed, not sent: %w", err)
@@ -129,9 +135,13 @@ func (p *Provider) PostHandler() http.HandlerFunc {
 		p.mu.Lock()
 		resolve := p.caller
 		p.mu.Unlock()
-		if resolve != nil {
-			req.caller = resolve(r)
+		if resolve == nil {
+			// Without attribution a send over HTTP could not say who asked
+			// for it, so the route refuses rather than send unattributed.
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "slack-relay: caller attribution is not installed"})
+			return
 		}
+		req.caller = resolve(r)
 		res, err := p.Post(r.Context(), req)
 		switch {
 		case err == nil:

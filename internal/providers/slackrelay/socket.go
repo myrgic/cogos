@@ -32,8 +32,10 @@ type listener struct {
 	appToken string
 	handle   frameHandler
 	report   func(state, detail string)
-	// onConnect runs after each hello, off the read loop.
-	onConnect func(ctx context.Context)
+	// onHello runs on the read loop at each hello, before the next frame is
+	// handled; what it returns is passed to onConnect, which runs off the loop.
+	onHello   func() map[string]string
+	onConnect func(ctx context.Context, from map[string]string)
 
 	mu  sync.Mutex
 	st  string
@@ -115,8 +117,12 @@ func (l *listener) session(ctx context.Context) (connected bool, err error) {
 		case "hello":
 			connected = true
 			l.setState("connected", "")
+			var from map[string]string
+			if l.onHello != nil {
+				from = l.onHello()
+			}
 			if l.onConnect != nil {
-				go l.onConnect(ctx)
+				go l.onConnect(ctx, from)
 			}
 		case "disconnect":
 			_ = conn.Close(websocket.StatusNormalClosure, "")
@@ -169,38 +175,52 @@ func (r *recentIDs) add(id string) {
 	}
 }
 
-// release gives back the newest slot, for a post that was refused before
-// anything was recorded or sent.
-func (w *rateWindow) release() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if n := len(w.times); n > 0 {
-		w.times = w.times[:n-1]
-	}
-}
-
-// rateWindow is a one-minute sliding window over outbound posts.
+// rateWindow is a one-minute sliding window over outbound posts. Each slot
+// carries its own id, so a post that gives its slot back removes its own
+// and not whichever slot happens to be newest.
 type rateWindow struct {
 	mu    sync.Mutex
-	times []time.Time
+	next  uint64
+	slots []rateSlot
 }
 
-func (w *rateWindow) allow(now time.Time, limit int) bool {
+type rateSlot struct {
+	at time.Time
+	id uint64
+}
+
+// allow takes a slot if fewer than limit were taken in the last minute, and
+// returns its id (never 0) for release.
+func (w *rateWindow) allow(now time.Time, limit int) (uint64, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	cut := now.Add(-time.Minute)
-	kept := w.times[:0]
-	for _, t := range w.times {
-		if t.After(cut) {
-			kept = append(kept, t)
+	kept := w.slots[:0]
+	for _, s := range w.slots {
+		if s.at.After(cut) {
+			kept = append(kept, s)
 		}
 	}
-	w.times = kept
-	if len(w.times) >= limit {
-		return false
+	w.slots = kept
+	if len(w.slots) >= limit {
+		return 0, false
 	}
-	w.times = append(w.times, now)
-	return true
+	w.next++
+	w.slots = append(w.slots, rateSlot{at: now, id: w.next})
+	return w.next, true
+}
+
+// release gives back the slot allow returned, for a post that was refused
+// before anything was recorded or sent.
+func (w *rateWindow) release(id uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i, s := range w.slots {
+		if s.id == id {
+			w.slots = append(w.slots[:i], w.slots[i+1:]...)
+			return
+		}
+	}
 }
 
 // scrubDialErr keeps the one-use socket URL out of an error that will be

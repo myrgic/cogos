@@ -34,7 +34,10 @@ kernel observes and projects into. It is never the record.
   names it, and `verified`, which is true only for the kernel's own identity
   on that surface. A seat named inside a message (the `cog-relay: 1`
   envelope) is a claim. Outbound records carry the caller's verified grant
-  (`grant_id`, `surface`, `actor`).
+  (`grant_id`, `surface`, `actor`). The HTTP routes refuse to send when no
+  caller resolver is installed, so every send over HTTP names who asked; a
+  send from code inside the kernel is recorded with
+  `"caller": {"kind": "in-process"}`.
 - **No authority.** Nothing that arrives on a plane approves anything. A Slack
   button press is recorded as `slack.action.received` with
   `"authority": "none"`. Approvals stay typed and are answered only on the
@@ -50,9 +53,16 @@ kernel observes and projects into. It is never the record.
     vault CLI, `scripts/cog-vault.py get <item>`, which unlocks from the node
     identity, so the kernel holds no vault token. Which items a plane may
     name is fixed in its code, not its yaml: the Slack plane only `slack/*`,
-    the mail plane only `cog-gmail-*`. If the read fails the plane runs
-    without that secret (it fails closed: no listener, sends refused) and
-    tries again after two minutes.
+    the mail plane only `cog-gmail-*`. The shared reader
+    (`internal/providers/vaultitem`) enforces the prefix itself, on every
+    read, whoever calls it. If the read fails the plane runs without that
+    secret (it fails closed: no listener, sends refused) and tries again
+    after two minutes. The read holds no lock while the CLI runs, is
+    detached from the caller's cancellation (so a client that hangs up does
+    not count as a failure), and is bounded by its own timeout. The CLI's
+    stderr is never passed on: a failure is reported as one of a fixed set
+    of messages (item not found, no secret field, vault unlock failed,
+    timed out, exited N).
   The second way means a new plane needs no new line in the node's
   env-render script, which today can only be changed by an edit the owner
   approves. It does not widen what the kernel process could already read as
@@ -62,22 +72,33 @@ kernel observes and projects into. It is never the record.
 ## 3. Replay and dedupe (Slack)
 
 - A message is named by channel + `ts`, its `dedupe_key`.
-- The plane keeps, in `.cog/run/slack-relay/state.json`, the newest recorded
-  `ts` per channel and the keys of the last 2048 recorded messages. A Slack
-  retry or a history page carrying a message already recorded is skipped,
-  across kernel restarts.
+- The kernel record decides what was recorded. Before the listener first
+  connects, the plane reads its own `slack.message.received` and
+  `slack.reaction.received` records of the last seven days back from the
+  ledger, marks each message (channel + `ts`) and each Slack event id seen,
+  and sets each channel's cursor to the newest message recorded there. A
+  Slack retry, of a message or a reaction, or a history page carrying
+  something already recorded is skipped, across kernel restarts.
+- `.cog/run/slack-relay/state.json` saves that read between restarts: the
+  cursors and the last 2048 keys. It is written by one background writer
+  that always writes the newest state, never under the message lock. If it
+  is lost, the rebuild from the ledger restores it. If the ledger read
+  fails, the plane logs it and starts anyway, and a consumer can collapse
+  any repeat by `dedupe_key`.
 - On every (re)connect the plane reads `conversations.history` after each
   channel's cursor and records what it missed, oldest first, with
-  `"via": "history"`. Live records carry `"via": "socket"`.
-- The state file is a cursor into the ledger, not a second record. If it is
-  lost, gap fill restarts from the next live message, and a consumer can
-  collapse any repeat by `dedupe_key`.
+  `"via": "history"`. Live records carry `"via": "socket"`. The cursors are
+  frozen at the hello, before the next frame is handled: a live message
+  that arrives during the fill does not move its channel's cursor, and the
+  cursor moves only when that channel's fill has succeeded. After a failed
+  fill the next connect starts from the same place again.
 - Known gap: `conversations.history` returns top-level messages only, so
   thread replies sent while the kernel was down are not recovered.
 
 ## 4. What is INTERIM
 
-Until declared observables have kernel code (board task 239):
+Until declared observables have kernel code (the declared-observables spec,
+`.cog/conf/spec/rfc/declared-observables.cog.md` in the workspace):
 
 - each plane is a reconcile provider registered in the provider registry;
 - each plane's declaration is a file, `.cog/config/slack-relay.yaml` and
@@ -85,7 +106,7 @@ Until declared observables have kernel code (board task 239):
 - the routes are mounted from `internal/providers/all`.
 
 Every such place carries an `INTERIM(declared-observables)` marker that names
-this file. When declared observables land, the planes move there and the
+the declared-observables spec, and this file as the plane's design. When declared observables land, the planes move there and the
 markers go.
 
 ## 5. Out of scope
