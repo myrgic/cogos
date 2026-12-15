@@ -194,7 +194,8 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 
 	// INTERIM(declared-observables): outbound Slack posts. The route sits
 	// behind the write-route grant gate and needs the relay:send scope
-	// (internal/engine/serve_grant_auth.go).
+	// (internal/engine/serve_grant_auth.go). Spec:
+	// docs/rfc-drafts/relay-planes-slack-and-mail.md.
 	prevHTTP := engine.RegisterHTTPExtensions
 	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
 		if prevHTTP != nil {
@@ -234,10 +235,12 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 
 		// INTERIM(declared-observables): the Slack plane is wired through
 		// the reconcile registry until the declared-observables layer has
-		// kernel code (board task 239).
+		// kernel code. Spec: docs/rfc-drafts/relay-planes-slack-and-mail.md
+		// (board task 239).
 		if p, err := reconcile.GetProvider(slackrelay.Type); err == nil {
 			if sr, ok := p.(*slackrelay.Provider); ok {
 				sr.SetEventSink(&kernelEventSink{server: s, source: slackrelay.Type})
+				sr.SetCallerResolver(engine.RequestGrantIdentity)
 			}
 		}
 

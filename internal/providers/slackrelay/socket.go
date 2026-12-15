@@ -3,7 +3,9 @@ package slackrelay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +32,8 @@ type listener struct {
 	appToken string
 	handle   frameHandler
 	report   func(state, detail string)
+	// onConnect runs after each hello, off the read loop.
+	onConnect func(ctx context.Context)
 
 	mu  sync.Mutex
 	st  string
@@ -93,7 +97,8 @@ func (l *listener) session(ctx context.Context) (connected bool, err error) {
 	}
 	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
-		return false, err
+		// The URL carries a one-use ticket; keep it out of logs and records.
+		return false, scrubDialErr(err, url)
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
@@ -110,6 +115,9 @@ func (l *listener) session(ctx context.Context) (connected bool, err error) {
 		case "hello":
 			connected = true
 			l.setState("connected", "")
+			if l.onConnect != nil {
+				go l.onConnect(ctx)
+			}
 		case "disconnect":
 			_ = conn.Close(websocket.StatusNormalClosure, "")
 			return connected, nil
@@ -161,6 +169,16 @@ func (r *recentIDs) add(id string) {
 	}
 }
 
+// release gives back the newest slot, for a post that was refused before
+// anything was recorded or sent.
+func (w *rateWindow) release() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if n := len(w.times); n > 0 {
+		w.times = w.times[:n-1]
+	}
+}
+
 // rateWindow is a one-minute sliding window over outbound posts.
 type rateWindow struct {
 	mu    sync.Mutex
@@ -183,4 +201,14 @@ func (w *rateWindow) allow(now time.Time, limit int) bool {
 	}
 	w.times = append(w.times, now)
 	return true
+}
+
+// scrubDialErr keeps the one-use socket URL out of an error that will be
+// logged and recorded.
+func scrubDialErr(err error, url string) error {
+	msg := err.Error()
+	if url != "" {
+		msg = strings.ReplaceAll(msg, url, "<socket-url>")
+	}
+	return errors.New("socket dial: " + msg)
 }
