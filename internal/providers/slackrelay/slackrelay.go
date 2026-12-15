@@ -13,8 +13,9 @@
 // reconcile provider registry and declared in .cog/config/slack-relay.yaml
 // because the declared-observables layer has no kernel code yet. When it
 // lands, the plane moves there and every INTERIM(declared-observables)
-// marker is removed. Spec: docs/rfc-drafts/relay-planes-slack-and-mail.md
-// (board task 239).
+// marker is removed. Spec: the declared-observables spec
+// (.cog/conf/spec/rfc/declared-observables.cog.md in the workspace); this
+// plane's own design: docs/rfc-drafts/relay-planes-slack-and-mail.md.
 package slackrelay
 
 import (
@@ -63,8 +64,9 @@ const (
 )
 
 // INTERIM(declared-observables): registered as a reconcile provider until
-// the plane is declared as an observable; see
-// docs/rfc-drafts/relay-planes-slack-and-mail.md.
+// the plane is declared as an observable. Spec: the declared-observables
+// spec (.cog/conf/spec/rfc/declared-observables.cog.md in the workspace);
+// design: docs/rfc-drafts/relay-planes-slack-and-mail.md.
 func init() {
 	reconcile.RegisterProvider(Type, NewProvider())
 }
@@ -72,8 +74,9 @@ func init() {
 // Config is the declared shape of .cog/config/slack-relay.yaml.
 //
 // INTERIM(declared-observables): this file is the plane's declaration until
-// declared observables have a schema of their own; see
-// docs/rfc-drafts/relay-planes-slack-and-mail.md.
+// declared observables have a schema of their own. Spec: the
+// declared-observables spec (.cog/conf/spec/rfc/declared-observables.cog.md
+// in the workspace); design: docs/rfc-drafts/relay-planes-slack-and-mail.md.
 type Config struct {
 	// Enabled is true only when the file was found; an absent file leaves
 	// the plane Suspended rather than failing the reconcile cycle.
@@ -151,6 +154,8 @@ type secrets struct {
 	appToken string
 	// nextTry throttles vault reads after a failure.
 	nextTry time.Time
+	// filling is set while a vault read runs, so reads never overlap.
+	filling bool
 }
 
 func (s *secrets) load() {
@@ -184,6 +189,13 @@ const vaultRetry = 2 * time.Minute
 // fillFromVault reads any token the environment did not supply from the
 // item the yaml names. A failure leaves the plane without that token (it
 // fails closed) and is retried on a later call after vaultRetry.
+//
+// The vault CLI is a subprocess that can take seconds, so no lock is held
+// while it runs: the plan is made under the lock, the reads run without it,
+// and the results are stored under it again. Only one fill runs at a time;
+// a caller that finds one running goes on without waiting for it. The read
+// is detached from the caller's cancellation, so a client that hangs up
+// does not count as a vault failure.
 func (p *Provider) fillFromVault(ctx context.Context, cfg *Config) {
 	if cfg == nil || !cfg.Enabled {
 		return
@@ -195,27 +207,50 @@ func (p *Provider) fillFromVault(ctx context.Context, cfg *Config) {
 		return
 	}
 	s := p.sec
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := p.now()
-	if now.Before(s.nextTry) {
+	s.mu.Lock()
+	if s.filling || now.Before(s.nextTry) {
+		s.mu.Unlock()
 		return
 	}
+	var wantBot, wantApp string
+	if cfg.BotTokenItem != "" && s.botToken == "" {
+		wantBot = cfg.BotTokenItem
+	}
+	if cfg.AppTokenItem != "" && s.appToken == "" {
+		wantApp = cfg.AppTokenItem
+	}
+	if wantBot == "" && wantApp == "" {
+		s.mu.Unlock()
+		return
+	}
+	s.filling = true
+	s.mu.Unlock()
+
+	ctx = context.WithoutCancel(ctx)
 	failed := false
-	for _, want := range []struct {
-		item string
-		dst  *string
-	}{{cfg.BotTokenItem, &s.botToken}, {cfg.AppTokenItem, &s.appToken}} {
-		if want.item == "" || *want.dst != "" {
-			continue
+	get := func(item string) string {
+		if item == "" {
+			return ""
 		}
-		v, err := read(ctx, want.item)
+		v, err := read(ctx, item)
 		if err != nil {
 			failed = true
-			slog.Warn("slack-relay: vault read failed; plane stays without this token", "item", want.item, "err", err)
-			continue
+			slog.Warn("slack-relay: vault read failed; plane stays without this token", "item", item, "err", err)
+			return ""
 		}
-		*want.dst = v
+		return v
+	}
+	bot, app := get(wantBot), get(wantApp)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.filling = false
+	if bot != "" && s.botToken == "" {
+		s.botToken = bot
+	}
+	if app != "" && s.appToken == "" {
+		s.appToken = app
 	}
 	if failed {
 		s.nextTry = now.Add(vaultRetry)
@@ -256,8 +291,12 @@ type Provider struct {
 	caller func(*http.Request) map[string]string
 	// vault reads the plane's own items; set per root in LoadConfig.
 	vault vaultitem.Reader
-	posts *rateWindow
-	now   func() time.Time
+	// records reads the plane's own past records back from the kernel's
+	// record, to rebuild the replay state at start. Installed by
+	// internal/providers/all.
+	records RecordReader
+	posts   *rateWindow
+	now     func() time.Time
 }
 
 // NewProvider returns a Provider with production defaults.
@@ -276,6 +315,17 @@ func NewProvider() *Provider {
 	}
 	p.sec.load()
 	return p
+}
+
+// RecordReader returns the data of the kernel's records of one event type
+// since a time, at most limit of them.
+type RecordReader func(eventType string, since time.Time, limit int) ([]map[string]interface{}, error)
+
+// SetRecordReader installs how the plane reads its own records back.
+func (p *Provider) SetRecordReader(f RecordReader) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.records = f
 }
 
 // SetCallerResolver installs how a post request names its caller. The
@@ -337,7 +387,7 @@ func (p *Provider) LoadConfig(root string) (any, error) {
 		p.replay = newReplayState(root)
 	}
 	if p.vault == nil || p.root != root {
-		p.vault = vaultitem.CLI(root)
+		p.vault = vaultitem.CLI(root, vaultPrefix)
 	}
 	p.root, p.config = root, cfg
 	p.mu.Unlock()
@@ -471,6 +521,7 @@ func (p *Provider) listenerStateLocked() string {
 // ensureListener starts the Socket Mode loop once, when the app token is
 // present. It runs for the life of the process.
 func (p *Provider) ensureListener() {
+	p.seedReplay()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	app := p.sec.app()
@@ -478,6 +529,7 @@ func (p *Provider) ensureListener() {
 		return
 	}
 	p.listener = newListener(p.api, app, p.handleFrame, p.recordListenerState)
+	p.listener.onHello = p.beginGapFill
 	p.listener.onConnect = p.gapFill
 	go p.listener.run(context.Background())
 }

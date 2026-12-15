@@ -51,17 +51,24 @@ func Check(item, prefix string) error {
 }
 
 // CLI returns a Reader that runs the vault CLI from the workspace root:
-// python3 <root>/scripts/cog-vault.py get <item>.
-func CLI(root string) Reader {
+// python3 <root>/scripts/cog-vault.py get <item>. It reads only items inside
+// prefix, whatever its caller passes, so the allowlist holds even for a
+// caller that never went through LoadConfig.
+//
+// The read is detached from the caller's cancellation (a client that hangs
+// up mid-read does not fail it) but bounded by its own timeout.
+func CLI(root, prefix string) Reader {
 	script := filepath.Join(root, ScriptPath)
 	return func(ctx context.Context, item string) (string, error) {
-		if !validName.MatchString(item) {
-			return "", fmt.Errorf("vault item %q is not a valid item name", item)
+		if err := Check(item, prefix); err != nil {
+			return "", err
 		}
-		ctx, cancel := context.WithTimeout(ctx, readTimeout)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "python3", script, "get", item)
 		cmd.Dir = root
+		// A child that keeps the pipes open cannot hold Run past the timeout.
+		cmd.WaitDelay = 2 * time.Second
 		var stdout limitedBuffer
 		stdout.limit = maxValue
 		var stderr bytes.Buffer
@@ -69,8 +76,7 @@ func CLI(root string) Reader {
 		cmd.Stderr = &stderr
 		err := cmd.Run()
 		if err != nil {
-			// The CLI's stderr names the item and the failure, never a value.
-			return "", fmt.Errorf("vault item %q: %s", item, firstLine(stderr.String(), err))
+			return "", fmt.Errorf("vault item %q: %s", item, classify(stderr.String(), err))
 		}
 		if stdout.over {
 			return "", fmt.Errorf("vault item %q: value larger than %d bytes", item, maxValue)
@@ -83,19 +89,31 @@ func CLI(root string) Reader {
 	}
 }
 
-func firstLine(stderr string, err error) string {
-	line := strings.TrimSpace(strings.SplitN(stderr, "\n", 2)[0])
-	if line == "" {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return fmt.Sprintf("vault CLI exited %d", ee.ExitCode())
+// classify maps the CLI's failure to a fixed message. The CLI's own stderr
+// is never passed on, so nothing it prints can reach a log or a record.
+func classify(stderr string, err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "vault CLI timed out"
+	case strings.Contains(stderr, "not found"):
+		return "item not found"
+	case strings.Contains(stderr, "has no password/notes"):
+		return "item has no secret field"
+	case strings.Contains(stderr, "identity-key derivation failed"):
+		return "vault unlock failed"
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if ee.ExitCode() < 0 {
+			return "vault CLI was stopped"
 		}
-		return err.Error()
+		return fmt.Sprintf("vault CLI exited %d", ee.ExitCode())
 	}
-	if len(line) > 200 {
-		line = line[:200]
+	var pe *exec.Error
+	if errors.As(err, &pe) {
+		return "vault CLI could not start"
 	}
-	return line
+	return "vault CLI failed"
 }
 
 type limitedBuffer struct {
@@ -105,8 +123,10 @@ type limitedBuffer struct {
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > b.limit {
+	if b.over || b.Len()+len(p) > b.limit {
+		// Drop what was kept, so no partial value outlives the read.
 		b.over = true
+		b.Reset()
 		return len(p), nil
 	}
 	return b.Buffer.Write(p)

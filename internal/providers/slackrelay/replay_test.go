@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // providerAt builds a provider on a fixed workspace root, so a test can
@@ -31,6 +32,7 @@ func providerAt(t *testing.T, root, apiBase string) (*Provider, *mockSink) {
 	if _, err := p.LoadConfig(root); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(p.replay.flush)
 	sink := &mockSink{}
 	p.SetEventSink(sink)
 	return p, sink
@@ -51,6 +53,7 @@ func TestRetryAfterRestartIsNotRecordedTwice(t *testing.T) {
 		t.Fatalf("record %+v", s1.ledger[0].data)
 	}
 
+	p1.replay.flush()
 	// Restart: a fresh provider on the same root, with an empty in-memory
 	// event-id list, gets Slack's retry of the same message.
 	p2, s2 := providerAt(t, root, "")
@@ -97,9 +100,10 @@ func TestGapFillRecordsMissedMessages(t *testing.T) {
 	root := t.TempDir()
 	p1, _ := providerAt(t, root, srv.URL)
 	p1.handleFrame(context.Background(), eventFrame(t, "E1", msg("10.000100", "hi")))
+	p1.replay.flush()
 
 	p2, s2 := providerAt(t, root, srv.URL)
-	p2.gapFill(context.Background())
+	p2.gapFill(context.Background(), p2.beginGapFill())
 	if !strings.Contains(gotForm, "oldest=10.000100") || !strings.Contains(gotForm, "inclusive=false") {
 		t.Fatalf("history asked for %q", gotForm)
 	}
@@ -133,7 +137,7 @@ func TestGapFillSkipsChannelWithNoCursor(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
 	defer srv.Close()
 	p, _ := providerAt(t, t.TempDir(), srv.URL)
-	p.gapFill(context.Background())
+	p.gapFill(context.Background(), p.beginGapFill())
 	if called {
 		t.Fatal("gap fill called history with no cursor to start from")
 	}
@@ -235,5 +239,134 @@ func TestSecretsReadAndUnsetAtConstruction(t *testing.T) {
 	}
 	if p.sec.botToken != "fake-bot-token" || p.sec.appToken != "fake-app-token" {
 		t.Fatal("tokens not kept by the provider")
+	}
+}
+
+func TestReactionRetryAfterRestartIsNotRecordedTwice(t *testing.T) {
+	root := t.TempDir()
+	ev := map[string]any{"type": "reaction_added", "user": "U2", "reaction": "eyes", "item": map[string]any{"type": "message", "channel": "C1", "ts": "10.5"}}
+	p1, s1 := providerAt(t, root, "")
+	p1.handleFrame(context.Background(), eventFrame(t, "E7", ev))
+	if len(s1.ledger) != 1 {
+		t.Fatalf("first record: %v", s1.types())
+	}
+	p1.replay.flush()
+
+	p2, s2 := providerAt(t, root, "")
+	f := eventFrame(t, "E7", ev)
+	f.RetryAttempt = 1
+	if !p2.handleFrame(context.Background(), f) || len(s2.ledger) != 0 {
+		t.Fatalf("reaction retry after restart: %v", s2.types())
+	}
+}
+
+// A live message that lands while the gap fill runs must not move the
+// cursor past the messages the fill has yet to record; if the fill then
+// fails, the next connect starts from the old cursor again.
+func TestLiveMessageDuringFailedFillKeepsCursor(t *testing.T) {
+	fail := true
+	var oldest []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.Form.Get("channel") != "C1" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "messages": []any{}})
+			return
+		}
+		oldest = append(oldest, r.Form.Get("oldest"))
+		if fail {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "messages": []map[string]any{
+			{"type": "message", "user": "U2", "ts": "15", "text": "live"},
+			{"type": "message", "user": "U2", "ts": "11", "text": "missed"},
+		}})
+	}))
+	defer srv.Close()
+
+	p, s := providerAt(t, t.TempDir(), srv.URL)
+	p.handleFrame(context.Background(), eventFrame(t, "E1", msg("10", "hi")))
+
+	from := p.beginGapFill() // the hello: cursors freeze at 10
+	p.handleFrame(context.Background(), eventFrame(t, "E2", msg("15", "live")))
+	p.gapFill(context.Background(), from)
+	if got := p.replay.Cursors["C1"]; got != "10" {
+		t.Fatalf("cursor after failed fill %q, want 10", got)
+	}
+
+	fail = false
+	p.gapFill(context.Background(), p.beginGapFill())
+	if strings.Join(oldest, ",") != "10,10" {
+		t.Fatalf("fills started from %v", oldest)
+	}
+	var texts []string
+	for _, r := range s.ledger {
+		if r.eventType == EventMessageReceived {
+			texts = append(texts, r.data["text"].(string))
+		}
+	}
+	if strings.Join(texts, ",") != "hi,live,missed" {
+		t.Fatalf("recorded %v", texts)
+	}
+	if got := p.replay.Cursors["C1"]; got != "15" {
+		t.Fatalf("cursor after good fill %q, want 15", got)
+	}
+}
+
+func TestReplayWritesCoalesce(t *testing.T) {
+	root := t.TempDir()
+	p, _ := providerAt(t, root, "")
+	for i := 0; i < 50; i++ {
+		p.handleFrame(context.Background(), eventFrame(t, "E"+string(rune('a'+i%26))+string(rune('a'+i/26)), msg("2"+strings.Repeat("0", 0)+"."+string(rune('0'+i/10))+string(rune('0'+i%10)), "m")))
+	}
+	p.replay.flush()
+	data, err := os.ReadFile(filepath.Join(root, ".cog", "run", "slack-relay", "state.json"))
+	if err != nil || !strings.Contains(string(data), `"C1":"2.49"`) {
+		t.Fatalf("state %s %v", data, err)
+	}
+}
+
+// With state.json gone, the plane still knows what it recorded: the rebuild
+// from the kernel record marks those messages and events seen and restores
+// the cursor, so a replayed message is not recorded twice.
+func TestReplayRebuildsFromRecordWithoutStateFile(t *testing.T) {
+	root := t.TempDir()
+	p, s := providerAt(t, root, "")
+	p.SetRecordReader(func(eventType string, since time.Time, limit int) ([]map[string]interface{}, error) {
+		if limit <= 0 || since.IsZero() {
+			t.Errorf("read since %v limit %d", since, limit)
+		}
+		switch eventType {
+		case EventMessageReceived:
+			return []map[string]interface{}{
+				{"channel": "C1", "ts": "10.000100", "event_id": "E1"},
+				{"channel": "C1", "ts": "12", "event_id": "E2"},
+			}, nil
+		case EventReactionReceived:
+			return []map[string]interface{}{{"channel": "C1", "item_ts": "10.000100", "event_id": "E3"}}, nil
+		}
+		return nil, nil
+	})
+	p.seedReplay()
+	if got := p.replay.Cursors["C1"]; got != "12" {
+		t.Fatalf("cursor %q, want 12", got)
+	}
+	p.handleFrame(context.Background(), eventFrame(t, "E9", msg("10.000100", "hi")))
+	ev := map[string]any{"type": "reaction_added", "user": "U2", "reaction": "eyes", "item": map[string]any{"type": "message", "channel": "C1", "ts": "10.000100"}}
+	p.handleFrame(context.Background(), eventFrame(t, "E3", ev))
+	if len(s.ledger) != 0 {
+		t.Fatalf("recorded again after rebuild: %v", s.types())
+	}
+}
+
+func TestReplayRebuildFailureStillStarts(t *testing.T) {
+	p, s := providerAt(t, t.TempDir(), "")
+	p.SetRecordReader(func(string, time.Time, int) ([]map[string]interface{}, error) {
+		return nil, errors.New("ledger unreadable")
+	})
+	p.seedReplay()
+	p.handleFrame(context.Background(), eventFrame(t, "E1", msg("10", "hi")))
+	if len(s.ledger) != 1 {
+		t.Fatalf("plane stopped recording after a failed rebuild: %v", s.types())
 	}
 }

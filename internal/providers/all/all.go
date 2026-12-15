@@ -45,6 +45,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/myrgic/cogos/internal/conversations"
 	"github.com/myrgic/cogos/internal/engine"
@@ -194,8 +195,9 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 
 	// INTERIM(declared-observables): outbound Slack posts. The route sits
 	// behind the write-route grant gate and needs the relay:send scope
-	// (internal/engine/serve_grant_auth.go). Spec:
-	// docs/rfc-drafts/relay-planes-slack-and-mail.md.
+	// (internal/engine/serve_grant_auth.go). Spec: the declared-observables
+	// spec (.cog/conf/spec/rfc/declared-observables.cog.md in the
+	// workspace); design: docs/rfc-drafts/relay-planes-slack-and-mail.md.
 	prevHTTP := engine.RegisterHTTPExtensions
 	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
 		if prevHTTP != nil {
@@ -235,12 +237,29 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 
 		// INTERIM(declared-observables): the Slack plane is wired through
 		// the reconcile registry until the declared-observables layer has
-		// kernel code. Spec: docs/rfc-drafts/relay-planes-slack-and-mail.md
-		// (board task 239).
+		// kernel code. Spec: the declared-observables spec
+		// (.cog/conf/spec/rfc/declared-observables.cog.md in the workspace);
+		// design: docs/rfc-drafts/relay-planes-slack-and-mail.md.
 		if p, err := reconcile.GetProvider(slackrelay.Type); err == nil {
 			if sr, ok := p.(*slackrelay.Provider); ok {
 				sr.SetEventSink(&kernelEventSink{server: s, source: slackrelay.Type})
 				sr.SetCallerResolver(engine.RequestGrantIdentity)
+				root := s.WorkspaceRoot()
+				sr.SetRecordReader(func(eventType string, since time.Time, limit int) ([]map[string]interface{}, error) {
+					res, err := engine.QueryLedger(root, engine.LedgerQuery{
+						EventType:      eventType,
+						SinceTimestamp: since.UTC().Format(time.RFC3339),
+						Limit:          limit,
+					})
+					if err != nil {
+						return nil, err
+					}
+					rows := make([]map[string]interface{}, 0, len(res.Events))
+					for _, ev := range res.Events {
+						rows = append(rows, ev.Data)
+					}
+					return rows, nil
+				})
 			}
 		}
 

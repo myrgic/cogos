@@ -83,6 +83,7 @@ func newTestProvider(t *testing.T, apiBase string) (*Provider, *mockSink) {
 	if _, err := p.LoadConfig(root); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(p.replay.flush)
 	sink := &mockSink{}
 	p.SetEventSink(sink)
 	return p, sink
