@@ -1,0 +1,336 @@
+// Package mailrelay is the kernel's mail plane: an SMTP sender that records
+// what the kernel mails before it mails it. It is how the kernel wakes a seat
+// whose only way in is an inbox (Cog Dot), from the kernel's own sending
+// account rather than from a person's mailbox.
+//
+// Mail is a projection surface, never the record. Every send is written to
+// the kernel ledger as mail.message.sending before the SMTP call, and as
+// mail.message.sent or mail.message.failed after it. If the first record
+// fails, nothing is sent. Only declared recipients can be mailed.
+//
+// INTERIM(declared-observables): this plane is registered through the
+// reconcile provider registry and declared in .cog/config/mail-relay.yaml
+// because the declared-observables layer has no kernel code yet. When it
+// lands, the plane moves there and every INTERIM(declared-observables)
+// marker is removed (tracked as board task 239).
+package mailrelay
+
+import (
+	"context"
+	"fmt"
+	"net/mail"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/myrgic/cogos/pkg/substrate/reconcile"
+	"gopkg.in/yaml.v3"
+)
+
+// Type is the resource type identifier registered with pkg/reconcile.
+const Type = "mail-relay"
+
+// PasswordEnv carries the sending account's app password, rendered from the
+// vault into the kernel's environment at service start. It is read once and
+// then unset, so child processes and agents never inherit it.
+const (
+	PasswordEnv       = "COGOS_MAIL_APP_PASSWORD"
+	PasswordVaultItem = "cog-gmail-app-password"
+)
+
+// BusMailRelay is the bus every mail-plane event is appended to.
+const BusMailRelay = "bus_mail_relay"
+
+// Ledger and bus event types.
+const (
+	EventMessageSending = "mail.message.sending"
+	EventMessageSent    = "mail.message.sent"
+	EventMessageFailed  = "mail.message.failed"
+)
+
+func init() {
+	reconcile.RegisterProvider(Type, NewProvider())
+}
+
+// Config is the declared shape of .cog/config/mail-relay.yaml.
+type Config struct {
+	// Enabled is true only when the file was found; an absent file leaves
+	// the plane Suspended.
+	Enabled bool `yaml:"-"`
+
+	// From is the sending account, which is also the SMTP user.
+	From string `yaml:"from"`
+	// FromName is the display name on outgoing mail. Optional.
+	FromName string `yaml:"from_name"`
+	// Host and Port name an implicit-TLS SMTP server. Defaults
+	// smtp.gmail.com and 465.
+	Host string `yaml:"host"`
+	Port int    `yaml:"port"`
+	// Recipients maps a short name ("dot") to an address. Only these
+	// addresses can be mailed.
+	Recipients map[string]string `yaml:"recipients"`
+	// MaxBodyBytes caps one message body. Default 20000.
+	MaxBodyBytes int `yaml:"max_body_bytes"`
+	// SendsPerHour caps outbound mail across all recipients. Default 30.
+	SendsPerHour int `yaml:"sends_per_hour"`
+}
+
+func (c *Config) host() string {
+	if c.Host != "" {
+		return c.Host
+	}
+	return "smtp.gmail.com"
+}
+
+func (c *Config) port() int {
+	if c.Port > 0 {
+		return c.Port
+	}
+	return 465
+}
+
+func (c *Config) maxBodyBytes() int {
+	if c.MaxBodyBytes > 0 {
+		return c.MaxBodyBytes
+	}
+	return 20000
+}
+
+func (c *Config) sendsPerHour() int {
+	if c.SendsPerHour > 0 {
+		return c.SendsPerHour
+	}
+	return 30
+}
+
+// resolveRecipient accepts a declared short name or a declared address,
+// compared case-insensitively, and returns the declared address.
+func (c *Config) resolveRecipient(ref string) (addr, name string, err error) {
+	ref = strings.TrimSpace(ref)
+	if a, ok := c.Recipients[ref]; ok && a != "" {
+		return a, ref, nil
+	}
+	parsed, perr := mail.ParseAddress(ref)
+	if perr == nil {
+		for n, a := range c.Recipients {
+			if strings.EqualFold(a, parsed.Address) {
+				return a, n, nil
+			}
+		}
+	}
+	return "", "", fmt.Errorf("recipient %q is not declared in mail-relay.yaml", ref)
+}
+
+func configPath(root string) string {
+	return filepath.Join(root, ".cog", "config", "mail-relay.yaml")
+}
+
+// EventSink is the kernel event seam, the same shape as marginbridge's and
+// slackrelay's. Production wiring is installed by internal/providers/all.
+type EventSink interface {
+	EmitLedgerEvent(eventType string, data map[string]interface{}) error
+	EmitBusEvent(busID, eventType, from string, payload map[string]interface{}) error
+}
+
+type secret struct {
+	once     sync.Once
+	password string
+}
+
+func (s *secret) load() {
+	s.once.Do(func() {
+		v, ok := os.LookupEnv(PasswordEnv)
+		if !ok {
+			return
+		}
+		_ = os.Unsetenv(PasswordEnv)
+		s.password = strings.TrimSpace(v)
+	})
+}
+
+// Provider implements reconcile.Reconcilable for the mail plane and owns the
+// sender.
+type Provider struct {
+	mu     sync.Mutex
+	config *Config
+	sink   EventSink
+	sec    *secret
+	sender sender
+	sends  *rateWindow
+	now    func() time.Time
+}
+
+// NewProvider returns a Provider with production defaults.
+func NewProvider() *Provider {
+	return &Provider{
+		sec:    &secret{},
+		sender: &smtpSender{},
+		sends:  &rateWindow{window: time.Hour},
+		now:    time.Now,
+	}
+}
+
+// SetEventSink installs the kernel event path. Without it the plane records
+// nothing, so it also sends nothing.
+func (p *Provider) SetEventSink(sink EventSink) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sink = sink
+}
+
+func (p *Provider) currentSink() EventSink {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sink
+}
+
+func (p *Provider) currentConfig() *Config {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.config
+}
+
+// Type implements reconcile.Reconcilable.
+func (p *Provider) Type() string { return Type }
+
+// LoadConfig implements reconcile.Reconcilable.
+func (p *Provider) LoadConfig(root string) (any, error) {
+	cfg := &Config{}
+	data, err := os.ReadFile(configPath(root))
+	switch {
+	case os.IsNotExist(err):
+	case err != nil:
+		return nil, fmt.Errorf("mail-relay: read config: %w", err)
+	default:
+		if err := yaml.Unmarshal(data, cfg); err != nil {
+			return nil, fmt.Errorf("mail-relay: parse config: %w", err)
+		}
+		if _, err := mail.ParseAddress(cfg.From); err != nil {
+			return nil, fmt.Errorf("mail-relay: from %q: %w", cfg.From, err)
+		}
+		for n, a := range cfg.Recipients {
+			if _, err := mail.ParseAddress(a); err != nil {
+				return nil, fmt.Errorf("mail-relay: recipient %s %q: %w", n, a, err)
+			}
+		}
+		cfg.Enabled = true
+	}
+	p.mu.Lock()
+	p.config = cfg
+	p.mu.Unlock()
+	return cfg, nil
+}
+
+type live struct {
+	From        string `json:"from,omitempty"`
+	Recipients  int    `json:"recipients"`
+	HasPassword bool   `json:"has_password"`
+}
+
+// FetchLive does no network I/O: logging in to SMTP every reconcile tick
+// would trip the provider's abuse limits. It reports what is declared and
+// whether the password arrived.
+func (p *Provider) FetchLive(_ context.Context, config any) (any, error) {
+	cfg, _ := config.(*Config)
+	if cfg == nil || !cfg.Enabled {
+		return &live{}, nil
+	}
+	p.sec.load()
+	return &live{From: cfg.From, Recipients: len(cfg.Recipients), HasPassword: p.sec.password != ""}, nil
+}
+
+// ComputePlan never sends; it only warns when the password is missing.
+func (p *Provider) ComputePlan(config any, liveState any, _ *reconcile.State) (*reconcile.Plan, error) {
+	plan := &reconcile.Plan{ResourceType: Type, GeneratedAt: time.Now().UTC().Format(time.RFC3339), Actions: []reconcile.Action{}}
+	cfg, _ := config.(*Config)
+	l, _ := liveState.(*live)
+	if cfg != nil && cfg.Enabled && l != nil && !l.HasPassword {
+		plan.Warnings = append(plan.Warnings, PasswordEnv+" is not set; mail relay cannot send")
+	}
+	return plan, nil
+}
+
+// ApplyPlan has nothing to apply: the plane sends on demand.
+func (p *Provider) ApplyPlan(context.Context, *reconcile.Plan) ([]reconcile.Result, error) {
+	return nil, nil
+}
+
+// BuildState records the sending account.
+func (p *Provider) BuildState(_ any, liveState any, existing *reconcile.State) (*reconcile.State, error) {
+	st := existing
+	if st == nil {
+		st = reconcile.NewState(Type)
+	}
+	st.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	l, _ := liveState.(*live)
+	if l == nil || l.From == "" {
+		return st, nil
+	}
+	st.Resources = []reconcile.Resource{{
+		Address:       "mail-relay:sender",
+		Type:          Type,
+		Mode:          reconcile.ModeData,
+		ExternalID:    l.From,
+		Name:          "sender",
+		Attributes:    map[string]any{"recipients": l.Recipients, "has_password": l.HasPassword},
+		LastRefreshed: st.GeneratedAt,
+	}}
+	return st, nil
+}
+
+// Health implements reconcile.Reconcilable without I/O.
+func (p *Provider) Health() reconcile.ResourceStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.config == nil || !p.config.Enabled {
+		return reconcile.NewResourceStatus(reconcile.SyncStatusUnknown, reconcile.HealthSuspended)
+	}
+	if p.sec.password == "" {
+		s := reconcile.NewResourceStatus(reconcile.SyncStatusUnknown, reconcile.HealthDegraded)
+		s.Message = PasswordEnv + " not set"
+		return s
+	}
+	return reconcile.NewResourceStatus(reconcile.SyncStatusSynced, reconcile.HealthHealthy)
+}
+
+// emit writes one event to the ledger and the plane's bus. The ledger write
+// is the record; a bus failure after it is not fatal.
+func (p *Provider) emit(eventType string, data map[string]interface{}) error {
+	sink := p.currentSink()
+	if sink == nil {
+		return fmt.Errorf("mail-relay: no kernel event sink")
+	}
+	data["plane"] = "mail"
+	if err := sink.EmitLedgerEvent(eventType, data); err != nil {
+		return err
+	}
+	_ = sink.EmitBusEvent(BusMailRelay, eventType, Type, data)
+	return nil
+}
+
+// rateWindow is a sliding window over the last window duration.
+type rateWindow struct {
+	mu     sync.Mutex
+	window time.Duration
+	times  []time.Time
+}
+
+func (r *rateWindow) allow(now time.Time, limit int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cutoff := now.Add(-r.window)
+	kept := r.times[:0]
+	for _, t := range r.times {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	r.times = kept
+	if len(r.times) >= limit {
+		return false
+	}
+	r.times = append(r.times, now)
+	return true
+}

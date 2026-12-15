@@ -51,6 +51,7 @@ import (
 	"github.com/myrgic/cogos/internal/eval"
 	"github.com/myrgic/cogos/internal/providers/component"
 	"github.com/myrgic/cogos/internal/providers/daemon"
+	"github.com/myrgic/cogos/internal/providers/mailrelay"    // registers "mail-relay" with pkg/reconcile
 	"github.com/myrgic/cogos/internal/providers/marginbridge" // registers "margin-bridge" with pkg/reconcile
 	_ "github.com/myrgic/cogos/internal/providers/site"       // registers "site" with pkg/reconcile
 	"github.com/myrgic/cogos/internal/providers/slackrelay"   // registers "slack-relay" with pkg/reconcile
@@ -192,8 +193,8 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 		}
 	}
 
-	// INTERIM(declared-observables): outbound Slack posts. The route sits
-	// behind the write-route grant gate and needs the relay:send scope
+	// INTERIM(declared-observables): outbound Slack posts and mail. The routes sit
+	// behind the write-route grant gate and need the relay:send scope
 	// (internal/engine/serve_grant_auth.go).
 	prevHTTP := engine.RegisterHTTPExtensions
 	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
@@ -203,6 +204,11 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 		if p, err := reconcile.GetProvider(slackrelay.Type); err == nil {
 			if sr, ok := p.(*slackrelay.Provider); ok {
 				s.Route(mux, slackrelay.PostRoute, sr.PostHandler())
+			}
+		}
+		if p, err := reconcile.GetProvider(mailrelay.Type); err == nil {
+			if mr, ok := p.(*mailrelay.Provider); ok {
+				s.Route(mux, mailrelay.SendRoute, mr.SendHandler())
 			}
 		}
 	}
@@ -232,12 +238,17 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 			}
 		}
 
-		// INTERIM(declared-observables): the Slack plane is wired through
+		// INTERIM(declared-observables): the Slack and mail planes are wired through
 		// the reconcile registry until the declared-observables layer has
 		// kernel code (board task 239).
 		if p, err := reconcile.GetProvider(slackrelay.Type); err == nil {
 			if sr, ok := p.(*slackrelay.Provider); ok {
 				sr.SetEventSink(&kernelEventSink{server: s, source: slackrelay.Type})
+			}
+		}
+		if p, err := reconcile.GetProvider(mailrelay.Type); err == nil {
+			if mr, ok := p.(*mailrelay.Provider); ok {
+				mr.SetEventSink(&kernelEventSink{server: s, source: mailrelay.Type})
 			}
 		}
 
@@ -255,7 +266,7 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 
 // kernelEventSink adapts *engine.Server's Process/BusSessionManager/
 // BusEventBroker handles to the providers' EventSink seams
-// (marginbridge.EventSink, slackrelay.EventSink). source is the ledger
+// (marginbridge.EventSink, slackrelay.EventSink, mailrelay.EventSink). source is the ledger
 // source and the error prefix.
 type kernelEventSink struct {
 	server *engine.Server
