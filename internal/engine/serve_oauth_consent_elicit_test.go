@@ -500,3 +500,19 @@ func TestReviewSignIns_RefusedWithoutFormsOrOffDoor(t *testing.T) {
 		t.Errorf("answered: %v", src.answered)
 	}
 }
+
+// An over-long code is a wrong code: it denies, it doesn't leave the sign-in
+// pending, and only its clipped start reaches the comparison.
+func TestReviewSignIns_OverlongCodeDenies(t *testing.T) {
+	src := oneSignIn()
+	long := strings.Repeat("Z", 200)
+	text, _ := callReviewSignIns(t, src, true, func(*mcp.ElicitRequest) *mcp.ElicitResult {
+		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"decision": "approve", "code": long}}
+	})
+	if len(src.answered) != 1 || src.answered[0] != "r1 approve "+long[:stageSignInCodeMax] || !strings.Contains(text, "did not match") {
+		t.Fatalf("over-long code: %q %v", text, src.answered)
+	}
+	if strings.Contains(text, long[:stageSignInCodeMax]) {
+		t.Error("the typed code was echoed")
+	}
+}

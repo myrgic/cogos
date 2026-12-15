@@ -100,6 +100,9 @@ func (m *MCPServer) registerStageSignInTools() {
 	}, m.stageReviewSignIns)
 }
 
+// stageSignInCodeMax bounds what reaches the code comparison.
+const stageSignInCodeMax = 64
+
 // stageSignInFormSchema is the form: a decision and, to approve, the code.
 func stageSignInFormSchema() map[string]any {
 	return map[string]any{
@@ -115,7 +118,6 @@ func stageSignInFormSchema() map[string]any {
 				"type":        "string",
 				"title":       "Code shown on the signing-in device",
 				"description": "Needed to approve. A wrong code counts as a deny.",
-				"maxLength":   32,
 			},
 		},
 		"required": []string{"decision"},
@@ -220,6 +222,12 @@ func (m *MCPServer) stageAskSignIn(ctx context.Context, ss *mcp.ServerSession, s
 	}
 	decision, _ := res.Content["decision"].(string)
 	code, _ := res.Content["code"].(string)
+	if len(code) > stageSignInCodeMax {
+		// No schema limit (the SDK would turn an over-long answer into an
+		// error, so "still pending"); clip it here and let it fail as a
+		// mismatch, which denies, like any other wrong code.
+		code = code[:stageSignInCodeMax]
+	}
 	if decision != oauthConsentDecisionApprove && decision != oauthConsentDecisionDeny {
 		return "no decision chosen; still pending"
 	}
