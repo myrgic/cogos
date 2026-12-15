@@ -36,9 +36,10 @@ const (
 
 var oauthClientRedirectEnvs = []string{
 	"STAGE_OAUTH_DSH_REDIRECT_URI", "STAGE_OAUTH_COG_DUET_REDIRECT_URI", "STAGE_OAUTH_COG_CODEX_REDIRECT_URI",
+	"STAGE_OAUTH_STAGE_WEB_REDIRECT_URI",
 }
 
-// clearOAuthClientEnv unsets the three redirect env vars for the test.
+// clearOAuthClientEnv unsets the redirect env vars for the test.
 func clearOAuthClientEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range oauthClientRedirectEnvs {
@@ -58,6 +59,7 @@ func TestOAuthClients_RegistryMirrorsStage(t *testing.T) {
 		{"dsh", "/oauth/clients/dsh", "STAGE_OAUTH_DSH_REDIRECT_URI"},
 		{"cog-duet", "/oauth/clients/cog-duet", "STAGE_OAUTH_COG_DUET_REDIRECT_URI"},
 		{"cog-codex", "/oauth/clients/cog-codex", "STAGE_OAUTH_COG_CODEX_REDIRECT_URI"},
+		{"stage-web", "/oauth/clients/stage-web", "STAGE_OAUTH_STAGE_WEB_REDIRECT_URI"},
 	}
 	if len(oauthStageClients) != len(want) {
 		t.Fatalf("%d clients, want %d", len(oauthStageClients), len(want))
@@ -375,5 +377,28 @@ func TestOAuthClients_OriginRefusesUserinfo(t *testing.T) {
 		if o, ok := oauthClientOrigin(r); ok {
 			t.Errorf("oauthClientOrigin(%q) = %q, want refused", r, o)
 		}
+	}
+}
+
+// stage-web is a kernel-only client (no Python counterpart): a public PKCE client
+// whose loopback callback is the chat's default port, registered as its own seat.
+func TestOAuthClients_StageWebDocumentAndSeat(t *testing.T) {
+	clearOAuthClientEnv(t)
+	_, mux := newOAuthTestServer(true)
+	rec := oauthClientGet(t, mux, "GET", "/oauth/clients/stage-web")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /oauth/clients/stage-web = %d, want 200", rec.Code)
+	}
+	want := `{"client_id":"https://stage.example.test/oauth/clients/stage-web","client_name":"Stage Web",` +
+		`"redirect_uris":["http://127.0.0.1:4300/oauth/callback"],"token_endpoint_auth_method":"none",` +
+		`"grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`
+	if got := rec.Body.String(); got != want {
+		t.Errorf("stage-web document:\n got %s\nwant %s", got, want)
+	}
+	if seat := stageOAuthSeats[stageOAuthStageWebClient]; seat != "stage-web" {
+		t.Errorf("stage-web seat = %q", seat)
+	}
+	if !stageOAuthRegistered(stageOAuthStageWebClient) {
+		t.Error("stage-web is not a registered connector client")
 	}
 }

@@ -80,7 +80,7 @@ type OAuthConfig struct {
 	// is unchanged and those routes do not exist.
 	NativeConsent bool
 	// ClientRedirectURIs carries, per stage-hosted CIMD client key (dsh,
-	// cog-duet, cog-codex; serve_oauth_clients.go), the redirect URI its
+	// cog-duet, cog-codex, stage-web; serve_oauth_clients.go), the redirect URI its
 	// document names. It is the kernel.yaml home of the STAGE_OAUTH_*_REDIRECT_URI
 	// env vars the Python Stage read (amendment two-tracks §6, A3 "redirect-URI
 	// parity"): without it cog-duet, which has no built-in default, answers 404
