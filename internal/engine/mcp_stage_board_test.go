@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -957,8 +958,9 @@ func (f *syncFixture) fillBoardCap(ctx context.Context, itemID string) {
 
 // The dry run answers before the rate cap: a client already at its board cap
 // that sends a stale board_rev gets the stale refusal with the current
-// board_rev, and an unknown item_id or the ctx item (by its kernel id) gets
-// its own refusal, never the rate-limit text.
+// board_rev, an unknown item_id or the ctx item (by its kernel id) gets its
+// own refusal, and done on a task already done gets "already done", never
+// the rate-limit text.
 func TestStageWriteBoard_DryRunAnswersBeforeRateCap(t *testing.T) {
 	f := newSyncFixture(t)
 	f.importCW(syncBinding, time.Hour, "")
@@ -970,6 +972,10 @@ func TestStageWriteBoard_DryRunAnswersBeforeRateCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, task, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "text": "a task"}, chaz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, doneTask, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "text": "a done task", "state": "done"}, chaz)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -992,6 +998,8 @@ func TestStageWriteBoard_DryRunAnswersBeforeRateCap(t *testing.T) {
 		{map[string]any{"op": "done", "item_id": "b-nope00"}, stageErr("no board item with id 'b-nope00'", false)},
 		{map[string]any{"op": "set", "item_id": ctxItem.ID, "text": "rewritten"}, stageErr(stageBoardCtxRefusal, false)},
 		{map[string]any{"op": "remove", "item_id": ctxItem.ID}, stageErr(stageBoardCtxRefusal, false)},
+		{map[string]any{"op": "done", "item_id": doneTask.ID},
+			pyJSON(pyObj{{"item_id", doneTask.ID}, {"board_rev", cur}, {"summary", "already done on the board; nothing was written"}})},
 	} {
 		tc.args["binding_id"] = syncBinding
 		tc.args["board_rev"] = cur
@@ -1021,8 +1029,12 @@ func TestStageWriteBoard_RateKeyNamespace(t *testing.T) {
 		return f.m.stagePostMessageText(ctx, stagePostIn{BindingID: syncBinding, Text: text, Turn: "none"})
 	}
 
-	// x at its board cap: "board:x" still posts and still writes the board.
+	// x at its board cap: x still posts, and "board:x" still posts and still
+	// writes the board.
 	f.fillBoardCap(x, task.ID)
+	if got := post(x, "x after its board writes"); strings.Contains(got, "rate limit") || strings.Contains(got, `"error"`) {
+		t.Errorf("x's board writes spent x's own post budget: %s", got)
+	}
 	if got := post(bx, "after x's board writes"); strings.Contains(got, "rate limit") || strings.Contains(got, `"error"`) {
 		t.Errorf("x's board writes spent \"board:x\"'s post budget: %s", got)
 	}
@@ -1093,5 +1105,176 @@ func TestStageWriteBoard_DoneOnDoneWritesNothing(t *testing.T) {
 	o := decodeObj(t, f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "done", "item_id": task.ID, "board_rev": "deadbeef"}))
 	if o["retryable"] != true || o["board_rev"] != f.foldHash() {
 		t.Errorf("done on done with a stale rev = %v", o)
+	}
+}
+
+// entriesForTest is a room's stored entries, in append order.
+func (st *RoomBoardStore) entriesForTest(roomID string) []*room.Entry {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if rec := st.rooms[roomID]; rec != nil {
+		return append([]*room.Entry(nil), rec.entries...)
+	}
+	return nil
+}
+
+// newPeerSyncFixture is the sync fixture on a two-node room: node-a is this
+// node (the kernel's own log) and node-b a peer whose fixture key signs
+// entries delivered with its certificate. It returns the fixture, the peer's
+// key and an appender on the peer's log that has observed the room so far.
+func newPeerSyncFixture(t *testing.T) (*syncFixture, *NodeDeviceKey, *room.Appender) {
+	t.Helper()
+	var peerDir string
+	f := newSyncFixtureRoom(t, func(st *RoomBoardStore, rf *roomStoreFixture) string {
+		peerDir = filepath.Join(filepath.Dir(rf.certDir), "node-b")
+		kroom := rf.declare("CogDot")
+		if _, err := st.Append(kroom, rf.genesisJSON(kroom), nil, RoomCaller{Actor: "chaz"}); err != nil {
+			t.Fatal(err)
+		}
+		return kroom
+	})
+	peer, err := LoadNodeDeviceKey(peerDir)
+	if err != nil {
+		t.Fatalf("load node-b key: %v", err)
+	}
+	pa := room.NewAppender(f.kroom, peer.DeviceID(), peer.priv)
+	for _, e := range f.rooms.entriesForTest(f.kroom) {
+		_ = pa.Observe(e)
+	}
+	return f, peer, pa
+}
+
+// peerHLC stamps a node-b entry after every kernel entry so far.
+func peerHLC(n int) string {
+	return time.Now().UTC().Add(time.Second).Format("2006-01-02T15:04:05.000Z") + fmt.Sprintf("/%d", n)
+}
+
+// done on an item whose state is in conflict (concurrent sets on two logs,
+// one of them done) is not "already done": it writes a set that has seen
+// both values, the conflict resolves to done, and board_rev moves. The
+// conflict is built so its first value is done, the value a check of
+// Values[0] alone would take for the whole state.
+func TestStageWriteBoard_DoneOnConflictedStateWrites(t *testing.T) {
+	f, peer, pa := newPeerSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	vroku := room.Actor{Person: "vroku"}
+
+	// vroku (node-b) authors the task, so both vroku and the owner may set
+	// its state.
+	itemID, err := room.ItemID(peer.DeviceID(), pa.NextSeq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	create, err := pa.Next(room.KindItemCreate, vroku, f.kroom,
+		map[string]any{"id": itemID, "section": "tasks", "text": "a peer task", "state": "queued"}, peerHLC(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.rooms.Append(f.kroom, roomJSON(t, create), peer.certDER, RoomCaller{Admin: true}); err != nil {
+		t.Fatalf("append the peer's item.create: %v", err)
+	}
+
+	// node-a sets running; node-b, not having seen it, sets done. The
+	// register orders its values by entry id, so of a few candidates on each
+	// log (fresh appenders at the same point, told apart by their by text)
+	// the lowest done and the highest running are kept: done sorts first.
+	seen := f.rooms.entriesForTest(f.kroom)
+	candidate := func(key *NodeDeviceKey, actor room.Actor, value string, i int) *room.Entry {
+		app := room.NewAppender(f.kroom, key.DeviceID(), key.priv)
+		for _, e := range seen {
+			_ = app.Observe(e)
+		}
+		e, err := app.Next(room.KindItemSet, actor, f.kroom,
+			map[string]any{"item": itemID, "field": "state", "value": value, "by": fmt.Sprintf(`{"role":"test","try":%d}`, i)}, peerHLC(i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	var running, doneSet *room.Entry
+	var runningID, doneID string
+	for i := 0; i < 16; i++ {
+		r := candidate(f.rooms.key, room.Actor{Person: "chaz"}, "running", i)
+		if id, _ := r.ID(); running == nil || id > runningID {
+			running, runningID = r, id
+		}
+		d := candidate(peer, vroku, "done", i)
+		if id, _ := d.ID(); doneSet == nil || id < doneID {
+			doneSet, doneID = d, id
+		}
+	}
+	if doneID >= runningID {
+		t.Fatal("no done candidate sorts before a running one")
+	}
+	if _, err := f.rooms.Append(f.kroom, roomJSON(t, running), nil, RoomCaller{Admin: true}); err != nil {
+		t.Fatalf("append node-a's item.set: %v", err)
+	}
+	if _, err := f.rooms.Append(f.kroom, roomJSON(t, doneSet), nil, RoomCaller{Admin: true}); err != nil {
+		t.Fatalf("append the peer's concurrent item.set: %v", err)
+	}
+	board, rev, ok := f.rooms.BoardWithRev(f.kroom)
+	if !ok {
+		t.Fatal("no board")
+	}
+	it := board.Items[itemID]
+	if !room.ConflictedState(it) {
+		t.Fatalf("precondition: state is not in conflict: %+v", it.Fields["state"])
+	}
+	vals := it.Fields["state"].Values
+	if len(vals) != 2 || vals[0].Value != "done" || vals[1].Value != "running" {
+		t.Fatalf("precondition: state values = %+v, want [done running]", vals)
+	}
+
+	o := okObj(t, "write_board", f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "done", "item_id": itemID, "board_rev": rev}))
+	if o["summary"] != "marked done on the board" || o["board_rev"] == rev {
+		t.Errorf("done on a conflicted state = %v, want a write that moves board_rev from %s", o, rev)
+	}
+	if o["board_rev"] != f.foldHash() {
+		t.Errorf("answered board_rev %v is not the board's %s", o["board_rev"], f.foldHash())
+	}
+	board, _, _ = f.rooms.BoardWithRev(f.kroom)
+	it = board.Items[itemID]
+	if room.ConflictedState(it) || !stageBoardItemStateIs(it, "done") {
+		t.Errorf("after done, state = %+v, want done alone", it.Fields["state"])
+	}
+	// Now done is done: a second done writes nothing.
+	again := decodeObj(t, f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "done", "item_id": itemID, "board_rev": f.foldHash()}))
+	if again["summary"] != "already done on the board; nothing was written" {
+		t.Errorf("done after the conflict resolved = %v", again)
+	}
+}
+
+// The limiter keeps no key without live slots: a refund of a key's only
+// slot, and a refusal at a cap of 0, leave no entry in the map.
+func TestStagePostLimiter_DropsEmptyKeys(t *testing.T) {
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	l := newStagePostLimiter(func() time.Time { return now })
+	slot, ok := l.take("k", 2)
+	if !ok {
+		t.Fatal("take under the cap refused")
+	}
+	l.refund("k", slot)
+	if _, kept := l.ts["k"]; kept {
+		t.Errorf("a refund of the only slot kept key k: %v", l.ts["k"])
+	}
+	if _, ok := l.take("z", 0); ok {
+		t.Fatal("take at a cap of 0 allowed")
+	}
+	if _, kept := l.ts["z"]; kept {
+		t.Error("a refusal with no live slots kept key z")
+	}
+	// Slots that expire are dropped with the key on the next refusal.
+	l.take("e", 1)
+	now = now.Add(stagePostRateWindow)
+	if _, ok := l.take("e", 0); ok {
+		t.Fatal("take at a cap of 0 allowed")
+	}
+	if _, kept := l.ts["e"]; kept {
+		t.Error("a key whose slots all expired was kept")
+	}
+	if len(l.ts) != 0 {
+		t.Errorf("limiter holds %d keys, want 0", len(l.ts))
 	}
 }
