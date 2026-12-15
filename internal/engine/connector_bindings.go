@@ -518,6 +518,27 @@ func (st *ConnectorBindingStore) Touch(id string, caller ConnectorBindingCaller)
 	return &next, nil
 }
 
+// LiveMintedRooms is the set of rooms on which caller holds a live KB-
+// binding the kernel minted for its seat (admits: same seat and client). It
+// is a read: nothing slides and nothing is evicted. An imported CW- row is not
+// counted: it is a bearer id bound to no seat, so the table cannot say which
+// seat holds it.
+func (st *ConnectorBindingStore) LiveMintedRooms(caller ConnectorBindingCaller) map[string]bool {
+	out := map[string]bool{}
+	if st == nil || caller.Seat == "" {
+		return out
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := st.now()
+	for _, b := range st.byHash {
+		if b.Minted && !b.expired(now) && b.admits(caller) {
+			out[b.Room] = true
+		}
+	}
+	return out
+}
+
 // Len returns the number of rows held, expired ones included.
 func (st *ConnectorBindingStore) Len() int {
 	st.mu.RLock()

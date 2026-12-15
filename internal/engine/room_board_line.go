@@ -184,3 +184,51 @@ type RoomLine struct {
 	Actor string
 	Body  map[string]any
 }
+
+// LastLineTS is the newest "ts" (whole Unix seconds) any stored line of the
+// room carries: the room's last activity, as list_rooms reports it. It reads
+// in place, copying no body. ok is false for an unknown room and for one
+// whose lines carry no usable ts.
+func (st *RoomBoardStore) LastLineTS(roomID string) (ts int64, ok bool) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	rec := st.rooms[roomID]
+	if rec == nil {
+		return 0, false
+	}
+	for _, e := range rec.entries {
+		if e.Kind != room.KindLine {
+			continue
+		}
+		if t, good := stageLineTS(e.Body["ts"]); good && (!ok || t > ts) {
+			ts, ok = t, true
+		}
+	}
+	return ts, ok
+}
+
+// stageLineTS reads a line's ts as whole seconds. Python stamps
+// int(time.time()), and an imported or replayed ts may arrive as a float or
+// a json.Number; a fraction is dropped, and a non-finite or non-numeric value
+// is no ts.
+func stageLineTS(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case float64:
+		if math.IsInf(x, 0) || math.IsNaN(x) || math.Abs(x) >= 1<<62 {
+			return 0, false
+		}
+		return int64(x), true
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := x.Float64(); err == nil {
+			return stageLineTS(f)
+		}
+	}
+	return 0, false
+}
