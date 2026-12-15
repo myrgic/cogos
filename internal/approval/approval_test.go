@@ -326,6 +326,56 @@ func TestImportPythonHolds(t *testing.T) {
 	if _, err := ImportPythonHolds([]byte(`[]`)); err == nil {
 		t.Fatal("non-object accepted")
 	}
+	for _, h := range hs {
+		if _, ok := b.Held(h.ID); ok {
+			t.Errorf("%s: an imported hold reads as held", h.ID)
+		}
+	}
+}
+
+// Held reports only an answerable hold, and is a pure read: a hold past its
+// expiry reads as not held but is not marked expired, and nothing is
+// recorded. An answered hold reads as not held.
+func TestBrokerHeldIsAPureRead(t *testing.T) {
+	b, rec, clk := newTestBroker(t)
+	h, err := b.Raise(json.RawMessage(sampleRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := b.Raise(json.RawMessage(strings.Replace(sampleRequest, "tc-1", "tc-2", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := func() int { rec.mu.Lock(); defer rec.mu.Unlock(); return len(rec.evs) }
+	n := evs()
+	if got, ok := b.Held(h.ID); !ok || got.ID != h.ID || got.Title != "write file" || got.State != StateHeld {
+		t.Fatalf("Held(%s) = %+v %v", h.ID, got, ok)
+	}
+	if _, ok := b.Held("ap-ffffff"); ok {
+		t.Fatal("an unknown hold reads as held")
+	}
+	if _, err := b.Answer(ownerAnswer(h2, "deny")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.Held(h2.ID); ok {
+		t.Fatal("an answered hold reads as held")
+	}
+	n = evs()
+	clk.add(2 * time.Hour) // past the TTL
+	for i := 0; i < 3; i++ {
+		if _, ok := b.Held(h.ID); ok {
+			t.Fatal("a hold past its expiry reads as held")
+		}
+	}
+	if evs() != n {
+		t.Fatalf("Held recorded %d events", evs()-n)
+	}
+	b.mu.Lock()
+	st := b.holds[h.ID].State
+	b.mu.Unlock()
+	if st != StateHeld {
+		t.Fatalf("Held changed the hold's state to %s", st)
+	}
 }
 
 // L4: a refusal records bounded values, and is recorded without the broker
