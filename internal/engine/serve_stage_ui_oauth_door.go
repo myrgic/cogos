@@ -257,6 +257,7 @@ func (d *stageNativeDoors) serveOAuthDoor(w http.ResponseWriter, r *http.Request
 	}
 	ctx := WithMCPToolSet(r.Context(), set)
 	ctx = withStageAttribution(ctx, stageOAuthAttribution(p))
+	ctx = withStageOAuthGrant(ctx, p)
 	if sid == "" && r.Method == http.MethodPost {
 		w = &stageSessionBinder{ResponseWriter: w, bind: func(newSID string) {
 			if evicted := d.sessions.bindLink(newSID, bindKey, p.GrantID); evicted != "" {

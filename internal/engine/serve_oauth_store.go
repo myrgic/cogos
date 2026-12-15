@@ -96,6 +96,9 @@ const (
 var (
 	// ErrOAuthGrantNotFound: no live grant with that id.
 	ErrOAuthGrantNotFound = errors.New("no live oauth grant with that id")
+	// ErrOAuthApproverGrantGone: a connector-elicitation grant named an
+	// approving grant that is no longer live, or no longer qualifies.
+	ErrOAuthApproverGrantGone = errors.New("the approving oauth grant is no longer live")
 	// ErrOAuthInvalidGrant: the presented token is unknown, expired, of the
 	// wrong kind, or belongs to a dead grant. Maps to invalid_grant.
 	ErrOAuthInvalidGrant = errors.New("oauth token invalid")
@@ -117,6 +120,8 @@ var (
 	oauthHashRe      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	oauthScopeRe     = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,31}:[A-Za-z0-9._:-]{1,100}$`)
 	oauthRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{0,64}$`)
+	// oauthGrantIDRe is a grant id as CreateGrant mints it ("oag-" + 16 hex).
+	oauthGrantIDRe = regexp.MustCompile(`^oag-[0-9a-f]{16}$`)
 )
 
 // OAuthConsent records how the grant was approved. Hashes only.
@@ -125,6 +130,11 @@ type OAuthConsent struct {
 	CodeHash       string // sha256 of the authorization code that was exchanged ("" until known)
 	ApprovedVia    string // e.g. "paired-device"
 	ApproverDevice string // sha256 of the paired device's credential ("" if unknown)
+	// ApproverGrant is the connector grant whose session carried the owner's
+	// elicited answer (ApprovedVia connector-elicitation), "" otherwise. Audit
+	// only: liveness still rests on ApproverDevice, which for an elicited
+	// consent is that grant's own approving device.
+	ApproverGrant string
 }
 
 // OAuthGrant is the revocable consent. Immutable once published in the store.
@@ -247,6 +257,12 @@ func (in *OAuthGrantInput) validate() error {
 	if in.Consent.ApproverDevice != "" && !oauthHashRe.MatchString(in.Consent.ApproverDevice) {
 		return fmt.Errorf("consent approver_device must be 64 lowercase hex characters")
 	}
+	if in.Consent.ApproverGrant != "" && !oauthGrantIDRe.MatchString(in.Consent.ApproverGrant) {
+		return fmt.Errorf("consent approver_grant must match %s", oauthGrantIDRe)
+	}
+	if (in.Consent.ApprovedVia == OAuthApprovedViaConnectorElicitation) != (in.Consent.ApproverGrant != "") {
+		return fmt.Errorf("consent approver_grant is required with, and only with, approved_via %s", OAuthApprovedViaConnectorElicitation)
+	}
 	if len(in.Consent.ApprovedVia) > 64 {
 		return fmt.Errorf("consent approved_via must be at most 64 characters")
 	}
@@ -328,6 +344,20 @@ func (st *OAuthStore) CreateGrant(in OAuthGrantInput) (*OAuthGrant, error) {
 	if maxAge == 0 {
 		maxAge = st.grantMaxAge
 	}
+	expires := now.Add(maxAge)
+	if in.Consent.ApprovedVia == OAuthApprovedViaConnectorElicitation {
+		// Checked here, under the store lock, so a revoke of the approver can't
+		// land between the caller's check and this insert (it would leave a
+		// dependent nothing cascades to). The dependent never outlives it.
+		a, ok := st.grants[in.Consent.ApproverGrant]
+		if !ok || a.expired(now) || a.Consent.ApprovedVia != OAuthApprovedViaPairedDevice ||
+			a.Consent.ApproverDevice != in.Consent.ApproverDevice {
+			return nil, ErrOAuthApproverGrantGone
+		}
+		if a.ExpiresAt.Before(expires) {
+			expires = a.ExpiresAt
+		}
+	}
 	g := &OAuthGrant{
 		GrantID:   "oag-" + mustHex(8),
 		ClientID:  in.ClientID,
@@ -336,7 +366,7 @@ func (st *OAuthStore) CreateGrant(in OAuthGrantInput) (*OAuthGrant, error) {
 		Scope:     append([]string(nil), in.Scope...),
 		Resource:  in.Resource,
 		IssuedAt:  now,
-		ExpiresAt: now.Add(maxAge),
+		ExpiresAt: expires,
 		Consent:   in.Consent,
 	}
 	if err := st.appendLocked("identity.oauth.grant.issued", grantData(g), now); err != nil {
@@ -720,6 +750,20 @@ func markRotated(old *OAuthToken, replacedBy string, now time.Time) *OAuthToken 
 // invalid_grant. The ledger already holds the revocation; tombstones are rebuilt
 // on restart from the same events.
 func (st *OAuthStore) dropGrantLocked(grantID string) {
+	st.dropOneGrantLocked(grantID)
+	// A grant approved by connector elicitation lives only as long as the
+	// connector grant that approved it: revoked, reused or expired, the
+	// dependents go with it. Replay drops them the same way from the
+	// approver's own revoked event, so no extra ledger event is needed.
+	// No chaining (oauthElicitationApprover), so one level is the whole tree.
+	for id, g := range st.grants {
+		if g.Consent.ApprovedVia == OAuthApprovedViaConnectorElicitation && g.Consent.ApproverGrant == grantID {
+			st.dropOneGrantLocked(id)
+		}
+	}
+}
+
+func (st *OAuthStore) dropOneGrantLocked(grantID string) {
 	delete(st.grants, grantID)
 	delete(st.issued, grantID)
 	for h, t := range st.tokens {
@@ -784,6 +828,7 @@ func grantData(g *OAuthGrant) map[string]interface{} {
 			"code_hash":       g.Consent.CodeHash,
 			"approved_via":    g.Consent.ApprovedVia,
 			"approver_device": g.Consent.ApproverDevice,
+			"approver_grant":  g.Consent.ApproverGrant,
 		},
 	}
 }
@@ -876,10 +921,18 @@ func (st *OAuthStore) applyLedgerEvent(env *EventEnvelope) {
 				CodeHash:       str(c, "code_hash"),
 				ApprovedVia:    str(c, "approved_via"),
 				ApproverDevice: str(c, "approver_device"),
+				ApproverGrant:  str(c, "approver_grant"),
 			}
 		}
 		if g.ClientID == "" || g.ExpiresAt.IsZero() {
 			return // malformed: a grant with no expiry would never end
+		}
+		if g.Consent.ApprovedVia == OAuthApprovedViaConnectorElicitation {
+			// Replay evicts expired grants only at the end, so an approver
+			// missing here was revoked before this grant was journaled.
+			if _, ok := st.grants[g.Consent.ApproverGrant]; !ok {
+				return
+			}
 		}
 		st.grants[gid] = g
 	case "identity.oauth.token.issued":

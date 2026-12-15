@@ -49,7 +49,7 @@ import (
 // stageToolNames is every tool registerStageTools adds. The stage set's
 // allow-list is built from it, so a tool is offered to external seats
 // exactly when it has a native implementation here.
-var stageToolNames = []string{"memory_search", "post_message", "await_run", "attach_room", "stage_sync", "list_rooms", "list_pending", "read_board", "write_board", "list_files"}
+var stageToolNames = []string{"memory_search", "post_message", "await_run", "attach_room", "stage_sync", "list_rooms", "list_pending", "read_board", "write_board", "list_files", "review_sign_ins"}
 
 // stageTextOut is the structured twin of a Python str-returning tool.
 type stageTextOut struct {
@@ -105,6 +105,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStagePendingTools()
 	m.registerStageBoardTools()
 	m.registerStageFilesTools()
+	m.registerStageSignInTools()
 }
 
 // stageMemorySearchIn is the call's arguments after FastMCP-style

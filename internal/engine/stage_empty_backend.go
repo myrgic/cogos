@@ -60,6 +60,25 @@ func withStageAttribution(ctx context.Context, a StageAttribution) context.Conte
 	return context.WithValue(ctx, stageAttributionCtxKey{}, a)
 }
 
+type stageOAuthGrantCtxKey struct{}
+
+// stageOAuthSession is the OAuth door's own record of the grant and client a
+// request (and so its MCP session) is bound to. Only the OAuth door sets it.
+type stageOAuthSession struct {
+	GrantID  string
+	ClientID string
+}
+
+func withStageOAuthGrant(ctx context.Context, p stageOAuthPrincipal) context.Context {
+	return context.WithValue(ctx, stageOAuthGrantCtxKey{}, stageOAuthSession{GrantID: p.GrantID, ClientID: p.ClientID})
+}
+
+// stageOAuthGrantFromContext is the door's record, or false off the OAuth door.
+func stageOAuthGrantFromContext(ctx context.Context) (stageOAuthSession, bool) {
+	v, ok := ctx.Value(stageOAuthGrantCtxKey{}).(stageOAuthSession)
+	return v, ok && v.GrantID != ""
+}
+
 type stageKeyLinkCtxKey struct{}
 
 // withStageKeyLink records which share link (by LinkID, never the token) the
@@ -470,6 +489,10 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	// list_pending's source: read-only views of the approval broker, the
 	// turner's front sessions and the managed sessions' parked holds.
 	b.Pending = s.newStageKernelPending(t)
+	// review_sign_ins' source: the consent requests and the elicited answer
+	// path (serve_oauth_consent_elicit.go). Inert unless
+	// oauth.elicitation_consent is on.
+	b.SignIns = stageServerSignIns{s: s}
 	// list_files' index: the server's read-only view of the room metadata
 	// store, or, when its log failed to replay, a reader that answers
 	// unavailable (an unreadable index is never listed as empty).
