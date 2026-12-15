@@ -23,6 +23,7 @@ type slackEvent struct {
 	TS       string `json:"ts"`
 	ThreadTS string `json:"thread_ts"`
 	Reaction string `json:"reaction"`
+	EventTS  string `json:"event_ts"`
 	// Message is the edited message on a message_changed event, and
 	// PreviousMessage the removed one on message_deleted; the top-level user
 	// is empty on both.
@@ -85,11 +86,18 @@ func (p *Provider) observeEvent(cfg *Config, f frame) bool {
 	if err := json.Unmarshal(f.Payload, &pl); err != nil {
 		return true
 	}
-	if pl.EventID != "" && (p.recent.has(pl.EventID) || (p.replay != nil && p.replay.has(eventKey(pl.EventID)))) {
-		return true
-	}
 	var ev slackEvent
 	if err := json.Unmarshal(pl.Event, &ev); err != nil {
+		return true
+	}
+	// Slack keeps event_id across its retries. A frame without one falls
+	// back to what names the event itself: channel + ts for a message, and
+	// for a reaction its channel, item, user, reaction and event_ts.
+	dedupe := pl.EventID
+	if dedupe == "" && ev.Type == "reaction_added" && ev.EventTS != "" {
+		dedupe = "reaction:" + ev.Item.Channel + ":" + ev.Item.TS + ":" + ev.User + ":" + ev.Reaction + ":" + ev.EventTS
+	}
+	if dedupe != "" && (p.recent.has(dedupe) || (p.replay != nil && p.replay.has(eventKey(dedupe)))) {
 		return true
 	}
 	channel := ev.Channel
@@ -132,16 +140,16 @@ func (p *Provider) observeEvent(cfg *Config, f frame) bool {
 		slog.Warn("slack-relay: record inbound event; leaving it unacknowledged", "err", err)
 		return false
 	}
-	if pl.EventID != "" {
-		p.recent.add(pl.EventID)
+	if dedupe != "" {
+		p.recent.add(dedupe)
 	}
 	if eventType == EventMessageReceived && ev.TS != "" && p.replay != nil {
 		p.replay.recorded(channel, ev.TS)
 	}
-	if pl.EventID != "" && p.replay != nil {
+	if dedupe != "" && p.replay != nil {
 		// Kept on disk too, so a reaction retried after a restart is
 		// recognised; a message is also known by its channel + ts.
-		p.replay.noted(eventKey(pl.EventID))
+		p.replay.noted(eventKey(dedupe))
 	}
 	return true
 }

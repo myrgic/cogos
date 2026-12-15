@@ -29,9 +29,14 @@ import (
 //
 // While a gap fill for a channel is under way its cursor is frozen: live
 // messages that arrive meanwhile are noted in liveMax, and the cursor moves
-// only when the fill succeeds. Otherwise a live message could move the
-// cursor past messages the fill has not yet recorded, and a failed fill
-// would then never come back for them.
+// only when a fill succeeds with no other fill for that channel running.
+// Otherwise a live message could move the cursor past messages the fill has
+// not yet recorded, and a failed fill would then never come back for them.
+// A channel stays frozen after a failed fill, and the freeze outlives a
+// restart twice over: frozen channels are saved in state.json, and each
+// fill's outcome is recorded in the ledger ("gap-filled" or
+// "gap-fill-failed", with the channel and the cursor it started from), so
+// the rebuild from the record restores a freeze even without the file.
 //
 // The file is written by one background writer that always writes the
 // newest state, so a burst of messages costs a few writes, not one each,
@@ -45,7 +50,8 @@ type replayState struct {
 	Recent  []string          `json:"recent"`
 	seen    map[string]bool
 
-	filling map[string]bool
+	frozen  map[string]bool
+	running map[string]int
 	liveMax map[string]string
 
 	dirty   bool
@@ -60,7 +66,7 @@ const replayKeep = 2048
 
 func newReplayState(root string) *replayState {
 	s := &replayState{max: replayKeep, Cursors: map[string]string{}, seen: map[string]bool{},
-		filling: map[string]bool{}, liveMax: map[string]string{}}
+		frozen: map[string]bool{}, running: map[string]int{}, liveMax: map[string]string{}}
 	if root == "" {
 		return s
 	}
@@ -69,16 +75,18 @@ func newReplayState(root string) *replayState {
 	if err != nil {
 		return s
 	}
-	var disk struct {
-		Cursors map[string]string `json:"cursors"`
-		Recent  []string          `json:"recent"`
-	}
+	var disk diskState
 	if err := json.Unmarshal(data, &disk); err != nil {
 		slog.Warn("slack-relay: replay state unreadable; starting fresh", "err", err)
 		return s
 	}
 	if disk.Cursors != nil {
 		s.Cursors = disk.Cursors
+	}
+	for _, ch := range disk.Frozen {
+		if s.Cursors[ch] != "" {
+			s.frozen[ch] = true
+		}
 	}
 	for _, k := range disk.Recent {
 		if !s.seen[k] {
@@ -87,6 +95,15 @@ func newReplayState(root string) *replayState {
 		}
 	}
 	return s
+}
+
+// diskState is what state.json holds.
+type diskState struct {
+	Cursors map[string]string `json:"cursors"`
+	Recent  []string          `json:"recent"`
+	// Frozen lists the channels whose last gap fill has not succeeded; their
+	// cursor is where the next fill must start.
+	Frozen []string `json:"frozen,omitempty"`
 }
 
 // messageKey is the dedupe key for a message: Slack gives each message in a
@@ -136,7 +153,7 @@ func (s *replayState) noted(key string) {
 func (s *replayState) recorded(channel, ts string) {
 	s.mu.Lock()
 	s.noteLocked(messageKey(channel, ts))
-	if s.filling[channel] {
+	if s.frozen[channel] {
 		if tsAfter(ts, s.liveMax[channel]) {
 			s.liveMax[channel] = ts
 		}
@@ -149,39 +166,57 @@ func (s *replayState) recorded(channel, ts string) {
 
 // beginFill freezes the cursor of each channel that has one and returns
 // those cursors, the points each fill starts from. It runs on the read loop,
-// before any event after the hello is handled.
-func (s *replayState) beginFill(channels []string) map[string]string {
+// before any event after the hello is handled, and saves the freeze before
+// returning, so a live message recorded next is never ahead of it on disk.
+//
+// A channel with no cursor yet (new, or with no record in the seed window
+// and no state file) starts at upto, the hello's own time less a margin, and
+// is filled from there; so from its first connect on, a channel's downtime
+// is always covered.
+func (s *replayState) beginFill(channels []string, upto string) map[string]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	from := map[string]string{}
 	for _, ch := range channels {
 		c := s.Cursors[ch]
 		if c == "" {
+			c = upto
+			s.Cursors[ch] = c
+		}
+		if c == "" {
 			continue
 		}
 		from[ch] = c
-		s.filling[ch] = true
+		s.frozen[ch] = true
+		s.running[ch]++
+	}
+	if len(from) > 0 {
+		s.persistLocked()
 	}
 	return from
 }
 
-// endFill unfreezes a channel. Only a fill that recorded everything moves
-// the cursor; after a failure the cursor stays where the fill started, so
-// the next connect fills from there again (the recent keys stop repeats).
+// endFill ends one fill of a channel. The cursor moves, to the newest
+// message recorded meanwhile, only when this fill succeeded and no other
+// fill of the channel is still running; after a failure the channel stays
+// frozen where it was, so the next connect fills from there again (the
+// recent keys stop repeats).
 func (s *replayState) endFill(channel string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.filling[channel] {
+	if s.running[channel] > 0 {
+		s.running[channel]--
+	}
+	if !ok || s.running[channel] > 0 || !s.frozen[channel] {
 		return
 	}
-	if ok {
-		if tsAfter(s.liveMax[channel], s.Cursors[channel]) {
-			s.Cursors[channel] = s.liveMax[channel]
-		}
-		delete(s.filling, channel)
-		delete(s.liveMax, channel)
-		s.persistLocked()
+	if tsAfter(s.liveMax[channel], s.Cursors[channel]) {
+		s.Cursors[channel] = s.liveMax[channel]
 	}
+	delete(s.frozen, channel)
+	delete(s.running, channel)
+	delete(s.liveMax, channel)
+	s.persistLocked()
 }
 
 // persistLocked marks the state dirty and starts the writer if none runs.
@@ -209,10 +244,12 @@ func (s *replayState) writeLoop() {
 			return
 		}
 		s.dirty = false
-		data, err := json.Marshal(struct {
-			Cursors map[string]string `json:"cursors"`
-			Recent  []string          `json:"recent"`
-		}{s.Cursors, s.Recent})
+		disk := diskState{Cursors: s.Cursors, Recent: s.Recent}
+		for ch := range s.frozen {
+			disk.Frozen = append(disk.Frozen, ch)
+		}
+		sort.Strings(disk.Frozen)
+		data, err := json.Marshal(disk)
 		path := s.path
 		s.mu.Unlock()
 		if err == nil {
@@ -223,6 +260,13 @@ func (s *replayState) writeLoop() {
 		}
 	}
 }
+
+// Gap-fill outcome states, recorded with the channel and the cursor the
+// fill started from.
+const (
+	fillDone   = "gap-filled"
+	fillFailed = "gap-fill-failed"
+)
 
 // seedWindow is how far back the rebuild from the kernel record reads.
 const seedWindow = 7 * 24 * time.Hour
@@ -252,6 +296,39 @@ func (p *Provider) seedReplay() {
 		return
 	}
 	since := p.now().Add(-seedWindow)
+	// The last recorded fill outcome per channel: a failure freezes the
+	// channel at the cursor that fill started from; a success says the
+	// channel was recorded up to that fill's hello ("upto").
+	states, err := read(EventListenerState, since, seedLimit)
+	if err != nil {
+		slog.Warn("slack-relay: rebuild replay state from the record", "type", EventListenerState, "err", err)
+		_ = p.emit(EventListenerState, map[string]interface{}{"state": "replay-rebuild-failed", "detail": err.Error()})
+		return
+	}
+	type outcome struct {
+		at     time.Time
+		failed bool
+		from   string
+		upto   string
+	}
+	last := map[string]outcome{}
+	for _, d := range states {
+		st, _ := d["state"].(string)
+		ch, _ := d["channel"].(string)
+		at, _ := d["at"].(string)
+		from, _ := d["from"].(string)
+		upto, _ := d["upto"].(string)
+		if (st != fillFailed && st != fillDone) || ch == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil {
+			continue
+		}
+		if o, ok := last[ch]; !ok || t.After(o.at) {
+			last[ch] = outcome{at: t, failed: st == fillFailed, from: from, upto: upto}
+		}
+	}
 	var keys []string
 	cursors := map[string]string{}
 	for _, typ := range []string{EventMessageReceived, EventReactionReceived} {
@@ -283,8 +360,27 @@ func (p *Provider) seedReplay() {
 	for _, k := range keys {
 		s.noteLocked(k)
 	}
+	for ch, o := range last {
+		if !o.failed {
+			if !s.frozen[ch] && tsAfter(o.upto, s.Cursors[ch]) {
+				s.Cursors[ch] = o.upto
+			}
+			continue
+		}
+		if o.from == "" {
+			continue
+		}
+		if !s.frozen[ch] || tsAfter(s.Cursors[ch], o.from) {
+			s.Cursors[ch] = o.from
+		}
+		s.frozen[ch] = true
+	}
 	for ch, ts := range cursors {
-		if tsAfter(ts, s.Cursors[ch]) {
+		if s.frozen[ch] {
+			if tsAfter(ts, s.liveMax[ch]) {
+				s.liveMax[ch] = ts
+			}
+		} else if tsAfter(ts, s.Cursors[ch]) {
 			s.Cursors[ch] = ts
 		}
 	}
@@ -345,7 +441,7 @@ func splitTS(ts string) (int64, int64) {
 // historyPageLimit bounds one gap-fill page; historyMaxPages bounds one fill.
 const (
 	historyPageLimit = 200
-	historyMaxPages  = 5
+	historyMaxPages  = 10
 )
 
 // gapFill records the messages each declared channel received after its
@@ -356,19 +452,40 @@ const (
 //
 // beginGapFill runs on the read loop at the hello and freezes the cursors;
 // gapFill then runs off the loop from those frozen points.
-func (p *Provider) beginGapFill() map[string]string {
+// fillPlan is what the hello hands the gap fill: where each channel's fill
+// starts, and the hello's own ts, up to which a good fill has recorded all.
+type fillPlan struct {
+	from map[string]string
+	upto string
+}
+
+func (p *Provider) beginGapFill() fillPlan {
+	return p.beginGapFillAt(p.helloTS())
+}
+
+// helloMargin is how far before the hello a fresh channel's cursor starts,
+// against clock skew between the node and Slack; repeats are deduped.
+const helloMargin = time.Minute
+
+// helloTS is the Slack-style ts of now less helloMargin.
+func (p *Provider) helloTS() string {
+	t := p.now().Add(-helloMargin)
+	return fmt.Sprintf("%d.%06d", t.Unix(), t.Nanosecond()/1000)
+}
+
+func (p *Provider) beginGapFillAt(upto string) fillPlan {
 	cfg := p.currentConfig()
 	if cfg == nil || !cfg.Enabled || p.replay == nil {
-		return nil
+		return fillPlan{}
 	}
 	channels := make([]string, 0, len(cfg.Channels))
 	for _, ch := range cfg.Channels {
 		channels = append(channels, ch)
 	}
-	return p.replay.beginFill(channels)
+	return fillPlan{from: p.replay.beginFill(channels, upto), upto: upto}
 }
 
-func (p *Provider) gapFill(ctx context.Context, from map[string]string) {
+func (p *Provider) gapFill(ctx context.Context, plan fillPlan) {
 	cfg := p.currentConfig()
 	if cfg == nil || !cfg.Enabled || p.replay == nil {
 		return
@@ -384,30 +501,54 @@ func (p *Provider) gapFill(ctx context.Context, from map[string]string) {
 	sort.Strings(names)
 	for _, name := range names {
 		channel := cfg.Channels[name]
-		oldest := from[channel]
+		oldest := plan.from[channel]
 		if oldest == "" {
 			continue
 		}
-		n, err := p.fillChannel(ctx, cfg, channel, name, oldest)
-		p.replay.endFill(channel, err == nil)
+		n, truncated, err := p.fillChannel(ctx, cfg, channel, name, oldest)
+		// The outcome is recorded before the cursor moves, so the record
+		// never says less than state.json.
+		rec := map[string]interface{}{
+			"channel": channel, "channel_name": name, "from": oldest, "upto": plan.upto,
+			"at": p.now().UTC().Format(time.RFC3339Nano),
+		}
 		if err != nil {
 			slog.Warn("slack-relay: gap fill", "channel", name, "err", err)
-			_ = p.emit(EventListenerState, map[string]interface{}{"state": "gap-fill-failed", "detail": name + ": " + err.Error()})
+			rec["state"], rec["detail"] = fillFailed, name+": "+err.Error()
+			_ = p.emit(EventListenerState, rec)
+			p.replay.endFill(channel, false)
 			continue
 		}
-		if n > 0 {
-			_ = p.emit(EventListenerState, map[string]interface{}{"state": "gap-filled", "detail": fmt.Sprintf("%s: %d messages", name, n)})
+		rec["state"], rec["detail"], rec["count"] = fillDone, fmt.Sprintf("%s: %d messages", name, n), n
+		if truncated {
+			// Slack had more than one fill reads. History pages run newest
+			// first, so what was left is the oldest part of the gap; the
+			// record says so, and the cursor still moves (a frozen cursor
+			// would only re-read the same newest pages).
+			rec["truncated"] = true
+			slog.Warn("slack-relay: gap fill truncated; the oldest missed messages were not fetched", "channel", name, "recorded", n)
 		}
+		if eerr := p.emit(EventListenerState, rec); eerr != nil {
+			// Without the outcome on record the freeze is kept.
+			p.replay.endFill(channel, false)
+			continue
+		}
+		p.replay.endFill(channel, true)
 	}
 }
 
-func (p *Provider) fillChannel(ctx context.Context, cfg *Config, channel, name, oldest string) (int, error) {
+func (p *Provider) fillChannel(ctx context.Context, cfg *Config, channel, name, oldest string) (int, bool, error) {
 	var msgs []historyMessage
 	cursor := ""
-	for page := 0; page < historyMaxPages; page++ {
+	truncated := false
+	for page := 0; ; page++ {
+		if page == historyMaxPages {
+			truncated = true
+			break
+		}
 		res, err := p.api.conversationsHistory(ctx, p.sec.bot(), channel, oldest, cursor, historyPageLimit)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		msgs = append(msgs, res.Messages...)
 		if !res.HasMore || res.NextCursor == "" {
@@ -435,9 +576,9 @@ func (p *Provider) fillChannel(ctx context.Context, cfg *Config, channel, name, 
 		}
 		p.msgMu.Unlock()
 		if err != nil {
-			return n, fmt.Errorf("record history message: %w", err)
+			return n, false, fmt.Errorf("record history message: %w", err)
 		}
 		n++
 	}
-	return n, nil
+	return n, truncated, nil
 }
