@@ -180,7 +180,10 @@ type StageBackend struct {
 	KernelMayWrite func(subject string) bool
 	Turner         StageFrontTurner
 	Cursor         func(roomID string) string
-	Now            func() time.Time
+	// Pending is what list_pending reads (mcp_stage_pending.go); nil lists
+	// nothing.
+	Pending StagePendingSource
+	Now     func() time.Time
 }
 
 type stageWiring struct {

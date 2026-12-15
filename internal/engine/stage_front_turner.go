@@ -182,6 +182,12 @@ type KernelStageFrontTurner struct {
 	mu     sync.Mutex
 	rooms  map[string]*stageFrontRoomQ
 	closed bool
+	// fronts is each room's front session id, as this turner opened (or
+	// loaded) it in ensure, under mu: the kernel's own record of which
+	// managed session speaks for which room. list_pending reads it
+	// (FrontSession) to place a session's held permission requests in a room;
+	// a session body's room or owner label is never read for that.
+	fronts map[string]string
 }
 
 type stageFrontRoomQ struct {
@@ -412,6 +418,7 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 			}
 			st.ACPSession = s.ID()
 			q.live = s
+			t.noteFront(roomID, s.ID())
 			return s, nil
 		}
 		slog.Warn("stage front turner: load failed, starting fresh", "room", roomID, "session", st.ACPSession, "err", err)
@@ -422,7 +429,31 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 	}
 	st.ACPSession, st.Primed = s.ID(), false
 	q.live = s
+	t.noteFront(roomID, s.ID())
 	return s, nil
+}
+
+// noteFront records roomID's front session (ensure, on the room's loop).
+func (t *KernelStageFrontTurner) noteFront(roomID, sessionID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.fronts == nil {
+		t.fronts = map[string]string{}
+	}
+	t.fronts[roomID] = sessionID
+}
+
+// FrontSession is the id of the managed session this turner last opened as
+// roomID's front (the kernel room id), or false when it opened none. A read:
+// it neither opens nor touches a session.
+func (t *KernelStageFrontTurner) FrontSession(roomID string) (string, bool) {
+	if t == nil {
+		return "", false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	id, ok := t.fronts[roomID]
+	return id, ok && id != ""
 }
 
 // errStageFrontSessionEnded: the session's event ring closed with no turn_end.

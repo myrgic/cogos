@@ -297,6 +297,21 @@ func (b *Broker) Pending() []Hold {
 	return out
 }
 
+// Held returns a snapshot of one hold only while it is answerable: held, not
+// imported, and not past its expiry. Unlike Get and Pending it changes
+// nothing: a hold found past its expiry is reported as not held, but is NOT
+// marked expired and no event is recorded. It is for read-only views (the
+// Stage connector's list_pending) that must write nothing.
+func (b *Broker) Held(id HoldID) (Hold, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.holds[id]
+	if h == nil || h.Imported || h.State != StateHeld || b.cfg.Now().After(h.ExpiresAt) {
+		return Hold{}, false
+	}
+	return h.snapshot(), true
+}
+
 func (b *Broker) expireIfDueLocked(h *hold) bool {
 	if h.State == StateHeld && b.cfg.Now().After(h.ExpiresAt) {
 		b.endLocked(h, StateExpired, OutcomeExpired, "unanswered past its expiry; treated as denied")

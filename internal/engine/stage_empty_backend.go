@@ -463,9 +463,13 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	}
 	// The front turner (stage_front_backend.go). Assigned only when built: a
 	// nil *KernelStageFrontTurner in the interface would read as a turner.
-	if t := s.stageFrontTurnerFor(); t != nil {
+	t := s.stageFrontTurnerFor()
+	if t != nil {
 		b.Turner = t
 	}
+	// list_pending's source: read-only views of the approval broker, the
+	// turner's front sessions and the managed sessions' parked holds.
+	b.Pending = s.newStageKernelPending(t)
 	return b
 }
 
