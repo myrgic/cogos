@@ -20,6 +20,7 @@ package slackrelay
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/myrgic/cogos/internal/providers/vaultitem"
 	"github.com/myrgic/cogos/pkg/substrate/reconcile"
 	"gopkg.in/yaml.v3"
 )
@@ -86,6 +88,11 @@ type Config struct {
 	MaxTextBytes int `yaml:"max_text_bytes"`
 	// PostsPerMinute caps outbound posts across all channels. Default 20.
 	PostsPerMinute int `yaml:"posts_per_minute"`
+	// BotTokenItem and AppTokenItem name the vault items that hold the
+	// tokens, read when the environment does not supply them. Both must
+	// be under slack/ (fixed in code, see vaultPrefix).
+	BotTokenItem string `yaml:"bot_token_item"`
+	AppTokenItem string `yaml:"app_token_item"`
 }
 
 func (c *Config) maxTextBytes() int {
@@ -135,18 +142,84 @@ type EventSink interface {
 	EmitBusEvent(busID, eventType, from string, payload map[string]interface{}) error
 }
 
-// secrets holds the two tokens after their one read from the environment.
+// secrets holds the two tokens. Each comes from the environment, read once
+// at construction, or failing that from the plane's own vault item.
 type secrets struct {
 	once     sync.Once
+	mu       sync.RWMutex
 	botToken string
 	appToken string
+	// nextTry throttles vault reads after a failure.
+	nextTry time.Time
 }
 
 func (s *secrets) load() {
 	s.once.Do(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.botToken = takeEnv(BotTokenEnv)
 		s.appToken = takeEnv(AppTokenEnv)
 	})
+}
+
+func (s *secrets) bot() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.botToken
+}
+
+func (s *secrets) app() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.appToken
+}
+
+// vaultPrefix is the only part of the vault this plane may read. It is fixed
+// here, not in the yaml, so the yaml cannot name another plane's secret.
+const vaultPrefix = "slack/"
+
+// vaultRetry spaces vault reads after a failure; the reconcile tick is 30s.
+const vaultRetry = 2 * time.Minute
+
+// fillFromVault reads any token the environment did not supply from the
+// item the yaml names. A failure leaves the plane without that token (it
+// fails closed) and is retried on a later call after vaultRetry.
+func (p *Provider) fillFromVault(ctx context.Context, cfg *Config) {
+	if cfg == nil || !cfg.Enabled {
+		return
+	}
+	p.mu.Lock()
+	read := p.vault
+	p.mu.Unlock()
+	if read == nil {
+		return
+	}
+	s := p.sec
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := p.now()
+	if now.Before(s.nextTry) {
+		return
+	}
+	failed := false
+	for _, want := range []struct {
+		item string
+		dst  *string
+	}{{cfg.BotTokenItem, &s.botToken}, {cfg.AppTokenItem, &s.appToken}} {
+		if want.item == "" || *want.dst != "" {
+			continue
+		}
+		v, err := read(ctx, want.item)
+		if err != nil {
+			failed = true
+			slog.Warn("slack-relay: vault read failed; plane stays without this token", "item", want.item, "err", err)
+			continue
+		}
+		*want.dst = v
+	}
+	if failed {
+		s.nextTry = now.Add(vaultRetry)
+	}
 }
 
 func takeEnv(name string) string {
@@ -181,8 +254,10 @@ type Provider struct {
 	// caller names who asked for an outbound post, from the request's
 	// verified grant. Installed by internal/providers/all.
 	caller func(*http.Request) map[string]string
-	posts  *rateWindow
-	now    func() time.Time
+	// vault reads the plane's own items; set per root in LoadConfig.
+	vault vaultitem.Reader
+	posts *rateWindow
+	now   func() time.Time
 }
 
 // NewProvider returns a Provider with production defaults.
@@ -248,10 +323,21 @@ func (p *Provider) LoadConfig(root string) (any, error) {
 			return nil, fmt.Errorf("slack-relay: parse config: %w", err)
 		}
 		cfg.Enabled = true
+		for _, item := range []string{cfg.BotTokenItem, cfg.AppTokenItem} {
+			if item == "" {
+				continue
+			}
+			if err := vaultitem.Check(item, vaultPrefix); err != nil {
+				return nil, fmt.Errorf("slack-relay: %w", err)
+			}
+		}
 	}
 	p.mu.Lock()
 	if p.replay == nil || p.root != root {
 		p.replay = newReplayState(root)
+	}
+	if p.vault == nil || p.root != root {
+		p.vault = vaultitem.CLI(root)
 	}
 	p.root, p.config = root, cfg
 	p.mu.Unlock()
@@ -276,11 +362,12 @@ func (p *Provider) FetchLive(ctx context.Context, config any) (any, error) {
 		return &live{Listener: "disabled"}, nil
 	}
 	p.sec.load()
+	p.fillFromVault(ctx, cfg)
 	p.mu.Lock()
 	due := p.now().Sub(p.authChecked) >= authRecheck
 	p.mu.Unlock()
-	if due && p.sec.botToken != "" {
-		info, err := p.api.authTest(ctx, p.sec.botToken)
+	if bot := p.sec.bot(); due && bot != "" {
+		info, err := p.api.authTest(ctx, bot)
 		p.mu.Lock()
 		p.authChecked = p.now()
 		if err != nil {
@@ -294,8 +381,8 @@ func (p *Provider) FetchLive(ctx context.Context, config any) (any, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := &live{TeamID: p.auth.TeamID, BotUserID: p.auth.UserID, AuthError: p.authErr, Listener: p.listenerStateLocked()}
-	if p.sec.botToken == "" {
-		l.AuthError = BotTokenEnv + " not set"
+	if p.sec.bot() == "" {
+		l.AuthError = BotTokenEnv + " not set and no bot_token_item could be read"
 	}
 	return l, nil
 }
@@ -373,7 +460,7 @@ func (p *Provider) Health() reconcile.ResourceStatus {
 
 func (p *Provider) listenerStateLocked() string {
 	if p.listener == nil {
-		if p.sec.appToken == "" {
+		if p.sec.app() == "" {
 			return "no-app-token"
 		}
 		return "stopped"
@@ -386,10 +473,11 @@ func (p *Provider) listenerStateLocked() string {
 func (p *Provider) ensureListener() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.listener != nil || p.sec.appToken == "" {
+	app := p.sec.app()
+	if p.listener != nil || app == "" {
 		return
 	}
-	p.listener = newListener(p.api, p.sec.appToken, p.handleFrame, p.recordListenerState)
+	p.listener = newListener(p.api, app, p.handleFrame, p.recordListenerState)
 	p.listener.onConnect = p.gapFill
 	go p.listener.run(context.Background())
 }
