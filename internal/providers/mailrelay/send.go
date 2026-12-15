@@ -49,7 +49,9 @@ func (p *Provider) Send(ctx context.Context, req SendRequest) (res SendResult, e
 		return SendResult{}, ErrDisabled
 	}
 	p.sec.load()
-	if p.sec.password == "" {
+	p.fillFromVault(ctx, cfg)
+	password := p.sec.get()
+	if password == "" {
 		return SendResult{}, ErrNoPassword
 	}
 	if len(req.To) == 0 || len(req.To) > maxRecipients {
@@ -112,11 +114,11 @@ func (p *Provider) Send(ctx context.Context, req SendRequest) (res SendResult, e
 	reachedSMTP = true
 	err = p.sender.send(ctx, outbound{
 		host: cfg.host(), port: cfg.port(),
-		user: cfg.From, password: p.sec.password,
+		user: cfg.From, password: password,
 		from: cfg.From, to: to, data: msg,
 	})
 	if err != nil {
-		err = scrubSecret(err, cfg.From, p.sec.password)
+		err = scrubSecret(err, cfg.From, password)
 		if rerr := p.emit(EventMessageFailed, map[string]interface{}{"id": id, "error": err.Error()}); rerr != nil {
 			slog.Warn("mail-relay: record failed send", "id", id, "err", rerr)
 		}

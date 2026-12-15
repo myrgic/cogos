@@ -19,6 +19,7 @@ package mailrelay
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/mail"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/myrgic/cogos/internal/providers/vaultitem"
 	"github.com/myrgic/cogos/pkg/substrate/reconcile"
 	"gopkg.in/yaml.v3"
 )
@@ -84,6 +86,10 @@ type Config struct {
 	MaxBodyBytes int `yaml:"max_body_bytes"`
 	// SendsPerHour caps outbound mail across all recipients. Default 30.
 	SendsPerHour int `yaml:"sends_per_hour"`
+	// PasswordItem names the vault item holding the app password, read
+	// when the environment does not supply it. It must start with
+	// cog-gmail- (fixed in code, see vaultPrefix).
+	PasswordItem string `yaml:"password_item"`
 }
 
 func (c *Config) host() string {
@@ -143,9 +149,14 @@ type EventSink interface {
 	EmitBusEvent(busID, eventType, from string, payload map[string]interface{}) error
 }
 
+// secret holds the app password. It comes from the environment, read once
+// at construction, or failing that from the plane's own vault item.
 type secret struct {
 	once     sync.Once
+	mu       sync.RWMutex
 	password string
+	// nextTry throttles vault reads after a failure.
+	nextTry time.Time
 }
 
 func (s *secret) load() {
@@ -155,8 +166,52 @@ func (s *secret) load() {
 			return
 		}
 		_ = os.Unsetenv(PasswordEnv)
+		s.mu.Lock()
 		s.password = strings.TrimSpace(v)
+		s.mu.Unlock()
 	})
+}
+
+func (s *secret) get() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.password
+}
+
+// vaultPrefix is the only part of the vault this plane may read. It is fixed
+// here, not in the yaml, so the yaml cannot name another plane's secret.
+const vaultPrefix = "cog-gmail-"
+
+// vaultRetry spaces vault reads after a failure.
+const vaultRetry = 2 * time.Minute
+
+// fillFromVault reads the password from the item the yaml names when the
+// environment did not supply it. A failure leaves the plane unable to send
+// (it fails closed) and is retried on a later call after vaultRetry.
+func (p *Provider) fillFromVault(ctx context.Context, cfg *Config) {
+	if cfg == nil || !cfg.Enabled || cfg.PasswordItem == "" {
+		return
+	}
+	p.mu.Lock()
+	read := p.vault
+	p.mu.Unlock()
+	if read == nil {
+		return
+	}
+	s := p.sec
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := p.now()
+	if s.password != "" || now.Before(s.nextTry) {
+		return
+	}
+	v, err := read(ctx, cfg.PasswordItem)
+	if err != nil {
+		s.nextTry = now.Add(vaultRetry)
+		slog.Warn("mail-relay: vault read failed; plane cannot send", "item", cfg.PasswordItem, "err", err)
+		return
+	}
+	s.password = v
 }
 
 // Provider implements reconcile.Reconcilable for the mail plane and owns the
@@ -172,6 +227,10 @@ type Provider struct {
 	// caller names who asked for a send, from the request's verified grant.
 	// Installed by internal/providers/all.
 	caller func(*http.Request) map[string]string
+	// root and vault: the workspace and the reader for the plane's own
+	// vault item, set in LoadConfig.
+	root  string
+	vault vaultitem.Reader
 }
 
 // NewProvider returns a Provider with production defaults.
@@ -243,10 +302,18 @@ func (p *Provider) LoadConfig(root string) (any, error) {
 				return nil, fmt.Errorf("mail-relay: recipient %s %q: %w", n, a, err)
 			}
 		}
+		if cfg.PasswordItem != "" {
+			if err := vaultitem.Check(cfg.PasswordItem, vaultPrefix); err != nil {
+				return nil, fmt.Errorf("mail-relay: %w", err)
+			}
+		}
 		cfg.Enabled = true
 	}
 	p.mu.Lock()
-	p.config = cfg
+	if p.vault == nil || p.root != root {
+		p.vault = vaultitem.CLI(root)
+	}
+	p.root, p.config = root, cfg
 	p.mu.Unlock()
 	return cfg, nil
 }
@@ -260,13 +327,14 @@ type live struct {
 // FetchLive does no network I/O: logging in to SMTP every reconcile tick
 // would trip the provider's abuse limits. It reports what is declared and
 // whether the password arrived.
-func (p *Provider) FetchLive(_ context.Context, config any) (any, error) {
+func (p *Provider) FetchLive(ctx context.Context, config any) (any, error) {
 	cfg, _ := config.(*Config)
 	if cfg == nil || !cfg.Enabled {
 		return &live{}, nil
 	}
 	p.sec.load()
-	return &live{From: cfg.From, Recipients: len(cfg.Recipients), HasPassword: p.sec.password != ""}, nil
+	p.fillFromVault(ctx, cfg)
+	return &live{From: cfg.From, Recipients: len(cfg.Recipients), HasPassword: p.sec.get() != ""}, nil
 }
 
 // ComputePlan never sends; it only warns when the password is missing.
@@ -275,7 +343,7 @@ func (p *Provider) ComputePlan(config any, liveState any, _ *reconcile.State) (*
 	cfg, _ := config.(*Config)
 	l, _ := liveState.(*live)
 	if cfg != nil && cfg.Enabled && l != nil && !l.HasPassword {
-		plan.Warnings = append(plan.Warnings, PasswordEnv+" is not set; mail relay cannot send")
+		plan.Warnings = append(plan.Warnings, PasswordEnv+" is not set and password_item could not be read; mail relay cannot send")
 	}
 	return plan, nil
 }
@@ -315,7 +383,7 @@ func (p *Provider) Health() reconcile.ResourceStatus {
 	if p.config == nil || !p.config.Enabled {
 		return reconcile.NewResourceStatus(reconcile.SyncStatusUnknown, reconcile.HealthSuspended)
 	}
-	if p.sec.password == "" {
+	if p.sec.get() == "" {
 		s := reconcile.NewResourceStatus(reconcile.SyncStatusUnknown, reconcile.HealthDegraded)
 		s.Message = PasswordEnv + " not set"
 		return s
