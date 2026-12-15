@@ -225,10 +225,16 @@ func (s *Server) registerApprovalRoutes(mux *http.ServeMux) {
 // approvalDevice authenticates the caller as a live, approval-capable paired
 // device and returns the link and the principal it resolves to.
 func (s *Server) approvalDevice(w http.ResponseWriter, r *http.Request) (*ShareLink, approval.Principal, bool) {
+	return s.approvalDeviceFor(w, oauthConsentPublicCredential(r)) // header credential, else the paired screen's cookie
+}
+
+// approvalDeviceFor is approvalDevice for a credential the caller already
+// took from the request (the public page takes it its own, stricter way;
+// serve_approval_public.go). The one device rule for both surfaces.
+func (s *Server) approvalDeviceFor(w http.ResponseWriter, token string) (*ShareLink, approval.Principal, bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-	token := oauthConsentPublicCredential(r) // header credential, else the paired screen's cookie
 	if token == "" {
 		writeJSONError(w, http.StatusUnauthorized, "missing_device_credential",
 			GrantHeaderName+" (a paired-device credential) is required")
@@ -360,7 +366,7 @@ func (s *Server) handleApprovalCard(w http.ResponseWriter, r *http.Request) {
 		c.CSRF = st.csrf(h.ID, h.ContentHash, l.LinkID, st.now().Add(approvalCSRFTTL))
 	}
 	if strings.Contains(r.Header.Get("Accept"), "text/html") {
-		s.writeApprovalPage(w, c)
+		s.writeApprovalPage(w, c, approvalPrefix)
 		return
 	}
 	writeJSONResp(w, http.StatusOK, c)
@@ -384,6 +390,15 @@ func (s *Server) handleApprovalAnswer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.approvalAnswerAs(w, r, l, p)
+}
+
+// approvalAnswerAs is the one answer implementation, for an authenticated,
+// approval-capable device l (principal p): the loopback route and the public
+// page both end here. It rate-limits per device, decodes the body (no unknown
+// fields), checks the CSRF token against the hold's own content hash and the
+// device, re-checks the device, and calls Broker.Answer.
+func (s *Server) approvalAnswerAs(w http.ResponseWriter, r *http.Request, l *ShareLink, p approval.Principal) {
 	st := s.approvalState()
 	if !st.lim.allow(l.IntegrityHash) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(oauthConsentAnswerWindow/time.Second)))
@@ -485,8 +500,10 @@ type approvalPageData struct {
 
 // writeApprovalPage renders one hold for the owner. Every value is escaped by
 // html/template; the script (nonce'd, the only one the CSP allows) reads the
-// card from data attributes and posts the chosen option as JSON.
-func (s *Server) writeApprovalPage(w http.ResponseWriter, c approvalCard) {
+// card from data attributes and posts the chosen option as JSON to
+// answerBase + id + "/answer" (answerBase is the surface's own prefix:
+// /v1/approvals/ on loopback, /approvals/ on the public page).
+func (s *Server) writeApprovalPage(w http.ResponseWriter, c approvalCard, answerBase string) {
 	var pretty bytes.Buffer
 	if err := json.Indent(&pretty, c.Request, "", "  "); err != nil {
 		pretty.Write(c.Request)
@@ -497,9 +514,10 @@ func (s *Server) writeApprovalPage(w http.ResponseWriter, c approvalCard) {
 	var buf bytes.Buffer
 	if err := approvalPageTmpl.Execute(&buf, struct {
 		approvalPageData
-		Nonce string
-		Style template.HTML
-	}{approvalPageData{c, pretty.String()}, nonce, template.HTML(oauthPageStyle)}); err != nil {
+		Nonce      string
+		Style      template.HTML
+		AnswerBase string
+	}{approvalPageData{c, pretty.String()}, nonce, template.HTML(oauthPageStyle), answerBase}); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal_error", "the page could not be rendered")
 		return
 	}
@@ -513,7 +531,7 @@ var approvalPageTmpl = template.Must(template.New("approval").Parse(`<!doctype h
 	`<p class="dim">Request {{.HoldID}}, session {{.SessionID}}, state {{.State}}, expires {{.ExpiresAt}}.</p>` +
 	`<p>Content hash (what you answer is bound to exactly this):</p><p><code>{{.ContentHash}}</code></p>` +
 	`<details open><summary>The request, exactly as the agent sent it</summary><pre>{{.RequestPretty}}</pre></details>` +
-	`<div id="hold" data-id="{{.HoldID}}" data-hash="{{.ContentHash}}" data-csrf="{{.CSRF}}">` +
+	`<div id="hold" data-id="{{.HoldID}}" data-hash="{{.ContentHash}}" data-csrf="{{.CSRF}}" data-answer="{{.AnswerBase}}">` +
 	`{{if .CSRF}}{{range .Options}}<p><button data-option="{{.OptionID}}">{{.Name}}</button> <span class="dim">{{.Kind}} ({{.OptionID}})</span></p>{{end}}` +
 	`{{else}}<p>This request is no longer waiting; nothing can be answered here.</p>{{end}}</div>` +
 	`<p id="line" class="dim"></p>` +
@@ -523,7 +541,7 @@ for(const b of box.querySelectorAll("button[data-option]")){
   b.onclick=async()=>{
     line.textContent="Sending…";
     let r;
-    try{ r=await fetch("/v1/approvals/"+encodeURIComponent(box.dataset.id)+"/answer",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",cache:"no-store",
+    try{ r=await fetch(box.dataset.answer+encodeURIComponent(box.dataset.id)+"/answer",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",cache:"no-store",
       body:JSON.stringify({content_hash:box.dataset.hash,option_id:b.dataset.option,csrf:box.dataset.csrf})}); }
     catch(e){ line.textContent="Could not reach the kernel. Try again."; return; }
     let j={}; try{ j=await r.json(); }catch(e){}
