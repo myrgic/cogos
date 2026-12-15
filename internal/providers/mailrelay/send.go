@@ -2,6 +2,7 @@ package mailrelay
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,10 @@ type SendRequest struct {
 	To      []string `json:"to"`
 	Subject string   `json:"subject"`
 	Body    string   `json:"body"`
+
+	// caller is filled by SendHandler from the verified grant, never from
+	// the request body.
+	caller map[string]string
 }
 
 // SendResult names the record entry.
@@ -38,7 +43,7 @@ const maxRecipients = 5
 
 // Send records the mail in the ledger, then sends it. If the record write
 // fails, nothing is sent.
-func (p *Provider) Send(ctx context.Context, req SendRequest) (SendResult, error) {
+func (p *Provider) Send(ctx context.Context, req SendRequest) (res SendResult, err error) {
 	cfg := p.currentConfig()
 	if cfg == nil || !cfg.Enabled {
 		return SendResult{}, ErrDisabled
@@ -80,6 +85,14 @@ func (p *Provider) Send(ctx context.Context, req SendRequest) (SendResult, error
 	if !p.sends.allow(p.now(), cfg.sendsPerHour()) {
 		return SendResult{}, ErrRateLimited
 	}
+	// The slot counts only once the send reaches SMTP; a send stopped
+	// before that (the record failed) hands it back.
+	reachedSMTP := false
+	defer func() {
+		if !reachedSMTP {
+			p.sends.release()
+		}
+	}()
 	id := "mail-" + uuid.NewString()
 	record := map[string]interface{}{
 		"id":       id,
@@ -89,16 +102,21 @@ func (p *Provider) Send(ctx context.Context, req SendRequest) (SendResult, error
 		"subject":  subject,
 		"body":     req.Body,
 	}
+	if req.caller != nil {
+		record["caller"] = req.caller
+	}
 	if err := p.emit(EventMessageSending, record); err != nil {
 		return SendResult{}, fmt.Errorf("record before send failed, not sent: %w", err)
 	}
 	msg := buildMessage(cfg.From, cfg.FromName, to, subject, req.Body, id, p.now())
-	err := p.sender.send(ctx, outbound{
+	reachedSMTP = true
+	err = p.sender.send(ctx, outbound{
 		host: cfg.host(), port: cfg.port(),
 		user: cfg.From, password: p.sec.password,
 		from: cfg.From, to: to, data: msg,
 	})
 	if err != nil {
+		err = scrubSecret(err, cfg.From, p.sec.password)
 		if rerr := p.emit(EventMessageFailed, map[string]interface{}{"id": id, "error": err.Error()}); rerr != nil {
 			slog.Warn("mail-relay: record failed send", "id", id, "err", rerr)
 		}
@@ -124,6 +142,12 @@ func (p *Provider) SendHandler() http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request: " + err.Error()})
 			return
 		}
+		p.mu.Lock()
+		resolve := p.caller
+		p.mu.Unlock()
+		if resolve != nil {
+			req.caller = resolve(r)
+		}
 		res, err := p.Send(r.Context(), req)
 		switch {
 		case err == nil:
@@ -144,4 +168,28 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// scrubSecret takes the password, and the AUTH PLAIN payload that carries
+// it, out of an error's text before the error is recorded or returned. A
+// server may echo what it was sent.
+func scrubSecret(err error, user, password string) error {
+	if err == nil || password == "" {
+		return err
+	}
+	msg := err.Error()
+	plain := "\x00" + user + "\x00" + password
+	for _, s := range []string{
+		base64.StdEncoding.EncodeToString([]byte(plain)),
+		base64.RawStdEncoding.EncodeToString([]byte(plain)),
+		base64.StdEncoding.EncodeToString([]byte(password)),
+		base64.RawStdEncoding.EncodeToString([]byte(password)),
+		password,
+	} {
+		msg = strings.ReplaceAll(msg, s, "<redacted>")
+	}
+	if msg == err.Error() {
+		return err
+	}
+	return errors.New(msg)
 }

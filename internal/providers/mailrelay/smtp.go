@@ -62,7 +62,8 @@ func (s *smtpSender) send(ctx context.Context, m outbound) error {
 	}
 	defer c.Close()
 	if err := c.Auth(smtp.PlainAuth("", m.user, m.password, m.host)); err != nil {
-		// The server's reply is safe to surface; the password is never in it.
+		// A server may echo the AUTH payload; Send scrubs it before the
+		// error is recorded.
 		return fmt.Errorf("smtp auth: %w", err)
 	}
 	if err := c.Mail(m.from); err != nil {

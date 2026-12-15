@@ -12,12 +12,14 @@
 // reconcile provider registry and declared in .cog/config/mail-relay.yaml
 // because the declared-observables layer has no kernel code yet. When it
 // lands, the plane moves there and every INTERIM(declared-observables)
-// marker is removed (tracked as board task 239).
+// marker is removed. Spec: docs/rfc-drafts/relay-planes-slack-and-mail.md
+// (board task 239 tracks the layer).
 package mailrelay
 
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -50,11 +52,18 @@ const (
 	EventMessageFailed  = "mail.message.failed"
 )
 
+// INTERIM(declared-observables): registered as a reconcile provider until the
+// declared-observables layer exists. Spec:
+// docs/rfc-drafts/relay-planes-slack-and-mail.md.
 func init() {
 	reconcile.RegisterProvider(Type, NewProvider())
 }
 
 // Config is the declared shape of .cog/config/mail-relay.yaml.
+//
+// INTERIM(declared-observables): this file is the plane's declaration until
+// the declared-observables layer gives it a home. Spec:
+// docs/rfc-drafts/relay-planes-slack-and-mail.md.
 type Config struct {
 	// Enabled is true only when the file was found; an absent file leaves
 	// the plane Suspended.
@@ -160,16 +169,35 @@ type Provider struct {
 	sender sender
 	sends  *rateWindow
 	now    func() time.Time
+	// caller names who asked for a send, from the request's verified grant.
+	// Installed by internal/providers/all.
+	caller func(*http.Request) map[string]string
 }
 
 // NewProvider returns a Provider with production defaults.
+//
+// The password is read from the environment and unset here, at construction,
+// which for the registered provider is package init: before main runs and
+// before the kernel starts any child process. Reading it once here also means
+// later reads (Health, Send) see a value that never changes.
 func NewProvider() *Provider {
-	return &Provider{
+	p := &Provider{
 		sec:    &secret{},
 		sender: &smtpSender{},
 		sends:  &rateWindow{window: time.Hour},
 		now:    time.Now,
 	}
+	p.sec.load()
+	return p
+}
+
+// SetCallerResolver installs how a send request names its caller. The
+// resolver must read only verified request state (the grant the kernel's
+// gate checked), never a caller-supplied field.
+func (p *Provider) SetCallerResolver(f func(*http.Request) map[string]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.caller = f
 }
 
 // SetEventSink installs the kernel event path. Without it the plane records
@@ -333,4 +361,13 @@ func (r *rateWindow) allow(now time.Time, limit int) bool {
 	}
 	r.times = append(r.times, now)
 	return true
+}
+
+// release hands back the newest slot, for a send that never reached SMTP.
+func (r *rateWindow) release() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n := len(r.times); n > 0 {
+		r.times = r.times[:n-1]
+	}
 }
