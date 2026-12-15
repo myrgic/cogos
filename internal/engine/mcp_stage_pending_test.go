@@ -665,6 +665,11 @@ func TestStagePendingTitle(t *testing.T) {
 		"go https:login.example.com/cb?code=abc123": "go https://login.example.com/…",
 		"go HTTPS:login.example.com/cb?code=abc123": "go HTTPS://login.example.com/…",
 		"go x-https:login.example.com/cb?code=abc":  "go x-https://login.example.com/…",
+		// Words that only end in a scheme name are not URL words.
+		"Status: Views: 3 news: 2": "Status: Views: 3 news: 2",
+		"Rows: 4 Shows:x":          "Rows: 4 Shows:x",
+		"Use https: always":        "Use https: always",
+		"via http: plain":          "via http: plain",
 		// Prose punctuation right after a bare host keeps the host.
 		"Visit https://example.com, then stop": "Visit https://example.com, then stop",
 		"see (https://example.com)":            "see (https://example.com)",

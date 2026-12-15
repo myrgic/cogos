@@ -255,9 +255,11 @@ var (
 	// stagePendingSchemeRe finds the leftmost URL scheme in a word, wherever
 	// it starts (after a '-', a digit or a '.' too): a letter and one or more
 	// scheme characters, then ':' and a '/' or '\'; or one of the schemes a
-	// browser reads with no slash at all ("https:host/path"), then ':'. One
-	// letter is left alone, so a Windows drive ("C:\") is not a scheme.
-	stagePendingSchemeRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]+):[/\\]|(https?|wss?|ftp):`)
+	// browser reads with no slash at all ("https:host/path"), not right after
+	// a letter ("Views:", "news:") and with something after its ':' (a bare
+	// "https:" in prose is left alone). One letter is left alone, so a
+	// Windows drive ("C:\") is not a scheme.
+	stagePendingSchemeRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]+):[/\\]|(?:^|[^a-z])(https?|wss?|ftp):.`)
 	// stagePendingHostRe is a strict host at the start of what follows
 	// "scheme://": letters, digits, '.' and '-', or a bracketed IPv6
 	// address, then an optional ":port" of digits. It may match nothing.
@@ -326,8 +328,9 @@ func stagePendingMixed(s string) bool {
 //     are dropped (oauthCleanText).
 //  2. A space-free word that holds a scheme anywhere (stagePendingSchemeRe:
 //     two or more scheme characters, then ':' and '/' or '\', so "https://",
-//     "https:/", "https:\"; or http, https, ws, wss or ftp then ':' alone, as
-//     a browser reads "https:host") is a URL word; no other word is. The
+//     "https:/", "https:\"; or http, https, ws, wss or ftp then ':' and
+//     anything, not right after a letter, as a browser reads "https:host")
+//     is a URL word; no other word is. The
 //     leftmost scheme counts, and everything after its host is judged. If a URL word
 //     holds '\' or '@' anywhere, the whole word becomes "…". Otherwise at
 //     most two '/' after the ':' are skipped and a strict host is read
