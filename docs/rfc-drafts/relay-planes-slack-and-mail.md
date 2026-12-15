@@ -41,9 +41,23 @@ kernel observes and projects into. It is never the record.
   owner's paired device.
 - **Declared scope.** Only declared channels are observed or posted to, and
   only declared recipients are mailed.
-- **Secrets.** Tokens and passwords reach the kernel only as environment
-  variables rendered from the vault at service start, are read once at
-  package init and unset, and never appear in records or errors.
+- **Secrets.** The vault is the holder. A plane's tokens reach the kernel
+  in one of two ways, and never appear in argv, logs, records or errors:
+  - an environment variable rendered at service start, read once at package
+    init and unset (this wins when set);
+  - otherwise the plane reads the vault item its yaml names
+    (`bot_token_item`, `app_token_item`, `password_item`) through the node's
+    vault CLI, `scripts/cog-vault.py get <item>`, which unlocks from the node
+    identity, so the kernel holds no vault token. Which items a plane may
+    name is fixed in its code, not its yaml: the Slack plane only `slack/*`,
+    the mail plane only `cog-gmail-*`. If the read fails the plane runs
+    without that secret (it fails closed: no listener, sends refused) and
+    tries again after two minutes.
+  The second way means a new plane needs no new line in the node's
+  env-render script, which today can only be changed by an edit the owner
+  approves. It does not widen what the kernel process could already read as
+  its own user; the per-plane prefix guards against a yaml naming another
+  plane's item.
 
 ## 3. Replay and dedupe (Slack)
 

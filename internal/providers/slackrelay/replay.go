@@ -171,7 +171,7 @@ const (
 // only, so thread replies sent while disconnected are not recovered here.
 func (p *Provider) gapFill(ctx context.Context) {
 	cfg := p.currentConfig()
-	if cfg == nil || !cfg.Enabled || p.sec.botToken == "" || p.replay == nil {
+	if cfg == nil || !cfg.Enabled || p.sec.bot() == "" || p.replay == nil {
 		return
 	}
 	names := make([]string, 0, len(cfg.Channels))
@@ -201,7 +201,7 @@ func (p *Provider) fillChannel(ctx context.Context, cfg *Config, channel, name, 
 	var msgs []historyMessage
 	cursor := ""
 	for page := 0; page < historyMaxPages; page++ {
-		res, err := p.api.conversationsHistory(ctx, p.sec.botToken, channel, oldest, cursor, historyPageLimit)
+		res, err := p.api.conversationsHistory(ctx, p.sec.bot(), channel, oldest, cursor, historyPageLimit)
 		if err != nil {
 			return 0, err
 		}

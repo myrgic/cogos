@@ -48,7 +48,9 @@ func (p *Provider) Post(ctx context.Context, req PostRequest) (PostResult, error
 		return PostResult{}, ErrDisabled
 	}
 	p.sec.load()
-	if p.sec.botToken == "" {
+	p.fillFromVault(ctx, cfg)
+	bot := p.sec.bot()
+	if bot == "" {
 		return PostResult{}, ErrNoBotToken
 	}
 	channelID, channelName, err := cfg.resolveChannel(req.Channel)
@@ -97,7 +99,7 @@ func (p *Provider) Post(ctx context.Context, req PostRequest) (PostResult, error
 		return PostResult{}, fmt.Errorf("record before send failed, not sent: %w", err)
 	}
 	posted = true
-	ts, err := p.api.postMessage(ctx, p.sec.botToken, postMessage{Channel: channelID, Text: text, ThreadTS: req.ThreadTS})
+	ts, err := p.api.postMessage(ctx, bot, postMessage{Channel: channelID, Text: text, ThreadTS: req.ThreadTS})
 	if err != nil {
 		if rerr := p.emit(EventMessageFailed, map[string]interface{}{"id": id, "channel": channelID, "error": err.Error()}); rerr != nil {
 			slog.Warn("slack-relay: record failed send", "id", id, "err", rerr)
