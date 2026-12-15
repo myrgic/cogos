@@ -35,8 +35,9 @@ kernel observes and projects into. It is never the record.
   on that surface. A seat named inside a message (the `cog-relay: 1`
   envelope) is a claim. Outbound records carry the caller's verified grant
   (`grant_id`, `surface`, `actor`). The HTTP routes refuse to send when no
-  caller resolver is installed, so every send over HTTP names who asked; a
-  send from code inside the kernel is recorded with
+  caller resolver is installed, and refuse with 403 when the resolver finds
+  no verified grant on the request, so every send over HTTP names who
+  asked; only a send from code inside the kernel is recorded with
   `"caller": {"kind": "in-process"}`.
 - **No authority.** Nothing that arrives on a plane approves anything. A Slack
   button press is recorded as `slack.action.received` with
@@ -71,7 +72,9 @@ kernel observes and projects into. It is never the record.
 
 ## 3. Replay and dedupe (Slack)
 
-- A message is named by channel + `ts`, its `dedupe_key`.
+- A message is named by channel + `ts`, its `dedupe_key`. A reaction is
+  named by its Slack event id; one that arrives with no event id is named by
+  channel, item `ts`, user, reaction and `event_ts`.
 - The kernel record decides what was recorded. Before the listener first
   connects, the plane reads its own `slack.message.received` and
   `slack.reaction.received` records of the last seven days back from the
@@ -88,11 +91,21 @@ kernel observes and projects into. It is never the record.
   any repeat by `dedupe_key`.
 - On every (re)connect the plane reads `conversations.history` after each
   channel's cursor and records what it missed, oldest first, with
-  `"via": "history"`. Live records carry `"via": "socket"`. The cursors are
+  `"via": "history"`. Live records carry `"via": "socket"`. A channel the
+  plane has never seen starts at the hello less one minute. The cursors are
   frozen at the hello, before the next frame is handled: a live message
   that arrives during the fill does not move its channel's cursor, and the
-  cursor moves only when that channel's fill has succeeded. After a failed
-  fill the next connect starts from the same place again.
+  cursor moves only when every fill running on that channel has finished
+  and the last one succeeded. After a failed fill the next connect starts
+  from the same place again.
+- Each fill ends in a `slack.listener.state` record, `gap-filled` or
+  `gap-fill-failed`, naming the channel, `from`, `upto`, how many messages
+  it recorded and whether it stopped at the page limit (ten pages of 200,
+  `truncated`). The freeze is kept in `state.json` and in these records, so
+  a gap that was not filled survives a restart: the rebuild from the ledger
+  takes each channel's newest fill outcome, and a failure freezes the
+  channel at its `from` again, ahead of the newer live messages that would
+  otherwise have moved the cursor past it.
 - Known gap: `conversations.history` returns top-level messages only, so
   thread replies sent while the kernel was down are not recovered.
 

@@ -34,8 +34,8 @@ type listener struct {
 	report   func(state, detail string)
 	// onHello runs on the read loop at each hello, before the next frame is
 	// handled; what it returns is passed to onConnect, which runs off the loop.
-	onHello   func() map[string]string
-	onConnect func(ctx context.Context, from map[string]string)
+	onHello   func() fillPlan
+	onConnect func(ctx context.Context, plan fillPlan)
 
 	mu  sync.Mutex
 	st  string
@@ -117,12 +117,12 @@ func (l *listener) session(ctx context.Context) (connected bool, err error) {
 		case "hello":
 			connected = true
 			l.setState("connected", "")
-			var from map[string]string
+			var plan fillPlan
 			if l.onHello != nil {
-				from = l.onHello()
+				plan = l.onHello()
 			}
 			if l.onConnect != nil {
-				go l.onConnect(ctx, from)
+				go l.onConnect(ctx, plan)
 			}
 		case "disconnect":
 			_ = conn.Close(websocket.StatusNormalClosure, "")

@@ -132,14 +132,34 @@ func TestGapFillRecordsMissedMessages(t *testing.T) {
 	}
 }
 
-func TestGapFillSkipsChannelWithNoCursor(t *testing.T) {
-	called := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
-	defer srv.Close()
-	p, _ := providerAt(t, t.TempDir(), srv.URL)
+// A channel with no cursor starts at the hello, less a margin, and is filled
+// from there, so its downtime is covered from its first connect on. The
+// outcome carries upto, which a rebuild uses when state.json is gone.
+func TestFreshChannelStartsAtHello(t *testing.T) {
+	var oldest []string
+	fail := false
+	srv := historyServer(t, &fail, &oldest, nil)
+	root := t.TempDir()
+	p, s := providerAt(t, root, srv.URL)
+	now := time.Unix(1000, 0)
+	p.now = func() time.Time { return now }
 	p.gapFill(context.Background(), p.beginGapFill())
-	if called {
-		t.Fatal("gap fill called history with no cursor to start from")
+	if len(oldest) != 1 || oldest[0] != "940.000000" {
+		t.Fatalf("fresh channel filled from %v, want 940.000000", oldest)
+	}
+	if got := p.replay.Cursors["C1"]; got != "940.000000" {
+		t.Fatalf("cursor %q", got)
+	}
+
+	// Restart with no state file and no message on record: the cursor
+	// comes back from the fill outcome's upto.
+	p.replay.flush()
+	_ = os.Remove(filepath.Join(root, ".cog", "run", "slack-relay", "state.json"))
+	p2, _ := providerAt(t, root, srv.URL)
+	p2.SetRecordReader(ledgerReader(s))
+	p2.seedReplay()
+	if got := p2.replay.Cursors["C1"]; got != "940.000000" {
+		t.Fatalf("cursor after restart %q, want 940.000000", got)
 	}
 }
 
