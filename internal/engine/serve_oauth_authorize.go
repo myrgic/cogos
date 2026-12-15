@@ -548,7 +548,7 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		oauthAuthorizeError(w, r, http.StatusServiceUnavailable, "temporarily_unavailable", "stage unreachable: the approval request could not be delivered")
 		return
 	}
-	slog.Info("oauth: authorization request pending", "request_id", req.id, "client_id", req.clientID, "user_code", req.userCode)
+	slog.Info("oauth: authorization request pending", "request_id", req.id, "client_id", req.clientID)
 
 	w.Header().Set("Cache-Control", "no-store")
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {

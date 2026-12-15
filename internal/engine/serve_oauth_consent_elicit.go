@@ -89,6 +89,16 @@ func (s *Server) oauthElicitationApprover(grantID string) (*OAuthGrant, bool) {
 	if g.Consent.ApprovedVia != OAuthApprovedViaPairedDevice || !g.ApproverDeviceLive(s.shareLinks) {
 		return nil, false // no chaining: the approving grant itself came from a live paired device
 	}
+	// The label alone proves nothing (a gated route can record paired-device
+	// with any device hash), so hold the device to the paired page's own rule:
+	// a live owner-role device whose pairing reaches approval.root_devices.
+	if s.shareLinks == nil {
+		return nil, false
+	}
+	dev, ok := s.shareLinks.ResolveHash(g.Consent.ApproverDevice)
+	if !ok || !oauthConsentDeviceLive(dev) || !s.ownerDeviceTrusted(dev) {
+		return nil, false
+	}
 	return g, true
 }
 

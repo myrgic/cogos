@@ -90,6 +90,92 @@ func TestOAuthElicitConsent_ApproveWithCode(t *testing.T) {
 	}
 }
 
+// grantOnDevice is connectorGrant with a device of its own, paired with the
+// given role and, if root, listed in approval.root_devices.
+func grantOnDevice(t *testing.T, env *oauthAuthzEnv, hash, role string, root bool) *OAuthGrant {
+	t.Helper()
+	l, err := env.srv.shareLinks.Import(ShareLinkImport{
+		Kind: ShareLinkKindDevice, Surface: "stage/device/" + hash[:8], Actor: oauthActor, Role: role,
+		Scope: []string{"stage:device"}, IntegrityHash: hash,
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root {
+		env.srv.cfg.ApprovalRootDevices = append(env.srv.cfg.ApprovalRootDevices, l.LinkID)
+	}
+	g, err := env.srv.oauth.CreateGrant(OAuthGrantInput{
+		ClientID: stageOAuthClaudeAIClient, Actor: oauthActor, Delegate: oauthDelegate,
+		Scope: []string{OAuthScopeMCPConnector}, Resource: testResource,
+		Consent: OAuthConsent{RequestID: "req-" + hash[:8], ApprovedVia: OAuthApprovedViaPairedDevice, ApproverDevice: hash},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+// The paired-device label is not enough: the approving device must pass the
+// paired page's own rule (owner role, pairing reaching a root).
+func TestOAuthElicitConsent_ApproverDeviceMustBeTrustedOwner(t *testing.T) {
+	env := newElicitConsentEnv(t, true)
+	guest := grantOnDevice(t, env, strings.Repeat("b", 64), "guest", true)
+	notRoot := grantOnDevice(t, env, strings.Repeat("c", 64), "owner", false)
+	res := env.startFlow(t)
+	for name, g := range map[string]*OAuthGrant{"guest device": guest, "owner device off the roots": notRoot} {
+		if _, ok := env.srv.oauthElicitationApprover(g.GrantID); ok {
+			t.Errorf("%s admitted as an approver", name)
+		}
+		if _, err := env.srv.oauthConsentAnswerByGrant(g.GrantID, res.RequestID, "approve", res.UserCode); err != errOAuthElicitNotAllowed {
+			t.Errorf("%s answer = %v, want not allowed", name, err)
+		}
+	}
+	if env.reqStatus(res.RequestID) != oauthReqPending {
+		t.Error("an untrusted approver changed the request")
+	}
+	trusted := grantOnDevice(t, env, strings.Repeat("d", 64), "owner", true)
+	if _, ok := env.srv.oauthElicitationApprover(trusted.GrantID); !ok {
+		t.Error("a root owner device's grant refused")
+	}
+}
+
+// Revoking the approving connector grant ends the grants it approved, live
+// and after a ledger replay.
+func TestOAuthElicitConsent_RevokingApproverEndsWhatItApproved(t *testing.T) {
+	env := newElicitConsentEnv(t, true)
+	approver := connectorGrant(t, env, stageOAuthClaudeAIClient, OAuthApprovedViaPairedDevice)
+	bystander := connectorGrant(t, env, stageOAuthDotClient, OAuthApprovedViaPairedDevice)
+	res := env.startFlow(t)
+	if out, err := env.srv.oauthConsentAnswerByGrant(approver.GrantID, res.RequestID, "approve", res.UserCode); err != nil || out != OAuthSignInApproved {
+		t.Fatalf("answer = %q %v", out, err)
+	}
+	env.state.mu.Lock()
+	child := env.state.reqs[res.RequestID].grantID
+	env.state.mu.Unlock()
+	if _, ok := env.srv.oauth.Grant(child); !ok {
+		t.Fatal("no grant after the elicited approve")
+	}
+	if _, err := env.srv.oauth.Revoke(approver.GrantID, "test", "compromised"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := env.srv.oauth.Grant(child); ok {
+		t.Error("grant approved by a revoked connector grant is still live")
+	}
+	if _, ok := env.srv.oauth.Grant(bystander.GrantID); !ok {
+		t.Error("an unrelated grant was dropped")
+	}
+	re, err := RebuildOAuthStoreFromLedger(env.srv.cfg.WorkspaceRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := re.Grant(child); ok {
+		t.Error("replay brought back a grant whose approver was revoked")
+	}
+	if _, ok := re.Grant(bystander.GrantID); !ok {
+		t.Error("replay dropped an unrelated grant")
+	}
+}
+
 func TestOAuthElicitConsent_WrongCodeAndDecline(t *testing.T) {
 	env := newElicitConsentEnv(t, true)
 	approver := connectorGrant(t, env, stageOAuthDotClient, OAuthApprovedViaPairedDevice)

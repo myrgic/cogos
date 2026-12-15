@@ -730,6 +730,20 @@ func markRotated(old *OAuthToken, replacedBy string, now time.Time) *OAuthToken 
 // invalid_grant. The ledger already holds the revocation; tombstones are rebuilt
 // on restart from the same events.
 func (st *OAuthStore) dropGrantLocked(grantID string) {
+	st.dropOneGrantLocked(grantID)
+	// A grant approved by connector elicitation lives only as long as the
+	// connector grant that approved it: revoked, reused or expired, the
+	// dependents go with it. Replay drops them the same way from the
+	// approver's own revoked event, so no extra ledger event is needed.
+	// No chaining (oauthElicitationApprover), so one level is the whole tree.
+	for id, g := range st.grants {
+		if g.Consent.ApprovedVia == OAuthApprovedViaConnectorElicitation && g.Consent.ApproverGrant == grantID {
+			st.dropOneGrantLocked(id)
+		}
+	}
+}
+
+func (st *OAuthStore) dropOneGrantLocked(grantID string) {
 	delete(st.grants, grantID)
 	delete(st.issued, grantID)
 	for h, t := range st.tokens {

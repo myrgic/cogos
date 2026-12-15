@@ -208,7 +208,7 @@ func (m *MCPServer) stageAskSignIn(ctx context.Context, ss *mcp.ServerSession, s
 		if fctx.Err() != nil {
 			return "no answer in time; still pending"
 		}
-		return "the form could not be shown; still pending"
+		return "the form could not be shown or its answer didn't fit the form; still pending"
 	}
 	switch res.Action {
 	case "accept":
