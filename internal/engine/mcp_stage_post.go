@@ -183,7 +183,10 @@ type StageBackend struct {
 	// Pending is what list_pending reads (mcp_stage_pending.go); nil lists
 	// nothing.
 	Pending StagePendingSource
-	Now     func() time.Time
+	// Files is the room files index list_files reads (mcp_stage_files.go),
+	// read-only; nil lists nothing.
+	Files RoomFilesReader
+	Now   func() time.Time
 }
 
 type stageWiring struct {
