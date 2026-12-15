@@ -654,6 +654,22 @@ func TestStagePendingTitle(t *testing.T) {
 		"fetch http://localhost:8080/healthz":                                          "fetch http://localhost:8080/…",
 		"fetch http://[::1]:8080/cb?code=zz99":                                         "fetch http://[::1]:8080/…",
 		"see (https://example.com/a)":                                                  "see (https://example.com/…",
+		// A scheme counts wherever it starts in the word: after a '-', a
+		// digit, a '.' or a '+', and the leftmost one is judged.
+		"see -https://login.example.com/cb?code=abc123":           "see -https://login.example.com/…",
+		"1.https://login.example.com/cb?code=abc123":              "1.https://login.example.com/…",
+		"2https://login.example.com/cb?code=abc123":               "2https://login.example.com/…",
+		"+https://login.example.com/cb?code=abc123":               "+https://login.example.com/…",
+		"see -https://a.example.com/x?code=SECRET1,https://b.com": "see -https://a.example.com/…",
+		// A browser reads http, https, ws, wss and ftp with no slash at all.
+		"go https:login.example.com/cb?code=abc123": "go https://login.example.com/…",
+		"go HTTPS:login.example.com/cb?code=abc123": "go HTTPS://login.example.com/…",
+		"go x-https:login.example.com/cb?code=abc":  "go x-https://login.example.com/…",
+		// Prose punctuation right after a bare host keeps the host.
+		"Visit https://example.com, then stop": "Visit https://example.com, then stop",
+		"see (https://example.com)":            "see (https://example.com)",
+		"at https://example.com:":              "at https://example.com:",
+		"go to https://example.com.":           "go to https://example.com.",
 		// A one-slash scheme is still a URL.
 		"get https:/example.com/path?k=v": "get https://example.com/…",
 		// At most "//" is skipped: the third slash of file:/// is not a host.
@@ -664,7 +680,6 @@ func TestStagePendingTitle(t *testing.T) {
 		"go https://example.com&code=Abc123xyz":          "go …",
 		"go https://example.com%2Fcb%3Fcode%3DAbC123xyz": "go …",
 		"go https://example.com:8443x/cb":                "go …",
-		"see (https://example.com)":                      "see …",
 		`get https:/\evil.com/path?k=v`:                  "get …",
 		`go https://good.com\@evil.com/path`:             "go …",
 		"Fetch https://user:pw@api.example.com/v1":       "Fetch …",

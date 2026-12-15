@@ -252,11 +252,12 @@ func (m *MCPServer) stageListPendingText(ctx context.Context, in stageListPendin
 }
 
 var (
-	// stagePendingSchemeRe finds a URL scheme in a word: a letter and one or
-	// more scheme characters, not preceded by one, then ':' and a '/' or
-	// '\'. One letter is left alone, so a Windows drive ("C:\") is not a
-	// scheme.
-	stagePendingSchemeRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]+):[/\\]`)
+	// stagePendingSchemeRe finds the leftmost URL scheme in a word, wherever
+	// it starts (after a '-', a digit or a '.' too): a letter and one or more
+	// scheme characters, then ':' and a '/' or '\'; or one of the schemes a
+	// browser reads with no slash at all ("https:host/path"), then ':'. One
+	// letter is left alone, so a Windows drive ("C:\") is not a scheme.
+	stagePendingSchemeRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]+):[/\\]|(https?|wss?|ftp):`)
 	// stagePendingHostRe is a strict host at the start of what follows
 	// "scheme://": letters, digits, '.' and '-', or a bracketed IPv6
 	// address, then an optional ":port" of digits. It may match nothing.
@@ -282,8 +283,12 @@ func stagePendingURLWord(w string) string {
 		// (https://good.com\@evil.com): show nothing rather than guess.
 		return "…"
 	}
-	prefix, scheme := w[:si[2]], w[si[2]:si[3]]
-	rest := w[si[3]+1:]
+	g := 2 // which alternative of stagePendingSchemeRe matched
+	if si[2] < 0 {
+		g = 4
+	}
+	prefix, scheme := w[:si[g]], w[si[g]:si[g+1]]
+	rest := w[si[g+1]+1:]
 	// At most the "//" after the scheme, so "file:///etc" keeps its third
 	// slash and shows no host.
 	for n := 0; n < 2 && strings.HasPrefix(rest, "/"); n++ {
@@ -294,6 +299,10 @@ func stagePendingURLWord(w string) string {
 	switch {
 	case after == "":
 		return prefix + scheme + "://" + host
+	case strings.Trim(after, ",;:.!)]") == "":
+		// Prose punctuation after a bare host ("https://example.com, then"):
+		// it carries nothing, so the host and the punctuation stay.
+		return prefix + scheme + "://" + host + after
 	case !strings.ContainsRune("/?#", rune(after[0])):
 		// ';', '&', '%', ',', ')' or anything else right after the host:
 		// it is not a plain host, so nothing of the word is shown.
@@ -315,17 +324,21 @@ func stagePendingMixed(s string) bool {
 //
 //  1. Whitespace is folded to single spaces and control and quote characters
 //     are dropped (oauthCleanText).
-//  2. A space-free word that holds a scheme (stagePendingSchemeRe: two or
-//     more scheme characters, then ':' and '/' or '\', so "https://",
-//     "https:/", "https:\") is a URL word; no other word is. If a URL word
+//  2. A space-free word that holds a scheme anywhere (stagePendingSchemeRe:
+//     two or more scheme characters, then ':' and '/' or '\', so "https://",
+//     "https:/", "https:\"; or http, https, ws, wss or ftp then ':' alone, as
+//     a browser reads "https:host") is a URL word; no other word is. The
+//     leftmost scheme counts, and everything after its host is judged. If a URL word
 //     holds '\' or '@' anywhere, the whole word becomes "…". Otherwise at
 //     most two '/' after the ':' are skipped and a strict host is read
 //     (stagePendingHostRe: [A-Za-z0-9.-] labels or a bracketed IPv6 address,
 //     then an optional ":port" of digits). If the host is followed by
 //     nothing, the word becomes "scheme://host"; by '/', '?' or '#', it
 //     becomes "scheme://host/…" ("scheme://…" when the host is empty, as in
-//     "file:///etc/passwd"); by anything else (';', '&', '%', ')'...), the
-//     whole word becomes "…". Text before the scheme in the word is kept.
+//     "file:///etc/passwd"); by prose punctuation alone (",;:.!)]"), the
+//     host and that punctuation stay; by anything else (';jsessionid',
+//     '&', '%'...), the whole word becomes "…". Text before the scheme in
+//     the word is kept.
 //  3. Any run of 32 or more of [A-Za-z0-9_-+/=.~] becomes "…".
 //  4. Any unbroken run of 16 or more of [A-Za-z0-9+~] that has at least one
 //     ASCII letter and one digit becomes "…" (a short key such as an access
