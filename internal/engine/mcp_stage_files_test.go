@@ -159,7 +159,8 @@ func TestStageListFiles_ListsTheIndex(t *testing.T) {
 
 // A record's ts given as an ISO 8601 / RFC 3339 string is listed in the same
 // numeric form as a numeric ts (Unix seconds, an int when whole); a string
-// that is not a date, or any other type, gives no ts.
+// that is not a date, a number too large to be finite, or any other type,
+// gives no ts.
 func TestStageListFiles_StringTSConverted(t *testing.T) {
 	f := newSyncFixture(t)
 	f.importCW(syncBinding, time.Hour, "")
@@ -174,6 +175,10 @@ func TestStageListFiles_StringTSConverted(t *testing.T) {
 		{`"2026-11-08T23:20:00"`, `"ts": 1794180000`},
 		{`"yesterday"`, ``},
 		{`true`, ``},
+		// Past float64's range: +Inf/-Inf would be written as Infinity, which
+		// is not JSON, so the ts is dropped.
+		{`1e400`, ``},
+		{`-1e400`, ``},
 	}
 	var files []RoomFile
 	for i, c := range cases {

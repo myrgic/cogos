@@ -214,10 +214,16 @@ func stageFileMetaPrivate(m map[string]any) bool {
 // stageFileTS is a record's ts in the tool's numeric form (Unix seconds, an
 // int when whole, as pyValue writes a number): a JSON number as it is, or an
 // ISO 8601 / RFC 3339 string converted (a string without a zone is read as
-// UTC). ok is false for anything else, and the file then carries no ts.
+// UTC). ok is false for anything else, a non-finite number included, and
+// the file then carries no ts.
 func stageFileTS(v any) (any, bool) {
 	switch x := v.(type) {
 	case json.Number:
+		// A number past float64's range parses as ±Inf, which pyJSON would
+		// write as Infinity (not JSON): such a ts is dropped, as a non-date.
+		if f, _ := x.Float64(); math.IsInf(f, 0) || math.IsNaN(f) {
+			return nil, false
+		}
 		return pyValue(x), true
 	case string:
 		s := strings.TrimSpace(x)

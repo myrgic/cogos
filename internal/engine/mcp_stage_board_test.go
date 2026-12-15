@@ -999,7 +999,7 @@ func TestStageWriteBoard_DryRunAnswersBeforeRateCap(t *testing.T) {
 		{map[string]any{"op": "set", "item_id": ctxItem.ID, "text": "rewritten"}, stageErr(stageBoardCtxRefusal, false)},
 		{map[string]any{"op": "remove", "item_id": ctxItem.ID}, stageErr(stageBoardCtxRefusal, false)},
 		{map[string]any{"op": "done", "item_id": doneTask.ID},
-			pyJSON(pyObj{{"item_id", doneTask.ID}, {"board_rev", cur}, {"summary", "already done on the board; nothing was written"}})},
+			pyJSON(pyObj{{"item_id", doneTask.ID}, {"board_rev", cur}, {"summary", "already done on the board; nothing was written"}, {"written", false}})},
 	} {
 		tc.args["binding_id"] = syncBinding
 		tc.args["board_rev"] = cur
@@ -1085,13 +1085,13 @@ func TestStageWriteBoard_DoneOnDoneWritesNothing(t *testing.T) {
 	}
 	for _, tc := range []struct{ id, state string }{{task.ID, "done"}, {q.ID, "answered"}} {
 		first := done(tc.id)
-		if _, isErr := first["error"]; isErr || first["summary"] != "marked done on the board" {
+		if _, isErr := first["error"]; isErr || first["summary"] != "marked done on the board" || first["written"] != true {
 			t.Fatalf("first done on %s = %v", tc.id, first)
 		}
 		rev, events, entries, slots := f.foldHash(), led.len(), len(f.rooms.Entries(f.kroom)), f.boardSlots()
 		again := done(tc.id)
 		if _, isErr := again["error"]; isErr || again["board_rev"] != rev || again["item_id"] != tc.id ||
-			again["summary"] != "already "+tc.state+" on the board; nothing was written" {
+			again["summary"] != "already "+tc.state+" on the board; nothing was written" || again["written"] != false {
 			t.Errorf("done again on %s = %v", tc.id, again)
 		}
 		if f.foldHash() != rev || led.len() != events || len(f.rooms.Entries(f.kroom)) != entries {
@@ -1276,5 +1276,89 @@ func TestStagePostLimiter_DropsEmptyKeys(t *testing.T) {
 	}
 	if len(l.ts) != 0 {
 		t.Errorf("limiter holds %d keys, want 0", len(l.ts))
+	}
+}
+
+// read_board's offset is an offset, not a limit: 0 is the first item, and an
+// offset past 50 pages on (pyLaxInt's 1..50 clamp once turned 0 into 1 and
+// capped every offset at 50).
+func TestStageReadBoard_OffsetNotClamped(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	chaz := RoomCaller{Actor: "chaz"}
+	const n = 60
+	ids := make([]string, n)
+	for i := range ids {
+		_, it, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "state": "queued", "text": fmt.Sprintf("task %d", i)}, chaz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = stageBoardItemPublicID(it)
+	}
+	web := seat("l")
+	for _, tc := range []struct {
+		offset any
+		want   int
+	}{{0, 0}, {"0", 0}, {1, 1}, {50, 50}, {55, 55}, {"57", 57}} {
+		p := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "limit": 1, "offset": tc.offset}))
+		items, _ := p["items"].([]any)
+		if p["total"] != float64(n) || p["offset"] != float64(tc.want) || len(items) != 1 || items[0].(map[string]any)["id"] != ids[tc.want] {
+			t.Errorf("offset %v = %v, want item %d (%s)", tc.offset, p, tc.want, ids[tc.want])
+		}
+	}
+	if p := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "offset": -3, "limit": 1})); p["offset"] != 0.0 {
+		t.Errorf("negative offset = %v, want 0", p["offset"])
+	}
+}
+
+// Every write answers written true; done on an item already done answers
+// written false (TestStageWriteBoard_DoneOnDoneWritesNothing).
+func TestStageWriteBoard_WrittenTrueOnWrites(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	add := okObj(t, "write_board", f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "add", "text": "new", "board_rev": f.foldHash()}))
+	id, _ := add["item_id"].(string)
+	if add["written"] != true || id == "" {
+		t.Fatalf("add = %v", add)
+	}
+	for _, args := range []map[string]any{{"op": "set", "item_id": id, "text": "renamed"}, {"op": "done", "item_id": id}, {"op": "remove", "item_id": id}} {
+		args["binding_id"], args["board_rev"] = syncBinding, f.foldHash()
+		if o := okObj(t, "write_board", f.writeBoard(web, args)); o["written"] != true {
+			t.Errorf("%v = %v, want written true", args["op"], o)
+		}
+	}
+}
+
+// Keys whose slots have all expired are swept, every
+// stagePostLimiterSweepEvery takes, though none of them is taken again; a key
+// with a live slot is kept and still counts.
+func TestStagePostLimiter_SweepsIdleKeys(t *testing.T) {
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	l := newStagePostLimiter(func() time.Time { return now })
+	const idle = 100
+	for i := 0; i < idle; i++ {
+		if !l.allow(fmt.Sprintf("idle-%d", i), 1) {
+			t.Fatal("take under the cap refused")
+		}
+	}
+	now = now.Add(stagePostRateWindow)
+	if !l.allow("live", 2) {
+		t.Fatal("take under the cap refused")
+	}
+	for i := 0; i < stagePostLimiterSweepEvery; i++ {
+		l.allow("busy", 1<<30)
+	}
+	for k := range l.ts {
+		if strings.HasPrefix(k, "idle-") {
+			t.Fatalf("idle key %s kept after %d takes (%d keys held)", k, stagePostLimiterSweepEvery, len(l.ts))
+		}
+	}
+	if len(l.ts["live"]) != 1 {
+		t.Errorf("live key = %v, want its one slot", l.ts["live"])
+	}
+	if !l.allow("live", 2) || l.allow("live", 2) {
+		t.Error("the live key's cap changed across the sweep")
 	}
 }
