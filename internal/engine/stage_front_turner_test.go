@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -570,6 +571,81 @@ func TestStageFrontEnsureLoadThenFresh(t *testing.T) {
 	}
 	if st := state.get("a1b2c3"); st.ACPSession != "sess-1" {
 		t.Errorf("acp session = %q, want the fresh one", st.ACPSession)
+	}
+}
+
+// ensureFrontSessions is a session factory for ensure's own paths: a load
+// returns a session with the loaded id (or loadErr), a fresh start returns
+// fresh-1, fresh-2, ... so each path's session is told apart.
+type ensureFrontSessions struct {
+	loadErr error
+	fresh   int
+	creates []HermesACPOpts
+}
+
+func (f *ensureFrontSessions) Create(_ context.Context, opts HermesACPOpts) (stageFrontSession, error) {
+	f.creates = append(f.creates, opts)
+	id := opts.Load
+	if id != "" {
+		if f.loadErr != nil {
+			return nil, f.loadErr
+		}
+	} else {
+		f.fresh++
+		id = "fresh-" + strconv.Itoa(f.fresh)
+	}
+	return &fakeFrontSession{id: id, ring: NewEventRing(id, 8)}, nil
+}
+
+// ensure itself records the room's front (noteFront), on each path that
+// opens a session: list_pending places a room's held approvals by
+// FrontSession, so a front that ensure opened but never recorded would hide
+// the room's approvals. The test calls noteFront only to seed a stale
+// front from an earlier turn; the front it checks is the one ensure records.
+func TestStageFrontEnsureRecordsFront(t *testing.T) {
+	const room = "a1b2c3"
+	for _, tc := range []struct {
+		name    string
+		saved   string // the room's ACP session in its saved state
+		stale   string // a front recorded before this ensure ("" = none)
+		loadErr error
+		want    string
+		creates int
+	}{
+		{name: "fresh create", want: "fresh-1", creates: 1},
+		{name: "load existing", saved: "sess-old", want: "sess-old", creates: 1},
+		{name: "load fails, fresh start", saved: "sess-old", stale: "sess-old",
+			loadErr: errors.New("no such session"), want: "fresh-1", creates: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := &ensureFrontSessions{loadErr: tc.loadErr}
+			tr, err := NewKernelStageFrontTurner(StageFrontTurnerConfig{Rooms: &fakeFrontRooms{}, State: &fakeFrontState{},
+				Workspace: "/ws/cog", sessions: sessions})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tr.Close)
+			if tc.stale != "" {
+				tr.noteFront(room, tc.stale) // only to stand for an earlier turn's record
+			}
+			st := StageFrontTurnState{ACPSession: tc.saved}
+			s, err := tr.ensure(context.Background(), room, &stageFrontRoomQ{}, &st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.ID() != tc.want || st.ACPSession != tc.want {
+				t.Fatalf("ensure returned %q (state %q), want %q", s.ID(), st.ACPSession, tc.want)
+			}
+			if len(sessions.creates) != tc.creates {
+				t.Errorf("creates = %+v, want %d", sessions.creates, tc.creates)
+			}
+			if id, ok := tr.FrontSession(room); !ok || id != s.ID() {
+				t.Errorf("FrontSession(%q) = %q %v, want %q (the session ensure returned)", room, id, ok, s.ID())
+			}
+			if id, ok := tr.FrontSession("other-room"); ok {
+				t.Errorf("another room reads as fronted by %q", id)
+			}
+		})
 	}
 }
 

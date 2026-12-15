@@ -647,10 +647,81 @@ func TestStagePendingTitle(t *testing.T) {
 		"":                       "permission request",
 		"\x00\x01":               "permission request",
 		"Open https://login.example.com/cb?code=abc123&state=zz now":                   "Open https://login.example.com/… now",
-		"Fetch https://user:pw@api.example.com/v1":                                     "Fetch https://api.example.com/…",
 		"Visit https://example.com":                                                    "Visit https://example.com",
 		"Use key xx-FAKE-q7Rm2Vt9Kw4Lp8Ns3Hd6Jy1Bf5Gc0Xz7Ua4Ek2Wo":                     "Use key …",
 		"curl -H Authorization: Bearer xx-FAKE-Tn3Qp8Lr5Mv1Ks9Wd4Hb7Yc2Gf6Jz0Xa8Ue3Vo": "curl -H Authorization: Bearer …",
+		"Open https://login.example.com/cb?code=x":                                     "Open https://login.example.com/…",
+		"fetch http://localhost:8080/healthz":                                          "fetch http://localhost:8080/…",
+		"fetch http://[::1]:8080/cb?code=zz99":                                         "fetch http://[::1]:8080/…",
+		"see (https://example.com/a)":                                                  "see (https://example.com/…",
+		// A scheme counts wherever it starts in the word: after a '-', a
+		// digit, a '.' or a '+', and the leftmost one is judged.
+		"see -https://login.example.com/cb?code=abc123":           "see -https://login.example.com/…",
+		"1.https://login.example.com/cb?code=abc123":              "1.https://login.example.com/…",
+		"2https://login.example.com/cb?code=abc123":               "2https://login.example.com/…",
+		"+https://login.example.com/cb?code=abc123":               "+https://login.example.com/…",
+		"see -https://a.example.com/x?code=SECRET1,https://b.com": "see -https://a.example.com/…",
+		// A browser reads http, https, ws, wss and ftp with no slash at all.
+		"go https:login.example.com/cb?code=abc123": "go https://login.example.com/…",
+		"go HTTPS:login.example.com/cb?code=abc123": "go HTTPS://login.example.com/…",
+		"go x-https:login.example.com/cb?code=abc":  "go x-https://login.example.com/…",
+		// Words that only end in a scheme name are not URL words.
+		"Status: Views: 3 news: 2": "Status: Views: 3 news: 2",
+		"Rows: 4 Shows:x":          "Rows: 4 Shows:x",
+		"Use https: always":        "Use https: always",
+		"via http: plain":          "via http: plain",
+		// Prose punctuation right after a bare host keeps the host.
+		"Visit https://example.com, then stop": "Visit https://example.com, then stop",
+		"see (https://example.com)":            "see (https://example.com)",
+		"at https://example.com:":              "at https://example.com:",
+		"go to https://example.com.":           "go to https://example.com.",
+		// A one-slash scheme is still a URL.
+		"get https:/example.com/path?k=v": "get https://example.com/…",
+		// At most "//" is skipped: the third slash of file:/// is not a host.
+		"read file:///etc/passwd": "read file://…",
+		// Anything but '/', '?', '#' or the end right after the host, or a
+		// '\' or '@' anywhere in the word: no host is shown at all.
+		"go https://example.com;jsessionid=Abc123xyz":    "go …",
+		"go https://example.com&code=Abc123xyz":          "go …",
+		"go https://example.com%2Fcb%3Fcode%3DAbC123xyz": "go …",
+		"go https://example.com:8443x/cb":                "go …",
+		`get https:/\evil.com/path?k=v`:                  "get …",
+		`go https://good.com\@evil.com/path`:             "go …",
+		"Fetch https://user:pw@api.example.com/v1":       "Fetch …",
+		// A 16+ unbroken letters-and-digits run is elided; an AWS-shaped id.
+		"use ZZZZ0123456789ABCDEF now": "use … now",
+		"id=ZZ9xQ4mT7vB2nR5kW8 done":   "id=… done",
+		// Left as they are: ordinary words, file names, short identifiers,
+		// paths, module paths, package names, numbers.
+		"write file README.md":                    "write file README.md",
+		"Should I edit README.md?":                "Should I edit README.md?",
+		"Delete main.go?":                         "Delete main.go?",
+		"See notes.txt#L10":                       "See notes.txt#L10",
+		"open index.html#section":                 "open index.html#section",
+		"mail jane.doe@acme.com":                  "mail jane.doe@acme.com",
+		"mail bob@example.com":                    "mail bob@example.com",
+		"go get github.com/myrgic/cogos":          "go get github.com/myrgic/cogos",
+		"import github.com/myrgic/cogos/engine":   "import github.com/myrgic/cogos/engine",
+		"go get golang.org/x/tools@v0.20.0":       "go get golang.org/x/tools@v0.20.0",
+		`open C:\Users\jane.doe\.config\app.toml`: `open C:\Users\jane.doe\.config\app.toml`,
+		"open C:\\Users\\me\\notes.txt":           "open C:\\Users\\me\\notes.txt",
+		"install gcc-x86_64-linux-gnu":            "install gcc-x86_64-linux-gnu",
+		"pull linux-amd64-release":                "pull linux-amd64-release",
+		"apt install python3-requests-oauthlib":   "apt install python3-requests-oauthlib",
+		"run go test ./...":                       "run go test ./...",
+		"edit internal/engine/v2/main.go":         "edit internal/engine/v2/main.go",
+		"Enter code 123456":                       "Enter code 123456",
+		"order 12345678901234567890":              "order 12345678901234567890",
+		"rename stagePendingTitleHelper":          "rename stagePendingTitleHelper",
+		"build go1.25.0 for sha256":               "build go1.25.0 for sha256",
+		"dial localhost:8080":                     "dial localhost:8080",
+		// Not caught, by design (best-effort; the approvals page has the
+		// full title): no scheme, so not a URL word.
+		"open localhost:8080/cb?code=zz99":          "open localhost:8080/cb?code=zz99",
+		"open example.com/login?token=abcd1234efgh": "open example.com/login?token=abcd1234efgh",
+		// A 32+ run is elided whatever it is (rule 3, as on main), a long
+		// module path included.
+		"edit github.com/myrgic/cogos/internal/engine": "edit …",
 	} {
 		if got := stagePendingTitle(in); got != want {
 			t.Errorf("stagePendingTitle(%q) = %q, want %q", in, got, want)

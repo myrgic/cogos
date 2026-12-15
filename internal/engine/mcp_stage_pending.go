@@ -42,9 +42,10 @@
 //
 // What an item says. Only typed fields: the hold id, the room's id, the
 // hold's created and expiry times, and its title (the ACP tool call's title,
-// cleaned, bounded and with URLs cut to their host and long token-like runs
-// elided). Never the held request body, its content hash, the options, the
-// ACP session id or any credential.
+// cleaned, bounded, with URLs cut to their host or dropped and token-like
+// runs elided; the exact rule is on stagePendingTitle). Never the held
+// request body, its content hash, the options, the ACP session id or any
+// credential.
 //
 // It is a read: no binding is minted, slid or digested, no line or ledger
 // event is written, and a hold found past its expiry is left for the broker to
@@ -120,6 +121,15 @@ type StagePendingSource interface {
 // and the door attributed it to owner (see the file header). Every other
 // caller, a model seat acting for the owner included, is false. Only the
 // door's own record is read.
+//
+// In practice the gate is the client: ClientID == stageOAuthStageWebClient,
+// taken from the grant the door admitted. For an OAuth seat the principal
+// comparison is always true today: Origin["principal"] is set from the
+// principal's Actor (stageOAuthAttribution), stageOAuthPrincipalOf admits a
+// grant only when that Actor equals oauthActor, and the broker's owner is
+// oauthActor too (serve_approval_native.go). The comparison is kept so the
+// check fails closed: if the broker owner is ever configured as anyone other
+// than the grant's actor, no caller matches and nothing is listed.
 func stageCallerIsApprovalOwner(ctx context.Context, ownerID string) bool {
 	if ownerID == "" {
 		return false
@@ -242,17 +252,113 @@ func (m *MCPServer) stageListPendingText(ctx context.Context, in stageListPendin
 }
 
 var (
-	// stagePendingURLRe is a URL in a title: kept only to its scheme and host,
-	// so a path, query or fragment (a sign-in code, a token) is not shown.
-	stagePendingURLRe = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s?#]*)[^\s]*`)
+	// stagePendingSchemeRe finds the leftmost URL scheme in a word, wherever
+	// it starts (after a '-', a digit or a '.' too): a letter and one or more
+	// scheme characters, then ':' and a '/' or '\'; or one of the schemes a
+	// browser reads with no slash at all ("https:host/path"), not right after
+	// a letter ("Views:", "news:") and with something after its ':' (a bare
+	// "https:" in prose is left alone). One letter is left alone, so a
+	// Windows drive ("C:\") is not a scheme.
+	stagePendingSchemeRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]+):[/\\]|(?:^|[^a-z])(https?|wss?|ftp):.`)
+	// stagePendingHostRe is a strict host at the start of what follows
+	// "scheme://": letters, digits, '.' and '-', or a bracketed IPv6
+	// address, then an optional ":port" of digits. It may match nothing.
+	stagePendingHostRe = regexp.MustCompile(`^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])?(?::[0-9]+)?`)
 	// stagePendingTokenRe is a long unbroken run that reads as a key or token.
 	stagePendingTokenRe = regexp.MustCompile(`[A-Za-z0-9_\-+/=.~]{32,}`)
+	// stagePendingMixedRe is a shorter key-shaped run, elided only when it
+	// mixes letters and digits (stagePendingMixed). Every other character
+	// ('/', '.', ':', '=', '-', '_' among them) ends a run, so a path, file
+	// name, version, host:port, key= or package name stays readable.
+	stagePendingMixedRe = regexp.MustCompile(`[A-Za-z0-9+~]{16,}`)
 )
 
-// stagePendingTitle is a hold's title as list_pending shows it: whitespace
-// folded to single spaces, control and quote characters dropped (oauthCleanText), URLs cut
-// to scheme and host, long token-like runs elided, at most
-// stagePendingTitleMax runes; "permission request" when nothing is left.
+// stagePendingURLWord rewrites one space-free word of a title if it holds a
+// scheme (see stagePendingTitle); otherwise it is returned unchanged.
+func stagePendingURLWord(w string) string {
+	si := stagePendingSchemeRe.FindStringSubmatchIndex(w)
+	if si == nil {
+		return w
+	}
+	if strings.ContainsAny(w, "\\@") {
+		// A browser and a reader can disagree on the host here
+		// (https://good.com\@evil.com): show nothing rather than guess.
+		return "…"
+	}
+	g := 2 // which alternative of stagePendingSchemeRe matched
+	if si[2] < 0 {
+		g = 4
+	}
+	prefix, scheme := w[:si[g]], w[si[g]:si[g+1]]
+	rest := w[si[g+1]+1:]
+	// At most the "//" after the scheme, so "file:///etc" keeps its third
+	// slash and shows no host.
+	for n := 0; n < 2 && strings.HasPrefix(rest, "/"); n++ {
+		rest = rest[1:]
+	}
+	host := stagePendingHostRe.FindString(rest)
+	after := rest[len(host):]
+	switch {
+	case after == "":
+		return prefix + scheme + "://" + host
+	case strings.Trim(after, ",;:.!)]") == "":
+		// Prose punctuation after a bare host ("https://example.com, then"):
+		// it carries nothing, so the host and the punctuation stay.
+		return prefix + scheme + "://" + host + after
+	case !strings.ContainsRune("/?#", rune(after[0])):
+		// ';', '&', '%', ',', ')' or anything else right after the host:
+		// it is not a plain host, so nothing of the word is shown.
+		return "…"
+	case host == "":
+		return prefix + scheme + "://…"
+	}
+	return prefix + scheme + "://" + host + "/…"
+}
+
+// stagePendingMixed reports whether s has both a letter and a digit.
+func stagePendingMixed(s string) bool {
+	return strings.ContainsAny(s, "0123456789") &&
+		strings.IndexFunc(s, func(r rune) bool { return r < 0x80 && unicode.IsLetter(r) }) >= 0
+}
+
+// stagePendingTitle is a hold's title as list_pending shows it. The rule is
+// best-effort, and deliberately small. In order:
+//
+//  1. Whitespace is folded to single spaces and control and quote characters
+//     are dropped (oauthCleanText).
+//  2. A space-free word that holds a scheme anywhere (stagePendingSchemeRe:
+//     two or more scheme characters, then ':' and '/' or '\', so "https://",
+//     "https:/", "https:\"; or http, https, ws, wss or ftp then ':' and
+//     anything, not right after a letter, as a browser reads "https:host")
+//     is a URL word; no other word is. The
+//     leftmost scheme counts, and everything after its host is judged. If a URL word
+//     holds '\' or '@' anywhere, the whole word becomes "…". Otherwise at
+//     most two '/' after the ':' are skipped and a strict host is read
+//     (stagePendingHostRe: [A-Za-z0-9.-] labels or a bracketed IPv6 address,
+//     then an optional ":port" of digits). If the host is followed by
+//     nothing, the word becomes "scheme://host"; by '/', '?' or '#', it
+//     becomes "scheme://host/…" ("scheme://…" when the host is empty, as in
+//     "file:///etc/passwd"); by prose punctuation alone (",;:.!)]"), the
+//     host and that punctuation stay; by anything else (';jsessionid',
+//     '&', '%'...), the whole word becomes "…". Text before the scheme in
+//     the word is kept.
+//  3. Any run of 32 or more of [A-Za-z0-9_-+/=.~] becomes "…".
+//  4. Any unbroken run of 16 or more of [A-Za-z0-9+~] that has at least one
+//     ASCII letter and one digit becomes "…" (a short key such as an access
+//     key id). Any other character, '-' and '_' included, ends a run, so
+//     "linux-amd64-release" is kept. Runs of letters alone, or digits alone,
+//     are kept.
+//  5. At most stagePendingTitleMax runes; "permission request" when nothing
+//     is left.
+//
+// What it does not catch, by design: a URL with no scheme
+// ("localhost:8080/cb?code=...", "example.com/login?token=..."), userinfo with
+// no scheme ("user:pw@host"), a percent-encoded URL with no literal scheme,
+// and short numeric codes (a 6-digit OTP), which cannot be told from ordinary
+// numbers. File names, e-mail addresses, Go module paths and Windows paths
+// are left as they are, except where rule 3 or 4 applies. The owner's
+// approvals page is the source of truth for a hold, and only the owner's own
+// stage-web seat is ever shown these titles (stageCallerIsApprovalOwner).
 func stagePendingTitle(raw string) string {
 	spaced := strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) {
@@ -261,18 +367,18 @@ func stagePendingTitle(raw string) string {
 		return r
 	}, raw)
 	t := oauthCleanText(spaced, 4*stagePendingTitleMax)
-	t = stagePendingURLRe.ReplaceAllStringFunc(t, func(u string) string {
-		m := stagePendingURLRe.FindStringSubmatch(u)
-		host := m[2]
-		if i := strings.LastIndexByte(host, '@'); i >= 0 {
-			host = host[i+1:] // never a userinfo
-		}
-		if host == "" || len(m[0]) == len(m[1])+len(m[2]) && !strings.Contains(m[2], "@") {
-			return m[1] + host
-		}
-		return m[1] + host + "/…"
-	})
+	words := strings.Split(t, " ")
+	for i, w := range words {
+		words[i] = stagePendingURLWord(w)
+	}
+	t = strings.Join(words, " ")
 	t = stagePendingTokenRe.ReplaceAllString(t, "…")
+	t = stagePendingMixedRe.ReplaceAllStringFunc(t, func(run string) string {
+		if stagePendingMixed(run) {
+			return "…"
+		}
+		return run
+	})
 	if rs := []rune(t); len(rs) > stagePendingTitleMax {
 		t = string(rs[:stagePendingTitleMax-1]) + "…"
 	}
