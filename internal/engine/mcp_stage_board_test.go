@@ -1,0 +1,743 @@
+// mcp_stage_board_test.go — native read_board and write_board: stage_sync's
+// visibility, a read that writes nothing, the board's items and one item,
+// write_board's ops through the kernel's ledger-backed board write, the
+// board_rev check (a stale rev writes nothing; of two writers on one rev one
+// lands), post_message's refusals, the caps, refusals at the door and the
+// scope as for attach_room, and the tools/list entries.
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/myrgic/cogos/internal/providers/room"
+)
+
+func (f *syncFixture) readBoard(ctx context.Context, args map[string]any) string {
+	f.t.Helper()
+	raw, _ := json.Marshal(args)
+	in, err := stageReadBoardArgs(raw)
+	if err != nil {
+		f.t.Fatalf("read_board args %s: %v", raw, err)
+	}
+	return f.m.stageReadBoardText(ctx, in)
+}
+
+func (f *syncFixture) writeBoard(ctx context.Context, args map[string]any) string {
+	f.t.Helper()
+	raw, _ := json.Marshal(args)
+	in, err := stageWriteBoardArgs(raw)
+	if err != nil {
+		f.t.Fatalf("write_board args %s: %v", raw, err)
+	}
+	return f.m.stageWriteBoardText(ctx, in)
+}
+
+func decodeObj(t *testing.T, s string) map[string]any {
+	t.Helper()
+	var o map[string]any
+	if err := json.Unmarshal([]byte(s), &o); err != nil {
+		t.Fatalf("output is not JSON: %v\n%s", err, s)
+	}
+	return o
+}
+
+// okObj decodes s and fails the test if it is a refusal.
+func okObj(t *testing.T, what, s string) map[string]any {
+	t.Helper()
+	o := decodeObj(t, s)
+	if _, isErr := o["error"]; isErr {
+		t.Fatalf("%s refused: %s", what, s)
+	}
+	return o
+}
+
+func (f *syncFixture) boardRev(ctx context.Context, binding string) string {
+	f.t.Helper()
+	rev, _ := okObj(f.t, "read_board", f.readBoard(ctx, map[string]any{"binding_id": binding}))["board_rev"].(string)
+	if rev == "" {
+		f.t.Fatal("read_board gave no board_rev")
+	}
+	return rev
+}
+
+func (f *syncFixture) foldHash() string {
+	f.t.Helper()
+	h, err := f.rooms.FoldHash(f.kroom)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return h
+}
+
+// boardLedger records every room-board ledger event the store appends.
+type boardLedger struct {
+	mu     sync.Mutex
+	events []*EventEnvelope
+}
+
+func (l *boardLedger) wire(t *testing.T, st *RoomBoardStore) {
+	st.mu.Lock()
+	st.workspaceRoot = t.TempDir()
+	st.appendEvent = func(_, _ string, env *EventEnvelope) error {
+		l.mu.Lock()
+		l.events = append(l.events, env)
+		l.mu.Unlock()
+		return nil
+	}
+	st.mu.Unlock()
+}
+
+func (l *boardLedger) len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.events)
+}
+
+func (l *boardLedger) last() *EventEnvelope {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.events[len(l.events)-1]
+}
+
+// read_board answers every binding exactly as stage_sync does: a hidden, an
+// archived or an unmapped room, a guest, an unattributed caller and an unknown
+// id get stage_sync's refusal byte for byte, before and after the flip; a
+// room stage_sync serves, read_board serves.
+func TestStageReadBoard_VisibilityMatchesStageSync(t *testing.T) {
+	v := newVisFixture(t)
+	guest := withStageAttribution(context.Background(), StageAttribution{Guest: "vroku", By: "vroku"})
+	callers := map[string]context.Context{
+		"claude-web": seat("link-web"), "Dot": dotSeat(), "claude.ai oauth": claudeOAuthSeat(),
+		"guest": guest, "unattributed": context.Background(),
+	}
+	ids := []string{"CW-9999", "KB-0000", "CW-1A2B"}
+	for py := range visRooms {
+		ids = append(ids, visBinding(py))
+	}
+	check := func(when string) {
+		served := 0
+		for name, ctx := range callers {
+			for _, id := range ids {
+				// Keep each seat under the refusal throttle's threshold.
+				v.advance(stageBindingRefusalWindow)
+				s := v.sync(ctx, map[string]any{"binding_id": id})
+				r := v.readBoard(ctx, map[string]any{"binding_id": id})
+				if _, refused := decodeObj(t, s)["error"]; refused {
+					if r != s {
+						t.Errorf("%s: %s on %s: read_board %s, stage_sync %s", when, name, id, r, s)
+					}
+					continue
+				}
+				served++
+				if o := okObj(t, "read_board", r); o["board_rev"] == "" || o["items"] == nil {
+					t.Errorf("%s: %s on %s: %s", when, name, id, r)
+				}
+			}
+		}
+		// claude-web and claude.ai: aaaa01 and cccc03; Dot: aaaa01 and dddd04.
+		if served != 6 {
+			t.Errorf("%s: %d bindings served, want 6", when, served)
+		}
+	}
+	check("pre-flip")
+	v.flip()
+	check("post-flip")
+	if got := v.readBoard(seat("link-web"), map[string]any{"binding_id": visBinding("eeee05")}); !strings.Contains(got, "room eeee05 is archived") {
+		t.Errorf("archived = %s", got)
+	}
+}
+
+// read_board shows the live items in board order, each by its stage_id when
+// it has one, cut at the inbox cap, filtered by section and paged; one item
+// by id comes with every field; its board_rev is the room's fold hash.
+func TestStageReadBoard_ItemsAndOneItem(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	long := strings.Repeat("x", stageInboxTextCap+10)
+	chaz := RoomCaller{Actor: "chaz"}
+	mk := func(fields map[string]any) string {
+		t.Helper()
+		_, it, err := f.rooms.ApplyOp(f.kroom, "create", "", fields, chaz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it.ID
+	}
+	mk(map[string]any{"stage_id": "b-aaaaaa", "section": "tasks", "state": "queued", "text": "first task", "stage_author": "cog",
+		"brief": "the whole brief", "by": `{"role":"cog"}`})
+	q := mk(map[string]any{"section": "questions", "state": "open", "text": "a question?"})
+	mk(map[string]any{"section": "tasks", "state": "running", "text": long})
+	gone := mk(map[string]any{"section": "tasks", "state": "done", "text": "archived one"})
+	if _, _, err := f.rooms.ApplyOp(f.kroom, "archive", gone, map[string]any{"closure": "done"}, chaz); err != nil {
+		t.Fatal(err)
+	}
+
+	web := seat("l")
+	got := f.readBoard(web, map[string]any{"binding_id": syncBinding})
+	o := okObj(t, "read_board", got)
+	if o["board_rev"] != f.foldHash() {
+		t.Errorf("board_rev %v, want the fold hash %s", o["board_rev"], f.foldHash())
+	}
+	items, _ := o["items"].([]any)
+	if len(items) != 3 || o["total"] != 3.0 || o["more"] != false || strings.Contains(got, "archived one") {
+		t.Fatalf("items = %s", got)
+	}
+	first := items[0].(map[string]any)
+	if first["id"] != "b-aaaaaa" || first["author"] != "cog" || first["text"] != "first task" || first["section"] != "tasks" {
+		t.Errorf("first item = %v", first)
+	}
+	if _, hasBrief := first["brief"]; hasBrief {
+		t.Errorf("a page carries the brief: %v", first)
+	}
+	if items[1].(map[string]any)["id"] != q {
+		t.Errorf("second item = %v, want the question %s", items[1], q)
+	}
+	third := items[2].(map[string]any)
+	if third["truncated"] != true || len([]rune(third["text"].(string))) != stageInboxTextCap {
+		t.Errorf("long item not cut at %d: %v", stageInboxTextCap, third["truncated"])
+	}
+	if c := o["counts"].(map[string]any); c["queued"] != 1.0 || c["running"] != 1.0 || c["done"] != 0.0 {
+		t.Errorf("counts = %v", c)
+	}
+
+	// Section filter and paging.
+	if p := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "section": "questions"})); p["total"] != 1.0 {
+		t.Errorf("questions = %v", p)
+	}
+	p := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "limit": 1, "offset": "1"}))
+	if p["count"] != 1.0 || p["offset"] != 1.0 || p["more"] != true || p["items"].([]any)[0].(map[string]any)["id"] != q {
+		t.Errorf("page 2 = %v", p)
+	}
+	if p := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "offset": 99})); p["count"] != 0.0 || p["more"] != false {
+		t.Errorf("past the end = %v", p)
+	}
+	if got := f.readBoard(web, map[string]any{"binding_id": syncBinding, "section": "nope"}); !strings.Contains(got, "section must be one of") {
+		t.Errorf("unknown section = %s", got)
+	}
+
+	// One item: every field, by its stage_id or its kernel id.
+	one := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": "b-aaaaaa"}))
+	it := one["item"].(map[string]any)
+	if it["brief"] != "the whole brief" || it["by"].(map[string]any)["role"] != "cog" || one["board_rev"] != f.foldHash() {
+		t.Errorf("item = %v", one)
+	}
+	full := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": items[2].(map[string]any)["id"]}))
+	if full["item"].(map[string]any)["text"] != long {
+		t.Error("one item's text is cut")
+	}
+	for _, id := range []string{"b-nope00", gone} {
+		if got := f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": id}); !strings.Contains(got, "no board item with id") {
+			t.Errorf("item %s = %s", id, got)
+		}
+	}
+}
+
+// read_board writes nothing: called part-way through a binding's TTL after
+// the flip (when stage_sync would slide it and record its board digest), it
+// slides nothing, records no digest, and appends no line, item or ledger
+// event, to the room store or the binding table.
+func TestStageReadBoard_WritesNothing(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	if _, _, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"text": "card"}, RoomCaller{Actor: "chaz"}); err != nil {
+		t.Fatal(err)
+	}
+	f.flip()
+	var rooms boardLedger
+	rooms.wire(t, f.rooms)
+	tbl := f.table()
+	tblEvents := 0
+	tbl.workspaceRoot = t.TempDir()
+	tbl.appendEvent = func(string, string, *EventEnvelope) error { tblEvents++; return nil }
+	before, _ := tbl.Resolve(syncBinding, ConnectorBindingCaller{})
+	entries, hash := len(f.rooms.Entries(f.kroom)), f.foldHash()
+
+	f.advance(time.Hour)
+	for _, args := range []map[string]any{{}, {"item_id": "x"}, {"section": "tasks"}, {"limit": 1, "offset": 1}} {
+		args["binding_id"] = syncBinding
+		for _, ctx := range []context.Context{seat("l"), dotSeat()} {
+			f.readBoard(ctx, args)
+		}
+	}
+	after, _ := tbl.Resolve(syncBinding, ConnectorBindingCaller{})
+	if !after.LastUsedAt.Equal(before.LastUsedAt) || after.BoardHash != before.BoardHash {
+		t.Errorf("read_board moved the binding: last use %v -> %v, digest %q -> %q", before.LastUsedAt, after.LastUsedAt, before.BoardHash, after.BoardHash)
+	}
+	if rooms.len() != 0 || tblEvents != 0 || len(f.rooms.Entries(f.kroom)) != entries || f.foldHash() != hash {
+		t.Fatalf("read_board wrote: room events %d, table events %d, entries %d -> %d", rooms.len(), tblEvents, entries, len(f.rooms.Entries(f.kroom)))
+	}
+	// The counters are wired: stage_sync, a reader that slides, moves them.
+	f.sync(seat("l"), map[string]any{"binding_id": syncBinding})
+	if tblEvents == 0 {
+		t.Error("stage_sync appended no table event: the counting handle is not wired")
+	}
+}
+
+// write_board's four ops land through the kernel's board write path: each is
+// one board.entry ledger event (the event post_message's line gets), signed
+// as the room owner, with the connector's attribution recorded as
+// information; each answers the board's new board_rev.
+func TestStageWriteBoard_OpsGoThroughTheLedger(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	var led boardLedger
+	led.wire(t, f.rooms)
+	web := seat("l")
+	rev := f.boardRev(web, syncBinding)
+
+	write := func(args map[string]any, kind string) map[string]any {
+		t.Helper()
+		args["binding_id"], args["board_rev"] = syncBinding, rev
+		n := led.len()
+		o := okObj(t, "write_board", f.writeBoard(web, args))
+		if led.len() != n+1 {
+			t.Fatalf("%v: %d ledger events, want 1", args, led.len()-n)
+		}
+		ev := led.last()
+		if ev.HashedPayload.Type != RoomEntryEventType || ev.Metadata.Source != "room-board" || ev.HashedPayload.Data["kind"] != kind {
+			t.Errorf("%v: ledger event %s %s %v, want %s board.entry from room-board", args, ev.HashedPayload.Type, ev.Metadata.Source, ev.HashedPayload.Data["kind"], kind)
+		}
+		body := ev.HashedPayload.Data["entry"].(map[string]any)["body"].(map[string]any)
+		if by, _ := body["by"].(string); by != `{"role":"claude-web","session":"sess-1"}` {
+			t.Errorf("%v: entry by = %q", args, body["by"])
+		}
+		if o["board_rev"] == rev || o["board_rev"] != f.foldHash() {
+			t.Errorf("%v: board_rev %v (was %s), want the new fold hash %s", args, o["board_rev"], rev, f.foldHash())
+		}
+		rev = o["board_rev"].(string)
+		return o
+	}
+	item := func(id string) map[string]any {
+		t.Helper()
+		return okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": id}))["item"].(map[string]any)
+	}
+
+	task := write(map[string]any{"op": "add", "text": "  ship it  "}, "item.create")["item_id"].(string)
+	if it := item(task); it["text"] != "ship it" || it["state"] != "queued" || it["section"] != "tasks" || it["author"] != "claude-web" ||
+		it["by"].(map[string]any)["session"] != "sess-1" {
+		t.Errorf("added task = %v", it)
+	}
+	write(map[string]any{"op": "set", "item_id": task, "state": "running"}, "item.set")
+	write(map[string]any{"op": "set", "item_id": task, "text": "ship it today"}, "item.set")
+	if it := item(task); it["state"] != "running" || it["text"] != "ship it today" {
+		t.Errorf("set task = %v", it)
+	}
+	write(map[string]any{"op": "done", "item_id": task}, "item.set")
+	if item(task)["state"] != "done" {
+		t.Error("done task is not done")
+	}
+	question := write(map[string]any{"op": "add", "section": "questions", "text": "which?"}, "item.create")["item_id"].(string)
+	if item(question)["state"] != "open" {
+		t.Error("a new question is not open")
+	}
+	write(map[string]any{"op": "done", "item_id": question}, "item.set")
+	if item(question)["state"] != "answered" {
+		t.Error("done question is not answered")
+	}
+	decision := write(map[string]any{"op": "add", "section": "decisions", "text": "we go"}, "item.create")["item_id"].(string)
+	if _, has := item(decision)["state"]; has {
+		t.Error("a decision got a state")
+	}
+	write(map[string]any{"op": "remove", "item_id": decision}, "item.archive")
+	if got := f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": decision}); !strings.Contains(got, "no board item") {
+		t.Errorf("removed item still read: %s", got)
+	}
+	// An item imported with a stage_id is addressed by it.
+	if _, _, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"stage_id": "b-bbbbbb", "text": "imported"}, RoomCaller{Actor: "chaz"}); err != nil {
+		t.Fatal(err)
+	}
+	rev = f.boardRev(web, syncBinding)
+	if o := write(map[string]any{"op": "set", "item_id": "b-bbbbbb", "state": "blocked"}, "item.set"); o["item_id"] != "b-bbbbbb" || item("b-bbbbbb")["state"] != "blocked" {
+		t.Errorf("stage_id write = %v", o)
+	}
+
+	// A registered client's origin is recorded on what it adds.
+	n := led.len()
+	dot := kbIDRe.FindStringSubmatch(f.attach(dotSeat(), map[string]any{"room": syncPyRoom}))
+	if dot == nil {
+		t.Fatal("Dot could not attach")
+	}
+	o := okObj(t, "write_board", f.writeBoard(dotSeat(), map[string]any{"binding_id": dot[1], "op": "add", "text": "from Dot", "board_rev": f.foldHash()}))
+	if it := item(o["item_id"].(string)); it["author"] != "connector" || it["origin"].(map[string]any)["client_id"] != "https://chatgpt.com/cog-dot" {
+		t.Errorf("Dot's item = %v", it)
+	}
+	if led.len() != n+1 {
+		t.Errorf("Dot's add appended %d room events", led.len()-n)
+	}
+
+	// post_message's line takes the same append path: one board.entry event.
+	n = led.len()
+	if got := f.m.stagePostMessageText(web, stagePostIn{BindingID: syncBinding, Text: "a note", Turn: "none"}); strings.Contains(got, "error") {
+		t.Fatalf("post = %s", got)
+	}
+	if led.len() != n+1 || led.last().HashedPayload.Type != RoomEntryEventType || led.last().HashedPayload.Data["kind"] != "line" {
+		t.Errorf("post_message's ledger event differs: %d events, last %v", led.len()-n, led.last().HashedPayload.Data["kind"])
+	}
+}
+
+// A board_rev that is not the board's is refused with the current board_rev
+// and nothing written, before and at the write. A line does not move the
+// board_rev.
+func TestStageWriteBoard_StaleRevRefusedNothingWritten(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	var led boardLedger
+	led.wire(t, f.rooms)
+	web := seat("l")
+	rev0 := f.boardRev(web, syncBinding)
+	add := func(rev, text string) map[string]any {
+		return decodeObj(t, f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "add", "text": text, "board_rev": rev}))
+	}
+	rev1, _ := add(rev0, "one")["board_rev"].(string)
+	if rev1 == "" || rev1 == rev0 {
+		t.Fatalf("first write: rev %q", rev1)
+	}
+	n, entries := led.len(), len(f.rooms.Entries(f.kroom))
+	for _, stale := range []string{rev0, "deadbeef", rev1 + " x"} {
+		o := add(stale, "two")
+		if o["retryable"] != true || o["board_rev"] != rev1 || !strings.Contains(o["error"].(string), "nothing was written") {
+			t.Errorf("stale %q = %v", stale, o)
+		}
+	}
+	if led.len() != n || len(f.rooms.Entries(f.kroom)) != entries || f.foldHash() != rev1 {
+		t.Fatalf("a stale write wrote: events %d, entries %d -> %d", led.len()-n, entries, len(f.rooms.Entries(f.kroom)))
+	}
+	// The check under the lock refuses too, with nothing written.
+	_, _, cur, err := f.rooms.ApplyBoardOp(f.kroom, rev0, "", func(*room.Item) (string, map[string]any, error) {
+		t.Error("build ran on a stale rev")
+		return "create", map[string]any{"text": "x"}, nil
+	}, RoomCaller{Admin: true})
+	if err == nil || cur != rev1 {
+		t.Errorf("ApplyBoardOp on a stale rev: %v, cur %q", err, cur)
+	}
+	// A line is not a board change.
+	f.m.stagePostMessageText(web, stagePostIn{BindingID: syncBinding, Text: "chat", Turn: "none"})
+	if f.foldHash() != rev1 {
+		t.Error("a post moved the board_rev")
+	}
+}
+
+// Of several writers holding one board_rev, exactly one lands: the check and
+// the write are one hold of the store's lock.
+func TestStageWriteBoard_ConcurrentWritersOneLands(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	rev1 := f.boardRev(web, syncBinding)
+	const writers = 8
+	var wg sync.WaitGroup
+	results := make([]map[string]any, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			raw, _ := json.Marshal(map[string]any{"binding_id": syncBinding, "op": "add", "text": fmt.Sprint("racer ", i), "board_rev": rev1})
+			in, _ := stageWriteBoardArgs(raw)
+			_ = json.Unmarshal([]byte(f.m.stageWriteBoardText(web, in)), &results[i])
+		}(i)
+	}
+	wg.Wait()
+	landed := 0
+	for _, r := range results {
+		if _, refused := r["error"]; !refused {
+			landed++
+		} else if r["board_rev"] == rev1 || r["retryable"] != true {
+			t.Errorf("a losing writer = %v", r)
+		}
+	}
+	racers := strings.Count(f.readBoard(web, map[string]any{"binding_id": syncBinding}), "racer ")
+	if landed != 1 || racers != 1 {
+		t.Errorf("%d writers landed, %d racer items on the board; want exactly one", landed, racers)
+	}
+
+	// The store's own check, with no tool pre-check in front of it: writers
+	// released together on one revision.
+	rev2 := f.foldHash()
+	start := make(chan struct{})
+	var mu sync.Mutex
+	won := 0
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, _, _, err := f.rooms.ApplyBoardOp(f.kroom, rev2, "", func(*room.Item) (string, map[string]any, error) {
+				return "create", map[string]any{"text": fmt.Sprint("store racer ", i)}, nil
+			}, RoomCaller{Admin: true})
+			if err == nil {
+				mu.Lock()
+				won++
+				mu.Unlock()
+			} else if !errors.Is(err, ErrRoomBoardRevStale) {
+				t.Errorf("store racer %d: %v", i, err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if won != 1 {
+		t.Errorf("%d store writers landed on one revision, want 1", won)
+	}
+}
+
+// write_board is refused exactly as post_message is: no binding, a hidden,
+// archived or unmapped room, a guest, an unattributed caller; before the
+// flip, the import-in-progress text. None of them writes.
+func TestStageWriteBoard_RefusedLikePostMessage(t *testing.T) {
+	v := newVisFixture(t)
+	guest := withStageAttribution(context.Background(), StageAttribution{Guest: "vroku", By: "vroku"})
+	entries := func() int {
+		n := 0
+		for _, k := range v.ids {
+			n += len(v.rooms.Entries(k))
+		}
+		return n
+	}
+	start := entries()
+	compare := func(when string, ctx context.Context, id string) {
+		t.Helper()
+		v.advance(stageBindingRefusalWindow)
+		post := v.m.stagePostMessageText(ctx, stagePostIn{BindingID: id, Text: "x", Turn: "none"})
+		v.advance(stageBindingRefusalWindow)
+		wb := v.writeBoard(ctx, map[string]any{"binding_id": id, "op": "add", "text": "x", "board_rev": "any"})
+		if wb != post {
+			t.Errorf("%s %s: write_board %s, post_message %s", when, id, wb, post)
+		}
+	}
+	web := seat("link-web")
+	// Before the flip every visible room answers the fence.
+	for _, py := range []string{"aaaa01", "cccc03"} {
+		compare("pre-flip", web, visBinding(py))
+		if got := v.writeBoard(web, map[string]any{"binding_id": visBinding(py), "op": "add", "text": "x", "board_rev": "any"}); got != stageErr(stageImportInProcess, true) {
+			t.Errorf("pre-flip %s = %s", py, got)
+		}
+	}
+	v.flip()
+	for _, id := range []string{"CW-9999", "KB-0000", "", visBinding("bbbb02"), visBinding("dddd04"), visBinding("eeee05"), visBinding("ffff06")} {
+		compare("claude-web", web, id)
+	}
+	compare("Dot", dotSeat(), visBinding("cccc03"))
+	compare("guest", guest, visBinding("aaaa01"))
+	compare("unattributed", context.Background(), visBinding("aaaa01"))
+	if got := v.writeBoard(web, map[string]any{"binding_id": visBinding("eeee05"), "op": "add", "text": "x", "board_rev": "any"}); !strings.Contains(got, "is archived") {
+		t.Errorf("archived = %s", got)
+	}
+	if got := entries(); got != start {
+		t.Errorf("refused writes stored %d entries", got-start)
+	}
+}
+
+// Arguments: one field per set, sections and states checked, b-ctx left
+// alone, text capped at 2000 characters, and a rate cap of its own.
+func TestStageWriteBoard_ArgumentsAndCaps(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	chaz := RoomCaller{Actor: "chaz"}
+	if _, _, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"stage_id": stageCtxItemID, "text": "context"}, chaz); err != nil {
+		t.Fatal(err)
+	}
+	_, pin, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "pinned", "text": "a link"}, chaz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "text": "a task"}, chaz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(args map[string]any) string {
+		args["binding_id"] = syncBinding
+		if _, ok := args["board_rev"]; !ok {
+			args["board_rev"] = f.foldHash()
+		}
+		return f.writeBoard(web, args)
+	}
+	hash := f.foldHash()
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"op": "nope"}, `op must be \"add\", \"set\", \"done\" or \"remove\"`},
+		{map[string]any{"op": "add", "text": "x", "board_rev": " "}, "board_rev required"},
+		{map[string]any{"op": "add", "text": "  "}, "text required"},
+		{map[string]any{"op": "add", "text": "x", "item_id": task.ID}, "takes no item_id"},
+		{map[string]any{"op": "add", "text": "x", "section": "nope"}, "section must be one of"},
+		{map[string]any{"op": "add", "text": "x", "state": "answered"}, "is not a task state"},
+		{map[string]any{"op": "add", "text": "x", "section": "pinned", "state": "open"}, "a pinned item takes no state"},
+		{map[string]any{"op": "add", "text": strings.Repeat("é", stageBoardTextMax+1)}, "text too long"},
+		{map[string]any{"op": "set", "item_id": task.ID}, "pass text or state, not both"},
+		{map[string]any{"op": "set", "item_id": task.ID, "text": "a", "state": "done"}, "pass text or state, not both"},
+		{map[string]any{"op": "set", "item_id": task.ID, "state": "open"}, "is not a task state"},
+		{map[string]any{"op": "set", "item_id": task.ID, "section": "questions", "text": "a"}, "an item's section is not changed here"},
+		{map[string]any{"op": "set", "text": "a"}, "item_id required"},
+		{map[string]any{"op": "set", "item_id": "b-nope00", "text": "a"}, "no board item with id 'b-nope00'"},
+		{map[string]any{"op": "set", "item_id": stageCtxItemID, "text": "a"}, "b-ctx is the stage's own context item"},
+		{map[string]any{"op": "done", "item_id": pin.ID}, "a pinned item has no done state"},
+		{map[string]any{"op": "done", "item_id": task.ID, "state": "done"}, "done takes only item_id"},
+		{map[string]any{"op": "remove", "item_id": stageCtxItemID}, "b-ctx is the stage's own context item"},
+	} {
+		if got := call(tc.args); !strings.Contains(got, tc.want) || !strings.Contains(got, `"error"`) {
+			t.Errorf("%v = %s, want %q", tc.args, got, tc.want)
+		}
+	}
+	if f.foldHash() != hash {
+		t.Fatal("a refused write changed the board")
+	}
+	if _, err := stageWriteBoardArgs(json.RawMessage(`{"binding_id": "x", "op": "add"}`)); err == nil {
+		t.Error("board_rev is not required")
+	}
+	if _, err := stageWriteBoardArgs(json.RawMessage(`{"binding_id": "x", "op": "add", "board_rev": 5}`)); err == nil {
+		t.Error("a numeric board_rev accepted")
+	}
+	// Exactly the cap is accepted.
+	okObj(t, "write_board", call(map[string]any{"op": "add", "text": strings.Repeat("é", stageBoardTextMax)}))
+
+	// The rate cap: 20 board writes per client per minute (one is spent above),
+	// counted apart from posts.
+	for i := 1; i < stagePostRateMax; i++ {
+		okObj(t, "write_board", call(map[string]any{"op": "set", "item_id": task.ID, "text": fmt.Sprint("v", i)}))
+	}
+	hash = f.foldHash()
+	if got := call(map[string]any{"op": "set", "item_id": task.ID, "text": "over"}); !strings.Contains(got, "rate limit") || !strings.Contains(got, `"retryable": true`) {
+		t.Errorf("past the cap = %s", got)
+	}
+	if f.foldHash() != hash {
+		t.Error("a rate-limited write changed the board")
+	}
+	if got := f.m.stagePostMessageText(web, stagePostIn{BindingID: syncBinding, Text: "still posting", Turn: "none"}); strings.Contains(got, "rate limit") {
+		t.Errorf("board writes spent post_message's budget: %s", got)
+	}
+	f.advance(stagePostRateWindow)
+	okObj(t, "write_board", call(map[string]any{"op": "set", "item_id": task.ID, "text": "after the window"}))
+}
+
+// Outside the stage set both tools are refused exactly as attach_room is.
+func TestStageBoardTools_WrongScopeRefusedLikeOtherTools(t *testing.T) {
+	m, _ := newToolSetTestServer(t)
+	srv := serveWithToolSets(t, m)
+	for _, set := range []string{"bogus", "operator"} {
+		sess := connectAs(t, srv.URL, strp(set))
+		_, errAttach := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "attach_room", Arguments: map[string]any{}})
+		for _, tool := range []string{"read_board", "write_board"} {
+			_, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: tool, Arguments: map[string]any{"binding_id": "x"}})
+			if err == nil || errAttach == nil {
+				t.Fatalf("set %q: %s err %v, attach_room err %v; want both refused", set, tool, err, errAttach)
+			}
+			if !strings.Contains(err.Error(), "unknown tool") ||
+				strings.ReplaceAll(err.Error(), tool, "TOOL") != strings.ReplaceAll(errAttach.Error(), "attach_room", "TOOL") {
+				t.Errorf("set %q: %s refused as %q, attach_room as %q", set, tool, err, errAttach)
+			}
+		}
+	}
+}
+
+// On the OAuth door, no token, a dead token and a token without the
+// mcp:connector scope are refused before either tool runs, byte for byte as
+// attach_room; a good token reaches both.
+func TestStageBoardTools_DoorRefusesLikeOtherTools(t *testing.T) {
+	e := newOAuthDoorEnv(t, nil)
+	good := e.signIn(stageOAuthDotClient, doorChatGPTCB, testVerifier)
+	g, err := e.s.oauth.CreateGrant(OAuthGrantInput{ClientID: stageOAuthDotClient, Resource: doorResource, Scope: []string{"other:scope"},
+		Actor: oauthActor, Delegate: oauthDelegate,
+		Consent: OAuthConsent{RequestID: "req-door", ApprovedVia: OAuthApprovedViaPairedDevice, ApproverDevice: sha256Hex(doorDeviceCook)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.s.oauth.IssueTokens(g.GrantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(tool string) string {
+		return `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"` + tool + `","arguments":{"binding_id":"KB-0000","op":"add","board_rev":"x","text":"t"}}}`
+	}
+	for _, tc := range []struct {
+		name, auth string
+		code       int
+	}{
+		{"no token", "", 401},
+		{"unknown token", "Bearer cgat_Zq9XvK2mLw7RtB4nYc8HdP3sFg6JaE1uVo5TiN0xQzW", 401},
+		{"no mcp:connector scope", "Bearer " + p.AccessToken, 403},
+	} {
+		hdr := map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+		if tc.auth != "" {
+			hdr["Authorization"] = tc.auth
+		}
+		ac, ab, ah := e.do("POST", "/mcp", hdr, call("attach_room"))
+		for _, tool := range []string{"read_board", "write_board"} {
+			c, b, h := e.do("POST", "/mcp", hdr, call(tool))
+			if c != tc.code || c != ac || b != ab || h.Get("WWW-Authenticate") != ah.Get("WWW-Authenticate") {
+				t.Errorf("%s: %s %d %q %q; attach_room %d %q %q; want both %d", tc.name, tool,
+					c, b, h.Get("WWW-Authenticate"), ac, ab, ah.Get("WWW-Authenticate"), tc.code)
+			}
+		}
+	}
+	sess, tools := e.connect(good.AccessToken)
+	for _, tool := range []string{"read_board", "write_board"} {
+		if !hasTool(tools, tool) {
+			t.Fatalf("%s is not on the OAuth door's catalog", tool)
+		}
+		res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: tool,
+			Arguments: map[string]any{"binding_id": "KB-0000", "op": "add", "board_rev": "x", "text": "t"}})
+		if err != nil || res.IsError || len(res.Content) != 1 {
+			t.Fatalf("%s through the door: %v %+v", tool, err, res)
+		}
+		if txt := res.Content[0].(*mcp.TextContent).Text; txt != stageErr(StageUnknownBinding("KB-0000"), false) {
+			t.Errorf("%s with no map = %s", tool, txt)
+		}
+	}
+}
+
+// tools/list shows both tools on the stage set with their schemas: read_board
+// read-only, write_board not, with board_rev required.
+func TestStageBoardTools_ToolsList(t *testing.T) {
+	m, _ := newToolSetTestServer(t)
+	srv := serveWithToolSets(t, m)
+	tools := map[string]*mcp.Tool{}
+	for _, tl := range listToolsAs(t, srv.URL, strp(string(MCPToolSetStage))) {
+		tools[tl.Name] = tl
+	}
+	for _, tc := range []struct {
+		name, title string
+		readOnly    bool
+		destructive bool
+		input       string
+	}{
+		{"read_board", "Read the room board", true, false,
+			`{"properties":{"binding_id":{"title":"Binding Id","type":"string"},"item_id":{"default":"","title":"Item Id","type":"string"},"limit":{"default":50,"title":"Limit","type":"integer"},"offset":{"default":0,"title":"Offset","type":"integer"},"section":{"default":"","title":"Section","type":"string"}},"required":["binding_id"],"title":"read_boardArguments","type":"object"}`},
+		{"write_board", "Write the room board", false, true,
+			`{"properties":{"binding_id":{"title":"Binding Id","type":"string"},"board_rev":{"title":"Board Rev","type":"string"},"item_id":{"default":"","title":"Item Id","type":"string"},"op":{"title":"Op","type":"string"},"section":{"default":"","title":"Section","type":"string"},"state":{"default":"","title":"State","type":"string"},"text":{"default":"","title":"Text","type":"string"}},"required":["binding_id","op","board_rev"],"title":"write_boardArguments","type":"object"}`},
+	} {
+		tool := tools[tc.name]
+		if tool == nil {
+			t.Fatalf("%s is not listed for the stage set", tc.name)
+		}
+		a := tool.Annotations
+		if a == nil || a.ReadOnlyHint != tc.readOnly || a.DestructiveHint == nil || *a.DestructiveHint != tc.destructive || a.Title != tc.title || tool.Title != tc.title {
+			t.Errorf("%s annotations = %+v", tc.name, a)
+		}
+		got := asJSONValue(t, tool).(map[string]any)
+		b, _ := json.Marshal(got["inputSchema"])
+		if string(b) != tc.input {
+			t.Errorf("%s inputSchema = %s\nwant %s", tc.name, b, tc.input)
+		}
+		b, _ = json.Marshal(got["outputSchema"])
+		if want := `{"properties":{"result":{"title":"Result","type":"string"}},"required":["result"],"title":"` + tc.name + `Output","type":"object"}`; string(b) != want {
+			t.Errorf("%s outputSchema = %s", tc.name, b)
+		}
+		if !strings.Contains(tool.Description, "board_rev") {
+			t.Errorf("%s description = %q", tc.name, tool.Description)
+		}
+	}
+}

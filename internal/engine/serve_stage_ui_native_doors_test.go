@@ -244,9 +244,15 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 	if got := f.call(sess, "list_rooms", map[string]any{}); !strings.Contains(got, `"rooms": []`) {
 		t.Errorf("list_rooms on an empty Stage = %s, want no room", got)
 	}
-	for _, n := range []string{"read_board"} {
-		if hasTool(res.Tools, n) {
-			t.Errorf("%s is natively served; this slice assumed the other room tools do not exist yet", n)
+	// read_board and write_board are native (mcp_stage_board.go); with no
+	// map every binding is unknown, and the board write is refused at the
+	// binding, before the write fence (the room-entry check below holds).
+	for _, id := range []string{"CW-1A2B", "KB-0000"} {
+		if got := f.call(sess, "read_board", map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Errorf("read_board(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
+		}
+		if got := f.call(sess, "write_board", map[string]any{"binding_id": id, "op": "add", "board_rev": "x", "text": "t"}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Errorf("write_board(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
 		}
 	}
 
