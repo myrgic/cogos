@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -206,10 +207,18 @@ func TestOAuthElicitConsent_RefusedApprovers(t *testing.T) {
 		"agent seat duet":  connectorGrant(t, env, stageOAuthDuetClient, OAuthApprovedViaPairedDevice).GrantID,
 		"agent seat codex": connectorGrant(t, env, stageOAuthCodexClient, OAuthApprovedViaPairedDevice).GrantID,
 		"stage-web":        connectorGrant(t, env, stageOAuthStageWebClient, OAuthApprovedViaPairedDevice).GrantID,
-		"chained":          connectorGrant(t, env, stageOAuthClaudeAIClient, OAuthApprovedViaConnectorElicitation).GrantID,
 		"unknown grant":    "oag-0000000000000000",
 		"malformed":        "not-a-grant",
 	}
+	// Chained: an elicitation-approved grant, made through the real path.
+	first := connectorGrant(t, env, stageOAuthClaudeAIClient, OAuthApprovedViaPairedDevice)
+	other := env.startFlow(t)
+	if out, err := env.srv.oauthConsentAnswerByGrant(first.GrantID, other.RequestID, "approve", other.UserCode); err != nil || out != OAuthSignInApproved {
+		t.Fatalf("setup approve = %q %v", out, err)
+	}
+	env.state.mu.Lock()
+	cases["chained"] = env.state.reqs[other.RequestID].grantID
+	env.state.mu.Unlock()
 	for name, gid := range cases {
 		if _, err := env.srv.oauthConsentAnswerByGrant(gid, res.RequestID, "approve", res.UserCode); err != errOAuthElicitNotAllowed {
 			t.Errorf("%s: err = %v, want not allowed", name, err)
@@ -230,13 +239,23 @@ func TestOAuthElicitConsent_RefusedApprovers(t *testing.T) {
 	}
 }
 
+func elicitedInput(approver *OAuthGrant) OAuthGrantInput {
+	in := oauthTestInput()
+	in.Consent.RequestID = "req-elicited"
+	in.Consent.ApprovedVia = OAuthApprovedViaConnectorElicitation
+	in.Consent.ApproverGrant = approver.GrantID
+	in.Consent.ApproverDevice = approver.Consent.ApproverDevice
+	return in
+}
+
 func TestOAuthElicitConsent_ApproverGrantSurvivesLedgerReplay(t *testing.T) {
 	root := t.TempDir()
 	st := NewOAuthStoreWithLedger(root)
-	in := oauthTestInput()
-	in.Consent.ApprovedVia = OAuthApprovedViaConnectorElicitation
-	in.Consent.ApproverGrant = "oag-0123456789abcdef"
-	g, err := st.CreateGrant(in)
+	approver, err := st.CreateGrant(oauthTestInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := st.CreateGrant(elicitedInput(approver))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,13 +264,106 @@ func TestOAuthElicitConsent_ApproverGrantSurvivesLedgerReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	rg, ok := re.Grant(g.GrantID)
-	if !ok || rg.Consent.ApproverGrant != "oag-0123456789abcdef" || rg.Consent.ApprovedVia != OAuthApprovedViaConnectorElicitation {
+	if !ok || rg.Consent.ApproverGrant != approver.GrantID || rg.Consent.ApprovedVia != OAuthApprovedViaConnectorElicitation {
 		t.Fatalf("replayed consent = %+v (found %v)", rg, ok)
 	}
 	bad := oauthTestInput()
 	bad.Consent.ApproverGrant = "oag-../../x"
 	if _, err := st.CreateGrant(bad); err == nil {
 		t.Error("a malformed approver_grant was accepted")
+	}
+}
+
+// The store itself ties an elicited grant to a live, qualifying approver,
+// under its own lock, so no revoke can slip in between check and insert.
+func TestOAuthElicitConsent_StoreRefusesOrphans(t *testing.T) {
+	root := t.TempDir()
+	st := NewOAuthStoreWithLedger(root)
+	approver, err := st.CreateGrant(oauthTestInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	noApprover := oauthTestInput()
+	noApprover.Consent.ApprovedVia = OAuthApprovedViaConnectorElicitation
+	if _, err := st.CreateGrant(noApprover); err == nil {
+		t.Error("elicited grant with no approver_grant accepted")
+	}
+	stray := oauthTestInput()
+	stray.Consent.ApproverGrant = approver.GrantID
+	if _, err := st.CreateGrant(stray); err == nil {
+		t.Error("approver_grant accepted on a paired-device grant")
+	}
+	otherDevice := elicitedInput(approver)
+	otherDevice.Consent.ApproverDevice = sha256Hex("another-device")
+	if _, err := st.CreateGrant(otherDevice); !errors.Is(err, ErrOAuthApproverGrantGone) {
+		t.Errorf("elicited grant on another device = %v", err)
+	}
+	child, err := st.CreateGrant(elicitedInput(approver))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateGrant(elicitedInput(child)); !errors.Is(err, ErrOAuthApproverGrantGone) {
+		t.Errorf("chained elicited grant = %v", err)
+	}
+	if _, err := st.Revoke(approver.GrantID, "test", "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateGrant(elicitedInput(approver)); !errors.Is(err, ErrOAuthApproverGrantGone) {
+		t.Errorf("elicited grant after the approver was revoked = %v", err)
+	}
+}
+
+// A dependent never outlives its approver, even by plain expiry.
+func TestOAuthElicitConsent_DependentExpiresWithApprover(t *testing.T) {
+	st := NewOAuthStoreWithLedger(t.TempDir())
+	clock := time.Now()
+	st.now = func() time.Time { return clock }
+	short := oauthTestInput()
+	short.MaxAge = time.Hour
+	approver, err := st.CreateGrant(short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.CreateGrant(elicitedInput(approver))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !child.ExpiresAt.Equal(approver.ExpiresAt) {
+		t.Errorf("child expires %v, approver %v", child.ExpiresAt, approver.ExpiresAt)
+	}
+	clock = clock.Add(2 * time.Hour)
+	if _, err := st.IssueTokens(child.GrantID); err == nil {
+		t.Error("tokens issued for a dependent whose approver expired")
+	}
+}
+
+// A ledger that journaled a dependent after its approver's revoke (a race the
+// store now refuses, but an old ledger may hold) does not bring it back.
+func TestOAuthElicitConsent_ReplaySkipsOrphans(t *testing.T) {
+	root := t.TempDir()
+	st := NewOAuthStoreWithLedger(root)
+	approver, err := st.CreateGrant(oauthTestInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Revoke(approver.GrantID, "test", "gone"); err != nil {
+		t.Fatal(err)
+	}
+	orphan := &OAuthGrant{GrantID: "oag-00000000000000aa", ClientID: approver.ClientID, Actor: approver.Actor,
+		Delegate: approver.Delegate, Scope: approver.Scope, Resource: approver.Resource,
+		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), Consent: elicitedInput(approver).Consent}
+	st.mu.Lock()
+	err = st.appendLocked("identity.oauth.grant.issued", grantData(orphan), time.Now())
+	st.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	re, err := RebuildOAuthStoreFromLedger(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := re.Grant(orphan.GrantID); ok {
+		t.Error("replay kept a grant journaled after its approver was revoked")
 	}
 }
 

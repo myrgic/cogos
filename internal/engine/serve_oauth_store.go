@@ -96,6 +96,9 @@ const (
 var (
 	// ErrOAuthGrantNotFound: no live grant with that id.
 	ErrOAuthGrantNotFound = errors.New("no live oauth grant with that id")
+	// ErrOAuthApproverGrantGone: a connector-elicitation grant named an
+	// approving grant that is no longer live, or no longer qualifies.
+	ErrOAuthApproverGrantGone = errors.New("the approving oauth grant is no longer live")
 	// ErrOAuthInvalidGrant: the presented token is unknown, expired, of the
 	// wrong kind, or belongs to a dead grant. Maps to invalid_grant.
 	ErrOAuthInvalidGrant = errors.New("oauth token invalid")
@@ -257,6 +260,9 @@ func (in *OAuthGrantInput) validate() error {
 	if in.Consent.ApproverGrant != "" && !oauthGrantIDRe.MatchString(in.Consent.ApproverGrant) {
 		return fmt.Errorf("consent approver_grant must match %s", oauthGrantIDRe)
 	}
+	if (in.Consent.ApprovedVia == OAuthApprovedViaConnectorElicitation) != (in.Consent.ApproverGrant != "") {
+		return fmt.Errorf("consent approver_grant is required with, and only with, approved_via %s", OAuthApprovedViaConnectorElicitation)
+	}
 	if len(in.Consent.ApprovedVia) > 64 {
 		return fmt.Errorf("consent approved_via must be at most 64 characters")
 	}
@@ -338,6 +344,20 @@ func (st *OAuthStore) CreateGrant(in OAuthGrantInput) (*OAuthGrant, error) {
 	if maxAge == 0 {
 		maxAge = st.grantMaxAge
 	}
+	expires := now.Add(maxAge)
+	if in.Consent.ApprovedVia == OAuthApprovedViaConnectorElicitation {
+		// Checked here, under the store lock, so a revoke of the approver can't
+		// land between the caller's check and this insert (it would leave a
+		// dependent nothing cascades to). The dependent never outlives it.
+		a, ok := st.grants[in.Consent.ApproverGrant]
+		if !ok || a.expired(now) || a.Consent.ApprovedVia != OAuthApprovedViaPairedDevice ||
+			a.Consent.ApproverDevice != in.Consent.ApproverDevice {
+			return nil, ErrOAuthApproverGrantGone
+		}
+		if a.ExpiresAt.Before(expires) {
+			expires = a.ExpiresAt
+		}
+	}
 	g := &OAuthGrant{
 		GrantID:   "oag-" + mustHex(8),
 		ClientID:  in.ClientID,
@@ -346,7 +366,7 @@ func (st *OAuthStore) CreateGrant(in OAuthGrantInput) (*OAuthGrant, error) {
 		Scope:     append([]string(nil), in.Scope...),
 		Resource:  in.Resource,
 		IssuedAt:  now,
-		ExpiresAt: now.Add(maxAge),
+		ExpiresAt: expires,
 		Consent:   in.Consent,
 	}
 	if err := st.appendLocked("identity.oauth.grant.issued", grantData(g), now); err != nil {
@@ -906,6 +926,13 @@ func (st *OAuthStore) applyLedgerEvent(env *EventEnvelope) {
 		}
 		if g.ClientID == "" || g.ExpiresAt.IsZero() {
 			return // malformed: a grant with no expiry would never end
+		}
+		if g.Consent.ApprovedVia == OAuthApprovedViaConnectorElicitation {
+			// Replay evicts expired grants only at the end, so an approver
+			// missing here was revoked before this grant was journaled.
+			if _, ok := st.grants[g.Consent.ApproverGrant]; !ok {
+				return
+			}
 		}
 		st.grants[gid] = g
 	case "identity.oauth.token.issued":
