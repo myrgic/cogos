@@ -77,3 +77,13 @@ func TestMailVaultCancelledCallerSetsNoBackoff(t *testing.T) {
 		t.Fatalf("password %q nextTry %v", p.sec.get(), p.sec.nextTry)
 	}
 }
+
+func TestSendRouteRefusesWithoutVerifiedGrant(t *testing.T) {
+	p, sink, fs := newTestProvider(t, testConfig)
+	p.SetCallerResolver(func(*http.Request) map[string]string { return nil })
+	rec := httptest.NewRecorder()
+	p.SendHandler()(rec, httptest.NewRequest(http.MethodPost, "/v1/relay/mail/send", strings.NewReader(`{"to":["dot"],"subject":"s","body":"b"}`)))
+	if rec.Code != http.StatusForbidden || len(fs.sent) != 0 || len(sink.types()) != 0 {
+		t.Fatalf("status %d sent %d ledger %v", rec.Code, len(fs.sent), sink.types())
+	}
+}

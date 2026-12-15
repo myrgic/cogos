@@ -161,6 +161,13 @@ func (p *Provider) SendHandler() http.HandlerFunc {
 			return
 		}
 		req.caller = resolve(r)
+		if req.caller == nil {
+			// The route sits behind the grant gate, so a request with no
+			// verified grant should never get here; if one does, it is not
+			// sent, rather than recorded as if it came from inside.
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "mail-relay: no verified grant on the request"})
+			return
+		}
 		res, err := p.Send(r.Context(), req)
 		switch {
 		case err == nil:
