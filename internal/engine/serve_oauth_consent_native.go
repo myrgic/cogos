@@ -424,7 +424,7 @@ func (s *Server) oauthConsentAnswerAs(w http.ResponseWriter, r *http.Request, de
 	}
 	// The device hash is the hash of the credential presented, resolved live a
 	// moment ago: never a value from the request.
-	out, derr := s.oauthApproveLocked(st, req, OAuthApprovedViaPairedDevice, dev.IntegrityHash, approver)
+	out, derr := s.oauthApproveLocked(st, req, OAuthApprovedViaPairedDevice, dev.IntegrityHash, "", approver)
 	if derr != nil {
 		derr.write(w)
 		return

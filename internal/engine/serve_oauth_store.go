@@ -117,6 +117,8 @@ var (
 	oauthHashRe      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	oauthScopeRe     = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,31}:[A-Za-z0-9._:-]{1,100}$`)
 	oauthRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{0,64}$`)
+	// oauthGrantIDRe is a grant id as CreateGrant mints it ("oag-" + 16 hex).
+	oauthGrantIDRe = regexp.MustCompile(`^oag-[0-9a-f]{16}$`)
 )
 
 // OAuthConsent records how the grant was approved. Hashes only.
@@ -125,6 +127,11 @@ type OAuthConsent struct {
 	CodeHash       string // sha256 of the authorization code that was exchanged ("" until known)
 	ApprovedVia    string // e.g. "paired-device"
 	ApproverDevice string // sha256 of the paired device's credential ("" if unknown)
+	// ApproverGrant is the connector grant whose session carried the owner's
+	// elicited answer (ApprovedVia connector-elicitation), "" otherwise. Audit
+	// only: liveness still rests on ApproverDevice, which for an elicited
+	// consent is that grant's own approving device.
+	ApproverGrant string
 }
 
 // OAuthGrant is the revocable consent. Immutable once published in the store.
@@ -246,6 +253,9 @@ func (in *OAuthGrantInput) validate() error {
 	}
 	if in.Consent.ApproverDevice != "" && !oauthHashRe.MatchString(in.Consent.ApproverDevice) {
 		return fmt.Errorf("consent approver_device must be 64 lowercase hex characters")
+	}
+	if in.Consent.ApproverGrant != "" && !oauthGrantIDRe.MatchString(in.Consent.ApproverGrant) {
+		return fmt.Errorf("consent approver_grant must match %s", oauthGrantIDRe)
 	}
 	if len(in.Consent.ApprovedVia) > 64 {
 		return fmt.Errorf("consent approved_via must be at most 64 characters")
@@ -784,6 +794,7 @@ func grantData(g *OAuthGrant) map[string]interface{} {
 			"code_hash":       g.Consent.CodeHash,
 			"approved_via":    g.Consent.ApprovedVia,
 			"approver_device": g.Consent.ApproverDevice,
+			"approver_grant":  g.Consent.ApproverGrant,
 		},
 	}
 }
@@ -876,6 +887,7 @@ func (st *OAuthStore) applyLedgerEvent(env *EventEnvelope) {
 				CodeHash:       str(c, "code_hash"),
 				ApprovedVia:    str(c, "approved_via"),
 				ApproverDevice: str(c, "approver_device"),
+				ApproverGrant:  str(c, "approver_grant"),
 			}
 		}
 		if g.ClientID == "" || g.ExpiresAt.IsZero() {

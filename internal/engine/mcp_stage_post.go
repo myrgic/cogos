@@ -186,7 +186,10 @@ type StageBackend struct {
 	// Files is the room files index list_files reads (mcp_stage_files.go),
 	// read-only; nil lists nothing.
 	Files RoomFilesReader
-	Now   func() time.Time
+	// SignIns is what review_sign_ins reads and answers through
+	// (mcp_stage_signin.go); nil offers nothing.
+	SignIns StageSignInSource
+	Now     func() time.Time
 }
 
 type stageWiring struct {

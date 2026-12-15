@@ -79,6 +79,16 @@ type OAuthConfig struct {
 	// answer routes under /v1/oauth/consent/ exist. Default off; off, behaviour
 	// is unchanged and those routes do not exist.
 	NativeConsent bool
+	// ElicitationConsent lets the owner answer a pending consent request from
+	// his own connector session, through an MCP elicitation form the host
+	// shows to him (serve_oauth_consent_elicit.go, the review_sign_ins tool).
+	// It needs NativeConsent. Default off.
+	ElicitationConsent bool
+	// ElicitationClients is the exact list of connector client ids whose
+	// sessions may show that form. Empty means the claude.ai connector and the
+	// ChatGPT connector (oauthElicitationDefaultClients). Agent seats
+	// (cog-duet, cog-codex) and stage-web are never admitted, listed or not.
+	ElicitationClients []string
 	// ClientRedirectURIs carries, per stage-hosted CIMD client key (dsh,
 	// cog-duet, cog-codex, stage-web; serve_oauth_clients.go), the redirect URI its
 	// document names. It is the kernel.yaml home of the STAGE_OAUTH_*_REDIRECT_URI
@@ -99,6 +109,9 @@ type oauthConfigSection struct {
 	RedirectURIs       []string `yaml:"redirect_uris"`
 	StageNotifyURL     string   `yaml:"stage_notify_url"`
 	NativeConsent      bool     `yaml:"native_consent"`
+	// ElicitationConsent, ElicitationClients: see OAuthConfig.
+	ElicitationConsent bool     `yaml:"elicitation_consent"`
+	ElicitationClients []string `yaml:"elicitation_clients"`
 	// ClientRedirectURIs: see OAuthConfig.ClientRedirectURIs.
 	ClientRedirectURIs map[string]string `yaml:"client_redirect_uris"`
 }
@@ -125,6 +138,10 @@ func applyOAuthSection(cfg *Config, s *oauthConfigSection) {
 		cfg.OAuth.StageNotifyURL = s.StageNotifyURL
 	}
 	cfg.OAuth.NativeConsent = s.NativeConsent
+	cfg.OAuth.ElicitationConsent = s.ElicitationConsent
+	if len(s.ElicitationClients) > 0 {
+		cfg.OAuth.ElicitationClients = append([]string(nil), s.ElicitationClients...)
+	}
 	if len(s.ClientRedirectURIs) > 0 {
 		m := make(map[string]string, len(s.ClientRedirectURIs))
 		for k, v := range s.ClientRedirectURIs {

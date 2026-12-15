@@ -80,6 +80,10 @@ const (
 
 	// OAuthApprovedViaPairedDevice is the only consent channel K3 accepts.
 	OAuthApprovedViaPairedDevice = "paired-device"
+	// OAuthApprovedViaConnectorElicitation is the owner's answer typed into an
+	// MCP elicitation form shown by one of his own connector sessions
+	// (serve_oauth_consent_elicit.go). Never accepted on the gated route.
+	OAuthApprovedViaConnectorElicitation = "connector-elicitation"
 
 	// oauthPollSecretHeader carries the browser's poll secret. A header, not a
 	// query parameter, so it stays out of access logs.
@@ -776,7 +780,7 @@ func (s *Server) handleOAuthRequestApprove(w http.ResponseWriter, r *http.Reques
 		derr.write(w)
 		return
 	}
-	out, derr := s.oauthApproveLocked(st, req, body.ApprovedVia, body.DeviceHash, caller.GrantID)
+	out, derr := s.oauthApproveLocked(st, req, body.ApprovedVia, body.DeviceHash, "", caller.GrantID)
 	if derr != nil {
 		derr.write(w)
 		return
@@ -844,7 +848,7 @@ func (s *Server) oauthPendingLocked(st *oauthASState, id string) (*oauthAuthRequ
 // request. approverID is recorded for audit only (a grant id on the gated
 // route, a device link id on the native one). The caller has validated
 // approvedVia and deviceHash. st.mu must be held and req must be pending.
-func (s *Server) oauthApproveLocked(st *oauthASState, req *oauthAuthRequest, approvedVia, deviceHash, approverID string) (map[string]any, *oauthDecisionError) {
+func (s *Server) oauthApproveLocked(st *oauthASState, req *oauthAuthRequest, approvedVia, deviceHash, approverGrant, approverID string) (map[string]any, *oauthDecisionError) {
 	rawCode, err := newOAuthToken(OAuthAuthCodePrefix)
 	if err != nil {
 		return nil, &oauthDecisionError{http.StatusInternalServerError, "server_error", "entropy unavailable"}
@@ -861,6 +865,7 @@ func (s *Server) oauthApproveLocked(st *oauthASState, req *oauthAuthRequest, app
 			CodeHash:       codeHash,
 			ApprovedVia:    approvedVia,
 			ApproverDevice: deviceHash,
+			ApproverGrant:  approverGrant,
 		},
 	})
 	if err != nil {
