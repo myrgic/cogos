@@ -11,9 +11,14 @@
 // Visibility is attach_room's, not a looser rule: a room is listed only when
 // stageRoomVisible admits it for the caller (not a private room it was not
 // handed, not a guest, not a room with no access record, not a caller the
-// door did not attribute) and its kernel room exists. include_archived adds
-// archived rooms that pass the same check with the archived flag set aside;
-// it never admits a private, unrecorded or guest-hidden room.
+// door did not attribute) and its kernel room exists. Archived rooms are
+// left out, as Python's list_rooms left them out. include_archived adds an
+// archived room only for a caller that already holds a live binding the
+// kernel minted for its own seat on it (the caller stage_sync already tells
+// "archived"), and only when the room passes the same check with the
+// archived flag set aside: the binding is required in addition to
+// visibility, never instead of it. A caller with no binding learns of no
+// archived room, and none is ever a private, unrecorded or guest-hidden one.
 //
 // It is a read: no binding is minted, slid or digested, no line or ledger
 // event is written.
@@ -35,8 +40,10 @@ const stageListRoomsMax = 50
 
 const stageListRoomsDescription = "List the stage rooms this connector may attach to, newest activity first. Read-only: it binds nothing\n" +
 	"    and changes nothing. Shows exactly the rooms attach_room would accept for this caller (a private room appears\n" +
-	"    only for the connector it was handed to). `include_archived` (default false) also lists archived rooms the\n" +
-	"    same rule admits; they cannot be attached until unarchived. `limit` (default 50) is capped at 50.\n" +
+	"    only for the connector it was handed to). Archived rooms are left out. `include_archived` (default false)\n" +
+	"    adds an archived room only when this connector already holds a live binding the kernel minted for it on that\n" +
+	"    room (stage_sync on it answers archived) and the same rule admits the room; it cannot be attached until\n" +
+	"    unarchived. `limit` (default 50) is capped at 50.\n" +
 	"    Output JSON: {count, total, truncated, rooms: [{id, title, archived, bound, last_activity_ts}, ...]}.\n" +
 	"    `id` is what attach_room(room=...) takes; `bound` is true when this connector already holds a live binding\n" +
 	"    the kernel minted for it on the room (reuse it rather than attaching again); `last_activity_ts` is the newest\n" +
@@ -63,9 +70,10 @@ var _ StageRoomLister = (*stageMappedBindings)(nil)
 
 // ListStageRooms implements StageRoomLister. It walks the same rooms as
 // StageRooms and applies the same check, stageRoomVisible. An archived room
-// is checked with its archived flag set aside, so it is listed (with
-// include_archived) only when it would be visible unarchived; every other
-// part of the rule (private hand-over, guest, unattributed, no record) holds.
+// is listed only with include_archived, only when the caller holds a live
+// binding minted for its own seat on it (LiveMintedRooms), and only when it
+// would be visible unarchived; every other part of the rule (private
+// hand-over, guest, unattributed, no record) holds.
 func (r *stageMappedBindings) ListStageRooms(ctx context.Context, includeArchived bool) []StageRoomListing {
 	if r == nil || r.rooms == nil || !r.roomMap.Written() {
 		return nil
@@ -85,8 +93,8 @@ func (r *stageMappedBindings) ListStageRooms(ctx context.Context, includeArchive
 			continue // no record: hidden (fail closed), as stageRoomVisible says
 		}
 		archived := acc.Archived
-		if archived && !includeArchived {
-			continue
+		if archived && (!includeArchived || !bound[py]) {
+			continue // archived: only for a caller already bound to it
 		}
 		check := acc
 		check.Archived = false

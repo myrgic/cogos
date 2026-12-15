@@ -1,15 +1,18 @@
 // mcp_stage_rooms_test.go — native list_rooms: the same visibility as
-// attach_room, archived rooms only on request, the limit cap, refusals at
-// the door and the scope as for every other stage tool, and its tools/list
-// entry.
+// attach_room, archived rooms only for a caller already bound to them, bound
+// by seat, a read that slides and writes nothing, the limit cap, refusals at
+// the door and the scope as for every other stage tool, a real door caller's
+// rooms, and its tools/list entry.
 package engine
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -60,9 +63,21 @@ func newListRoomsFixture(t *testing.T) *syncFixture {
 			access[r.py] = *r.acc
 		}
 	}
-	f.rm = NewStageRoomMap(t.TempDir())
-	if err := f.rm.WriteWithAccess(testAttemptA, entries, access, "test"); err != nil {
+	f.useRoomMap(entries, access)
+	tbl := f.table()
+	if _, err := tbl.Import(ConnectorBindingImport{IDHash: tbl.IDHash("CW-AA01"), Room: "aaaa01", LastUsedAt: f.clock()}); err != nil {
 		t.Fatal(err)
+	}
+	return f
+}
+
+// useRoomMap writes a fresh room map and wires the backend to it, as
+// newSyncFixture does for its one room.
+func (f *syncFixture) useRoomMap(entries map[string]string, access map[string]StageRoomAccess) {
+	f.t.Helper()
+	f.rm = NewStageRoomMap(f.t.TempDir())
+	if err := f.rm.WriteWithAccess(testAttemptA, entries, access, "test"); err != nil {
+		f.t.Fatal(err)
 	}
 	f.m.SetStageBackend(&StageBackend{
 		Rooms:          f.rooms,
@@ -71,11 +86,6 @@ func newListRoomsFixture(t *testing.T) *syncFixture {
 		KernelMayWrite: f.own.KernelMayWrite,
 		Now:            f.clock,
 	})
-	tbl := f.table()
-	if _, err := tbl.Import(ConnectorBindingImport{IDHash: tbl.IDHash("CW-AA01"), Room: "aaaa01", LastUsedAt: f.clock()}); err != nil {
-		t.Fatal(err)
-	}
-	return f
 }
 
 func (f *syncFixture) listRooms(ctx context.Context, args map[string]any) string {
@@ -112,6 +122,16 @@ func decodeListRooms(t *testing.T, s string) listRoomsOut {
 		t.Fatalf("list_rooms refused: %s", s)
 	}
 	return o
+}
+
+// boundOf is each listed room's bound flag for ctx.
+func (f *syncFixture) boundOf(ctx context.Context) map[string]bool {
+	f.t.Helper()
+	out := map[string]bool{}
+	for _, r := range decodeListRooms(f.t, f.listRooms(ctx, map[string]any{"include_archived": true})).Rooms {
+		out[r.ID] = r.Bound
+	}
+	return out
 }
 
 func listedIDs(o listRoomsOut) string {
@@ -177,85 +197,232 @@ func TestStageListRooms_VisibleVsHiddenPrivate(t *testing.T) {
 	}
 }
 
-// Archived rooms are left out by default. include_archived adds those the
-// same rule admits (a public one, a private one handed to this caller) and
-// never a private archived room the caller was not handed.
-func TestStageListRooms_ArchivedOnlyOnRequest(t *testing.T) {
+// withArchived is include_archived=true as FastMCP accepts it.
+var withArchived = []map[string]any{{"include_archived": true}, {"include_archived": "true"}, {"include_archived": 1}}
+
+// Archived rooms are left out by default, and include_archived alone adds
+// none: an archived room is listed only to a caller that already holds a live
+// binding the kernel minted for its own seat on that room (the caller
+// stage_sync tells "archived"), and only when the room would be visible to
+// that caller unarchived. The binding is required in addition to visibility.
+// Once the binding lapses, the room is hidden again.
+func TestStageListRooms_ArchivedOnlyForABoundCaller(t *testing.T) {
 	f := newListRoomsFixture(t)
 	web := seat("link-web")
-	for _, args := range []map[string]any{{}, {"include_archived": false}, {"include_archived": "no"}} {
-		if ids := listedIDs(decodeListRooms(t, f.listRooms(web, args))); ids != "cccc03,aaaa01,iiii09" {
-			t.Errorf("args %v: %s, want no archived room", args, ids)
+	archivedNames := []string{"eeee05", "Archived room", "gggg07", "Archived Chaz private", "hhhh08", "Archived by claude-web"}
+	noneArchived := func(when string, callers map[string]context.Context) {
+		t.Helper()
+		for name, ctx := range callers {
+			for _, args := range append([]map[string]any{{}, {"include_archived": false}, {"include_archived": "no"}}, withArchived...) {
+				got := f.listRooms(ctx, args)
+				for _, hidden := range archivedNames {
+					if strings.Contains(got, hidden) {
+						t.Errorf("%s: %s (args %v) is shown archived %q: %s", when, name, args, hidden, got)
+					}
+				}
+			}
 		}
 	}
-	for _, args := range []map[string]any{{"include_archived": true}, {"include_archived": "true"}, {"include_archived": 1}} {
+	// No binding: no archived room, whatever the caller or the flag. Dot, with
+	// no binding, does not see the archived public room eeee05.
+	noneArchived("unbound", map[string]context.Context{"claude-web": web, "Dot": dotSeat(), "claude.ai oauth": claudeOAuthSeat()})
+	if ids := listedIDs(decodeListRooms(t, f.listRooms(dotSeat(), map[string]any{"include_archived": true}))); ids != "dddd04,aaaa01,iiii09" {
+		t.Errorf("unbound Dot with include_archived: %s, want dddd04,aaaa01,iiii09", ids)
+	}
+
+	// claude-web's own seat holds a live minted binding on each archived room
+	// (minted while it was live; the room was archived after).
+	tbl := f.table()
+	ids := map[string]string{}
+	for _, py := range []string{"eeee05", "gggg07", "hhhh08"} {
+		id, _, err := tbl.Mint(py, "sess-"+py, stageBindingCaller(web))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[py] = id
+	}
+	// The default is unchanged.
+	if got := listedIDs(decodeListRooms(t, f.listRooms(web, map[string]any{}))); got != "cccc03,aaaa01,iiii09" {
+		t.Errorf("bound claude-web, default: %s, want no archived room", got)
+	}
+	for _, args := range withArchived {
 		got := f.listRooms(web, args)
 		o := decodeListRooms(t, got)
-		if ids := listedIDs(o); ids != "hhhh08,eeee05,cccc03,aaaa01,iiii09" {
-			t.Errorf("args %v: %s, want hhhh08,eeee05,cccc03,aaaa01,iiii09", args, ids)
+		if l := listedIDs(o); l != "hhhh08,eeee05,cccc03,aaaa01,iiii09" {
+			t.Errorf("bound claude-web, args %v: %s, want hhhh08,eeee05,cccc03,aaaa01,iiii09", args, l)
 		}
 		for _, r := range o.Rooms {
-			if want := r.ID == "hhhh08" || r.ID == "eeee05"; r.Archived != want {
-				t.Errorf("%s archived = %v", r.ID, r.Archived)
+			want := r.ID == "hhhh08" || r.ID == "eeee05"
+			if r.Archived != want || r.Bound != want {
+				t.Errorf("%s: archived %v bound %v, want both %v", r.ID, r.Archived, r.Bound, want)
 			}
 		}
-		for _, hidden := range []string{"gggg07", "bbbb02", "ffff06", "dddd04"} {
+		// gggg07 is Chaz's private room, not handed to claude-web: a binding
+		// on it does not make it visible.
+		for _, hidden := range []string{"gggg07", "Archived Chaz private", "bbbb02", "ffff06", "dddd04"} {
 			if strings.Contains(got, hidden) {
-				t.Errorf("include_archived leaks %s: %s", hidden, got)
+				t.Errorf("a binding admits %s past visibility: %s", hidden, got)
 			}
 		}
 	}
-	// Dot is handed neither archived private room.
-	if ids := listedIDs(decodeListRooms(t, f.listRooms(dotSeat(), map[string]any{"include_archived": true}))); ids != "eeee05,dddd04,aaaa01,iiii09" {
-		t.Errorf("Dot with archived: %s", ids)
+	// These are the callers stage_sync already tells "archived".
+	for _, py := range []string{"eeee05", "hhhh08"} {
+		if got := f.sync(web, map[string]any{"binding_id": ids[py]}); !strings.Contains(got, "room "+py+" is archived") {
+			t.Errorf("stage_sync on %s's binding = %s, want the archived text", py, got)
+		}
 	}
+	// Another seat holds none of those bindings: still nothing archived.
+	noneArchived("other seats", map[string]context.Context{"link-b": seat("link-b"), "Dot": dotSeat(), "claude.ai oauth": claudeOAuthSeat()})
 	// Archived rooms still cannot be attached.
 	if got := f.attach(web, map[string]any{"room": "eeee05"}); !strings.Contains(got, "no room with id 'eeee05'") {
 		t.Errorf("attach to a listed archived room = %s", got)
 	}
+	// The bindings lapse after 24 idle hours: the rooms are hidden again.
+	f.advance(ConnectorBindingTTL + time.Second)
+	noneArchived("after expiry", map[string]context.Context{"claude-web": web})
 }
 
 // bound is true only for a live KB- binding minted for this caller's own
-// seat; an imported CW- id (a bearer no seat owns) and another seat's binding
-// are not. Listing writes nothing: no binding, line or slide.
-func TestStageListRooms_BoundAndReadOnly(t *testing.T) {
+// seat. Two share-link seats with the same legacy claude-web attribution and
+// an empty ClientID differ only by seat, and only the one that attached reads
+// as bound; the claude.ai OAuth seat (the same attribution, no key link) does
+// not, nor Dot. An imported CW- id (a bearer no seat owns) is not anyone's.
+func TestStageListRooms_BoundBySeatOnly(t *testing.T) {
 	f := newListRoomsFixture(t)
-	web := seat("link-web")
-	tbl := f.table()
-	lines := len(f.rooms.LineBodies(f.rm.mustLookup(t, "aaaa01")))
-	before := tbl.Len()
-	for i := 0; i < 3; i++ {
-		f.listRooms(web, map[string]any{"include_archived": true})
-		f.listRooms(dotSeat(), map[string]any{})
+	a, b, oauth := seat("link-a"), seat("link-b"), claudeOAuthSeat()
+	ca, cb, co := stageBindingCaller(a), stageBindingCaller(b), stageBindingCaller(oauth)
+	if ca.ClientID != "" || cb.ClientID != "" || co.ClientID != "" || ca.Seat == cb.Seat || ca.Seat == co.Seat {
+		t.Fatalf("fixture: callers %+v %+v %+v, want empty ClientIDs and distinct seats", ca, cb, co)
 	}
-	if tbl.Len() != before || len(f.rooms.LineBodies(f.rm.mustLookup(t, "aaaa01"))) != lines {
-		t.Fatal("list_rooms changed the binding table or a room")
-	}
-	if o := decodeListRooms(t, f.listRooms(web, map[string]any{})); o.Rooms[1].ID != "aaaa01" || o.Rooms[1].Bound {
-		t.Errorf("an imported CW- binding must not read as this seat's: %+v", o.Rooms[1])
+	for name, ctx := range map[string]context.Context{"link-a": a, "link-b": b, "claude.ai oauth": oauth} {
+		if m := f.boundOf(ctx); m["aaaa01"] {
+			t.Errorf("%s: the imported CW- binding on aaaa01 reads as its own", name)
+		}
 	}
 
 	f.flip()
-	if got := f.attach(dotSeat(), map[string]any{"room": "aaaa01"}); !kbIDRe.MatchString(got) {
-		t.Fatalf("Dot attach = %s", got)
+	if got := f.attach(a, map[string]any{"room": "aaaa01"}); !kbIDRe.MatchString(got) {
+		t.Fatalf("link-a attach = %s", got)
 	}
-	bound := func(ctx context.Context) map[string]bool {
-		out := map[string]bool{}
-		for _, r := range decodeListRooms(t, f.listRooms(ctx, map[string]any{})).Rooms {
-			out[r.ID] = r.Bound
+	if m := f.boundOf(a); !m["aaaa01"] || m["cccc03"] || m["iiii09"] {
+		t.Errorf("link-a bound = %v, want only aaaa01", m)
+	}
+	for name, ctx := range map[string]context.Context{"link-b": b, "claude.ai oauth": oauth, "Dot": dotSeat()} {
+		if m := f.boundOf(ctx); m["aaaa01"] {
+			t.Errorf("%s reads link-a's binding as bound: %v", name, m)
+		}
+	}
+}
+
+// list_rooms is a read: called part-way through a binding's TTL it does not
+// slide the binding (which then lapses on the TTL counted from the attach),
+// and it mints nothing, writes no line and appends no ledger event.
+func TestStageListRooms_ReadOnly(t *testing.T) {
+	f := newListRoomsFixture(t)
+	tbl := f.table()
+	// The fixture's table is in memory; give it a ledger handle that counts
+	// what it would append.
+	events := 0
+	tbl.workspaceRoot = t.TempDir()
+	tbl.appendEvent = func(string, string, *EventEnvelope) error { events++; return nil }
+	lineCounts := func() map[string]int {
+		out := map[string]int{}
+		for _, py := range f.rm.PythonRoomIDs() {
+			k, _ := f.rm.Lookup(py)
+			out[py] = len(f.rooms.LineBodies(k))
 		}
 		return out
 	}
-	if b := bound(dotSeat()); !b["aaaa01"] || b["dddd04"] || b["iiii09"] {
-		t.Errorf("Dot bound = %v, want only aaaa01", b)
+
+	web := seat("link-web")
+	f.flip()
+	m := kbIDRe.FindStringSubmatch(f.attach(web, map[string]any{"room": "aaaa01"}))
+	if m == nil {
+		t.Fatal("attach minted no binding")
 	}
-	if b := bound(web); b["aaaa01"] || b["cccc03"] {
-		t.Errorf("claude-web bound = %v, want none (Dot's binding is not its)", b)
+	id := m[1]
+	if events == 0 {
+		t.Fatal("the mint appended no ledger event: the counting handle is not wired")
 	}
-	// The binding lapses after 24 idle hours; it is then not live.
-	f.advance(ConnectorBindingTTL + 1)
-	if b := bound(dotSeat()); b["aaaa01"] {
-		t.Errorf("an expired binding reads as live: %v", b)
+	evBefore, rowsBefore, linesBefore := events, tbl.Len(), lineCounts()
+
+	// Part-way through the TTL, every kind of caller lists, repeatedly.
+	f.advance(ConnectorBindingTTL / 2)
+	callers := []context.Context{web, seat("link-b"), dotSeat(), claudeOAuthSeat(), context.Background()}
+	for i := 0; i < 3; i++ {
+		for _, ctx := range callers {
+			f.listRooms(ctx, map[string]any{})
+			f.listRooms(ctx, map[string]any{"include_archived": true})
+		}
+	}
+	if !f.boundOf(web)["aaaa01"] {
+		t.Fatal("the binding is not live half-way through its TTL")
+	}
+	if events != evBefore || tbl.Len() != rowsBefore {
+		t.Fatalf("list_rooms wrote: ledger events %d -> %d, rows %d -> %d", evBefore, events, rowsBefore, tbl.Len())
+	}
+	if got := lineCounts(); fmt.Sprint(got) != fmt.Sprint(linesBefore) {
+		t.Fatalf("list_rooms changed a room's lines: %v -> %v", linesBefore, got)
+	}
+
+	// Past the TTL counted from the attach. Had list_rooms slid the binding,
+	// it would still be live.
+	f.advance(ConnectorBindingTTL/2 + time.Second)
+	if b, why := tbl.Explain(id, stageBindingCaller(web)); b != nil || why.Reason != ConnectorBindingRefusedExpired {
+		t.Errorf("binding after the TTL from attach: %+v %+v, want expired (list_rooms must not slide it)", b, why)
+	}
+	if f.boundOf(web)["aaaa01"] {
+		t.Error("an expired binding reads as bound")
+	}
+	if events != evBefore {
+		t.Errorf("list_rooms appended %d ledger events", events-evBefore)
+	}
+}
+
+// A mapped room whose kernel room is missing (no Spec) is skipped without an
+// error; the rest are listed and counted as usual.
+func TestStageListRooms_MissingKernelRoomSkipped(t *testing.T) {
+	f := newSyncFixture(t)
+	k, _, err := f.rooms.CreateRoom("ms-here", "Still here", RoomCaller{Actor: "chaz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const gone = "no-such-kernel-room"
+	if _, ok := f.rooms.Spec(gone); ok {
+		t.Fatalf("fixture: %s exists", gone)
+	}
+	f.useRoomMap(map[string]string{"aaaa11": k, "bbbb22": gone}, map[string]StageRoomAccess{"aaaa11": {}, "bbbb22": {}})
+	for _, args := range []map[string]any{{}, {"include_archived": true}} {
+		got := f.listRooms(seat("link-web"), args)
+		o := decodeListRooms(t, got)
+		if listedIDs(o) != "aaaa11" || o.Total != 1 || o.Count != 1 || strings.Contains(got, "bbbb22") {
+			t.Errorf("args %v: %s, want aaaa11 alone", args, got)
+		}
+	}
+}
+
+// A line's ts is read as stageLineRev reads a rev: a fractional value is no
+// ts, rather than being cut to whole seconds.
+func TestStageLineTS_MatchesStageLineRev(t *testing.T) {
+	for _, tc := range []struct {
+		v    any
+		want int64
+		ok   bool
+	}{
+		{1794180000, 1794180000, true}, {int64(7), 7, true}, {1794180000.0, 1794180000, true},
+		{json.Number("1794180000"), 1794180000, true}, {json.Number("1794180000.0"), 1794180000, true},
+		{1794180000.5, 0, false}, {json.Number("1794180000.5"), 0, false},
+		{math.NaN(), 0, false}, {math.Inf(1), 0, false}, {"1794180000", 0, false}, {nil, 0, false},
+	} {
+		got, ok := stageLineTS(tc.v)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("stageLineTS(%#v) = %d %v, want %d %v", tc.v, got, ok, tc.want, tc.ok)
+		}
+		if _, isNum := tc.v.(string); !isNum && tc.v != nil {
+			if _, revOK := stageLineRev(tc.v); revOK != ok {
+				t.Errorf("%#v: stageLineTS ok %v, stageLineRev ok %v", tc.v, ok, revOK)
+			}
+		}
 	}
 }
 
@@ -286,16 +453,7 @@ func TestStageListRooms_LimitCap(t *testing.T) {
 		}
 		entries[py], access[py] = k, StageRoomAccess{}
 	}
-	f.rm = NewStageRoomMap(t.TempDir())
-	if err := f.rm.WriteWithAccess(testAttemptA, entries, access, "test"); err != nil {
-		t.Fatal(err)
-	}
-	f.m.SetStageBackend(&StageBackend{
-		Rooms:          f.rooms,
-		Bindings:       &stageMappedBindings{bindings: f.table, roomMap: f.rm, rooms: f.rooms, mayWrite: f.own.KernelMayWrite, now: f.clock},
-		Attribute:      stageAttributionFromContext,
-		KernelMayWrite: f.own.KernelMayWrite,
-	})
+	f.useRoomMap(entries, access)
 	web := seat("link-web")
 	for _, tc := range []struct {
 		limit any
@@ -421,6 +579,64 @@ func TestStageListRooms_DoorRefusesLikeOtherTools(t *testing.T) {
 	}
 	if txt := res.Content[0].(*mcp.TextContent).Text; !strings.Contains(txt, `"rooms": []`) {
 		t.Errorf("list_rooms with no map = %s", txt)
+	}
+}
+
+// Through the real OAuth door, with a room map written into the server's own
+// map and rooms in its own board (the production backend, not a test one),
+// each signed-in client is listed exactly the rooms its attribution admits:
+// Dot its own private room, claude.ai the one made by claude-web, both the
+// public room, and neither Chaz's private room or the archived one.
+func TestStageListRooms_OAuthDoorListsTheCallersRooms(t *testing.T) {
+	e := newOAuthDoorEnv(t, nil)
+	rb := e.s.roomBoard
+	if err := rb.ConfigureNodeKey(newRoomStoreFixture(t).certDir); err != nil {
+		t.Fatal(err)
+	}
+	entries := map[string]string{}
+	access := map[string]StageRoomAccess{}
+	for _, r := range []struct {
+		py, title string
+		acc       StageRoomAccess
+	}{
+		{"d0a001", "Door open", StageRoomAccess{}},
+		{"d0a002", "Door Dot private", StageRoomAccess{Private: true, CreatedBy: stageOAuthDotClient}},
+		{"d0a003", "Door claude-web private", StageRoomAccess{Private: true, CreatedBy: stageClaudeWeb}},
+		{"d0a004", "Door Chaz private", StageRoomAccess{Private: true}},
+		{"d0a005", "Door archived", StageRoomAccess{Archived: true}},
+	} {
+		k, _, err := rb.CreateRoom("door-"+r.py, r.title, RoomCaller{Actor: "chaz"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[r.py], access[r.py] = k, r.acc
+	}
+	if err := e.s.StageRoomMap().WriteWithAccess(testAttemptA, entries, access, "test"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, client, redirect, verifier, want string
+	}{
+		{"Cog Dot", stageOAuthDotClient, doorChatGPTCB, testVerifier, "d0a001,d0a002"},
+		{"claude.ai", stageOAuthClaudeAIClient, doorClaudeCB, doorVerifierAlt, "d0a001,d0a003"},
+	} {
+		tok := e.signIn(tc.client, tc.redirect, tc.verifier)
+		sess, _ := e.connect(tok.AccessToken)
+		for _, arch := range []bool{false, true} {
+			res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_rooms", Arguments: map[string]any{"include_archived": arch}})
+			if err != nil || res.IsError || len(res.Content) != 1 {
+				t.Fatalf("%s: list_rooms through the door: %v %+v", tc.name, err, res)
+			}
+			txt := res.Content[0].(*mcp.TextContent).Text
+			if got := listedIDs(decodeListRooms(t, txt)); got != tc.want {
+				t.Errorf("%s (include_archived=%v): %s, want %s\n%s", tc.name, arch, got, tc.want, txt)
+			}
+			for _, hidden := range []string{"d0a004", "Door Chaz private", "d0a005", "Door archived"} {
+				if strings.Contains(txt, hidden) {
+					t.Errorf("%s (include_archived=%v) is shown %q: %s", tc.name, arch, hidden, txt)
+				}
+			}
+		}
 	}
 }
 

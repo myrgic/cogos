@@ -209,8 +209,8 @@ func (st *RoomBoardStore) LastLineTS(roomID string) (ts int64, ok bool) {
 
 // stageLineTS reads a line's ts as whole seconds. Python stamps
 // int(time.time()), and an imported or replayed ts may arrive as a float or
-// a json.Number; a fraction is dropped, and a non-finite or non-numeric value
-// is no ts.
+// a json.Number. As stageLineRev reads a rev, a fractional, non-finite or
+// non-numeric value is no ts.
 func stageLineTS(v any) (int64, bool) {
 	switch x := v.(type) {
 	case int:
@@ -218,7 +218,7 @@ func stageLineTS(v any) (int64, bool) {
 	case int64:
 		return x, true
 	case float64:
-		if math.IsInf(x, 0) || math.IsNaN(x) || math.Abs(x) >= 1<<62 {
+		if x != math.Trunc(x) || math.IsInf(x, 0) || math.IsNaN(x) || math.Abs(x) >= 1<<62 {
 			return 0, false
 		}
 		return int64(x), true
