@@ -2192,6 +2192,36 @@
       "raw": "stagedCfg"
     },
     {
+      "file": "internal/providers/slackrelay/replay.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeFileAtomic",
+      "pattern": "dirname({s.path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:slackrelay",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/providers/slackrelay/replay.go",
+      "primitive": "os.MkdirAll",
+      "func": "writeFileAtomic",
+      "pattern": "dirname({s.path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:slackrelay",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/providers/slackrelay/replay.go",
+      "primitive": "os.Rename",
+      "func": "writeFileAtomic",
+      "pattern": "{s.path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:slackrelay",
+      "raw": "path"
+    },
+    {
       "file": "internal/providers/vitalsretention/nodemarker.go",
       "primitive": "os.MkdirAll",
       "func": "ensureNodeMarkers",
@@ -2903,21 +2933,21 @@
     }
   ],
   "summary": {
-    "total": 290,
+    "total": 293,
     "cog": 124,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 107,
+    "unanchored": 110,
     "dynamic": 45,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 13,
       "io.Copy": 7,
       "os.Create": 6,
-      "os.CreateTemp": 12,
-      "os.MkdirAll": 91,
+      "os.CreateTemp": 13,
+      "os.MkdirAll": 92,
       "os.MkdirTemp": 3,
       "os.OpenFile": 36,
-      "os.Rename": 43,
+      "os.Rename": 44,
       "os.Symlink": 1,
       "os.WriteFile": 70,
       "sql.Open(sqlite3)": 8
@@ -3586,6 +3616,14 @@
       "subsystem": "provider:site",
       "raw": "exec.CommandContext(ctx, \"bash\", \"build.sh\")",
       "dir": "{appDir}",
+      "dir_known": true
+    },
+    {
+      "file": "internal/providers/vaultitem/vaultitem.go",
+      "func": "func literal",
+      "subsystem": "provider:vaultitem",
+      "raw": "exec.CommandContext(ctx, \"python3\", script, \"get\", item)",
+      "dir": "{root}",
       "dir_known": true
     },
     {
