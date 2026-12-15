@@ -74,7 +74,7 @@ func newTestProvider(t *testing.T, apiBase string) (*Provider, *mockSink) {
 	if err := os.WriteFile(configPath(root), []byte(testConfig), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(BotTokenEnv, "xoxb-test")
+	t.Setenv(BotTokenEnv, "fake-bot-token")
 	t.Setenv(AppTokenEnv, "")
 	p := NewProvider()
 	if apiBase != "" {
@@ -108,7 +108,7 @@ func TestTokensAreUnsetAfterRead(t *testing.T) {
 	if _, ok := os.LookupEnv(BotTokenEnv); ok {
 		t.Fatal("bot token still in the environment after load")
 	}
-	if p.sec.botToken != "xoxb-test" {
+	if p.sec.botToken != "fake-bot-token" {
 		t.Fatal("bot token not kept")
 	}
 }
@@ -120,7 +120,7 @@ func TestPostRecordsBeforeSending(t *testing.T) {
 		if !strings.HasSuffix(r.URL.Path, "/chat.postMessage") {
 			t.Errorf("unexpected call %s", r.URL.Path)
 		}
-		if r.Header.Get("Authorization") != "Bearer xoxb-test" {
+		if r.Header.Get("Authorization") != "Bearer fake-bot-token" {
 			t.Errorf("missing bot token")
 		}
 		types := sink.types()
