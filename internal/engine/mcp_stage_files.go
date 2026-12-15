@@ -26,11 +26,12 @@
 // Private files. The index has no privacy field, and the kernel has no owner
 // rule for a file. A file is hidden, from every caller, when its record's
 // group (an upload with its renditions, an artifact with its files) carries
-// a Python record (RoomFile.Meta) that marks it private: private, hidden or
-// secret truthy, or a visibility or access value other than public or room;
-// a record whose meta is not a JSON object is hidden too (fail closed); so
-// is a file whose name has a path segment named private. Hidden files are
-// not counted in total.
+// a Python record (RoomFile.Meta) that marks it private or gone: private,
+// hidden, secret, deleted, removed or tombstone truthy, or a visibility or
+// access value other than public or room, each key matched case-insensitively;
+// a record whose meta is not a JSON object (null included) is hidden too
+// (fail closed); so is a file whose name has a path segment named private.
+// Hidden files are not counted in total.
 package engine
 
 import (
@@ -41,6 +42,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -182,28 +184,51 @@ func stageFileMeta(raw []byte) (map[string]any, bool) {
 }
 
 // stageFileMetaPrivate reports whether a Python record marks its file
-// private (see the file header).
+// private (see the file header). Keys match case-insensitively, after
+// trimming, and fail closed: when two keys fold to one name (private and
+// Private), any of them marking the file hides it.
 func stageFileMetaPrivate(m map[string]any) bool {
-	for _, k := range []string{"private", "hidden", "secret"} {
-		if pyTruthy(m[k]) {
+	for k, v := range m {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "private", "hidden", "secret", "deleted", "removed", "tombstone":
+			if pyTruthy(v) {
+				return true
+			}
+		case "visibility", "access":
+			if v == nil {
+				continue
+			}
+			s, isStr := v.(string)
+			switch strings.ToLower(strings.TrimSpace(s)) {
+			case "", "public", "room":
+				if isStr {
+					continue
+				}
+			}
 			return true
 		}
 	}
-	for _, k := range []string{"visibility", "access"} {
-		v, ok := m[k]
-		if !ok || v == nil {
-			continue
-		}
-		s, isStr := v.(string)
-		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "", "public", "room":
-			if isStr {
-				continue
+	return false
+}
+
+// stageFileTS is a record's ts in the tool's numeric form (Unix seconds, an
+// int when whole, as pyValue writes a number): a JSON number as it is, or an
+// ISO 8601 / RFC 3339 string converted (a string without a zone is read as
+// UTC). ok is false for anything else, and the file then carries no ts.
+func stageFileTS(v any) (any, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		return pyValue(x), true
+	case string:
+		s := strings.TrimSpace(x)
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02T15:04:05.999999999", "2006-01-02 15:04:05.999999999"} {
+			if t, err := time.Parse(layout, s); err == nil {
+				return pyValue(float64(t.Unix()) + float64(t.Nanosecond())/1e9), true
 			}
 		}
-		return true
 	}
-	return false
+	return nil, false
 }
 
 // stageFileNamePrivate reports whether a file's name has a path segment
@@ -260,8 +285,8 @@ func stageFileObj(f RoomFile, meta map[string]any) pyObj {
 	}
 	o = append(o, pyKV{"name", f.Name}, pyKV{"kind", f.Kind}, pyKV{"mime", f.ContentType},
 		pyKV{"size", f.Size}, pyKV{"digest", "sha256:" + f.BlobHash})
-	if ts, ok := meta["ts"].(json.Number); ok {
-		o = append(o, pyKV{"ts", pyValue(ts)})
+	if ts, ok := stageFileTS(meta["ts"]); ok {
+		o = append(o, pyKV{"ts", ts})
 	}
 	for _, k := range []string{"by", "author"} {
 		if s, ok := meta[k].(string); ok && s != "" {

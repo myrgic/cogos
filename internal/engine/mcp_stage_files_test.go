@@ -157,10 +157,53 @@ func TestStageListFiles_ListsTheIndex(t *testing.T) {
 	}
 }
 
+// A record's ts given as an ISO 8601 / RFC 3339 string is listed in the same
+// numeric form as a numeric ts (Unix seconds, an int when whole); a string
+// that is not a date, or any other type, gives no ts.
+func TestStageListFiles_StringTSConverted(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	st := newRoomMetaStore("")
+	cases := []struct{ ts, want string }{
+		{`1794180000`, `"ts": 1794180000`},
+		{`1794180000.5`, `"ts": 1794180000.5`},
+		{`"2026-11-08T23:20:00Z"`, `"ts": 1794180000`},
+		{`"2026-11-08T23:20:00+00:00"`, `"ts": 1794180000`},
+		{`"2026-11-08T18:20:00.5-05:00"`, `"ts": 1794180000.5`},
+		{`"2026-11-08 23:20:00+00:00"`, `"ts": 1794180000`},
+		{`"2026-11-08T23:20:00"`, `"ts": 1794180000`},
+		{`"yesterday"`, ``},
+		{`true`, ``},
+	}
+	var files []RoomFile
+	for i, c := range cases {
+		files = append(files, RoomFile{ID: fmt.Sprintf("file:t%d", i), BlobHash: sha256Hex(fmt.Sprint(i)), Name: fmt.Sprintf("t%d.png", i),
+			Kind: "upload", Meta: []byte(`{"ts":` + c.ts + `}`)})
+	}
+	importFiles(t, st, f.kroom, files...)
+	f.setFiles(st)
+	got := f.listFiles(seat("l"), map[string]any{"binding_id": syncBinding})
+	objs, ok := okObj(t, "list_files", got)["files"].([]any)
+	if !ok || len(objs) != len(cases) {
+		t.Fatalf("list_files = %s", got)
+	}
+	for i, c := range cases {
+		_, has := objs[i].(map[string]any)["ts"]
+		switch {
+		case c.want == "" && has:
+			t.Errorf("ts %s: listed a ts: %v", c.ts, objs[i])
+		case c.want != "" && !strings.Contains(got, `"name": "`+fmt.Sprintf("t%d.png", i)+`", "kind": "upload", "mime": "", "size": 0, "digest": "sha256:`+sha256Hex(fmt.Sprint(i))+`", `+c.want+`}`):
+			t.Errorf("ts %s: want %s in %s", c.ts, c.want, got)
+		}
+	}
+}
+
 // Private files are hidden from every caller: an upload the Python record
 // marks private (with its renditions), an artifact whose record has a
-// non-public visibility (all its files), a file under a private/ folder and
-// a record whose meta is not an object. total does not count them.
+// non-public visibility (all its files), a file under a private/ folder, a
+// record whose meta is not an object (null included), a record whose keys
+// mark it in another case, and a deleted, removed or tombstoned record.
+// total does not count them.
 func TestStageListFiles_PrivateFilesHidden(t *testing.T) {
 	f := newSyncFixture(t)
 	f.importCW(syncBinding, time.Hour, "")
@@ -177,6 +220,19 @@ func TestStageListFiles_PrivateFilesHidden(t *testing.T) {
 		RoomFile{ID: "artifact:a3/readme.md", BlobHash: h("a3r"), Name: "readme.md", Kind: "artifact"},
 		RoomFile{ID: "file:bad", BlobHash: h("bad"), Name: "weird-meta.bin", Kind: "upload", Meta: []byte(`["not","an","object"]`)},
 		RoomFile{ID: "file:acc", BlobHash: h("acc"), Name: "access-five.bin", Kind: "upload", Meta: []byte(`{"access":5}`)},
+		RoomFile{ID: "file:nul", BlobHash: h("nul"), Name: "null-meta.bin", Kind: "upload", Meta: []byte(`null`)},
+		// Keys match case-insensitively, and a folded duplicate fails closed.
+		RoomFile{ID: "file:cap", BlobHash: h("cap"), Name: "capital-private.png", Kind: "upload", Meta: []byte(`{"Private":true}`)},
+		RoomFile{ID: "file:up", BlobHash: h("up"), Name: "upper-hidden.png", Kind: "upload", Meta: []byte(`{" HIDDEN ":"yes"}`)},
+		RoomFile{ID: "file:dup", BlobHash: h("dup"), Name: "folded-dup.png", Kind: "upload", Meta: []byte(`{"private":false,"PRIVATE":1}`)},
+		RoomFile{ID: "artifact:a4/index.html", BlobHash: h("a4"), Name: "vis-upper.html", Kind: "artifact", Meta: []byte(`{"Visibility":"OWNER"}`)},
+		// Deleted, removed and tombstoned records are hidden too.
+		RoomFile{ID: "file:del", BlobHash: h("del"), Name: "deleted-one.png", Kind: "upload", Meta: []byte(`{"deleted":true}`)},
+		RoomFile{ID: "file:rem", BlobHash: h("rem"), Name: "removed-one.png", Kind: "upload", Meta: []byte(`{"Removed":1}`)},
+		RoomFile{ID: "file:tomb", BlobHash: h("tomb"), Name: "tombstoned-one.png", Kind: "upload", Meta: []byte(`{"tombstone":{"at":1796000100}}`)},
+		RoomFile{ID: "file:tomb/view", BlobHash: h("tombv"), Name: "tombstoned-one.view.jpg", Kind: "rendition"},
+		// Falsy marks hide nothing.
+		RoomFile{ID: "file:ok2", BlobHash: h("ok2"), Name: "kept.png", Kind: "upload", Meta: []byte(`{"Deleted":false,"removed":0,"tombstone":null,"Visibility":"Room"}`)},
 	)
 	f.setFiles(st)
 	f.flip()
@@ -184,10 +240,11 @@ func TestStageListFiles_PrivateFilesHidden(t *testing.T) {
 		got := f.listFiles(ctx, map[string]any{"binding_id": syncBinding})
 		o := okObj(t, "list_files", got)
 		names := fileNames(t, o)
-		if strings.Join(names, ",") != "open.png,readme.md" || o["total"] != 2.0 {
-			t.Errorf("%s: list_files lists %v (total %v), want open.png and readme.md", name, names, o["total"])
+		if strings.Join(names, ",") != "open.png,readme.md,kept.png" || o["total"] != 3.0 {
+			t.Errorf("%s: list_files lists %v (total %v), want open.png, readme.md and kept.png", name, names, o["total"])
 		}
-		for _, hidden := range []string{"secret", "hidden-one", h("p1"), "app.js", "notes.md", "weird-meta", "access-five"} {
+		for _, hidden := range []string{"secret", "hidden-one", h("p1"), "app.js", "notes.md", "weird-meta", "access-five",
+			"null-meta", "capital-private", "upper-hidden", "folded-dup", "vis-upper", "deleted-one", "removed-one", "tombstoned"} {
 			if strings.Contains(got, hidden) {
 				t.Errorf("%s: a private file shows (%s): %s", name, hidden, got)
 			}

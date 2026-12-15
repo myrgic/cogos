@@ -42,9 +42,12 @@ func NewProductionKernel(s *engine.Server, bindings *engine.ConnectorBindingStor
 
 // NewProductionKernelReadOnly is the kernel a dry run verifies with: the same
 // live stores, but opening it writes nothing (the blob store is not
-// initialised, the room metadata view replays without cutting a torn tail
-// and refuses imports, and the room map is not attached). Only reads and G2
-// run on it.
+// initialised, the room map is not attached, and the room metadata view
+// refuses imports). That view is the Server's own store, which NewServer
+// already replayed at boot (cutting a torn final line then, if there was
+// one), so opening it replays nothing. Only on a Server that holds no store
+// is the log replayed here, and then without cutting a torn tail. Only reads
+// and G2 run on it.
 func NewProductionKernelReadOnly(s *engine.Server, bindings *engine.ConnectorBindingStore) (*Kernel, error) {
 	return newProductionKernel(s, bindings, true)
 }

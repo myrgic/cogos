@@ -906,12 +906,15 @@ func openServerRoomMeta(workspaceRoot string) (RoomFilesReader, error) {
 	return roomFilesView{st: st}, nil
 }
 
-// ServerStageImportMeta is the Stage importer's view (read-only when asked,
-// as OpenStageImportMetaReadOnly) of the store s opened at boot, nil when s
+// ServerStageImportMeta is the Stage importer's view of the store s opened
+// at boot (read-only when asked: it then refuses imports, as
+// OpenStageImportMetaReadOnly's view does; it replays nothing), nil when s
 // holds none (its log failed to replay, or s was not built by NewServer).
 // The in-process import writes through it, so the files index list_files
 // reads sees the import without a restart. It is here, not on Server,
-// because kernel code outside this file never names the importer's view.
+// because kernel code outside this file and the stageimport package never
+// names the importer's view (TestImportedTasksAreNeverDecodedOrRun's static
+// half pins that).
 func ServerStageImportMeta(s *Server, readOnly bool) StageImportMeta {
 	if s == nil {
 		return nil
