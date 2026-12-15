@@ -15,16 +15,20 @@
 // to the owner's approvals page (stage.myrgic.com/approvals/<id>,
 // serve_approval_public.go), the one place an approval is answered.
 //
-// Who sees an approval. Only a caller whose principal is the broker's owner,
-// by the door's own typed record, never by any text: an OAuth seat registered
-// in stageOAuthSeats whose grant's actor (stageOAuthAttribution records it as
-// the origin's principal) is the owner person, and which the door marked as
-// owner-attributed (Who empty, not Legacy, not a guest). The legacy claude-web
-// attribution (the key door and the claude.ai client) carries Who
-// "claude-web", the kernel's mark of a non-owner principal whose lines are
-// relayed text, so it sees no approval; neither does a guest, an unattributed
-// caller, or a client the door did not register. A caller that may not see
-// approvals is answered exactly as a caller with nothing pending.
+// Who sees an approval. Only the stage-web seat acting for the broker's
+// owner, by the door's own typed record, never by any text. The inbox is for
+// the human UI (myrgic/stage-web), and an approval is answered only on the
+// owner's approvals page, so no model seat is shown one at all. The caller must
+// be the OAuth seat stageOAuthStageWebClient, registered in stageOAuthSeats,
+// whose grant's actor (stageOAuthAttribution records it as the origin's
+// principal) is the owner person, and which the door marked as
+// owner-attributed (Who empty, not Legacy, not a guest). Dot, Duet and Codex
+// act for the owner too, but they are model seats and see no approval. The
+// legacy claude-web attribution (the key door and the claude.ai client)
+// carries Who "claude-web", the kernel's mark of a non-owner principal whose
+// lines are relayed text, so it sees none either; nor does a guest, an
+// unattributed caller, or a client the door did not register. A caller that
+// may not see approvals is answered exactly as a caller with nothing pending.
 //
 // Which room. Only rooms list_rooms lists for the caller (ListStageRooms with
 // include_archived false: the same stageRoomVisible rule as attach_room, the
@@ -78,9 +82,10 @@ const stagePendingTitleMax = 120
 const stageListPendingDescription = "List what is waiting on you in the stage rooms this connector may attach to, newest first.\n" +
 	"    Read-only: it lists and changes nothing, and it cannot answer anything. Today every item is a typed\n" +
 	"    approval (kind \"approval\"): an agent's permission request the kernel holds for the owner. It is listed\n" +
-	"    only to a connector acting for the owner, and only in rooms list_rooms shows this connector. An approval\n" +
-	"    is answered only by the owner on the approvals page (`approval_url`, on the owner's paired screen), never\n" +
-	"    by a tool call or a message. `limit` (default 50) is capped at 50.\n" +
+	"    only to the owner's Stage Web seat, and only in rooms list_rooms shows it; every other connector,\n" +
+	"    model seats included, is answered with an empty list. An approval is answered only by the owner on the\n" +
+	"    approvals page (`approval_url`, on the owner's paired screen), never by a tool call or a message.\n" +
+	"    `limit` (default 50) is capped at 50.\n" +
 	"    Output JSON: {count, total, truncated, items: [{id, kind, room, title, created_ts, expires_ts,\n" +
 	"    approval_id, approval_url}, ...]}. `room` is what attach_room(room=...) takes; times are Unix seconds;\n" +
 	"    `approval_url` is null when the kernel has no public address. `total` counts every item before `limit`."
@@ -111,14 +116,19 @@ type StagePendingSource interface {
 	ApprovalURL(id string) string
 }
 
-// stageCallerIsApprovalOwner reports whether the door attributed the caller to
-// owner (see the file header). Only the door's own record is read.
+// stageCallerIsApprovalOwner reports whether the caller is the stage-web seat
+// and the door attributed it to owner (see the file header). Every other
+// caller, a model seat acting for the owner included, is false. Only the
+// door's own record is read.
 func stageCallerIsApprovalOwner(ctx context.Context, ownerID string) bool {
 	if ownerID == "" {
 		return false
 	}
 	a, ok := stageAttributionFromContext(ctx)
 	if !ok || a.Guest != "" || a.Legacy || a.Who != "" {
+		return false
+	}
+	if a.ClientID != stageOAuthStageWebClient {
 		return false
 	}
 	if _, registered := stageOAuthSeats[a.ClientID]; !registered {

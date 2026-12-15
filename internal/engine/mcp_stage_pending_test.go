@@ -1,6 +1,6 @@
 // mcp_stage_pending_test.go — native list_pending: a typed approval is listed
-// only to a caller acting for its owner, only in rooms list_rooms shows that
-// caller, never once answered, cancelled or expired, by a read that writes
+// only to the stage-web seat acting for its owner (never to a model seat),
+// only in rooms list_rooms shows that caller, never once answered, cancelled or expired, by a read that writes
 // nothing, with the limit cap, refusals at the door and the scope as for
 // every other stage tool, its tools/list entry, and no argument that could
 // answer anything.
@@ -24,6 +24,14 @@ import (
 )
 
 const pendingPageBase = "https://stage.example.test"
+
+// pendingStageWebCB is stage-web's built-in loopback callback (the document
+// serve_oauth_clients.go serves), and pendingStageWebVerifier a third PKCE
+// verifier for its door sign-in beside Dot's and claude.ai's.
+const (
+	pendingStageWebCB       = "http://127.0.0.1:4300/oauth/callback"
+	pendingStageWebVerifier = "Qw7-fakeVerifierForTheStageWebSeat_9876543210zyxwvu"
+)
 
 var pendingOwner = approval.Principal{Kind: approval.PrincipalPerson, ID: oauthActor, Role: "owner"}
 
@@ -239,10 +247,11 @@ func ownerSeat(clientID string) context.Context {
 // pendingEmpty is list_pending's answer when nothing is pending.
 const pendingEmpty = `{"count": 0, "total": 0, "truncated": false, "items": []}`
 
-// The owner's seat sees its pending approvals, newest first, in the rooms
-// list_rooms shows it, with each typed field and the approvals-page link.
-// Nothing from a hidden room, from a session no room fronts, or from a
-// session that names another, appears, ids and titles included.
+// The owner's stage-web seat sees its pending approvals, newest first, in the
+// rooms list_rooms shows it, with each typed field and the approvals-page
+// link. Nothing from a hidden room, from a session no room fronts, or from a
+// session that names another, appears, ids and titles included. The owner's
+// model seats (Dot, Codex, Duet) see nothing, even in rooms they may attach.
 func TestStageListPending_OwnerSeesTheirApproval(t *testing.T) {
 	f := newPendingFixture(t)
 	web := ownerSeat(stageOAuthStageWebClient)
@@ -291,16 +300,22 @@ func TestStageListPending_OwnerSeesTheirApproval(t *testing.T) {
 		}
 	}
 
-	// Dot is also a seat acting for the owner: it sees its own private room's
-	// approval, not stage-web's.
-	dot := f.listPending(ownerSeat(stageOAuthDotClient), map[string]any{})
-	if l := f.labelsOf(decodeListPending(t, dot)); l != "open2,dot,open" {
-		t.Errorf("Dot sees %s, want open2,dot,open\n%s", l, dot)
+	// Dot, Codex and Duet act for the owner too, but they are model seats:
+	// each is answered byte for byte as a caller with nothing pending, though
+	// list_rooms shows them the open room (and Dot its own private room).
+	for name, cid := range map[string]string{"Dot": stageOAuthDotClient, "Codex": stageOAuthCodexClient, "Duet": stageOAuthDuetClient} {
+		ctx := ownerSeat(cid)
+		if rooms := listedIDs(decodeListRooms(t, f.listRooms(ctx, map[string]any{}))); !strings.Contains(rooms, "a00001") {
+			t.Fatalf("%s's list_rooms (%s) lacks the open room: the fixture is broken", name, rooms)
+		}
+		if got := f.listPending(ctx, map[string]any{}); got != pendingEmpty {
+			t.Errorf("%s: list_pending = %s, want %s", name, got, pendingEmpty)
+		}
 	}
-	if strings.Contains(dot, string(f.holds["web"].ID)) || strings.Contains(dot, "stage-web build") {
-		t.Errorf("Dot sees stage-web's private approval: %s", dot)
+	// The open room holds approvals for stage-web; they are not Dot's to see.
+	if got := f.listPending(ownerSeat(stageOAuthDotClient), map[string]any{}); strings.Contains(got, "ap-") {
+		t.Errorf("Dot is shown an approval id: %s", got)
 	}
-	f.assertNoneHidden(dot, "Dot")
 }
 
 // assertNoneHidden fails if got mentions any always-hidden hold.
@@ -319,12 +334,13 @@ func (f *pendingFixture) assertNoneHidden(got, who string) {
 	}
 }
 
-// A seat that does not act for the owner, by the door's own record, sees no
-// approval and no approval id, answered byte for byte as a caller with
-// nothing pending: the key door and claude.ai (legacy claude-web, a relayed
-// non-owner principal), a guest, a caller no door attributed, a client the
-// door did not register, a registered client whose principal is not the
-// owner, and an owner-named client the door marked legacy or non-owner.
+// A caller that is not the owner's stage-web seat, by the door's own record,
+// sees no approval and no approval id, answered byte for byte as a caller
+// with nothing pending: the owner's model seats (Dot, Codex, Duet), the key
+// door and claude.ai (legacy claude-web, a relayed non-owner principal), a
+// guest, a caller no door attributed, a client the door did not register, a
+// registered client whose principal is not the owner, and an owner-named
+// client the door marked legacy or non-owner.
 func TestStageListPending_NonOwnerSeesNothing(t *testing.T) {
 	f := newPendingFixture(t)
 	bg := context.Background()
@@ -353,6 +369,9 @@ func TestStageListPending_NonOwnerSeesNothing(t *testing.T) {
 		"guest flag":          withStageAttribution(bg, guestNamed),
 		"unregistered client": withStageAttribution(bg, unregistered),
 		"no principal":        withStageAttribution(bg, noPrincipal),
+		"owner's Dot seat":    ownerSeat(stageOAuthDotClient),
+		"owner's Codex seat":  ownerSeat(stageOAuthCodexClient),
+		"owner's Duet seat":   ownerSeat(stageOAuthDuetClient),
 	}
 	for name, ctx := range callers {
 		for _, args := range []map[string]any{{}, {"limit": 1}} {
@@ -372,8 +391,9 @@ func TestStageListPending_NonOwnerSeesNothing(t *testing.T) {
 }
 
 // A private room the caller was not handed, an archived room and a room with
-// no access record contribute nothing, even to the owner, though their front
-// sessions hold approvals; nor does a room whose front is unknown.
+// no access record contribute nothing, even to the owner's stage-web seat,
+// though their front sessions hold approvals; nor does a room whose front is
+// unknown. The model seats see no room's approvals at all.
 func TestStageListPending_HiddenRoomsNeverAppear(t *testing.T) {
 	f := newPendingFixture(t)
 	for _, cid := range []string{stageOAuthStageWebClient, stageOAuthDotClient, stageOAuthCodexClient, stageOAuthDuetClient} {
@@ -384,10 +404,14 @@ func TestStageListPending_HiddenRoomsNeverAppear(t *testing.T) {
 				t.Errorf("%s: room %s has no item of its own: %s", cid, it.Room, got)
 			}
 		}
+		if cid != stageOAuthStageWebClient && got != pendingEmpty {
+			t.Errorf("model seat %s: list_pending = %s, want %s", cid, got, pendingEmpty)
+		}
 	}
-	// Codex created none of the private rooms: the open room only.
-	if l := f.labelsOf(decodeListPending(t, f.listPending(ownerSeat(stageOAuthCodexClient), map[string]any{}))); l != "open2,open" {
-		t.Errorf("Codex sees %s, want open2,open", l)
+	// Dot's private room is not stage-web's: its approval is shown to no one.
+	if got := f.listPending(ownerSeat(stageOAuthStageWebClient), map[string]any{}); strings.Contains(got, string(f.holds["dot"].ID)) ||
+		strings.Contains(got, "a00003") {
+		t.Errorf("stage-web is shown Dot's private room: %s", got)
 	}
 	// The same approval stops appearing when its room is archived or loses its record.
 	f.useRoomMap(map[string]string{"a00001": f.kernels["a00001"], "a00002": f.kernels["a00002"]},
@@ -622,11 +646,11 @@ func TestStagePendingTitle(t *testing.T) {
 		"  edit\n\tthe   notes ": "edit the notes",
 		"":                       "permission request",
 		"\x00\x01":               "permission request",
-		"Open https://login.example.com/cb?code=abc123&state=zz now":                     "Open https://login.example.com/… now",
-		"Fetch https://user:pw@api.example.com/v1":                                       "Fetch https://api.example.com/…",
-		"Visit https://example.com":                                                      "Visit https://example.com",
-		"Use key sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789":                      "Use key …",
-		"curl -H Authorization: Bearer cgat_Zq9XvK2mLw7RtB4nYc8HdP3sFg6JaE1uVo5TiN0xQzW": "curl -H Authorization: Bearer …",
+		"Open https://login.example.com/cb?code=abc123&state=zz now":                   "Open https://login.example.com/… now",
+		"Fetch https://user:pw@api.example.com/v1":                                     "Fetch https://api.example.com/…",
+		"Visit https://example.com":                                                    "Visit https://example.com",
+		"Use key xx-FAKE-q7Rm2Vt9Kw4Lp8Ns3Hd6Jy1Bf5Gc0Xz7Ua4Ek2Wo":                     "Use key …",
+		"curl -H Authorization: Bearer xx-FAKE-Tn3Qp8Lr5Mv1Ks9Wd4Hb7Yc2Gf6Jz0Xa8Ue3Vo": "curl -H Authorization: Bearer …",
 	} {
 		if got := stagePendingTitle(in); got != want {
 			t.Errorf("stagePendingTitle(%q) = %q, want %q", in, got, want)
@@ -686,11 +710,16 @@ func TestStageListPending_WrongScopeRefusedLikeOtherTools(t *testing.T) {
 // On the OAuth door, no token, a dead token or a token without the
 // mcp:connector scope is refused before any tool runs, byte for byte as for
 // attach_room. Through the door, with typed approvals on and the production
-// backend, the owner's Dot seat is listed a pending approval in the open room
-// with its link on the configured issuer; claude.ai (legacy claude-web) is
-// listed nothing.
+// backend, the owner's stage-web seat is listed a pending approval in the open
+// room with its link on the configured issuer; the owner's Dot seat (a model
+// seat) and claude.ai (legacy claude-web) are listed nothing.
 func TestStageListPending_DoorRefusesLikeOtherToolsAndListsTheOwners(t *testing.T) {
-	e := newOAuthDoorEnv(t, func(c *Config) { c.ApprovalNative = true })
+	e := newOAuthDoorEnv(t, func(c *Config) {
+		c.ApprovalNative = true
+		// stage-web's document names its built-in loopback callback; the
+		// door's exact-match allowlist must carry it for the sign-in.
+		c.OAuth.RedirectURIs = append(c.OAuth.RedirectURIs, pendingStageWebCB)
+	})
 	good := e.signIn(stageOAuthDotClient, doorChatGPTCB, testVerifier)
 	g, err := e.s.oauth.CreateGrant(OAuthGrantInput{ClientID: stageOAuthDotClient, Resource: doorResource, Scope: []string{"other:scope"},
 		Actor: oauthActor, Delegate: oauthDelegate,
@@ -757,28 +786,35 @@ func TestStageListPending_DoorRefusesLikeOtherToolsAndListsTheOwners(t *testing.
 	t.Cleanup(func() { d.mu.Lock(); delete(d.sessions, sid); d.mu.Unlock() })
 	turner.noteFront(k, sid)
 
-	sess, tools := e.connect(good.AccessToken)
-	if !hasTool(tools, "list_pending") {
-		t.Fatalf("list_pending is not on the OAuth door's catalog")
+	listThroughDoor := func(who, token string) string {
+		t.Helper()
+		sess, tools := e.connect(token)
+		if !hasTool(tools, "list_pending") {
+			t.Fatalf("%s: list_pending is not on the OAuth door's catalog", who)
+		}
+		res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_pending", Arguments: map[string]any{}})
+		if err != nil || res.IsError || len(res.Content) != 1 {
+			t.Fatalf("%s: list_pending through the door: %v %+v", who, err, res)
+		}
+		return res.Content[0].(*mcp.TextContent).Text
 	}
-	res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_pending", Arguments: map[string]any{}})
-	if err != nil || res.IsError || len(res.Content) != 1 {
-		t.Fatalf("list_pending through the door: %v %+v", err, res)
-	}
-	txt := res.Content[0].(*mcp.TextContent).Text
+
+	web := e.signIn(stageOAuthStageWebClient, pendingStageWebCB, pendingStageWebVerifier)
+	txt := listThroughDoor("stage-web", web.AccessToken)
 	o := decodeListPending(t, txt)
 	if len(o.Items) != 1 || o.Items[0].ApprovalID != string(h.ID) || o.Items[0].Room != "d0p001" || o.Items[0].Title != "Door write" ||
 		o.Items[0].ApprovalURL == nil || *o.Items[0].ApprovalURL != doorIssuer+"/approvals/"+string(h.ID) {
-		t.Errorf("Dot through the door: %s", txt)
+		t.Errorf("stage-web through the door: %s", txt)
+	}
+
+	// Dot signed in through the same door for the same owner, and may attach
+	// the open room, but it is a model seat: nothing is listed.
+	if txt := listThroughDoor("Dot", good.AccessToken); txt != pendingEmpty {
+		t.Errorf("Dot through the door: %s, want nothing", txt)
 	}
 
 	claude := e.signIn(stageOAuthClaudeAIClient, doorClaudeCB, doorVerifierAlt)
-	csess, _ := e.connect(claude.AccessToken)
-	res, err = csess.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_pending", Arguments: map[string]any{}})
-	if err != nil || res.IsError || len(res.Content) != 1 {
-		t.Fatalf("claude.ai list_pending: %v %+v", err, res)
-	}
-	if txt := res.Content[0].(*mcp.TextContent).Text; txt != pendingEmpty {
+	if txt := listThroughDoor("claude.ai", claude.AccessToken); txt != pendingEmpty {
 		t.Errorf("claude.ai through the door: %s, want nothing", txt)
 	}
 	if _, ok := broker.Held(h.ID); !ok {
