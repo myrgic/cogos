@@ -13,12 +13,14 @@
 // reconcile provider registry and declared in .cog/config/slack-relay.yaml
 // because the declared-observables layer has no kernel code yet. When it
 // lands, the plane moves there and every INTERIM(declared-observables)
-// marker is removed (tracked as board task 239).
+// marker is removed. Spec: docs/rfc-drafts/relay-planes-slack-and-mail.md
+// (board task 239).
 package slackrelay
 
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,11 +60,18 @@ const (
 	EventListenerState    = "slack.listener.state"
 )
 
+// INTERIM(declared-observables): registered as a reconcile provider until
+// the plane is declared as an observable; see
+// docs/rfc-drafts/relay-planes-slack-and-mail.md.
 func init() {
 	reconcile.RegisterProvider(Type, NewProvider())
 }
 
 // Config is the declared shape of .cog/config/slack-relay.yaml.
+//
+// INTERIM(declared-observables): this file is the plane's declaration until
+// declared observables have a schema of their own; see
+// docs/rfc-drafts/relay-planes-slack-and-mail.md.
 type Config struct {
 	// Enabled is true only when the file was found; an absent file leaves
 	// the plane Suspended rather than failing the reconcile cycle.
@@ -165,19 +174,42 @@ type Provider struct {
 
 	listener *listener
 	recent   *recentIDs
-	posts    *rateWindow
-	now      func() time.Time
+	replay   *replayState
+	// msgMu serializes "seen? record, note" for messages, so a live event
+	// and a gap-fill page carrying the same message record it once.
+	msgMu sync.Mutex
+	// caller names who asked for an outbound post, from the request's
+	// verified grant. Installed by internal/providers/all.
+	caller func(*http.Request) map[string]string
+	posts  *rateWindow
+	now    func() time.Time
 }
 
 // NewProvider returns a Provider with production defaults.
+//
+// The tokens are read from the environment and unset here, at construction,
+// which for the registered provider is package init: before main runs and
+// before the kernel starts any child process. (Unsetenv cannot clear the
+// process's initial /proc/<pid>/environ, which only the same user can read.)
 func NewProvider() *Provider {
-	return &Provider{
+	p := &Provider{
 		api:    newAPIClient(),
 		sec:    &secrets{},
 		recent: newRecentIDs(1024),
 		posts:  &rateWindow{},
 		now:    time.Now,
 	}
+	p.sec.load()
+	return p
+}
+
+// SetCallerResolver installs how a post request names its caller. The
+// resolver must read only verified request state (the grant the kernel's
+// gate checked), never a caller-supplied field.
+func (p *Provider) SetCallerResolver(f func(*http.Request) map[string]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.caller = f
 }
 
 // SetEventSink installs the kernel event path. Without it the plane records
@@ -218,6 +250,9 @@ func (p *Provider) LoadConfig(root string) (any, error) {
 		cfg.Enabled = true
 	}
 	p.mu.Lock()
+	if p.replay == nil || p.root != root {
+		p.replay = newReplayState(root)
+	}
 	p.root, p.config = root, cfg
 	p.mu.Unlock()
 	return cfg, nil
@@ -355,6 +390,7 @@ func (p *Provider) ensureListener() {
 		return
 	}
 	p.listener = newListener(p.api, p.sec.appToken, p.handleFrame, p.recordListenerState)
+	p.listener.onConnect = p.gapFill
 	go p.listener.run(context.Background())
 }
 

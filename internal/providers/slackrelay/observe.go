@@ -23,10 +23,22 @@ type slackEvent struct {
 	TS       string `json:"ts"`
 	ThreadTS string `json:"thread_ts"`
 	Reaction string `json:"reaction"`
-	Item     struct {
+	// Message is the edited message on a message_changed event, and
+	// PreviousMessage the removed one on message_deleted; the top-level user
+	// is empty on both.
+	Message         *slackEventMessage `json:"message"`
+	PreviousMessage *slackEventMessage `json:"previous_message"`
+	Item            struct {
 		Channel string `json:"channel"`
 		TS      string `json:"ts"`
 	} `json:"item"`
+}
+
+type slackEventMessage struct {
+	User  string `json:"user"`
+	BotID string `json:"bot_id"`
+	Text  string `json:"text"`
+	TS    string `json:"ts"`
 }
 
 type interactivePayload struct {
@@ -88,44 +100,34 @@ func (p *Provider) observeEvent(cfg *Config, f frame) bool {
 	if !declared {
 		return true
 	}
-	data := map[string]interface{}{
-		"event_id":      pl.EventID,
-		"team_id":       pl.TeamID,
-		"channel":       channel,
-		"channel_name":  name,
-		"sender":        ev.User,
-		"retry_attempt": f.RetryAttempt,
-	}
-	if ev.BotID != "" {
-		data["sender_bot_id"] = ev.BotID
-	}
 	var eventType string
+	var data map[string]interface{}
 	switch ev.Type {
 	case "message":
-		if ev.Subtype == "message_changed" || ev.Subtype == "message_deleted" {
-			data["subtype"] = ev.Subtype
+		p.msgMu.Lock()
+		defer p.msgMu.Unlock()
+		if ev.TS != "" && p.replay != nil && p.replay.has(messageKey(channel, ev.TS)) {
+			return true
 		}
 		eventType = EventMessageReceived
-		data["ts"] = ev.TS
-		data["thread_ts"] = ev.ThreadTS
-		data["text"] = ev.Text
-		// verified: the post came from the kernel's own bot user, the only
-		// sender whose envelope seat can be trusted. echo: it is one of our
-		// own outbound posts coming back, already in the record as sent.
-		verified := cfg.BotUserID != "" && ev.User == cfg.BotUserID
-		data["verified"] = verified
-		data["echo"] = verified
-		if env, body, ok := ParseEnvelope(ev.Text); ok {
-			data["envelope"] = env
-			data["body"] = body
-		}
+		data = p.messageRecord(cfg, ev, name)
+		data["via"] = "socket"
 	case "reaction_added":
 		eventType = EventReactionReceived
-		data["reaction"] = ev.Reaction
-		data["item_ts"] = ev.Item.TS
+		data = map[string]interface{}{
+			"channel":      channel,
+			"channel_name": name,
+			"sender":       ev.User,
+			"reaction":     ev.Reaction,
+			"item_ts":      ev.Item.TS,
+			"verified":     cfg.BotUserID != "" && ev.User == cfg.BotUserID,
+		}
 	default:
 		return true
 	}
+	data["event_id"] = pl.EventID
+	data["team_id"] = pl.TeamID
+	data["retry_attempt"] = f.RetryAttempt
 	if err := p.emit(eventType, data); err != nil {
 		slog.Warn("slack-relay: record inbound event; leaving it unacknowledged", "err", err)
 		return false
@@ -133,7 +135,55 @@ func (p *Provider) observeEvent(cfg *Config, f frame) bool {
 	if pl.EventID != "" {
 		p.recent.add(pl.EventID)
 	}
+	if eventType == EventMessageReceived && ev.TS != "" && p.replay != nil {
+		p.replay.recorded(channel, ev.TS)
+	}
 	return true
+}
+
+// messageRecord builds the ledger record for one Slack message, however it
+// arrived. dedupe_key (channel + ts) names the message across a live event,
+// a Slack retry and a history page, so a consumer can collapse repeats.
+func (p *Provider) messageRecord(cfg *Config, ev slackEvent, name string) map[string]interface{} {
+	sender, botID, text := ev.User, ev.BotID, ev.Text
+	data := map[string]interface{}{
+		"channel":      ev.Channel,
+		"channel_name": name,
+		"ts":           ev.TS,
+		"thread_ts":    ev.ThreadTS,
+		"dedupe_key":   messageKey(ev.Channel, ev.TS),
+	}
+	if ev.Subtype != "" {
+		data["subtype"] = ev.Subtype
+	}
+	// An edit or a delete names its author inside the nested message.
+	nested := ev.Message
+	if nested == nil && ev.Subtype == "message_deleted" {
+		nested = ev.PreviousMessage
+	}
+	if nested != nil {
+		sender, botID = nested.User, nested.BotID
+		if ev.Subtype == "message_changed" {
+			text = nested.Text
+		}
+		data["message_ts"] = nested.TS
+	}
+	data["sender"] = sender
+	if botID != "" {
+		data["sender_bot_id"] = botID
+	}
+	data["text"] = text
+	// verified: the post came from the kernel's own bot user, the only
+	// sender whose envelope seat can be trusted. echo: it is one of our own
+	// outbound posts coming back, already in the record as sent.
+	verified := cfg.BotUserID != "" && sender == cfg.BotUserID
+	data["verified"] = verified
+	data["echo"] = verified
+	if env, body, ok := ParseEnvelope(text); ok {
+		data["envelope"] = env
+		data["body"] = body
+	}
+	return data
 }
 
 // observeAction records a Block Kit button press. It is an observation of
@@ -165,6 +215,7 @@ func (p *Provider) observeAction(cfg *Config, f frame) bool {
 		"message_ts":   pl.Message.TS,
 		"actions":      actions,
 		"authority":    "none",
+		"verified":     cfg.BotUserID != "" && pl.User.ID == cfg.BotUserID,
 	}
 	if err := p.emit(EventActionReceived, data); err != nil {
 		slog.Warn("slack-relay: record block action; leaving it unacknowledged", "err", err)

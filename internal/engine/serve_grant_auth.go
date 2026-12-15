@@ -159,6 +159,21 @@ func grantFromContext(ctx context.Context) (*IdentityGrant, bool) {
 	return grant, ok && grant != nil
 }
 
+// RequestGrantIdentity names the verified grant a request presented, for
+// providers that record who asked for an outbound action. It returns nil
+// when the request carried no verified grant. The token is never included.
+func RequestGrantIdentity(r *http.Request) map[string]string {
+	g, ok := grantFromContext(r.Context())
+	if !ok {
+		return nil
+	}
+	out := map[string]string{"grant_id": g.GrantID, "surface": g.Surface}
+	if g.Actor != "" {
+		out["actor"] = g.Actor
+	}
+	return out
+}
+
 // GrantHeaderName is the header a caller presents a kernel-issued identity
 // grant token in. Exported so hook scripts, the dashboard, and tests share
 // one literal rather than re-typing "X-Cogos-Grant".

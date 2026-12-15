@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -15,7 +17,7 @@ import (
 // httptest server instead.
 const defaultAPIBase = "https://slack.com/api/"
 
-// apiClient is the minimal Slack Web API client the relay needs: three
+// apiClient is the minimal Slack Web API client the relay needs: four
 // methods, JSON in and out. Tokens are passed per call and never stored here,
 // so the client can be shared between the bot-token and app-token paths.
 type apiClient struct {
@@ -37,19 +39,30 @@ type apiResponse struct {
 // part of any error text.
 func (c *apiClient) call(ctx context.Context, method, token string, body, out any) error {
 	var payload []byte
+	contentType := ""
 	if body != nil {
 		var err error
 		if payload, err = json.Marshal(body); err != nil {
 			return fmt.Errorf("slack %s: encode: %w", method, err)
 		}
+		contentType = "application/json; charset=utf-8"
 	}
+	return c.do(ctx, method, token, contentType, payload, out)
+}
+
+// callForm is call with a form-encoded body.
+func (c *apiClient) callForm(ctx context.Context, method, token string, form url.Values, out any) error {
+	return c.do(ctx, method, token, "application/x-www-form-urlencoded", []byte(form.Encode()), out)
+}
+
+func (c *apiClient) do(ctx context.Context, method, token, contentType string, payload []byte, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.base, "/")+"/"+method, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("slack %s: %w", method, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -102,6 +115,42 @@ func (c *apiClient) connectionsOpen(ctx context.Context, appToken string) (strin
 		return "", fmt.Errorf("slack apps.connections.open: empty url")
 	}
 	return out.URL, nil
+}
+
+type historyMessage struct {
+	Type     string `json:"type"`
+	Subtype  string `json:"subtype"`
+	User     string `json:"user"`
+	BotID    string `json:"bot_id"`
+	Text     string `json:"text"`
+	TS       string `json:"ts"`
+	ThreadTS string `json:"thread_ts"`
+}
+
+type historyPage struct {
+	Messages         []historyMessage `json:"messages"`
+	HasMore          bool             `json:"has_more"`
+	ResponseMetadata struct {
+		NextCursor string `json:"next_cursor"`
+	} `json:"response_metadata"`
+	NextCursor string `json:"-"`
+}
+
+// conversationsHistory reads one page of a channel's messages after oldest
+// (exclusive). It needs the bot's channels:history scope.
+func (c *apiClient) conversationsHistory(ctx context.Context, botToken, channel, oldest, cursor string, limit int) (historyPage, error) {
+	form := url.Values{"channel": {channel}, "oldest": {oldest}, "inclusive": {"false"}, "limit": {strconv.Itoa(limit)}}
+	if cursor != "" {
+		form.Set("cursor", cursor)
+	}
+	var out historyPage
+	// Read methods take form-encoded bodies; JSON bodies are documented for
+	// write methods only.
+	if err := c.callForm(ctx, "conversations.history", botToken, form, &out); err != nil {
+		return historyPage{}, err
+	}
+	out.NextCursor = out.ResponseMetadata.NextCursor
+	return out, nil
 }
 
 type postMessage struct {

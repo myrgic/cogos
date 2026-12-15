@@ -1,0 +1,81 @@
+---
+type: rfc-draft
+title: "Relay planes: Slack and mail as declared observable planes"
+status: draft
+relates:
+  - "myrgic/cogos#825"   # Slack plane
+  - "myrgic/cogos#826"   # mail plane
+scope: "Spec for the INTERIM(declared-observables) Slack and mail planes and what replaces them"
+---
+
+# Relay planes: Slack and mail as declared observable planes
+
+## 1. Rulings this spec builds to
+
+Chaz, Dec 15 2026:
+
+- "we should treat slack explicitly as a projection surface and not a source of truth"
+- "think of slack like a declared observable plane"
+- "registry for now is fine, just make sure that there's a mark"
+- "Approval should be a type, not a prose" (standing design stance)
+
+Everything below that is not a quote is design, open to change.
+
+## 2. What a relay plane is
+
+A relay plane is an outside surface (a Slack workspace, a mailbox) that the
+kernel observes and projects into. It is never the record.
+
+- **Record first.** Every inbound observation is written to the kernel ledger
+  before it is acknowledged to the surface. Every outbound send is written as
+  `<plane>.message.sending` before the surface is called, and as `.sent` or
+  `.failed` after. If the first record fails, nothing is sent.
+- **Provenance.** Each record carries its plane, its sender as the surface
+  names it, and `verified`, which is true only for the kernel's own identity
+  on that surface. A seat named inside a message (the `cog-relay: 1`
+  envelope) is a claim. Outbound records carry the caller's verified grant
+  (`grant_id`, `surface`, `actor`).
+- **No authority.** Nothing that arrives on a plane approves anything. A Slack
+  button press is recorded as `slack.action.received` with
+  `"authority": "none"`. Approvals stay typed and are answered only on the
+  owner's paired device.
+- **Declared scope.** Only declared channels are observed or posted to, and
+  only declared recipients are mailed.
+- **Secrets.** Tokens and passwords reach the kernel only as environment
+  variables rendered from the vault at service start, are read once at
+  package init and unset, and never appear in records or errors.
+
+## 3. Replay and dedupe (Slack)
+
+- A message is named by channel + `ts`, its `dedupe_key`.
+- The plane keeps, in `.cog/run/slack-relay/state.json`, the newest recorded
+  `ts` per channel and the keys of the last 2048 recorded messages. A Slack
+  retry or a history page carrying a message already recorded is skipped,
+  across kernel restarts.
+- On every (re)connect the plane reads `conversations.history` after each
+  channel's cursor and records what it missed, oldest first, with
+  `"via": "history"`. Live records carry `"via": "socket"`.
+- The state file is a cursor into the ledger, not a second record. If it is
+  lost, gap fill restarts from the next live message, and a consumer can
+  collapse any repeat by `dedupe_key`.
+- Known gap: `conversations.history` returns top-level messages only, so
+  thread replies sent while the kernel was down are not recovered.
+
+## 4. What is INTERIM
+
+Until declared observables have kernel code (board task 239):
+
+- each plane is a reconcile provider registered in the provider registry;
+- each plane's declaration is a file, `.cog/config/slack-relay.yaml` and
+  `.cog/config/mail-relay.yaml`;
+- the routes are mounted from `internal/providers/all`.
+
+Every such place carries an `INTERIM(declared-observables)` marker that names
+this file. When declared observables land, the planes move there and the
+markers go.
+
+## 5. Out of scope
+
+- Reading mail (IMAP) and acting on replies.
+- Wake consumers that act on recorded messages.
+- Thread-reply gap fill.

@@ -20,6 +20,10 @@ type PostRequest struct {
 	Text     string    `json:"text"`
 	ThreadTS string    `json:"thread_ts,omitempty"`
 	Envelope *Envelope `json:"envelope,omitempty"`
+
+	// caller is filled by PostHandler from the verified grant, never from
+	// the request body.
+	caller map[string]string
 }
 
 // PostResult names the record entry and the Slack message it produced.
@@ -72,6 +76,12 @@ func (p *Provider) Post(ctx context.Context, req PostRequest) (PostResult, error
 	if !p.posts.allow(p.now(), cfg.postsPerMinute()) {
 		return PostResult{}, ErrRateLimited
 	}
+	posted := false
+	defer func() {
+		if !posted {
+			p.posts.release()
+		}
+	}()
 	record := map[string]interface{}{
 		"id":           id,
 		"channel":      channelID,
@@ -80,9 +90,13 @@ func (p *Provider) Post(ctx context.Context, req PostRequest) (PostResult, error
 		"text":         text,
 		"sender":       cfg.BotUserID,
 	}
+	if req.caller != nil {
+		record["caller"] = req.caller
+	}
 	if err := p.emit(EventMessageSending, record); err != nil {
 		return PostResult{}, fmt.Errorf("record before send failed, not sent: %w", err)
 	}
+	posted = true
 	ts, err := p.api.postMessage(ctx, p.sec.botToken, postMessage{Channel: channelID, Text: text, ThreadTS: req.ThreadTS})
 	if err != nil {
 		if rerr := p.emit(EventMessageFailed, map[string]interface{}{"id": id, "channel": channelID, "error": err.Error()}); rerr != nil {
@@ -109,6 +123,12 @@ func (p *Provider) PostHandler() http.HandlerFunc {
 		if err := dec.Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request: " + err.Error()})
 			return
+		}
+		p.mu.Lock()
+		resolve := p.caller
+		p.mu.Unlock()
+		if resolve != nil {
+			req.caller = resolve(r)
 		}
 		res, err := p.Post(r.Context(), req)
 		switch {
