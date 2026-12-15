@@ -53,6 +53,7 @@ import (
 	"github.com/myrgic/cogos/internal/providers/daemon"
 	"github.com/myrgic/cogos/internal/providers/marginbridge" // registers "margin-bridge" with pkg/reconcile
 	_ "github.com/myrgic/cogos/internal/providers/site"       // registers "site" with pkg/reconcile
+	"github.com/myrgic/cogos/internal/providers/slackrelay"   // registers "slack-relay" with pkg/reconcile
 	"github.com/myrgic/cogos/internal/providers/vitalsretention"
 	"github.com/myrgic/cogos/internal/workspace"
 	subidentity "github.com/myrgic/cogos/pkg/substrate/identity"
@@ -191,6 +192,21 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 		}
 	}
 
+	// INTERIM(declared-observables): outbound Slack posts. The route sits
+	// behind the write-route grant gate and needs the relay:send scope
+	// (internal/engine/serve_grant_auth.go).
+	prevHTTP := engine.RegisterHTTPExtensions
+	engine.RegisterHTTPExtensions = func(s *engine.Server, mux *http.ServeMux) {
+		if prevHTTP != nil {
+			prevHTTP(s, mux)
+		}
+		if p, err := reconcile.GetProvider(slackrelay.Type); err == nil {
+			if sr, ok := p.(*slackrelay.Provider); ok {
+				s.Route(mux, slackrelay.PostRoute, sr.PostHandler())
+			}
+		}
+	}
+
 	engine.RegisterMCPExtensions = func(srv *engine.MCPServer) {
 		if evalProvider != nil {
 			eval.RegisterEvalTools(srv.Server(), evalProvider)
@@ -212,7 +228,16 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 		p, err := reconcile.GetProvider("margin-bridge")
 		if err == nil {
 			if mb, ok := p.(*marginbridge.Provider); ok {
-				mb.SetEventSink(&kernelEventSink{server: s})
+				mb.SetEventSink(&kernelEventSink{server: s, source: "margin-bridge"})
+			}
+		}
+
+		// INTERIM(declared-observables): the Slack plane is wired through
+		// the reconcile registry until the declared-observables layer has
+		// kernel code (board task 239).
+		if p, err := reconcile.GetProvider(slackrelay.Type); err == nil {
+			if sr, ok := p.(*slackrelay.Provider); ok {
+				sr.SetEventSink(&kernelEventSink{server: s, source: slackrelay.Type})
 			}
 		}
 
@@ -229,9 +254,12 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 }
 
 // kernelEventSink adapts *engine.Server's Process/BusSessionManager/
-// BusEventBroker handles to marginbridge.EventSink.
+// BusEventBroker handles to the providers' EventSink seams
+// (marginbridge.EventSink, slackrelay.EventSink). source is the ledger
+// source and the error prefix.
 type kernelEventSink struct {
 	server *engine.Server
+	source string
 }
 
 // EmitLedgerEvent appends a hash-chained ledger event via the kernel
@@ -241,9 +269,9 @@ type kernelEventSink struct {
 func (k *kernelEventSink) EmitLedgerEvent(eventType string, data map[string]interface{}) error {
 	proc := k.server.Process()
 	if proc == nil {
-		return fmt.Errorf("margin-bridge: no kernel process available")
+		return fmt.Errorf("%s: no kernel process available", k.source)
 	}
-	return proc.EmitEvent(eventType, data, "margin-bridge")
+	return proc.EmitEvent(eventType, data, k.source)
 }
 
 // EmitBusEvent appends to the named bus and publishes it to live SSE
@@ -254,7 +282,7 @@ func (k *kernelEventSink) EmitLedgerEvent(eventType string, data map[string]inte
 func (k *kernelEventSink) EmitBusEvent(busID, eventType, from string, payload map[string]interface{}) error {
 	mgr := k.server.BusSessions()
 	if mgr == nil {
-		return fmt.Errorf("margin-bridge: no bus session manager available")
+		return fmt.Errorf("%s: no bus session manager available", k.source)
 	}
 	evt, err := mgr.AppendEvent(busID, eventType, from, payload)
 	if err != nil {

@@ -955,8 +955,12 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 		{"grant-mint", http.MethodPost, "/v1/identity/grants", ScopeAdmin},
 		{"grant-list", http.MethodGet, "/v1/identity/grants", ScopeAdmin},
 		{"grant-current", http.MethodPost, "/v1/identity/grants/current?surface=node-root", ScopeAdmin},
+		// The relay plane (Slack, mail) sends outside the node, so it takes
+		// its own scope rather than riding on write.
+		{"relay-slack-post", http.MethodPost, "/v1/relay/slack/post", ScopeRelaySend},
+		{"relay-mail-send", http.MethodPost, "/v1/relay/mail/send", ScopeRelaySend},
 	}
-	scopes := []string{ScopeInference, ScopeWrite, ScopeAdmin}
+	scopes := []string{ScopeInference, ScopeWrite, ScopeAdmin, ScopeRelaySend}
 
 	// One grant per scope, each on its own surface so MintOrReuse doesn't
 	// supersede a sibling.
