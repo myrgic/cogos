@@ -189,8 +189,11 @@ type StageBackend struct {
 type stageWiring struct {
 	b     *StageBackend
 	posts *stagePostLimiter
-	runs  *stageFrontRuns
-	now   func() time.Time
+	// boards is write_board's rate cap, a limiter of its own so its keys
+	// share no namespace with post_message's (a client id is free text).
+	boards *stagePostLimiter
+	runs   *stageFrontRuns
+	now    func() time.Time
 	// beforeBoardApply, when set (tests only; nothing else sets it), runs in
 	// write_board after its dry run and before the locked write.
 	beforeBoardApply func()
@@ -207,7 +210,7 @@ func (m *MCPServer) SetStageBackend(b *StageBackend) {
 	if now == nil {
 		now = time.Now
 	}
-	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), runs: newStageFrontRuns(now), now: now})
+	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), boards: newStagePostLimiter(now), runs: newStageFrontRuns(now), now: now})
 }
 
 func (m *MCPServer) stageWiring() *atomic.Pointer[stageWiring] { return &m.stage }
@@ -256,7 +259,11 @@ func (l *stagePostLimiter) take(key string, cap int) (time.Time, bool) {
 		}
 	}
 	if len(kept) >= cap {
-		l.ts[key] = kept
+		if len(kept) == 0 {
+			delete(l.ts, key) // no live slots: the key is not kept
+		} else {
+			l.ts[key] = kept
+		}
 		return time.Time{}, false
 	}
 	l.ts[key] = append(kept, now)
@@ -265,14 +272,18 @@ func (l *stagePostLimiter) take(key string, cap int) (time.Time, bool) {
 
 // refund gives back one slot take recorded at t for key (if it is still in
 // the window). Slots taken at the same instant are interchangeable, so the
-// last such one is dropped.
+// last such one is dropped. A key left with no slots is deleted.
 func (l *stagePostLimiter) refund(key string, t time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	ts := l.ts[key]
 	for i := len(ts) - 1; i >= 0; i-- {
 		if ts[i].Equal(t) {
-			l.ts[key] = append(ts[:i], ts[i+1:]...)
+			if ts = append(ts[:i], ts[i+1:]...); len(ts) == 0 {
+				delete(l.ts, key)
+			} else {
+				l.ts[key] = ts
+			}
 			return
 		}
 	}

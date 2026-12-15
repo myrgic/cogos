@@ -63,9 +63,14 @@
 // answered; remove archives the item (closure killed, reason "removed from
 // the board"). Work fields (brief, executor, owner, workflow, model,
 // worktree) are never written here, so a task's state may be set while its
-// work fields stay as they are. The stage's own context item, b-ctx, is not
-// changed, whether named by b-ctx or by its kernel id (checked on the item as
-// resolved, under the lock and in the dry run). Text is capped at stageBoardTextMax characters. Who wrote it
+// work fields stay as they are. done on an item already done (a task done,
+// a question answered: one state value, not in conflict) writes nothing,
+// spends no rate slot and leaves board_rev where it is, answering that it
+// was already done; on a conflicted state (concurrent sets, one of them
+// done) it writes, resolving the conflict to the done state. The stage's own
+// context item, b-ctx, is not changed, whether named by b-ctx or by its
+// kernel id (checked on the item as resolved, under the lock and in the dry
+// run). Text is capped at stageBoardTextMax characters. Who wrote it
 // is recorded as information, never authority: an added item carries
 // stage_author (the attribution's by) and by {role, session} (and origin for
 // a registered client); a set or archive entry carries the same by in its
@@ -106,6 +111,10 @@ var stageBoardSections = []string{"tasks", "questions", "decisions", "pinned"}
 
 // stageBoardQuestionStates are the states a question item takes.
 var stageBoardQuestionStates = []string{"open", "answered"}
+
+// stageBoardDoneStates is the state done sets, by section: a task to done, a
+// question to answered. A section not here has no done state.
+var stageBoardDoneStates = map[string]string{"tasks": "done", "questions": "answered"}
 
 const stageReadBoardDescription = "Read the bound room's board in full. Read-only: it changes nothing (it does not even refresh the\n" +
 	"    binding). With `item_id`, returns that one item with every field (full text, brief, by/set_by).\n" +
@@ -301,7 +310,7 @@ func (m *MCPServer) stageReadBoardText(ctx context.Context, in stageReadBoardIn)
 		// stage_id; a stage_id two items carry is refused, as write_board does.
 		it, err := liveBoardItem(board, id)
 		if err != nil {
-			return stageBoardOpErr(err, id, rev)
+			return stageBoardUnwritten(err, id, rev)
 		}
 		return pyJSON(pyObj{{"board_rev", rev}, {"item", pyValue(stageBoardItem(it))}})
 	}
@@ -383,6 +392,13 @@ type stageBoardRefusal string
 
 func (r stageBoardRefusal) Error() string { return string(r) }
 
+// stageBoardAlreadyDone is done's answer, decided while building the op, on
+// an item already in its done state (a task done, a question answered):
+// nothing is written and board_rev does not move.
+type stageBoardAlreadyDone string
+
+func (d stageBoardAlreadyDone) Error() string { return "already " + string(d) }
+
 // stageBoardStateOK reports whether state may be set on an item of section.
 func stageBoardStateOK(section, state string) bool {
 	var allowed []string
@@ -428,6 +444,22 @@ func stageBoardItemSection(it *room.Item) string {
 		}
 	}
 	return "tasks"
+}
+
+// stageBoardItemStateIs reports whether a folded item's state is state and
+// nothing else: one value, not in conflict. A conflicted state (concurrent
+// sets, a multi-value register) is never already any one state, so a write
+// that sets it resolves the conflict.
+func stageBoardItemStateIs(it *room.Item, state string) bool {
+	if it == nil || room.ConflictedState(it) {
+		return false
+	}
+	f, ok := it.Fields["state"]
+	if !ok || len(f.Values) != 1 {
+		return false
+	}
+	s, _ := f.Values[0].Value.(string)
+	return s == state
 }
 
 // stageBoardItemPublicID is the id read_board shows for a folded item.
@@ -562,13 +594,14 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 			}
 			return "set", map[string]any{"field": "state", "value": state, "by": byText}, nil
 		case stageBoardOpDone:
-			switch sec {
-			case "tasks":
-				return "set", map[string]any{"field": "state", "value": "done", "by": byText}, nil
-			case "questions":
-				return "set", map[string]any{"field": "state", "value": "answered", "by": byText}, nil
+			doneState, ok := stageBoardDoneStates[sec]
+			if !ok {
+				return "", nil, stageBoardRefusal(fmt.Sprintf("a %s item has no done state; remove it instead", sec))
 			}
-			return "", nil, stageBoardRefusal(fmt.Sprintf("a %s item has no done state; remove it instead", sec))
+			if stageBoardItemStateIs(it, doneState) {
+				return "", nil, stageBoardAlreadyDone(doneState)
+			}
+			return "set", map[string]any{"field": "state", "value": doneState, "by": byText}, nil
 		}
 		return "archive", map[string]any{"closure": "killed", "reason": stageBoardRemoveReason, "by": byText}, nil
 	}
@@ -592,11 +625,14 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 			_, _, err = build(it)
 		}
 		if err != nil {
-			return stageBoardOpErr(err, itemID, cur)
+			return stageBoardUnwritten(err, itemID, cur)
 		}
 	}
-	rateKey := "board:" + a.stageRateKey()
-	slot, ok := w.posts.take(rateKey, a.stageRateCap())
+	// Board writes have a limiter of their own (w.boards), keyed as posts
+	// are: a key prefix would share post_message's namespace, where a client
+	// id "board:x" would draw on client x's board bucket.
+	rateKey := a.stageRateKey()
+	slot, ok := w.boards.take(rateKey, a.stageRateCap())
 	if !ok {
 		return stageErr(fmt.Sprintf("rate limit: at most %d board writes per %ds from this client; try again shortly",
 			a.stageRateCap(), int(stagePostRateWindow/time.Second)), true)
@@ -608,8 +644,8 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 	if err != nil {
 		// Nothing was written (a writer that lost the race under the lock, or
 		// a board the dry run could not read): the slot is given back.
-		w.posts.refund(rateKey, slot)
-		return stageBoardOpErr(err, itemID, cur)
+		w.boards.refund(rateKey, slot)
+		return stageBoardUnwritten(err, itemID, cur)
 	}
 	shownID := kernelID
 	if board, _, ok := b.Rooms.BoardWithRev(binding.RoomID); ok && board != nil {
@@ -629,10 +665,15 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 	return pyJSON(pyObj{{"item_id", shownID}, {"board_rev", newRev}, {"summary", summary}})
 }
 
-// stageBoardOpErr is the answer to a board op that wrote nothing.
-func stageBoardOpErr(err error, itemID, cur string) string {
+// stageBoardUnwritten is the answer to a board op that wrote nothing: a
+// refusal, or done on an item already done, which is answered as a write
+// would be (with the unmoved board_rev) and is not an error.
+func stageBoardUnwritten(err error, itemID, cur string) string {
 	var refusal stageBoardRefusal
+	var already stageBoardAlreadyDone
 	switch {
+	case errors.As(err, &already):
+		return pyJSON(pyObj{{"item_id", itemID}, {"board_rev", cur}, {"summary", "already " + string(already) + " on the board; nothing was written"}})
 	case errors.Is(err, ErrRoomBoardRevStale):
 		return stageBoardStale(cur)
 	case errors.Is(err, ErrRoomItemNotFound):

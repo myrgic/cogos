@@ -90,16 +90,28 @@ var syncImportedLines = []map[string]any{
 
 func newSyncFixture(t *testing.T) *syncFixture {
 	t.Helper()
+	return newSyncFixtureRoom(t, func(st *RoomBoardStore, _ *roomStoreFixture) string {
+		kroom, _, err := st.CreateRoom(syncPyRoom, "CogDot", RoomCaller{Actor: "chaz"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kroom
+	})
+}
+
+// newSyncFixtureRoom is newSyncFixture with the kernel room made by declare,
+// on a store whose node key is rf's node-a key.
+func newSyncFixtureRoom(t *testing.T, declare func(st *RoomBoardStore, rf *roomStoreFixture) string) *syncFixture {
+	t.Helper()
 	m, _ := newToolSetTestServer(t)
 	f := &syncFixture{t: t, m: m, now: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}
 	f.rooms = NewRoomBoardStore("")
-	if err := f.rooms.ConfigureNodeKey(newRoomStoreFixture(t).certDir); err != nil {
+	rf := newRoomStoreFixture(t)
+	if err := f.rooms.ConfigureNodeKey(rf.certDir); err != nil {
 		t.Fatal(err)
 	}
-	kroom, _, err := f.rooms.CreateRoom(syncPyRoom, "CogDot", RoomCaller{Actor: "chaz"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	kroom := declare(f.rooms, rf)
+	var err error
 	f.kroom = kroom
 	if _, err := f.rooms.AppendLines(kroom, syncImportedLines, RoomCaller{Admin: true}); err != nil {
 		t.Fatal(err)
