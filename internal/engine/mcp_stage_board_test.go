@@ -742,17 +742,16 @@ func TestStageBoardTools_ToolsList(t *testing.T) {
 	}
 }
 
-// boardSlots is how many board-write rate slots the fixture's limiter holds.
+// boardSlots is how many board-write rate slots the fixture's board limiter
+// holds.
 func (f *syncFixture) boardSlots() int {
 	f.t.Helper()
-	l := f.m.stageWiring().Load().posts
+	l := f.m.stageWiring().Load().boards
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := 0
-	for k, ts := range l.ts {
-		if strings.HasPrefix(k, "board:") {
-			n += len(ts)
-		}
+	for _, ts := range l.ts {
+		n += len(ts)
 	}
 	return n
 }
@@ -936,4 +935,163 @@ func (st *RoomBoardStore) boardItemText(t *testing.T, roomID, id string) string 
 	}
 	s, _ := b.Items[id].Fields["text"].Values[0].Value.(string)
 	return s
+}
+
+// clientSeat is a registered (non-legacy, non-guest) client whose rate bucket
+// is id.
+func clientSeat(id string) context.Context {
+	return withStageAttribution(context.Background(), StageAttribution{By: "connector", Source: "connector", ClientID: id})
+}
+
+// fillBoardCap spends every board-write slot ctx's client has this window.
+func (f *syncFixture) fillBoardCap(ctx context.Context, itemID string) {
+	f.t.Helper()
+	for i := 0; i < stagePostRateMax; i++ {
+		okObj(f.t, "write_board", f.writeBoard(ctx, map[string]any{"binding_id": syncBinding, "op": "set", "item_id": itemID,
+			"text": fmt.Sprint("fill ", i), "board_rev": f.foldHash()}))
+	}
+	if got := f.writeBoard(ctx, map[string]any{"binding_id": syncBinding, "op": "set", "item_id": itemID, "text": "over", "board_rev": f.foldHash()}); !strings.Contains(got, "rate limit") {
+		f.t.Fatalf("the board cap is not reached: %s", got)
+	}
+}
+
+// The dry run answers before the rate cap: a client already at its board cap
+// that sends a stale board_rev gets the stale refusal with the current
+// board_rev, and an unknown item_id or the ctx item (by its kernel id) gets
+// its own refusal, never the rate-limit text.
+func TestStageWriteBoard_DryRunAnswersBeforeRateCap(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	chaz := RoomCaller{Actor: "chaz"}
+	_, ctxItem, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"stage_id": stageCtxItemID, "text": "context"}, chaz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "text": "a task"}, chaz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := f.foldHash()
+	f.fillBoardCap(web, task.ID)
+	cur := f.foldHash()
+	if cur == stale {
+		t.Fatal("filling the cap did not move the board_rev")
+	}
+
+	o := decodeObj(t, f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "add", "text": "late", "board_rev": stale}))
+	if msg, _ := o["error"].(string); strings.Contains(msg, "rate limit") || !strings.Contains(msg, "nothing was written") || o["board_rev"] != cur || o["retryable"] != true {
+		t.Errorf("stale board_rev at the cap = %v, want the stale refusal with board_rev %s", o, cur)
+	}
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"op": "set", "item_id": "b-nope00", "text": "a"}, stageErr("no board item with id 'b-nope00'", false)},
+		{map[string]any{"op": "done", "item_id": "b-nope00"}, stageErr("no board item with id 'b-nope00'", false)},
+		{map[string]any{"op": "set", "item_id": ctxItem.ID, "text": "rewritten"}, stageErr(stageBoardCtxRefusal, false)},
+		{map[string]any{"op": "remove", "item_id": ctxItem.ID}, stageErr(stageBoardCtxRefusal, false)},
+	} {
+		tc.args["binding_id"] = syncBinding
+		tc.args["board_rev"] = cur
+		if got := f.writeBoard(web, tc.args); got != tc.want {
+			t.Errorf("%v at the cap = %s, want %s", tc.args, got, tc.want)
+		}
+	}
+	if f.foldHash() != cur {
+		t.Error("a refused write at the cap changed the board")
+	}
+}
+
+// Board writes and posts keep separate buckets with no shared key space: a
+// client whose id is "board:x" neither draws on nor fills client x's board
+// bucket (the old "board:"+key scheme put x's board writes and "board:x"'s
+// posts in one bucket), and post_message is counted as before.
+func TestStageWriteBoard_RateKeyNamespace(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	x, bx := clientSeat("x"), clientSeat("board:x")
+	_, task, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "text": "a task"}, RoomCaller{Actor: "chaz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(ctx context.Context, text string) string {
+		return f.m.stagePostMessageText(ctx, stagePostIn{BindingID: syncBinding, Text: text, Turn: "none"})
+	}
+
+	// x at its board cap: "board:x" still posts and still writes the board.
+	f.fillBoardCap(x, task.ID)
+	if got := post(bx, "after x's board writes"); strings.Contains(got, "rate limit") || strings.Contains(got, `"error"`) {
+		t.Errorf("x's board writes spent \"board:x\"'s post budget: %s", got)
+	}
+	okObj(t, "write_board", f.writeBoard(bx, map[string]any{"binding_id": syncBinding, "op": "set", "item_id": task.ID, "text": "from board:x", "board_rev": f.foldHash()}))
+
+	// A fresh window, "board:x" at its post cap: x still writes the board.
+	f.advance(stagePostRateWindow)
+	for i := 0; i < stagePostRateMax; i++ {
+		if got := post(bx, fmt.Sprint("post ", i)); strings.Contains(got, `"error"`) {
+			t.Fatalf("post %d refused: %s", i, got)
+		}
+	}
+	if got := post(bx, "over"); !strings.Contains(got, "rate limit") {
+		t.Fatalf("post_message's cap is not reached: %s", got)
+	}
+	okObj(t, "write_board", f.writeBoard(x, map[string]any{"binding_id": syncBinding, "op": "set", "item_id": task.ID, "text": "from x", "board_rev": f.foldHash()}))
+
+	// post_message's own bucket is the bare key, as before.
+	l := f.m.stageWiring().Load().posts
+	l.mu.Lock()
+	n := len(l.ts["board:x"])
+	l.mu.Unlock()
+	if n != stagePostRateMax {
+		t.Errorf("post_message's bucket \"board:x\" holds %d slots, want %d", n, stagePostRateMax)
+	}
+}
+
+// done on an item already done (a task done, a question answered) writes no
+// entry, spends no rate slot and leaves board_rev where it is.
+func TestStageWriteBoard_DoneOnDoneWritesNothing(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	var led boardLedger
+	led.wire(t, f.rooms)
+	web := seat("l")
+	chaz := RoomCaller{Actor: "chaz"}
+	_, task, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "text": "a task", "state": "queued"}, chaz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, q, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "questions", "text": "a question", "state": "open"}, chaz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := func(id string) map[string]any {
+		return decodeObj(t, f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "done", "item_id": id, "board_rev": f.foldHash()}))
+	}
+	for _, tc := range []struct{ id, state string }{{task.ID, "done"}, {q.ID, "answered"}} {
+		first := done(tc.id)
+		if _, isErr := first["error"]; isErr || first["summary"] != "marked done on the board" {
+			t.Fatalf("first done on %s = %v", tc.id, first)
+		}
+		rev, events, entries, slots := f.foldHash(), led.len(), len(f.rooms.Entries(f.kroom)), f.boardSlots()
+		again := done(tc.id)
+		if _, isErr := again["error"]; isErr || again["board_rev"] != rev || again["item_id"] != tc.id ||
+			again["summary"] != "already "+tc.state+" on the board; nothing was written" {
+			t.Errorf("done again on %s = %v", tc.id, again)
+		}
+		if f.foldHash() != rev || led.len() != events || len(f.rooms.Entries(f.kroom)) != entries {
+			t.Errorf("done again on %s wrote: rev moved %v, events %d, entries %d", tc.id, f.foldHash() != rev, led.len()-events, len(f.rooms.Entries(f.kroom))-entries)
+		}
+		if got := f.boardSlots(); got != slots {
+			t.Errorf("done again on %s spent %d rate slots", tc.id, got-slots)
+		}
+	}
+	// A stale board_rev is still refused stale, not answered as already done.
+	o := decodeObj(t, f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "done", "item_id": task.ID, "board_rev": "deadbeef"}))
+	if o["retryable"] != true || o["board_rev"] != f.foldHash() {
+		t.Errorf("done on done with a stale rev = %v", o)
+	}
 }

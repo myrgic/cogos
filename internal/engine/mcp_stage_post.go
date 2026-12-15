@@ -189,8 +189,11 @@ type StageBackend struct {
 type stageWiring struct {
 	b     *StageBackend
 	posts *stagePostLimiter
-	runs  *stageFrontRuns
-	now   func() time.Time
+	// boards is write_board's rate cap, a limiter of its own so its keys
+	// share no namespace with post_message's (a client id is free text).
+	boards *stagePostLimiter
+	runs   *stageFrontRuns
+	now    func() time.Time
 	// beforeBoardApply, when set (tests only; nothing else sets it), runs in
 	// write_board after its dry run and before the locked write.
 	beforeBoardApply func()
@@ -207,7 +210,7 @@ func (m *MCPServer) SetStageBackend(b *StageBackend) {
 	if now == nil {
 		now = time.Now
 	}
-	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), runs: newStageFrontRuns(now), now: now})
+	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), boards: newStagePostLimiter(now), runs: newStageFrontRuns(now), now: now})
 }
 
 func (m *MCPServer) stageWiring() *atomic.Pointer[stageWiring] { return &m.stage }
