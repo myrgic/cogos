@@ -12,8 +12,9 @@
 // reconcile provider registry and declared in .cog/config/mail-relay.yaml
 // because the declared-observables layer has no kernel code yet. When it
 // lands, the plane moves there and every INTERIM(declared-observables)
-// marker is removed. Spec: docs/rfc-drafts/relay-planes-slack-and-mail.md
-// (board task 239 tracks the layer).
+// marker is removed. Spec: the declared-observables spec
+// (.cog/conf/spec/rfc/declared-observables.cog.md in the workspace); this
+// plane's own design: docs/rfc-drafts/relay-planes-slack-and-mail.md.
 package mailrelay
 
 import (
@@ -55,8 +56,9 @@ const (
 )
 
 // INTERIM(declared-observables): registered as a reconcile provider until the
-// declared-observables layer exists. Spec:
-// docs/rfc-drafts/relay-planes-slack-and-mail.md.
+// declared-observables layer exists. Spec: the declared-observables spec
+// (.cog/conf/spec/rfc/declared-observables.cog.md in the workspace);
+// design: docs/rfc-drafts/relay-planes-slack-and-mail.md.
 func init() {
 	reconcile.RegisterProvider(Type, NewProvider())
 }
@@ -64,8 +66,9 @@ func init() {
 // Config is the declared shape of .cog/config/mail-relay.yaml.
 //
 // INTERIM(declared-observables): this file is the plane's declaration until
-// the declared-observables layer gives it a home. Spec:
-// docs/rfc-drafts/relay-planes-slack-and-mail.md.
+// the declared-observables layer gives it a home. Spec: the
+// declared-observables spec (.cog/conf/spec/rfc/declared-observables.cog.md
+// in the workspace); design: docs/rfc-drafts/relay-planes-slack-and-mail.md.
 type Config struct {
 	// Enabled is true only when the file was found; an absent file leaves
 	// the plane Suspended.
@@ -157,6 +160,8 @@ type secret struct {
 	password string
 	// nextTry throttles vault reads after a failure.
 	nextTry time.Time
+	// filling is set while a vault read runs, so reads never overlap.
+	filling bool
 }
 
 func (s *secret) load() {
@@ -198,20 +203,31 @@ func (p *Provider) fillFromVault(ctx context.Context, cfg *Config) {
 	if read == nil {
 		return
 	}
+	// No lock is held while the vault CLI runs; one read at a time; the
+	// read is detached from the caller's cancellation (see slack-relay).
 	s := p.sec
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := p.now()
-	if s.password != "" || now.Before(s.nextTry) {
+	s.mu.Lock()
+	if s.password != "" || s.filling || now.Before(s.nextTry) {
+		s.mu.Unlock()
 		return
 	}
-	v, err := read(ctx, cfg.PasswordItem)
+	s.filling = true
+	s.mu.Unlock()
+
+	v, err := read(context.WithoutCancel(ctx), cfg.PasswordItem)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.filling = false
 	if err != nil {
 		s.nextTry = now.Add(vaultRetry)
 		slog.Warn("mail-relay: vault read failed; plane cannot send", "item", cfg.PasswordItem, "err", err)
 		return
 	}
-	s.password = v
+	if s.password == "" {
+		s.password = v
+	}
 }
 
 // Provider implements reconcile.Reconcilable for the mail plane and owns the
@@ -311,7 +327,7 @@ func (p *Provider) LoadConfig(root string) (any, error) {
 	}
 	p.mu.Lock()
 	if p.vault == nil || p.root != root {
-		p.vault = vaultitem.CLI(root)
+		p.vault = vaultitem.CLI(root, vaultPrefix)
 	}
 	p.root, p.config = root, cfg
 	p.mu.Unlock()
@@ -406,36 +422,50 @@ func (p *Provider) emit(eventType string, data map[string]interface{}) error {
 	return nil
 }
 
-// rateWindow is a sliding window over the last window duration.
+// rateWindow is a sliding window over the last window duration. Each slot
+// carries its own id, so a send that gives its slot back removes its own.
 type rateWindow struct {
 	mu     sync.Mutex
 	window time.Duration
-	times  []time.Time
+	next   uint64
+	slots  []rateSlot
 }
 
-func (r *rateWindow) allow(now time.Time, limit int) bool {
+type rateSlot struct {
+	at time.Time
+	id uint64
+}
+
+// allow takes a slot if fewer than limit were taken in the window, and
+// returns its id (never 0) for release.
+func (r *rateWindow) allow(now time.Time, limit int) (uint64, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cutoff := now.Add(-r.window)
-	kept := r.times[:0]
-	for _, t := range r.times {
-		if t.After(cutoff) {
-			kept = append(kept, t)
+	kept := r.slots[:0]
+	for _, s := range r.slots {
+		if s.at.After(cutoff) {
+			kept = append(kept, s)
 		}
 	}
-	r.times = kept
-	if len(r.times) >= limit {
-		return false
+	r.slots = kept
+	if len(r.slots) >= limit {
+		return 0, false
 	}
-	r.times = append(r.times, now)
-	return true
+	r.next++
+	r.slots = append(r.slots, rateSlot{at: now, id: r.next})
+	return r.next, true
 }
 
-// release hands back the newest slot, for a send that never reached SMTP.
-func (r *rateWindow) release() {
+// release hands back the slot allow returned, for a send that never
+// reached SMTP.
+func (r *rateWindow) release(id uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if n := len(r.times); n > 0 {
-		r.times = r.times[:n-1]
+	for i, s := range r.slots {
+		if s.id == id {
+			r.slots = append(r.slots[:i], r.slots[i+1:]...)
+			return
+		}
 	}
 }

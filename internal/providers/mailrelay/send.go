@@ -3,11 +3,13 @@ package mailrelay
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/google/uuid"
@@ -84,7 +86,8 @@ func (p *Provider) Send(ctx context.Context, req SendRequest) (res SendResult, e
 	if len(req.Body) > cfg.maxBodyBytes() {
 		return SendResult{}, fmt.Errorf("body is %d bytes, limit %d", len(req.Body), cfg.maxBodyBytes())
 	}
-	if !p.sends.allow(p.now(), cfg.sendsPerHour()) {
+	slot, ok := p.sends.allow(p.now(), cfg.sendsPerHour())
+	if !ok {
 		return SendResult{}, ErrRateLimited
 	}
 	// The slot counts only once the send reaches SMTP; a send stopped
@@ -92,7 +95,7 @@ func (p *Provider) Send(ctx context.Context, req SendRequest) (res SendResult, e
 	reachedSMTP := false
 	defer func() {
 		if !reachedSMTP {
-			p.sends.release()
+			p.sends.release(slot)
 		}
 	}()
 	id := "mail-" + uuid.NewString()
@@ -104,8 +107,12 @@ func (p *Provider) Send(ctx context.Context, req SendRequest) (res SendResult, e
 		"subject":  subject,
 		"body":     req.Body,
 	}
+	// The HTTP route always has a resolved caller (it refuses otherwise),
+	// so a record without one came from code inside the kernel.
 	if req.caller != nil {
 		record["caller"] = req.caller
+	} else {
+		record["caller"] = map[string]string{"kind": "in-process"}
 	}
 	if err := p.emit(EventMessageSending, record); err != nil {
 		return SendResult{}, fmt.Errorf("record before send failed, not sent: %w", err)
@@ -147,9 +154,13 @@ func (p *Provider) SendHandler() http.HandlerFunc {
 		p.mu.Lock()
 		resolve := p.caller
 		p.mu.Unlock()
-		if resolve != nil {
-			req.caller = resolve(r)
+		if resolve == nil {
+			// Without attribution a send over HTTP could not say who asked
+			// for it, so the route refuses rather than send unattributed.
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "mail-relay: caller attribution is not installed"})
+			return
 		}
+		req.caller = resolve(r)
 		res, err := p.Send(r.Context(), req)
 		switch {
 		case err == nil:
@@ -181,14 +192,22 @@ func scrubSecret(err error, user, password string) error {
 	}
 	msg := err.Error()
 	plain := "\x00" + user + "\x00" + password
-	for _, s := range []string{
-		base64.StdEncoding.EncodeToString([]byte(plain)),
-		base64.RawStdEncoding.EncodeToString([]byte(plain)),
-		base64.StdEncoding.EncodeToString([]byte(password)),
-		base64.RawStdEncoding.EncodeToString([]byte(password)),
-		password,
-	} {
-		msg = strings.ReplaceAll(msg, s, "<redacted>")
+	var forms []string
+	for _, v := range [][]byte{[]byte(plain), []byte(password)} {
+		forms = append(forms,
+			base64.StdEncoding.EncodeToString(v),
+			base64.RawStdEncoding.EncodeToString(v),
+			base64.URLEncoding.EncodeToString(v),
+			base64.RawURLEncoding.EncodeToString(v),
+			hex.EncodeToString(v),
+			strings.ToUpper(hex.EncodeToString(v)),
+		)
+	}
+	forms = append(forms, url.QueryEscape(password), url.PathEscape(password), password)
+	for _, s := range forms {
+		if s != "" {
+			msg = strings.ReplaceAll(msg, s, "<redacted>")
+		}
 	}
 	if msg == err.Error() {
 		return err
