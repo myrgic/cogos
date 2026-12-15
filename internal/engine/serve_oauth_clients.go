@@ -1,6 +1,6 @@
 // serve_oauth_clients.go — the kernel serving the CIMD client-metadata
 // documents (draft-ietf-oauth-client-id-metadata-document) for the OAuth
-// clients whose documents the stage hosts today: dsh, cog-duet, cog-codex.
+// clients whose documents the stage hosts today: dsh, cog-duet, cog-codex, stage-web.
 //
 // A port of stage-python oauth_clients.py. The kernel's own /authorize
 // (serve_oauth_cimd.go) FETCHES these documents over SSRF-guarded https and
@@ -85,6 +85,15 @@ var oauthStageClients = []oauthStageClient{
 		RedirectEnv: "STAGE_OAUTH_COG_CODEX_REDIRECT_URI",
 		// The callback Codex generates for this MCP endpoint with mcp_oauth_callback_port=14673.
 		DefaultRedirect: "http://127.0.0.1:14673/callback/yg4stctw29e7",
+	},
+	{
+		// Stage Web (myrgic/stage-web): the web-ui chat a person runs on their own
+		// machine against this connector. A loopback callback on its default port.
+		Key:             "stage-web",
+		Path:            "/oauth/clients/stage-web",
+		Name:            "Stage Web",
+		RedirectEnv:     "STAGE_OAUTH_STAGE_WEB_REDIRECT_URI",
+		DefaultRedirect: "http://127.0.0.1:4300/oauth/callback",
 	},
 }
 
