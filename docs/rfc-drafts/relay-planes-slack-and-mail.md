@@ -83,7 +83,8 @@ kernel observes and projects into. It is never the record.
   cursors and the last 2048 keys. It is written by one background writer
   that always writes the newest state, never under the message lock. If it
   is lost, the rebuild from the ledger restores it. If the ledger read
-  fails, the plane logs it and starts anyway, and a consumer can collapse
+  fails, the plane records a `replay-rebuild-failed` listener state, retries
+  on each reconcile tick, and starts anyway, and a consumer can collapse
   any repeat by `dedupe_key`.
 - On every (re)connect the plane reads `conversations.history` after each
   channel's cursor and records what it missed, oldest first, with
