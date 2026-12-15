@@ -235,8 +235,9 @@ const seedLimit = 1000
 // in the last week is marked seen, and each channel's cursor moves to the
 // newest message recorded there. So the record, not state.json, is what
 // decides whether a message was recorded; the file only saves the read. A
-// failed read is logged and the listener starts anyway: the worst case is a
-// repeat that carries the same dedupe_key as the original.
+// failed read is recorded as a "replay-rebuild-failed" listener state and
+// retried on each reconcile tick; the listener starts anyway, so the worst
+// case is a repeat that carries the same dedupe_key as the original.
 func (p *Provider) seedReplay() {
 	p.mu.Lock()
 	read, s := p.records, p.replay
@@ -256,7 +257,10 @@ func (p *Provider) seedReplay() {
 	for _, typ := range []string{EventMessageReceived, EventReactionReceived} {
 		rows, err := read(typ, since, seedLimit)
 		if err != nil {
+			// Visible, not silent: recorded as a listener state, and tried
+			// again on the next reconcile tick until it succeeds.
 			slog.Warn("slack-relay: rebuild replay state from the record", "type", typ, "err", err)
+			_ = p.emit(EventListenerState, map[string]interface{}{"state": "replay-rebuild-failed", "detail": err.Error()})
 			return
 		}
 		for _, d := range rows {

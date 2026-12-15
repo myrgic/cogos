@@ -365,8 +365,17 @@ func TestReplayRebuildFailureStillStarts(t *testing.T) {
 		return nil, errors.New("ledger unreadable")
 	})
 	p.seedReplay()
+	if got := s.types(); len(got) != 1 || got[0] != EventListenerState || s.ledger[0].data["state"] != "replay-rebuild-failed" {
+		t.Fatalf("failed rebuild not recorded: %v", got)
+	}
 	p.handleFrame(context.Background(), eventFrame(t, "E1", msg("10", "hi")))
-	if len(s.ledger) != 1 {
+	if len(s.ledger) != 2 {
 		t.Fatalf("plane stopped recording after a failed rebuild: %v", s.types())
+	}
+	// Tried again later, and a success marks the state seeded.
+	p.SetRecordReader(func(string, time.Time, int) ([]map[string]interface{}, error) { return nil, nil })
+	p.seedReplay()
+	if !p.replay.seeded {
+		t.Fatal("rebuild not retried")
 	}
 }
