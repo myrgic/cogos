@@ -252,29 +252,29 @@ func (m *MCPServer) stageListPendingText(ctx context.Context, in stageListPendin
 }
 
 var (
-	// stagePendingSchemeRe finds a URL scheme in a word: two or more scheme
-	// characters, not preceded by one, then ':' and a '/' or '\'. One
-	// letter is left alone, so a Windows drive ("C:\") is not a scheme.
+	// stagePendingSchemeRe finds a URL scheme in a word: a letter and one or
+	// more scheme characters, not preceded by one, then ':' and a '/' or
+	// '\'. One letter is left alone, so a Windows drive ("C:\") is not a
+	// scheme.
 	stagePendingSchemeRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]+):[/\\]`)
-	// stagePendingBareHostRe finds a bare domain in a word (dot-separated
-	// labels ending in a 2-63 letter TLD, an optional port) followed by a
-	// path, query or fragment start, '\' or '@'.
-	stagePendingBareHostRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}(?::[0-9]{1,5})?)[/?#\\@]`)
+	// stagePendingHostRe is a strict host at the start of what follows
+	// "scheme://": letters, digits, '.' and '-', or a bracketed IPv6
+	// address, then an optional ":port" of digits. It may match nothing.
+	stagePendingHostRe = regexp.MustCompile(`^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])?(?::[0-9]+)?`)
 	// stagePendingTokenRe is a long unbroken run that reads as a key or token.
 	stagePendingTokenRe = regexp.MustCompile(`[A-Za-z0-9_\-+/=.~]{32,}`)
 	// stagePendingMixedRe is a shorter key-shaped run, elided only when it
-	// mixes letters and digits (stagePendingMixed). '/', '.', ':' and '='
-	// end a run, so a path, file name, version, host:port or key= stays
-	// readable.
-	stagePendingMixedRe = regexp.MustCompile(`[A-Za-z0-9_\-+~]{16,}`)
+	// mixes letters and digits (stagePendingMixed). Every other character
+	// ('/', '.', ':', '=', '-', '_' among them) ends a run, so a path, file
+	// name, version, host:port, key= or package name stays readable.
+	stagePendingMixedRe = regexp.MustCompile(`[A-Za-z0-9+~]{16,}`)
 )
 
 // stagePendingURLWord rewrites one space-free word of a title if it holds a
-// URL-like run (see stagePendingTitle); otherwise it is returned unchanged.
+// scheme (see stagePendingTitle); otherwise it is returned unchanged.
 func stagePendingURLWord(w string) string {
 	si := stagePendingSchemeRe.FindStringSubmatchIndex(w)
-	bi := stagePendingBareHostRe.FindStringSubmatchIndex(w)
-	if si == nil && bi == nil {
+	if si == nil {
 		return w
 	}
 	if strings.ContainsAny(w, "\\@") {
@@ -282,22 +282,26 @@ func stagePendingURLWord(w string) string {
 		// (https://good.com\@evil.com): show nothing rather than guess.
 		return "…"
 	}
-	if si != nil && (bi == nil || si[2] <= bi[2]) {
-		prefix, scheme := w[:si[2]], w[si[2]:si[3]]
-		rest := strings.TrimLeft(w[si[3]+1:], "/")
-		host := rest
-		if i := strings.IndexAny(rest, "/?#"); i >= 0 {
-			host = rest[:i]
-		}
-		if host == "" {
-			return prefix + scheme + "://"
-		}
-		if len(host) == len(rest) {
-			return prefix + scheme + "://" + host
-		}
-		return prefix + scheme + "://" + host + "/…"
+	prefix, scheme := w[:si[2]], w[si[2]:si[3]]
+	rest := w[si[3]+1:]
+	// At most the "//" after the scheme, so "file:///etc" keeps its third
+	// slash and shows no host.
+	for n := 0; n < 2 && strings.HasPrefix(rest, "/"); n++ {
+		rest = rest[1:]
 	}
-	return w[:bi[3]] + "/…"
+	host := stagePendingHostRe.FindString(rest)
+	after := rest[len(host):]
+	switch {
+	case after == "":
+		return prefix + scheme + "://" + host
+	case !strings.ContainsRune("/?#", rune(after[0])):
+		// ';', '&', '%', ',', ')' or anything else right after the host:
+		// it is not a plain host, so nothing of the word is shown.
+		return "…"
+	case host == "":
+		return prefix + scheme + "://…"
+	}
+	return prefix + scheme + "://" + host + "/…"
 }
 
 // stagePendingMixed reports whether s has both a letter and a digit.
@@ -306,30 +310,39 @@ func stagePendingMixed(s string) bool {
 		strings.IndexFunc(s, func(r rune) bool { return r < 0x80 && unicode.IsLetter(r) }) >= 0
 }
 
-// stagePendingTitle is a hold's title as list_pending shows it. The rule, in
-// order:
+// stagePendingTitle is a hold's title as list_pending shows it. The rule is
+// best-effort, and deliberately small. In order:
 //
 //  1. Whitespace is folded to single spaces and control and quote characters
 //     are dropped (oauthCleanText).
-//  2. Each space-free word holding a URL-like run is rewritten. A run is URL-
-//     like when it has a scheme (stagePendingSchemeRe: "https://", "https:/",
-//     "https:\"...) or starts with a bare domain followed by '/', '?', '#',
-//     '\' or '@' (stagePendingBareHostRe: "example.com/login?x"). If the word
-//     holds a '\' or '@' anywhere, the whole word becomes "…": a backslash or
-//     userinfo lets a browser and a reader disagree on the host, so no host is
-//     guessed. Otherwise a scheme URL keeps "scheme://host" and a bare domain
-//     keeps "host", each followed by "/…" when anything came after the host;
-//     any text before the URL in the word is kept.
+//  2. A space-free word that holds a scheme (stagePendingSchemeRe: two or
+//     more scheme characters, then ':' and '/' or '\', so "https://",
+//     "https:/", "https:\") is a URL word; no other word is. If a URL word
+//     holds '\' or '@' anywhere, the whole word becomes "…". Otherwise at
+//     most two '/' after the ':' are skipped and a strict host is read
+//     (stagePendingHostRe: [A-Za-z0-9.-] labels or a bracketed IPv6 address,
+//     then an optional ":port" of digits). If the host is followed by
+//     nothing, the word becomes "scheme://host"; by '/', '?' or '#', it
+//     becomes "scheme://host/…" ("scheme://…" when the host is empty, as in
+//     "file:///etc/passwd"); by anything else (';', '&', '%', ')'...), the
+//     whole word becomes "…". Text before the scheme in the word is kept.
 //  3. Any run of 32 or more of [A-Za-z0-9_-+/=.~] becomes "…".
-//  4. Any run of 16 or more of [A-Za-z0-9_-+~] that has at least one ASCII
-//     letter and one digit becomes "…" (a short key such as an access key id).
-//     Runs of letters alone, or digits alone, are kept.
+//  4. Any unbroken run of 16 or more of [A-Za-z0-9+~] that has at least one
+//     ASCII letter and one digit becomes "…" (a short key such as an access
+//     key id). Any other character, '-' and '_' included, ends a run, so
+//     "linux-amd64-release" is kept. Runs of letters alone, or digits alone,
+//     are kept.
 //  5. At most stagePendingTitleMax runes; "permission request" when nothing
 //     is left.
 //
-// Short numeric codes (a 6-digit OTP) are deliberately left alone: they
-// cannot be told from ordinary numbers in a title, and only the owner's own
-// stage-web seat is ever shown titles (stageCallerIsApprovalOwner).
+// What it does not catch, by design: a URL with no scheme
+// ("localhost:8080/cb?code=...", "example.com/login?token=..."), userinfo with
+// no scheme ("user:pw@host"), a percent-encoded URL with no literal scheme,
+// and short numeric codes (a 6-digit OTP), which cannot be told from ordinary
+// numbers. File names, e-mail addresses, Go module paths and Windows paths
+// are left as they are, except where rule 3 or 4 applies. The owner's
+// approvals page is the source of truth for a hold, and only the owner's own
+// stage-web seat is ever shown these titles (stageCallerIsApprovalOwner).
 func stagePendingTitle(raw string) string {
 	spaced := strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) {

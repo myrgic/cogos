@@ -600,7 +600,8 @@ func (f *ensureFrontSessions) Create(_ context.Context, opts HermesACPOpts) (sta
 // ensure itself records the room's front (noteFront), on each path that
 // opens a session: list_pending places a room's held approvals by
 // FrontSession, so a front that ensure opened but never recorded would hide
-// the room's approvals. No noteFront is called by the test.
+// the room's approvals. The test calls noteFront only to seed a stale
+// front from an earlier turn; the front it checks is the one ensure records.
 func TestStageFrontEnsureRecordsFront(t *testing.T) {
 	const room = "a1b2c3"
 	for _, tc := range []struct {

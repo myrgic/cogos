@@ -647,37 +647,61 @@ func TestStagePendingTitle(t *testing.T) {
 		"":                       "permission request",
 		"\x00\x01":               "permission request",
 		"Open https://login.example.com/cb?code=abc123&state=zz now":                   "Open https://login.example.com/… now",
-		"Fetch https://user:pw@api.example.com/v1":                                     "Fetch …",
 		"Visit https://example.com":                                                    "Visit https://example.com",
 		"Use key xx-FAKE-q7Rm2Vt9Kw4Lp8Ns3Hd6Jy1Bf5Gc0Xz7Ua4Ek2Wo":                     "Use key …",
 		"curl -H Authorization: Bearer xx-FAKE-Tn3Qp8Lr5Mv1Ks9Wd4Hb7Yc2Gf6Jz0Xa8Ue3Vo": "curl -H Authorization: Bearer …",
-		// A bare domain with a path or query is cut to its host.
-		"open example.com/login?token=abcd1234efgh": "open example.com/…",
-		"open login.example.com?code=zz99":          "open login.example.com/…",
-		"see (docs.example.org/a/b)":                "see (docs.example.org/…",
+		"Open https://login.example.com/cb?code=x":                                     "Open https://login.example.com/…",
+		"fetch http://localhost:8080/healthz":                                          "fetch http://localhost:8080/…",
+		"fetch http://[::1]:8080/cb?code=zz99":                                         "fetch http://[::1]:8080/…",
+		"see (https://example.com/a)":                                                  "see (https://example.com/…",
 		// A one-slash scheme is still a URL.
 		"get https:/example.com/path?k=v": "get https://example.com/…",
-		// A backslash or '@' in a URL-like run: no host is guessed.
-		`get https:/\evil.com/path?k=v`:      "get …",
-		`go https://good.com\@evil.com/path`: "go …",
-		`go good.com\@evil.com/path`:         "go …",
-		"go user:pw@evil.com/path":           "go …",
-		// A 16+ run mixing letters and digits is elided; an AWS-shaped id.
-		"use ZZZZ0123456789ABCDEF now":    "use … now",
-		"id=ZZ9xQ4mT7vB2nR5kW8 done":      "id=… done",
-		"token zz-0123-abcd-4567-efgh ok": "token … ok",
-		// Left as they are: ordinary words, short identifiers, paths, numbers.
-		"write file README.md":                "write file README.md",
-		"run go test ./...":                   "run go test ./...",
-		"edit internal/engine/v2/main.go":     "edit internal/engine/v2/main.go",
-		"Enter code 123456":                   "Enter code 123456",
-		"order 12345678901234567890":          "order 12345678901234567890",
-		"rename stagePendingTitleHelper":      "rename stagePendingTitleHelper",
-		"build go1.25.0 for sha256":           "build go1.25.0 for sha256",
-		"mail bob@example.com":                "mail bob@example.com",
-		"open C:\\Users\\me\\notes.txt":       "open C:\\Users\\me\\notes.txt",
-		"dial localhost:8080":                 "dial localhost:8080",
-		"fetch http://localhost:8080/healthz": "fetch http://localhost:8080/…",
+		// At most "//" is skipped: the third slash of file:/// is not a host.
+		"read file:///etc/passwd": "read file://…",
+		// Anything but '/', '?', '#' or the end right after the host, or a
+		// '\' or '@' anywhere in the word: no host is shown at all.
+		"go https://example.com;jsessionid=Abc123xyz":    "go …",
+		"go https://example.com&code=Abc123xyz":          "go …",
+		"go https://example.com%2Fcb%3Fcode%3DAbC123xyz": "go …",
+		"go https://example.com:8443x/cb":                "go …",
+		"see (https://example.com)":                      "see …",
+		`get https:/\evil.com/path?k=v`:                  "get …",
+		`go https://good.com\@evil.com/path`:             "go …",
+		"Fetch https://user:pw@api.example.com/v1":       "Fetch …",
+		// A 16+ unbroken letters-and-digits run is elided; an AWS-shaped id.
+		"use ZZZZ0123456789ABCDEF now": "use … now",
+		"id=ZZ9xQ4mT7vB2nR5kW8 done":   "id=… done",
+		// Left as they are: ordinary words, file names, short identifiers,
+		// paths, module paths, package names, numbers.
+		"write file README.md":                    "write file README.md",
+		"Should I edit README.md?":                "Should I edit README.md?",
+		"Delete main.go?":                         "Delete main.go?",
+		"See notes.txt#L10":                       "See notes.txt#L10",
+		"open index.html#section":                 "open index.html#section",
+		"mail jane.doe@acme.com":                  "mail jane.doe@acme.com",
+		"mail bob@example.com":                    "mail bob@example.com",
+		"go get github.com/myrgic/cogos":          "go get github.com/myrgic/cogos",
+		"import github.com/myrgic/cogos/engine":   "import github.com/myrgic/cogos/engine",
+		"go get golang.org/x/tools@v0.20.0":       "go get golang.org/x/tools@v0.20.0",
+		`open C:\Users\jane.doe\.config\app.toml`: `open C:\Users\jane.doe\.config\app.toml`,
+		"open C:\\Users\\me\\notes.txt":           "open C:\\Users\\me\\notes.txt",
+		"install gcc-x86_64-linux-gnu":            "install gcc-x86_64-linux-gnu",
+		"pull linux-amd64-release":                "pull linux-amd64-release",
+		"apt install python3-requests-oauthlib":   "apt install python3-requests-oauthlib",
+		"run go test ./...":                       "run go test ./...",
+		"edit internal/engine/v2/main.go":         "edit internal/engine/v2/main.go",
+		"Enter code 123456":                       "Enter code 123456",
+		"order 12345678901234567890":              "order 12345678901234567890",
+		"rename stagePendingTitleHelper":          "rename stagePendingTitleHelper",
+		"build go1.25.0 for sha256":               "build go1.25.0 for sha256",
+		"dial localhost:8080":                     "dial localhost:8080",
+		// Not caught, by design (best-effort; the approvals page has the
+		// full title): no scheme, so not a URL word.
+		"open localhost:8080/cb?code=zz99":          "open localhost:8080/cb?code=zz99",
+		"open example.com/login?token=abcd1234efgh": "open example.com/login?token=abcd1234efgh",
+		// A 32+ run is elided whatever it is (rule 3, as on main), a long
+		// module path included.
+		"edit github.com/myrgic/cogos/internal/engine": "edit …",
 	} {
 		if got := stagePendingTitle(in); got != want {
 			t.Errorf("stagePendingTitle(%q) = %q, want %q", in, got, want)
