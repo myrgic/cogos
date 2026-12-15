@@ -248,6 +248,11 @@ type StageUIConfig struct {
 	// With it on, /oauth/authorize dials nothing, so a listener with no
 	// upstream may serve it. Set by startStageUI; nil means off.
 	oauthNativeConsent func() bool
+	// approvalPublic supplies the owner's public approval page
+	// (serve_approval_public.go); nil, or a nil handler when approval.native
+	// is off, means those paths are not served by the kernel. Set by
+	// startStageUI and the stage_ui_listeners start path.
+	approvalPublic func() http.Handler
 
 	// oauth and oauthResource supply the OAuth store and the resource (token
 	// audience) for ConnectorAuth's /mcp check. Set by startStageUI; nil
@@ -621,6 +626,10 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 	if c.oauthPublic != nil {
 		oauthPublic = c.oauthPublic()
 	}
+	var approvalPublic http.Handler
+	if c.approvalPublic != nil {
+		approvalPublic = c.approvalPublic()
+	}
 
 	// Under upstream: none the proxy is never constructed: there is no target,
 	// no transport and no connection pool, so no request can dial anything.
@@ -721,6 +730,15 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			(noUpstream || hasAnyOwnedPrefix(path.Clean(r.URL.Path), ownedSet.load())) {
 			tally.noteKernel(path.Clean(r.URL.Path))
 			oauthPublic.ServeHTTP(w, r)
+			return
+		}
+		// The owner's approval page (serve_approval_public.go): only where the
+		// kernel serves the doors natively (native_doors, upstream: none) or
+		// the operator owns the path. Exact allowlist on the raw path.
+		if approvalPublic != nil && isApprovalPublicPath(r.URL.Path) &&
+			((noUpstream && c.NativeDoors) || hasAnyOwnedPrefix(path.Clean(r.URL.Path), ownedSet.load())) {
+			tally.noteKernel(path.Clean(r.URL.Path))
+			approvalPublic.ServeHTTP(w, r)
 			return
 		}
 		clean := path.Clean(r.URL.Path)
@@ -1041,6 +1059,7 @@ func (s *Server) startStageUIPrimary() {
 	c.grants = func() *IdentityGrantRegistry { return s.identityGrants }
 	c.oauthPublic = s.oauthPublicHandler
 	c.oauthNativeConsent = s.nativeConsentOn
+	c.approvalPublic = s.approvalPublicHandler
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
 	c.kernelRoutes = s.stageUIKernelRoutes()
