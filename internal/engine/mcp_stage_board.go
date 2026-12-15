@@ -15,7 +15,10 @@
 // folded room board (RoomBoardStore, room_board.go), decoded the way the
 // board.json route and stage_sync decode them (stageBoardItems): an item's id
 // is its stage_id when it has one (the Stage's b-xxxxxx id, kept by the
-// importer), else its kernel id. Its revision, board_rev, is the room's fold
+// importer), else its kernel id. Both tools resolve an item_id alike
+// (liveBoardItem): a live item's kernel id first, then a unique stage_id; a
+// stage_id two live items carry is refused as ambiguous. item_id is capped at
+// stageBoardItemIDMax characters. Its revision, board_rev, is the room's fold
 // hash (room_board_rev.go): any accepted item entry moves it, a line does not.
 //
 // Visibility is stage_sync's, exactly: the binding must resolve for the
@@ -37,10 +40,13 @@
 // post_message's lines take. Its refusals are post_message's: the binding
 // resolve above (no binding, a guest, an archived or hidden room), then the
 // write fence (group:stage-writes must be kernel, else the import-in-progress
-// text), then a dry run of the op on the board as it stands (a stale
+// text), post_message's refusal of approval-shaped text (on add and set: an
+// "approve ap-…" line is never board text either), then a dry run of the op on the board as it stands (a stale
 // board_rev, an unknown item or an op the item refuses is answered here, so it
 // spends nothing), then a rate cap of the same size, counted separately from
-// posts.
+// posts. A slot is spent only by a write that lands: when the locked write
+// refuses (a writer that lost the race on the same board_rev, or a board the
+// dry run could not read), the slot is given back.
 // The kernel has no read-only seat type; a seat that may not write is one of
 // those refusals.
 //
@@ -56,8 +62,10 @@
 // a call is one entry; done sets a task's state to done or a question's to
 // answered; remove archives the item (closure killed, reason "removed from
 // the board"). Work fields (brief, executor, owner, workflow, model,
-// worktree) are never written here. The stage's own context item, b-ctx, is
-// not changed. Text is capped at stageBoardTextMax characters. Who wrote it
+// worktree) are never written here, so a task's state may be set while its
+// work fields stay as they are. The stage's own context item, b-ctx, is not
+// changed, whether named by b-ctx or by its kernel id (checked on the item as
+// resolved, under the lock and in the dry run). Text is capped at stageBoardTextMax characters. Who wrote it
 // is recorded as information, never authority: an added item carries
 // stage_author (the attribution's by) and by {role, session} (and origin for
 // a registered client); a set or archive entry carries the same by in its
@@ -85,6 +93,12 @@ const (
 	stageBoardTextMax = 2000
 	// stageBoardRemoveReason is the closure reason of a removed item.
 	stageBoardRemoveReason = "removed from the board"
+	// stageBoardItemIDMax caps item_id, in characters, before it is echoed
+	// in a refusal.
+	stageBoardItemIDMax = 128
+	// stageBoardCtxRefusal is write_board's answer to the stage's context
+	// item, named by b-ctx or by its kernel id.
+	stageBoardCtxRefusal = "b-ctx is the stage's own context item; write_board does not change it"
 )
 
 // stageBoardSections are the board's sections, in board_text order.
@@ -249,20 +263,18 @@ func stageBoardCountsObj(items []map[string]any) pyObj {
 		{"waiting", c.Waiting}, {"stalled", c.Stalled}, {"killed", c.Killed}}
 }
 
-// stageBoardFindItem is the decoded item whose id (stage_id, else kernel id)
-// is id, or the item whose kernel id is id.
-func stageBoardFindItem(b *room.Board, items []map[string]any, id string) (map[string]any, bool) {
-	for _, it := range items {
-		if pyStrEq(it["id"], id) {
-			return it, true
-		}
+// stageBoardItemIDErr is the refusal of an item_id too long to echo, or "".
+func stageBoardItemIDErr(id string) string {
+	if len([]rune(id)) > stageBoardItemIDMax {
+		return stageErr(fmt.Sprintf("item_id too long (max %d characters)", stageBoardItemIDMax), false)
 	}
-	if b != nil {
-		if it := b.Items[id]; it != nil && !it.Archived {
-			return stageBoardItem(it), true
-		}
-	}
-	return nil, false
+	return ""
+}
+
+// stageBoardIsCtx reports whether a folded item is the stage's context item:
+// its shown id (stage_id, else kernel id) or its kernel id is b-ctx.
+func stageBoardIsCtx(it *room.Item) bool {
+	return it != nil && (it.ID == stageCtxItemID || stageBoardItemPublicID(it) == stageCtxItemID)
 }
 
 // stageReadBoardText is read_board's body.
@@ -282,11 +294,16 @@ func (m *MCPServer) stageReadBoardText(ctx context.Context, in stageReadBoardIn)
 	}
 	items := stageBoardItems(board)
 	if id := strings.TrimFunc(in.ItemID, pyIsSpace); id != "" {
-		it, found := stageBoardFindItem(board, items, id)
-		if !found {
-			return stageErr(fmt.Sprintf("no board item with id %s", pyRepr(id)), false)
+		if e := stageBoardItemIDErr(id); e != "" {
+			return e
 		}
-		return pyJSON(pyObj{{"board_rev", rev}, {"item", pyValue(it)}})
+		// write_board's resolution (liveBoardItem): kernel id, then a unique
+		// stage_id; a stage_id two items carry is refused, as write_board does.
+		it, err := liveBoardItem(board, id)
+		if err != nil {
+			return stageBoardOpErr(err, id, rev)
+		}
+		return pyJSON(pyObj{{"board_rev", rev}, {"item", pyValue(stageBoardItem(it))}})
 	}
 	section := strings.TrimFunc(in.Section, pyIsSpace)
 	if section != "" && !stageBoardKnownSection(section) {
@@ -447,6 +464,9 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 		return stageErr("board_rev required: pass the board_rev read_board (or your last write_board) returned", false)
 	}
 	itemID := strings.TrimFunc(in.ItemID, pyIsSpace)
+	if e := stageBoardItemIDErr(itemID); e != "" {
+		return e
+	}
 	section := strings.TrimFunc(in.Section, pyIsSpace)
 	text := strings.TrimFunc(in.Text, pyIsSpace)
 	state := strings.TrimFunc(in.State, pyIsSpace)
@@ -475,7 +495,7 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 			return stageErr(fmt.Sprintf("item_id required for op %s", pyRepr(op)), false)
 		}
 		if itemID == stageCtxItemID {
-			return stageErr("b-ctx is the stage's own context item; write_board does not change it", false)
+			return stageErr(stageBoardCtxRefusal, false)
 		}
 	}
 	if op == stageBoardOpSet && (text == "") == (state == "") {
@@ -498,6 +518,11 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 	if !b.KernelMayWrite(StageWritesSubject) {
 		return stageErr(stageImportInProcess, true)
 	}
+	// As post_message: an approval-shaped line is refused, before any write
+	// (approval is a typed answer on a paired device, never board text).
+	if stageApprovalShaped(text) {
+		return stageErr(stageApprovalTextRefusal, false)
+	}
 	by := map[string]any{"role": a.By}
 	if binding.Session != "" {
 		by["session"] = binding.Session
@@ -517,6 +542,11 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 				fields["origin"] = stageBoardJSONText(a.Origin)
 			}
 			return "create", fields, nil
+		}
+		// The context item by any name (its kernel id included): the
+		// literal b-ctx check above sees only the id as passed.
+		if stageBoardIsCtx(it) {
+			return "", nil, stageBoardRefusal(stageBoardCtxRefusal)
 		}
 		sec := stageBoardItemSection(it)
 		if section != "" && section != sec {
@@ -565,12 +595,20 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 			return stageBoardOpErr(err, itemID, cur)
 		}
 	}
-	if !w.posts.allow("board:"+a.stageRateKey(), a.stageRateCap()) {
+	rateKey := "board:" + a.stageRateKey()
+	slot, ok := w.posts.take(rateKey, a.stageRateCap())
+	if !ok {
 		return stageErr(fmt.Sprintf("rate limit: at most %d board writes per %ds from this client; try again shortly",
 			a.stageRateCap(), int(stagePostRateWindow/time.Second)), true)
 	}
+	if w.beforeBoardApply != nil {
+		w.beforeBoardApply() // tests only: lands a write between the dry run and the locked one
+	}
 	kernelID, newRev, cur, err := b.Rooms.ApplyBoardOp(binding.RoomID, rev, ref, build, RoomCaller{Admin: true})
 	if err != nil {
+		// Nothing was written (a writer that lost the race under the lock, or
+		// a board the dry run could not read): the slot is given back.
+		w.posts.refund(rateKey, slot)
 		return stageBoardOpErr(err, itemID, cur)
 	}
 	shownID := kernelID

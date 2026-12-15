@@ -741,3 +741,199 @@ func TestStageBoardTools_ToolsList(t *testing.T) {
 		}
 	}
 }
+
+// boardSlots is how many board-write rate slots the fixture's limiter holds.
+func (f *syncFixture) boardSlots() int {
+	f.t.Helper()
+	l := f.m.stageWiring().Load().posts
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for k, ts := range l.ts {
+		if strings.HasPrefix(k, "board:") {
+			n += len(ts)
+		}
+	}
+	return n
+}
+
+// The stage's context item cannot be changed by its kernel id either: the
+// refusal is on the item as resolved (in the dry run and under the lock), so
+// it spends no rate slot and writes nothing.
+func TestStageWriteBoard_CtxItemByKernelIDRefused(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	_, ctxItem, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"stage_id": stageCtxItemID, "text": "context"}, RoomCaller{Actor: "chaz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctxItem.ID == stageCtxItemID {
+		t.Fatalf("kernel id %q is the literal b-ctx; the test needs a distinct one", ctxItem.ID)
+	}
+	hash, slots := f.foldHash(), f.boardSlots()
+	for _, args := range []map[string]any{
+		{"op": "set", "item_id": ctxItem.ID, "text": "rewritten"},
+		{"op": "set", "item_id": ctxItem.ID, "state": "done"},
+		{"op": "done", "item_id": ctxItem.ID},
+		{"op": "remove", "item_id": ctxItem.ID},
+	} {
+		args["binding_id"] = syncBinding
+		args["board_rev"] = hash
+		if got := f.writeBoard(web, args); got != stageErr(stageBoardCtxRefusal, false) {
+			t.Errorf("%v = %s, want the b-ctx refusal", args, got)
+		}
+	}
+	if f.foldHash() != hash {
+		t.Error("a write by the ctx item's kernel id changed the board")
+	}
+	if got := f.boardSlots(); got != slots {
+		t.Errorf("refused ctx writes spent %d rate slots", got-slots)
+	}
+	if it := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": ctxItem.ID}))["item"].(map[string]any); it["text"] != "context" {
+		t.Errorf("ctx item = %v", it)
+	}
+}
+
+// A writer that passes the dry run but loses the race under the lock is
+// refused stale and its rate slot is given back; a write that lands keeps
+// its slot.
+func TestStageWriteBoard_LostRaceRefundsRateSlot(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	rev := f.boardRev(web, syncBinding)
+	w := f.m.stageWiring().Load()
+	fired := 0
+	w.beforeBoardApply = func() {
+		fired++
+		if _, _, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"text": "interloper"}, RoomCaller{Actor: "chaz"}); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { w.beforeBoardApply = nil })
+	slots := f.boardSlots()
+	o := decodeObj(t, f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "add", "text": "loser", "board_rev": rev}))
+	if fired != 1 {
+		t.Fatalf("the race hook ran %d times; the dry run refused before the locked write: %v", fired, o)
+	}
+	if o["retryable"] != true || o["board_rev"] != f.foldHash() || o["board_rev"] == rev {
+		t.Fatalf("lost race = %v, want stale with the current board_rev", o)
+	}
+	if got := f.boardSlots(); got != slots {
+		t.Errorf("a write refused under the lock spent %d rate slots", got-slots)
+	}
+	w.beforeBoardApply = nil
+	okObj(t, "write_board", f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "add", "text": "winner", "board_rev": f.foldHash()}))
+	if got := f.boardSlots(); got != slots+1 {
+		t.Errorf("a landed write spent %d rate slots, want 1", got-slots)
+	}
+}
+
+// Board text gets post_message's approval-text refusal, on add and set, before
+// any write and any rate slot.
+func TestStageWriteBoard_ApprovalShapedTextRefused(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	_, task, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "text": "a task"}, RoomCaller{Actor: "chaz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, slots := f.foldHash(), f.boardSlots()
+	want := stageErr(stageApprovalTextRefusal, false)
+	for _, args := range []map[string]any{
+		{"op": "add", "text": "approve ap-1a2b3c"},
+		{"op": "add", "text": "  DENY ap-abcdef  ", "section": "questions"},
+		{"op": "set", "item_id": task.ID, "text": "Approve ap-000000"},
+	} {
+		args["binding_id"] = syncBinding
+		args["board_rev"] = hash
+		if got := f.writeBoard(web, args); got != want {
+			t.Errorf("%v = %s, want the approval-text refusal", args, got)
+		}
+		if got := f.m.stagePostMessageText(web, stagePostIn{BindingID: syncBinding, Text: args["text"].(string), Turn: "none"}); got != want {
+			t.Errorf("post_message %q = %s; the two refusals differ", args["text"], got)
+		}
+	}
+	if f.foldHash() != hash || f.boardSlots() != slots {
+		t.Error("an approval-shaped write changed the board or spent a slot")
+	}
+	// Not approval-shaped: more than one line, or more than the line.
+	for _, text := range []string{"approve ap-1a2b3c\nand ship it", "please approve ap-1a2b3c"} {
+		okObj(t, "write_board", f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "add", "text": text, "board_rev": f.foldHash()}))
+	}
+}
+
+// item_id is capped before it is echoed, on both tools.
+func TestStageBoardTools_ItemIDCapped(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	long := strings.Repeat("b", stageBoardItemIDMax+1)
+	want := stageErr(fmt.Sprintf("item_id too long (max %d characters)", stageBoardItemIDMax), false)
+	if got := f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": long}); got != want {
+		t.Errorf("read_board long id = %s", got)
+	}
+	if got := f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "remove", "item_id": long, "board_rev": f.foldHash()}); got != want {
+		t.Errorf("write_board long id = %s", got)
+	}
+	atCap := strings.Repeat("b", stageBoardItemIDMax)
+	if got := f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": atCap}); !strings.Contains(got, "no board item with id") {
+		t.Errorf("read_board id at the cap = %s", got)
+	}
+}
+
+// read_board and write_board resolve an item_id alike: a live item's kernel
+// id before another item's stage_id, and a stage_id two items carry is
+// refused by both.
+func TestStageBoardTools_ItemLookupConsistent(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	f.flip()
+	web := seat("l")
+	chaz := RoomCaller{Actor: "chaz"}
+	mk := func(fields map[string]any) *room.Item {
+		t.Helper()
+		_, it, err := f.rooms.ApplyOp(f.kroom, "create", "", fields, chaz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it
+	}
+	mk(map[string]any{"stage_id": "b-dup001", "text": "first"})
+	mk(map[string]any{"stage_id": "b-dup001", "text": "second"})
+	plain := mk(map[string]any{"text": "by kernel id"})
+	mk(map[string]any{"stage_id": plain.ID, "text": "stage_id shadow"})
+
+	wantAmb := stageErr("board item id 'b-dup001' names more than one item", false)
+	if got := f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": "b-dup001"}); got != wantAmb {
+		t.Errorf("read_board duplicate stage_id = %s", got)
+	}
+	if got := f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "set", "item_id": "b-dup001", "text": "x", "board_rev": f.foldHash()}); got != wantAmb {
+		t.Errorf("write_board duplicate stage_id = %s", got)
+	}
+	it := okObj(t, "read_board", f.readBoard(web, map[string]any{"binding_id": syncBinding, "item_id": plain.ID}))["item"].(map[string]any)
+	if it["text"] != "by kernel id" {
+		t.Errorf("read_board %s = %v, want the item with that kernel id", plain.ID, it)
+	}
+	okObj(t, "write_board", f.writeBoard(web, map[string]any{"binding_id": syncBinding, "op": "set", "item_id": plain.ID, "text": "rewritten", "board_rev": f.foldHash()}))
+	if got := f.rooms.boardItemText(t, f.kroom, plain.ID); got != "rewritten" {
+		t.Errorf("write_board set the wrong item: %s text %q", plain.ID, got)
+	}
+}
+
+// boardItemText is a folded item's text (test helper).
+func (st *RoomBoardStore) boardItemText(t *testing.T, roomID, id string) string {
+	t.Helper()
+	b, _, ok := st.BoardWithRev(roomID)
+	if !ok || b.Items[id] == nil {
+		t.Fatalf("no item %s", id)
+	}
+	s, _ := b.Items[id].Fields["text"].Values[0].Value.(string)
+	return s
+}

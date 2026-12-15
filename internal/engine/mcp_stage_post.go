@@ -191,6 +191,9 @@ type stageWiring struct {
 	posts *stagePostLimiter
 	runs  *stageFrontRuns
 	now   func() time.Time
+	// beforeBoardApply, when set (tests only; nothing else sets it), runs in
+	// write_board after its dry run and before the locked write.
+	beforeBoardApply func()
 }
 
 // SetStageBackend wires the native connector tools. Call it at wiring time;
@@ -236,6 +239,13 @@ func newStagePostLimiter(now func() time.Time) *stagePostLimiter {
 // allow records a post and reports true if key is under cap in the last
 // window; at the cap it records nothing and reports false.
 func (l *stagePostLimiter) allow(key string, cap int) bool {
+	_, ok := l.take(key, cap)
+	return ok
+}
+
+// take is allow, also returning the slot it recorded, so a caller whose
+// write then wrote nothing can give it back (refund).
+func (l *stagePostLimiter) take(key string, cap int) (time.Time, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -247,10 +257,32 @@ func (l *stagePostLimiter) allow(key string, cap int) bool {
 	}
 	if len(kept) >= cap {
 		l.ts[key] = kept
-		return false
+		return time.Time{}, false
 	}
 	l.ts[key] = append(kept, now)
-	return true
+	return now, true
+}
+
+// refund gives back one slot take recorded at t for key (if it is still in
+// the window). Slots taken at the same instant are interchangeable, so the
+// last such one is dropped.
+func (l *stagePostLimiter) refund(key string, t time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ts := l.ts[key]
+	for i := len(ts) - 1; i >= 0; i-- {
+		if ts[i].Equal(t) {
+			l.ts[key] = append(ts[:i], ts[i+1:]...)
+			return
+		}
+	}
+}
+
+// stageApprovalShaped reports whether text is an approval-shaped line
+// ("approve ap-…" / "deny ap-…", one line), which post_message and
+// write_board refuse with stageApprovalTextRefusal.
+func stageApprovalShaped(text string) bool {
+	return !strings.Contains(text, "\n") && stageRelayLine.MatchString(text)
 }
 
 // ─── front runs ──────────────────────────────────────────────────────────
@@ -658,7 +690,7 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 		return stageErr(stageImportInProcess, true)
 	}
 	noTurn := in.Turn == "none"
-	if a.Guest == "" && !strings.Contains(text, "\n") && stageRelayLine.MatchString(text) {
+	if a.Guest == "" && stageApprovalShaped(text) {
 		// Python answered a held approval here and never ran a model turn.
 		// The kernel never does: approval is a typed approval.Response
 		// captured from the owner on a paired device (serve_approval_native.go),
