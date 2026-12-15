@@ -72,7 +72,8 @@ const (
 	stageOAuthStageWebClient = "https://stage.myrgic.com/oauth/clients/stage-web"
 )
 
-// stageOAuthSeats is connector_seats.SEATS: client_id -> the seat's actor id.
+// stageOAuthSeats is connector_seats.SEATS plus the kernel-only stage-web
+// seat: client_id -> the seat's actor id.
 var stageOAuthSeats = map[string]string{
 	stageOAuthDotClient:      "cog-dot",
 	stageOAuthDuetClient:     "cog-duet",

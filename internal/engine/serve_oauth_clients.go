@@ -61,7 +61,8 @@ type oauthStageClient struct {
 	DefaultRedirect string // "" = none: must be configured to be served
 }
 
-// oauthStageClients mirrors oauth_clients.CLIENTS, in order.
+// oauthStageClients mirrors oauth_clients.CLIENTS, in order, then adds
+// stage-web, which is kernel-only and has no Python counterpart.
 var oauthStageClients = []oauthStageClient{
 	{
 		Key:             "dsh",
