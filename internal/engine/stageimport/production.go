@@ -32,17 +32,22 @@ var (
 
 // NewProductionKernel takes s's own stores and bindings, the Server's
 // connector binding table (it holds the vaulted binding-HMAC key; this
-// package never sees the key). The room metadata store is opened here, as
-// the only in-process instance: the Server does not hold one yet.
+// package never sees the key). The room metadata store is the Server's own
+// (engine.ServerStageImportMeta), so the files index the Stage connector
+// reads sees the import at once; it is opened here only on a Server that
+// holds none.
 func NewProductionKernel(s *engine.Server, bindings *engine.ConnectorBindingStore) (*Kernel, error) {
 	return newProductionKernel(s, bindings, false)
 }
 
 // NewProductionKernelReadOnly is the kernel a dry run verifies with: the same
 // live stores, but opening it writes nothing (the blob store is not
-// initialised, the room metadata view replays without cutting a torn tail
-// and refuses imports, and the room map is not attached). Only reads and G2
-// run on it.
+// initialised, the room map is not attached, and the room metadata view
+// refuses imports). That view is the Server's own store, which NewServer
+// already replayed at boot (cutting a torn final line then, if there was
+// one), so opening it replays nothing. Only on a Server that holds no store
+// is the log replayed here, and then without cutting a torn tail. Only reads
+// and G2 run on it.
 func NewProductionKernelReadOnly(s *engine.Server, bindings *engine.ConnectorBindingStore) (*Kernel, error) {
 	return newProductionKernel(s, bindings, true)
 }
@@ -72,9 +77,12 @@ func newProductionKernel(s *engine.Server, bindings *engine.ConnectorBindingStor
 		}
 	}
 	k := &Kernel{Root: root, Rooms: rooms, Blobs: blobs, Links: links, Bindings: bindings, Caller: engine.RoomCaller{Admin: true}}
-	if readOnly {
+	switch {
+	case engine.ServerStageImportMeta(s, readOnly) != nil:
+		k.Meta = engine.ServerStageImportMeta(s, readOnly)
+	case readOnly:
 		k.Meta, err = engine.OpenStageImportMetaReadOnly(root)
-	} else {
+	default:
 		k.Meta, err = engine.OpenStageImportMeta(root)
 	}
 	if err != nil {

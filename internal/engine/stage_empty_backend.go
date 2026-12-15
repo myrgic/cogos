@@ -470,6 +470,13 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	// list_pending's source: read-only views of the approval broker, the
 	// turner's front sessions and the managed sessions' parked holds.
 	b.Pending = s.newStageKernelPending(t)
+	// list_files' index: the server's read-only view of the room metadata
+	// store, or, when its log failed to replay, a reader that answers
+	// unavailable (an unreadable index is never listed as empty).
+	b.Files = s.roomFiles
+	if b.Files == nil {
+		b.Files = stageFilesUnavailable{}
+	}
 	return b
 }
 

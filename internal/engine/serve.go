@@ -194,6 +194,13 @@ type Server struct {
 	// at /v1/rooms. Non-nil after NewServer.
 	roomBoard *RoomBoardStore
 
+	// roomFiles is the room metadata store's files index, read-only
+	// (room_meta.go), read by the Stage connector's list_files; the
+	// in-process Stage import writes through the same store
+	// (ServerStageImportMeta). Nil when the metadata log failed to replay
+	// (list_files then answers that the files cannot be read).
+	roomFiles RoomFilesReader
+
 	// stageOwnership is the record of which side (python or kernel) writes
 	// each Stage room and stateful group (stage_ownership.go), served at
 	// /v1/stage/ownership. Nil when its log failed to replay (fail closed).
@@ -376,6 +383,14 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 		stageOwnership = nil
 	}
 	s.stageOwnership = stageOwnership
+	// The room metadata store (room_meta.go) replays strictly too: a corrupt
+	// log leaves roomFiles nil; the files index is then unreadable, never
+	// read as empty.
+	if files, metaErr := openServerRoomMeta(cfg.WorkspaceRoot); metaErr != nil {
+		slog.Error("serve: room metadata log failed to replay; the room files index is unavailable", "err", metaErr)
+	} else {
+		s.roomFiles = files
+	}
 	s.connectorBindings = openServerConnectorBindings(cfg.WorkspaceRoot, loadStageRefsHMACKey())
 	s.pairing = newPairingStore(cfg.WorkspaceRoot)
 	s.pairingLimiter = newGrantMintLimiter(pairingCreateLimit, pairingCreateWindow)

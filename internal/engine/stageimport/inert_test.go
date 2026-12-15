@@ -38,16 +38,20 @@ const inertSentinel = "IMPORTED-TASK-SENTINEL-4b1e09c2"
 //   - GET /v1/runs lists 0 runs and GET /v1/managed-sessions 0 sessions;
 //   - the room board gains no entry beyond what the import itself wrote,
 //     and no board entry carries the sentinel;
-//   - booting changed no byte of the room-meta log, and no file under the
-//     root other than that log holds the sentinel or the task bytes'
-//     base64; in the log itself the sentinel never appears in clear;
+//   - booting, which replays the room-meta log into the Server's own store
+//     (a replay that would cut only a torn final line, and this log has
+//     none), left every byte of that log as the import wrote it, and no
+//     file under the root other than that log holds the sentinel or the
+//     task bytes' base64; in the log itself the sentinel never appears in
+//     clear;
 //   - the stored bytes still compare equal (LegacyEqual), so "inert" is not
 //     "lost".
 //
 // Static half: no non-test kernel source outside room_meta.go and this
-// package names "work_queue", LegacyEqual, StageImportMeta or
-// OpenStageImportMeta, so no kernel path can reach the bag through the
-// importer's view either.
+// package names "work_queue", LegacyEqual, StageImportMeta,
+// OpenStageImportMeta or ServerStageImportMeta, so no kernel path can reach
+// the bag through the importer's view either (production.go, in this
+// package, is the one caller of ServerStageImportMeta).
 func TestImportedTasksAreNeverDecodedOrRun(t *testing.T) {
 	f := newFixture(t)
 	setWorkQueue(t, f, "r1", []map[string]any{
@@ -206,7 +210,9 @@ func TestImportedTasksAreNeverDecodedOrRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	fset := token.NewFileSet()
-	names := map[string]bool{"LegacyEqual": true, "StageImportMeta": true, "OpenStageImportMeta": true}
+	// ServerStageImportMeta hands out the importer's view of the Server's own
+	// store; only this package (production.go) may call it.
+	names := map[string]bool{"LegacyEqual": true, "StageImportMeta": true, "OpenStageImportMeta": true, "ServerStageImportMeta": true}
 	scanned := 0
 	for _, dir := range []string{"internal", "pkg", "cmd"} {
 		_ = filepath.Walk(filepath.Join(repo, dir), func(p string, info os.FileInfo, err error) error {

@@ -35,7 +35,12 @@
 // fragment is cut off. Changes are not published to live event subscribers in
 // this slice: nothing consumes them yet, and the legacy bag stays off the bus.
 //
-// Candidate-only: no route, MCP tool or server boot wires this store yet.
+// Wiring. The Server opens one store at boot (openServerRoomMeta) and holds
+// only its files index, read-only (RoomFilesReader, read by the Stage
+// connector's list_files, mcp_stage_files.go). The in-process Stage import
+// takes its view of the same instance (ServerStageImportMeta), so list_files
+// sees an import at once. No route serves this store and nothing else reads
+// it.
 package engine
 
 import (
@@ -873,4 +878,50 @@ func (st *RoomMetaStore) Broken() bool {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 	return st.broken
+}
+
+// RoomFilesReader is the files index, read-only: the one view of this store
+// the Stage connector holds (StageBackend.Files, list_files). It has no
+// method that writes, and none that reaches the archived flag's writers or
+// the legacy bag.
+type RoomFilesReader interface {
+	Files(roomID string) ([]RoomFile, error)
+}
+
+// roomFilesView is RoomFilesReader over a store, holding it in an unexported
+// field as stageImportMetaView does.
+type roomFilesView struct{ st *RoomMetaStore }
+
+func (v roomFilesView) Files(roomID string) ([]RoomFile, error) { return v.st.Files(roomID) }
+
+// openServerRoomMeta replays the metadata log under workspaceRoot for the
+// Server (the only store a Server opens) and returns its read-only files
+// index. The store itself is not returned; the importer reaches it only
+// through ServerStageImportMeta.
+func openServerRoomMeta(workspaceRoot string) (RoomFilesReader, error) {
+	st, err := OpenRoomMetaStore(workspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	return roomFilesView{st: st}, nil
+}
+
+// ServerStageImportMeta is the Stage importer's view of the store s opened
+// at boot (read-only when asked: it then refuses imports, as
+// OpenStageImportMetaReadOnly's view does; it replays nothing), nil when s
+// holds none (its log failed to replay, or s was not built by NewServer).
+// The in-process import writes through it, so the files index list_files
+// reads sees the import without a restart. It is here, not on Server,
+// because kernel code outside this file and the stageimport package never
+// names the importer's view (TestImportedTasksAreNeverDecodedOrRun's static
+// half pins that).
+func ServerStageImportMeta(s *Server, readOnly bool) StageImportMeta {
+	if s == nil {
+		return nil
+	}
+	files, ok := s.roomFiles.(roomFilesView)
+	if !ok || files.st == nil {
+		return nil
+	}
+	return stageImportMetaView{st: files.st, readOnly: readOnly}
 }
