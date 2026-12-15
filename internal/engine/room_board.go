@@ -595,12 +595,21 @@ func (st *RoomBoardStore) CreateRoom(alias, title string, caller RoomCaller) (ro
 // target item id; create derives its own id (<log short>-<seq> of the entry
 // being written) and ignores any supplied value.
 func (st *RoomBoardStore) ApplyOp(roomID, op, item string, fields map[string]any, caller RoomCaller) (RoomEntryView, *room.Item, error) {
-	kind, ok := roomOpKinds[op]
-	if !ok {
+	if _, ok := roomOpKinds[op]; !ok {
 		return RoomEntryView{}, nil, fmt.Errorf("%w: unknown op %q", ErrRoomInvalid, op)
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	return st.applyOpLocked(roomID, op, item, fields, caller)
+}
+
+// applyOpLocked is ApplyOp under st.mu (held for writing). ApplyBoardOp
+// (room_board_rev.go) calls it after its revision check, under the same lock.
+func (st *RoomBoardStore) applyOpLocked(roomID, op, item string, fields map[string]any, caller RoomCaller) (RoomEntryView, *room.Item, error) {
+	kind, ok := roomOpKinds[op]
+	if !ok {
+		return RoomEntryView{}, nil, fmt.Errorf("%w: unknown op %q", ErrRoomInvalid, op)
+	}
 	if st.key == nil || st.key.priv == nil {
 		return RoomEntryView{}, nil, ErrRoomUnavailable
 	}
