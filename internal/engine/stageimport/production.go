@@ -42,8 +42,8 @@ func NewProductionKernel(s *engine.Server, bindings *engine.ConnectorBindingStor
 
 // NewProductionKernelReadOnly is the kernel a dry run verifies with: the same
 // live stores, but opening it writes nothing (the blob store is not
-// initialised, the room map is not attached, and the room metadata view
-// refuses imports). That view is the Server's own store, which NewServer
+// initialised, the room map is not attached, the room metadata view refuses
+// imports, and the shared store's blob check is left as it is). That view is the Server's own store, which NewServer
 // already replayed at boot (cutting a torn final line then, if there was
 // one), so opening it replays nothing. Only on a Server that holds no store
 // is the log replayed here, and then without cutting a torn tail. Only reads
@@ -88,10 +88,14 @@ func newProductionKernel(s *engine.Server, bindings *engine.ConnectorBindingStor
 	if err != nil {
 		return nil, err
 	}
-	k.Meta.RequireBlobs(k.Blobs.Exists)
 	if readOnly {
+		// No RequireBlobs here: the view is the Server's shared store, whose
+		// blob check a dry run must not change (it would bind it to this
+		// kernel's blob store, uninitialised when the Server holds none). A
+		// read-only view imports nothing, so the check has nothing to guard.
 		return k, nil
 	}
+	k.Meta.RequireBlobs(k.Blobs.Exists)
 	if err := k.AttachServer(s); err != nil {
 		return nil, err
 	}

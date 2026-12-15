@@ -133,7 +133,8 @@ const stageWriteBoardDescription = "Change the bound room's board, one entry per
 	"    question states: open, answered; decisions and pinned items take none. Text is capped at 2000 characters.\n" +
 	"    The write is attributed to the client that attached this binding (by={role, session}); the mark is\n" +
 	"    information, never authority. Rate: 20 board writes per 60 s per client (separate from post_message).\n" +
-	"    Output JSON: {item_id, board_rev, summary}."
+	"    Output JSON: {item_id, board_rev, summary, written} (written false: nothing changed, as done on an item\n" +
+	"    already done)."
 
 // registerStageBoardTools adds read_board and write_board. Called from
 // registerStageTools.
@@ -222,11 +223,13 @@ func stageReadBoardArgs(raw json.RawMessage) (stageReadBoardIn, error) {
 	}
 	in.Limit = max(1, min(in.Limit, stageReadBoardMax))
 	if o, ok := args["offset"]; ok {
-		n, err := pyLaxInt(o)
+		// stageLaxOffset, as list_files: pyLaxInt clamps to a limit's 1..50,
+		// which would turn offset 0 into 1 and cap it at 50.
+		n, err := stageLaxOffset(o)
 		if err != nil {
 			return in, fmt.Errorf("offset: %v", err)
 		}
-		in.Offset = max(0, n)
+		in.Offset = n
 	}
 	return in, nil
 }
@@ -662,18 +665,19 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 		stageBoardOpDone:   "marked done on the board",
 		stageBoardOpRemove: "removed from the board",
 	}[op]
-	return pyJSON(pyObj{{"item_id", shownID}, {"board_rev", newRev}, {"summary", summary}})
+	return pyJSON(pyObj{{"item_id", shownID}, {"board_rev", newRev}, {"summary", summary}, {"written", true}})
 }
 
 // stageBoardUnwritten is the answer to a board op that wrote nothing: a
 // refusal, or done on an item already done, which is answered as a write
-// would be (with the unmoved board_rev) and is not an error.
+// would be (with the unmoved board_rev and written false) and is not an
+// error.
 func stageBoardUnwritten(err error, itemID, cur string) string {
 	var refusal stageBoardRefusal
 	var already stageBoardAlreadyDone
 	switch {
 	case errors.As(err, &already):
-		return pyJSON(pyObj{{"item_id", itemID}, {"board_rev", cur}, {"summary", "already " + string(already) + " on the board; nothing was written"}})
+		return pyJSON(pyObj{{"item_id", itemID}, {"board_rev", cur}, {"summary", "already " + string(already) + " on the board; nothing was written"}, {"written", false}})
 	case errors.Is(err, ErrRoomBoardRevStale):
 		return stageBoardStale(cur)
 	case errors.Is(err, ErrRoomItemNotFound):

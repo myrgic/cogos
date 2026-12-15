@@ -236,7 +236,14 @@ type stagePostLimiter struct {
 	mu  sync.Mutex
 	ts  map[string][]time.Time
 	now func() time.Time
+	// takes counts calls to take since the last sweep (see sweepLocked).
+	takes int
 }
+
+// stagePostLimiterSweepEvery is how many takes pass between sweeps of keys
+// whose slots have all expired. A key is otherwise dropped only when it is
+// itself taken or refunded, so a client seen once would be kept forever.
+const stagePostLimiterSweepEvery = 256
 
 func newStagePostLimiter(now func() time.Time) *stagePostLimiter {
 	return &stagePostLimiter{ts: make(map[string][]time.Time), now: now}
@@ -270,7 +277,31 @@ func (l *stagePostLimiter) take(key string, cap int) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	l.ts[key] = append(kept, now)
+	l.sweepLocked(now)
 	return now, true
+}
+
+// sweepLocked drops, every stagePostLimiterSweepEvery takes, each key with
+// no slot left in the window. A dropped key counts as it would have: its
+// slots had expired, so take would have kept none of them. Called with l.mu
+// held.
+func (l *stagePostLimiter) sweepLocked(now time.Time) {
+	if l.takes++; l.takes < stagePostLimiterSweepEvery {
+		return
+	}
+	l.takes = 0
+	for k, ts := range l.ts {
+		live := false
+		for _, t := range ts {
+			if now.Sub(t) < stagePostRateWindow {
+				live = true
+				break
+			}
+		}
+		if !live {
+			delete(l.ts, k)
+		}
+	}
 }
 
 // refund gives back one slot take recorded at t for key (if it is still in
