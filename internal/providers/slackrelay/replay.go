@@ -271,8 +271,9 @@ const (
 // seedWindow is how far back the rebuild from the kernel record reads.
 const seedWindow = 7 * 24 * time.Hour
 
-// seedLimit caps the records read per event type.
-const seedLimit = 1000
+// seedLimit caps the records read per event type. The reader keeps the
+// newest when there are more, so only the oldest dedupe keys can be lost.
+const seedLimit = 20000
 
 // seedReplay rebuilds the replay state from the kernel's own record before
 // the listener first connects: every message and event the plane recorded

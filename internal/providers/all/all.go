@@ -40,6 +40,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -246,16 +247,20 @@ func Register(evalProvider *eval.EvalProvider, harnessRegistry *subidentity.Harn
 				sr.SetCallerResolver(engine.RequestGrantIdentity)
 				root := s.WorkspaceRoot()
 				sr.SetRecordReader(func(eventType string, since time.Time, limit int) ([]map[string]interface{}, error) {
-					res, err := engine.QueryLedger(root, engine.LedgerQuery{
+					// The newest records decide the cursors and the freeze, so
+					// past the limit the oldest are the ones dropped.
+					events, truncated, err := engine.QueryLedgerNewest(root, engine.LedgerQuery{
 						EventType:      eventType,
 						SinceTimestamp: since.UTC().Format(time.RFC3339),
-						Limit:          limit,
-					})
+					}, limit)
 					if err != nil {
 						return nil, err
 					}
-					rows := make([]map[string]interface{}, 0, len(res.Events))
-					for _, ev := range res.Events {
+					if truncated {
+						slog.Warn("slack-relay: replay rebuild read only the newest records", "type", eventType, "limit", limit)
+					}
+					rows := make([]map[string]interface{}, 0, len(events))
+					for _, ev := range events {
 						rows = append(rows, ev.Data)
 					}
 					return rows, nil
