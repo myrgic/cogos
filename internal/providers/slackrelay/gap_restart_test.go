@@ -157,3 +157,53 @@ func TestTruncatedFillIsRecorded(t *testing.T) {
 	}
 	t.Fatalf("no fill outcome recorded: %v", s.types())
 }
+
+// A fill that ends early, here for want of a token, still counts its
+// channels down, so a later good fill can move the cursor.
+func TestFillWithoutTokenDoesNotPinCursor(t *testing.T) {
+	fail := false
+	var oldest []string
+	srv := historyServer(t, &fail, &oldest, []map[string]any{
+		{"type": "message", "user": "U2", "ts": "15", "text": "live"},
+		{"type": "message", "user": "U2", "ts": "11", "text": "missed"},
+	})
+	p, _ := providerAt(t, t.TempDir(), srv.URL)
+	p.handleFrame(context.Background(), eventFrame(t, "E1", msg("10", "hi")))
+	setBot := func(v string) {
+		p.sec.mu.Lock()
+		p.sec.botToken = v
+		p.sec.mu.Unlock()
+	}
+	setBot("")
+	p.gapFill(context.Background(), p.beginGapFill())
+	p.replay.mu.Lock()
+	running, frozen, cur := p.replay.running["C1"], p.replay.frozen["C1"], p.replay.Cursors["C1"]
+	p.replay.mu.Unlock()
+	if running != 0 || !frozen || cur != "10" || len(oldest) != 0 {
+		t.Fatalf("after no-token fill: running %d frozen %v cursor %q reads %v", running, frozen, cur, oldest)
+	}
+	setBot("fake-bot-token")
+	p.gapFill(context.Background(), p.beginGapFill())
+	p.replay.mu.Lock()
+	running, frozen, cur = p.replay.running["C1"], p.replay.frozen["C1"], p.replay.Cursors["C1"]
+	p.replay.mu.Unlock()
+	if running != 0 || frozen || cur != "15" {
+		t.Fatalf("after good fill: running %d frozen %v cursor %q", running, frozen, cur)
+	}
+}
+
+// A channel dropped from the config while its fill is planned is counted
+// down too.
+func TestFillCountsDownChannelsItDoesNotReach(t *testing.T) {
+	p, _ := providerAt(t, t.TempDir(), "")
+	p.replay.mu.Lock()
+	p.replay.Cursors["C9"] = "5"
+	p.replay.mu.Unlock()
+	from := p.replay.beginFill([]string{"C9"}, "")
+	p.gapFill(context.Background(), fillPlan{from: from, upto: ""})
+	p.replay.mu.Lock()
+	defer p.replay.mu.Unlock()
+	if p.replay.running["C9"] != 0 || !p.replay.frozen["C9"] {
+		t.Fatalf("running %d frozen %v", p.replay.running["C9"], p.replay.frozen["C9"])
+	}
+}
