@@ -486,12 +486,32 @@ func (p *Provider) beginGapFillAt(upto string) fillPlan {
 }
 
 func (p *Provider) gapFill(ctx context.Context, plan fillPlan) {
+	if p.replay == nil {
+		return
+	}
+	// beginFill counted every channel in plan.from as running. Each one is
+	// counted down exactly once, whatever path this fill takes: a channel
+	// this fill does not reach (no token, the plane turned off, the channel
+	// dropped from the config meanwhile) ends as a failure, so it stays
+	// frozen and the next connect fills from the same place.
+	ended := make(map[string]bool, len(plan.from))
+	end := func(channel string, ok bool) {
+		if ended[channel] {
+			return
+		}
+		ended[channel] = true
+		p.replay.endFill(channel, ok)
+	}
+	defer func() {
+		for channel := range plan.from {
+			end(channel, false)
+		}
+	}()
 	cfg := p.currentConfig()
-	if cfg == nil || !cfg.Enabled || p.replay == nil {
+	if cfg == nil || !cfg.Enabled {
 		return
 	}
 	if p.sec.bot() == "" {
-		// The cursors stay frozen: the next connect fills from them.
 		return
 	}
 	names := make([]string, 0, len(cfg.Channels))
@@ -516,7 +536,7 @@ func (p *Provider) gapFill(ctx context.Context, plan fillPlan) {
 			slog.Warn("slack-relay: gap fill", "channel", name, "err", err)
 			rec["state"], rec["detail"] = fillFailed, name+": "+err.Error()
 			_ = p.emit(EventListenerState, rec)
-			p.replay.endFill(channel, false)
+			end(channel, false)
 			continue
 		}
 		rec["state"], rec["detail"], rec["count"] = fillDone, fmt.Sprintf("%s: %d messages", name, n), n
@@ -530,10 +550,10 @@ func (p *Provider) gapFill(ctx context.Context, plan fillPlan) {
 		}
 		if eerr := p.emit(EventListenerState, rec); eerr != nil {
 			// Without the outcome on record the freeze is kept.
-			p.replay.endFill(channel, false)
+			end(channel, false)
 			continue
 		}
-		p.replay.endFill(channel, true)
+		end(channel, true)
 	}
 }
 
