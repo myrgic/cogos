@@ -271,8 +271,9 @@ const (
 // seedWindow is how far back the rebuild from the kernel record reads.
 const seedWindow = 7 * 24 * time.Hour
 
-// seedLimit caps the records read per event type. The reader keeps the
-// newest when there are more, so only the oldest dedupe keys can be lost.
+// seedLimit caps the records read per event type; past it the reader keeps
+// the newest. The cursors and freezes come from the newest records read, and
+// of their dedupe keys only the newest replayKeep are kept, as in state.json.
 const seedLimit = 20000
 
 // seedReplay rebuilds the replay state from the kernel's own record before

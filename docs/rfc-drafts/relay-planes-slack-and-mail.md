@@ -81,7 +81,8 @@ kernel observes and projects into. It is never the record.
   ledger, marks each message (channel + `ts`) and each Slack event id seen,
   and sets each channel's cursor to the newest message recorded there. It
   reads every kernel session to its end and keeps the newest 20,000 records
-  of each type, so a busy week drops only the oldest dedupe keys. A
+  of each type; the cursors and freezes come from those, and the newest
+  2048 of their dedupe keys are kept. A
   Slack retry, of a message or a reaction, or a history page carrying
   something already recorded is skipped, across kernel restarts.
 - `.cog/run/slack-relay/state.json` saves that read between restarts: the
