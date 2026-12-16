@@ -38,6 +38,9 @@ var (
 	ErrDisabled    = errors.New("mail-relay is not configured")
 	ErrNoPassword  = errors.New(PasswordEnv + " is not set")
 	ErrRateLimited = errors.New("mail-relay outbound rate limit reached")
+	// ErrNotRecorded means the kernel record could not be written, so
+	// nothing was sent. It is a server fault and worth retrying.
+	ErrNotRecorded = errors.New("record before send failed, not sent")
 )
 
 // maxRecipients bounds one message; the plane is for waking seats, not lists.
@@ -115,7 +118,7 @@ func (p *Provider) Send(ctx context.Context, req SendRequest) (res SendResult, e
 		record["caller"] = map[string]string{"kind": "in-process"}
 	}
 	if err := p.emit(EventMessageSending, record); err != nil {
-		return SendResult{}, fmt.Errorf("record before send failed, not sent: %w", err)
+		return SendResult{}, fmt.Errorf("%w: %w", ErrNotRecorded, err)
 	}
 	msg := buildMessage(cfg.From, cfg.FromName, to, subject, req.Body, id, p.now())
 	reachedSMTP = true
@@ -172,7 +175,7 @@ func (p *Provider) SendHandler() http.HandlerFunc {
 		switch {
 		case err == nil:
 			writeJSON(w, http.StatusOK, res)
-		case errors.Is(err, ErrDisabled), errors.Is(err, ErrNoPassword):
+		case errors.Is(err, ErrDisabled), errors.Is(err, ErrNoPassword), errors.Is(err, ErrNotRecorded):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrRateLimited):
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})

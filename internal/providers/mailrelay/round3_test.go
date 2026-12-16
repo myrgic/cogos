@@ -87,3 +87,15 @@ func TestSendRouteRefusesWithoutVerifiedGrant(t *testing.T) {
 		t.Fatalf("status %d sent %d ledger %v", rec.Code, len(fs.sent), sink.types())
 	}
 }
+
+// A record that could not be written is a server fault, not a bad request.
+func TestSendRouteRecordFailureIs503(t *testing.T) {
+	p, sink, fs := newTestProvider(t, testConfig)
+	sink.fail = true
+	p.SetCallerResolver(func(*http.Request) map[string]string { return map[string]string{"grant_id": "g1"} })
+	rec := httptest.NewRecorder()
+	p.SendHandler()(rec, httptest.NewRequest(http.MethodPost, "/v1/relay/mail/send", strings.NewReader(`{"to":["dot"],"subject":"s","body":"b"}`)))
+	if rec.Code != http.StatusServiceUnavailable || len(fs.sent) != 0 {
+		t.Fatalf("status %d sent %d body %s", rec.Code, len(fs.sent), rec.Body.String())
+	}
+}
