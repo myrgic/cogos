@@ -66,3 +66,18 @@ func TestReactionWithoutEventIDIsDedupedByItsOwnKey(t *testing.T) {
 		t.Fatalf("after restart: %v", s2.types())
 	}
 }
+
+// A record that could not be written is a server fault, not a bad request.
+func TestPostRouteRecordFailureIs503(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
+	defer srv.Close()
+	p, sink := newTestProvider(t, srv.URL)
+	sink.fail = true
+	p.SetCallerResolver(func(*http.Request) map[string]string { return map[string]string{"grant_id": "g1"} })
+	rec := httptest.NewRecorder()
+	p.PostHandler()(rec, httptest.NewRequest(http.MethodPost, "/v1/relay/slack/post", strings.NewReader(`{"channel":"relay","text":"x"}`)))
+	if rec.Code != http.StatusServiceUnavailable || called {
+		t.Fatalf("status %d called %v body %s", rec.Code, called, rec.Body.String())
+	}
+}

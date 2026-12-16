@@ -38,6 +38,9 @@ var (
 	ErrDisabled    = errors.New("slack-relay is not configured")
 	ErrNoBotToken  = errors.New(BotTokenEnv + " is not set")
 	ErrRateLimited = errors.New("slack-relay outbound rate limit reached")
+	// ErrNotRecorded means the kernel record could not be written, so
+	// nothing was sent. It is a server fault and worth retrying.
+	ErrNotRecorded = errors.New("record before send failed, not sent")
 )
 
 // Post records the message in the ledger, then sends it. If the record write
@@ -102,7 +105,7 @@ func (p *Provider) Post(ctx context.Context, req PostRequest) (PostResult, error
 		record["caller"] = map[string]string{"kind": "in-process"}
 	}
 	if err := p.emit(EventMessageSending, record); err != nil {
-		return PostResult{}, fmt.Errorf("record before send failed, not sent: %w", err)
+		return PostResult{}, fmt.Errorf("%w: %w", ErrNotRecorded, err)
 	}
 	posted = true
 	ts, err := p.api.postMessage(ctx, bot, postMessage{Channel: channelID, Text: text, ThreadTS: req.ThreadTS})
@@ -153,7 +156,7 @@ func (p *Provider) PostHandler() http.HandlerFunc {
 		switch {
 		case err == nil:
 			writeJSON(w, http.StatusOK, res)
-		case errors.Is(err, ErrDisabled), errors.Is(err, ErrNoBotToken):
+		case errors.Is(err, ErrDisabled), errors.Is(err, ErrNoBotToken), errors.Is(err, ErrNotRecorded):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrRateLimited):
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
