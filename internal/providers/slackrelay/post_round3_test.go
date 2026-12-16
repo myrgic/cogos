@@ -80,4 +80,7 @@ func TestPostRouteRecordFailureIs503(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable || called {
 		t.Fatalf("status %d called %v body %s", rec.Code, called, rec.Body.String())
 	}
+	if got := rec.Body.String(); !strings.Contains(got, ErrNotRecorded.Error()) || strings.Contains(got, "ledger down") {
+		t.Fatalf("body carries more than the fixed message: %s", got)
+	}
 }

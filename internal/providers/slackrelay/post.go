@@ -156,7 +156,12 @@ func (p *Provider) PostHandler() http.HandlerFunc {
 		switch {
 		case err == nil:
 			writeJSON(w, http.StatusOK, res)
-		case errors.Is(err, ErrDisabled), errors.Is(err, ErrNoBotToken), errors.Is(err, ErrNotRecorded):
+		case errors.Is(err, ErrNotRecorded):
+			// The wrapped ledger error stays in the kernel log; the caller
+			// gets only the fixed message.
+			slog.Warn("slack-relay: post not recorded", "err", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": ErrNotRecorded.Error()})
+		case errors.Is(err, ErrDisabled), errors.Is(err, ErrNoBotToken):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrRateLimited):
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
