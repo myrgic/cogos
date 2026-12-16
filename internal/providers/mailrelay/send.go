@@ -175,7 +175,12 @@ func (p *Provider) SendHandler() http.HandlerFunc {
 		switch {
 		case err == nil:
 			writeJSON(w, http.StatusOK, res)
-		case errors.Is(err, ErrDisabled), errors.Is(err, ErrNoPassword), errors.Is(err, ErrNotRecorded):
+		case errors.Is(err, ErrNotRecorded):
+			// The wrapped ledger error stays in the kernel log; the caller
+			// gets only the fixed message.
+			slog.Warn("mail-relay: send not recorded", "err", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": ErrNotRecorded.Error()})
+		case errors.Is(err, ErrDisabled), errors.Is(err, ErrNoPassword):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrRateLimited):
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
