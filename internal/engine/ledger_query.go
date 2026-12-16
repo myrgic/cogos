@@ -370,3 +370,51 @@ func listLedgerSessions(workspaceRoot, filter string) ([]string, error) {
 	}
 	return out, nil
 }
+
+// QueryLedgerNewest returns up to max events matching q from every session,
+// keeping the newest when there are more. QueryLedger reads sessions newest
+// first but each session oldest first, and stops at its limit, so on a busy
+// session it keeps the oldest matches; this pages each session to its end
+// instead. Sessions come newest first and events within a session oldest
+// first, as QueryLedger returns them. q.SessionID, q.AfterSeq and q.Limit are
+// ignored; truncated reports that older matches were dropped.
+func QueryLedgerNewest(workspaceRoot string, q LedgerQuery, max int) ([]LedgerEvent, bool, error) {
+	if max <= 0 {
+		return nil, false, nil
+	}
+	sessions, err := listLedgerSessions(workspaceRoot, "")
+	if err != nil {
+		return nil, false, err
+	}
+	var out []LedgerEvent
+	truncated := false
+	for _, sid := range sessions {
+		room := max - len(out)
+		if room <= 0 {
+			truncated = true
+			break
+		}
+		var sess []LedgerEvent
+		page := q
+		page.SessionID, page.AfterSeq, page.Limit = sid, 0, maxLedgerLimit
+		for {
+			res, err := QueryLedger(workspaceRoot, page)
+			if err != nil {
+				return nil, false, err
+			}
+			sess = append(sess, res.Events...)
+			if len(sess) > room {
+				// Keep this session's newest; the dropped ones are older
+				// than everything kept.
+				sess = append([]LedgerEvent(nil), sess[len(sess)-room:]...)
+				truncated = true
+			}
+			if !res.Truncated || len(res.Events) == 0 {
+				break
+			}
+			page.AfterSeq = res.Events[len(res.Events)-1].Seq
+		}
+		out = append(out, sess...)
+	}
+	return out, truncated, nil
+}

@@ -159,6 +159,21 @@ func grantFromContext(ctx context.Context) (*IdentityGrant, bool) {
 	return grant, ok && grant != nil
 }
 
+// RequestGrantIdentity names the verified grant a request presented, for
+// providers that record who asked for an outbound action. It returns nil
+// when the request carried no verified grant. The token is never included.
+func RequestGrantIdentity(r *http.Request) map[string]string {
+	g, ok := grantFromContext(r.Context())
+	if !ok {
+		return nil
+	}
+	out := map[string]string{"grant_id": g.GrantID, "surface": g.Surface}
+	if g.Actor != "" {
+		out["actor"] = g.Actor
+	}
+	return out
+}
+
 // GrantHeaderName is the header a caller presents a kernel-issued identity
 // grant token in. Exported so hook scripts, the dashboard, and tests share
 // one literal rather than re-typing "X-Cogos-Grant".
@@ -297,6 +312,12 @@ const (
 	// `cogos blobs remote-hydrate --from` present a grant carrying this scope.
 	ScopeBlocksRead = "blocks:read"
 
+	// ScopeRelaySend authorizes the outbound relay routes under /v1/relay/
+	// (a Slack post, later a mail send). These speak to people outside the
+	// kernel as the kernel's own bot or mail identity, so a grant that may
+	// write cogdocs must not thereby be able to post or mail.
+	ScopeRelaySend = "relay:send"
+
 	// ScopeStageLocal authorizes a caller to reach the Stage UI listener's
 	// /local routes when stage_ui.local_auth is "enforce"
 	// (serve_stage_ui_guard.go). Those routes act as the Stage host itself
@@ -356,8 +377,17 @@ func isRoomKernelWriteRequest(r *http.Request) bool {
 // caller therefore needs a write-scoped grant; that is the conservative
 // direction of the error, and the per-tool split belongs in the MCP dispatch
 // layer where the tool name is already parsed.
+// relayRoutePrefix is the outbound relay route family (internal/providers/
+// slackrelay's PostRoute).
+const relayRoutePrefix = "/v1/relay"
+
 func requiredScopeForRequest(r *http.Request) string {
 	path := r.URL.Path
+
+	// Outbound relay (Slack post, mail send): every method.
+	if path == relayRoutePrefix || strings.HasPrefix(path, relayRoutePrefix+"/") {
+		return ScopeRelaySend
+	}
 
 	// Identity/grant surface — the credential-issuing authority.
 	// POST /v1/identity/verify is exempt from the gate entirely (see
