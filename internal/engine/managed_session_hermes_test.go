@@ -913,3 +913,25 @@ func waitForwardsResolved(t *testing.T, s *HermesACPSession) {
 	}
 	t.Fatal("a forwarded prompt never resolved")
 }
+
+// A resume of a registered (crashed) session keeps its room: naming another
+// room is refused, naming none comes back in the original room.
+func TestHermesACPDriver_ResumeOfCrashedKeepsRoom(t *testing.T) {
+	d := fakeHermesDriver(t, nil)
+	old, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir(), Room: "room-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = old.Prompt(json.RawMessage(`"crash now"`))
+	waitState(t, old, StateCrashed)
+	if _, err := d.Create(context.Background(), HermesACPOpts{Load: old.ID(), Cwd: t.TempDir(), Room: "room-b"}); !errors.Is(err, ErrManagedSessionForbidden) {
+		t.Fatalf("resume into another room: err = %v, want forbidden", err)
+	}
+	fresh, err := d.Create(context.Background(), HermesACPOpts{Load: old.ID(), Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fresh.Info().Room; got != "room-a" {
+		t.Fatalf("resumed room = %q, want room-a", got)
+	}
+}

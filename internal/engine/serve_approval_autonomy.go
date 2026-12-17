@@ -81,7 +81,8 @@ var approvalRoomRe = regexp.MustCompile(`^[A-Za-z0-9_.:@/-]{1,128}$`)
 var approvalYOLONever = []string{
 	".cog/config", "kernel.yaml", ".hermes", ".env", ".ssh", ".gnupg", ".aws/", ".kube/config", ".netrc",
 	"id_rsa", "id_ed25519", "authorized_keys", "credential", "secret", "password", "/etc/sudoers", "sudo ",
-	".cog/vault", "vault", "grant", "private_key",
+	".cog/vault", "vault", "grant", "private_key", "token", "api_key", "apikey",
+	".npmrc", ".pypirc", ".pgpass", ".docker/", ".git-credentials",
 }
 
 type approvalGrant struct {
@@ -161,16 +162,31 @@ func (s *Server) approvalRecordEnded(at time.Time, ended []*approvalGrant) {
 // approvalYOLOBlocked returns why a standing grant may not answer h, or "".
 //
 // It is a seatbelt, not a sandbox: a grant lets the room's agent act, and no
-// text check can prove what a shell command touches. So it fails toward the
-// owner: every string in the request (decoded, so JSON escapes hide nothing)
-// is lowercased and stripped of quotes and backslashes, "/./" and "//"
-// collapse, and a protected fragment anywhere sends the request to him; and a
-// command or path that uses wildcards, expansion or encoding (which could
-// name a protected path without spelling it) also waits for him.
+// text check can prove what a command touches. So it fails toward the owner:
+//   - every string in the request (decoded, so JSON escapes hide nothing) is
+//     lowercased and stripped of quotes and backslashes, whitespace, "/./"
+//     and "//" collapse, and a protected fragment anywhere sends the request
+//     to him;
+//   - every string except known prose fields (file text, diffs, titles) is
+//     also checked for wildcards, expansion, encoding, privilege escalation
+//     and recursive copy or archive commands, any of which could reach a
+//     protected path without spelling it.
+//
+// A developer-mode grant follows the room label (any session naming the
+// room), and a session recorded before rooms were kept on its record can be
+// resumed into a room: both are the developer-mode trade, said on the page.
+//
+// What it cannot catch: a command that reaches a protected file through a
+// parent directory it does not name in a way listed here, or a script
+// written in a prose field (file content) and run by a later request. The
+// page says so.
 func (s *Server) approvalYOLOBlocked(h approval.Hold) string {
 	never := approvalYOLONever
 	if s.cfg != nil && len(s.cfg.ApprovalYOLONever) > 0 {
 		never = append(slices.Clone(never), s.cfg.ApprovalYOLONever...)
+	}
+	if len(h.Request) > approvalYOLOMaxRequest {
+		return "YOLO is on for this room, but this request is too large to check, so it waits for you."
 	}
 	var all any
 	if err := json.Unmarshal(h.Request, &all); err != nil {
@@ -185,8 +201,8 @@ func (s *Server) approvalYOLOBlocked(h approval.Hold) string {
 				return true
 			}
 		}
-		if approvalYOLOShellKeys[strings.ToLower(key)] && approvalYOLOIndirect(v) {
-			why = "YOLO is on for this room, but this command uses wildcards, expansion or encoding, so it waits for you."
+		if !approvalYOLOProseKeys[strings.ToLower(key)] && approvalYOLOIndirect(v) {
+			why = "YOLO is on for this room, but this request uses wildcards, expansion, encoding, privilege or a recursive copy, so it waits for you."
 			return true
 		}
 		return false
@@ -197,10 +213,18 @@ func (s *Server) approvalYOLOBlocked(h approval.Hold) string {
 	return ""
 }
 
-// approvalYOLOShellKeys are the request fields that name a command or a path.
-var approvalYOLOShellKeys = map[string]bool{
-	"command": true, "cmd": true, "script": true, "args": true, "argv": true,
-	"path": true, "paths": true, "file_path": true, "filepath": true, "target": true, "cwd": true,
+// approvalYOLOMaxRequest bounds the request the check reads; a larger one
+// waits for the owner.
+const approvalYOLOMaxRequest = 1 << 20
+
+// approvalYOLOProseKeys are the request fields holding text that is written,
+// not run or resolved: file contents, diffs, titles and descriptions. They
+// are checked for protected fragments only; every other field is also
+// checked for indirection.
+var approvalYOLOProseKeys = map[string]bool{
+	"title": true, "description": true, "explanation": true, "reason": true, "summary": true, "message": true, "name": true,
+	"content": true, "contents": true, "text": true, "diff": true, "patch": true,
+	"oldtext": true, "newtext": true, "old_text": true, "new_text": true, "old_string": true, "new_string": true,
 }
 
 func approvalYOLONormalize(v string) string {
@@ -208,14 +232,22 @@ func approvalYOLONormalize(v string) string {
 	v = strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(v)
 	// Any run of whitespace reads as one space, so "sudo\t" is "sudo ".
 	v = strings.Join(strings.Fields(v), " ")
-	for {
-		w := strings.ReplaceAll(strings.ReplaceAll(v, "/./", "/"), "//", "/")
+	// Linear passes: "/./" runs and "//" runs each collapse in one regexp
+	// pass; a few rounds settle any mix of the two.
+	for i := 0; i < 4; i++ {
+		w := approvalYOLOSlashRe.ReplaceAllString(approvalYOLODotRe.ReplaceAllString(v, "/"), "/")
 		if w == v {
-			return v
+			break
 		}
 		v = w
 	}
+	return v
 }
+
+var (
+	approvalYOLODotRe   = regexp.MustCompile(`/(\./)+`)
+	approvalYOLOSlashRe = regexp.MustCompile(`/{2,}`)
+)
 
 // approvalYOLOIndirect reports whether a command or path could name a file
 // without spelling it: globs, variable or command expansion, brace
@@ -224,7 +256,7 @@ func approvalYOLOIndirect(v string) bool {
 	if strings.ContainsAny(v, "*?[{$`\\%") {
 		return true
 	}
-	if approvalYOLOParentRe.MatchString(v) {
+	if approvalYOLOParentRe.MatchString(v) || approvalYOLOCommandRe.MatchString(v) {
 		return true
 	}
 	l := strings.ToLower(v)
@@ -235,6 +267,11 @@ func approvalYOLOIndirect(v string) bool {
 	}
 	return false
 }
+
+// approvalYOLOCommandRe matches, as whole words, commands that escalate
+// privilege or copy or archive a directory tree (which can carry a protected
+// file out without naming it).
+var approvalYOLOCommandRe = regexp.MustCompile(`(?i)(^|[\s;&|(])(sudo|doas|su|pkexec|tar|rsync|scp|zip|7z)(\s|$)|(^|[\s;&|(])cp\s+-[a-z]*[ra]`)
 
 // approvalYOLOParentRe matches a ".." path segment (not Go's "./...").
 var approvalYOLOParentRe = regexp.MustCompile(`(^|[/\s=])\.\.(/|\s|$)`)

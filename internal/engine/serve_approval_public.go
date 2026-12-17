@@ -270,7 +270,7 @@ var approvalPublicListTmpl = template.Must(template.New("approvals").Parse(`<!do
 	`{{else}}<p class="dim">Nothing is waiting.</p>{{end}}</div>` +
 	`<h2 class="sec">Room autonomy (YOLO)</h2>` +
 	`<p class="dim">While YOLO is on for a room, the kernel approves that room's requests one at a time (allow once, never always) ` +
-	`and lists each one below. Requests that name a protected file (keys, the vault, kernel config), or use wildcards or expansion, still wait for you; this catches text, it is not a sandbox. Outside developer mode a grant covers only the agent sessions running in the room when you turn it on. Everything here turns off when the kernel restarts.</p>` +
+	`and lists each one below. Requests that name a protected file (keys, the vault, kernel config), or use wildcards, expansion, sudo or a recursive copy, still wait for you. This checks text, it is not a sandbox: it can miss a command that reaches a protected file another way, or a script the agent writes and then runs. Outside developer mode a grant covers only the agent sessions running in the room when you turn it on. Everything here turns off when the kernel restarts.</p>` +
 	`<div id="auto"><p class="dim">Loading…</p></div><p id="autoline" class="line dim"></p><div id="dev"></div><div id="recent"></div>` +
 	`<script nonce="{{.Nonce}}">
 "use strict";
