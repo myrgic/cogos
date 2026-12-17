@@ -2032,6 +2032,16 @@
       "raw": "tmp"
     },
     {
+      "file": "internal/providers/ircrelay/journal.go",
+      "primitive": "os.OpenFile",
+      "func": "(LocalJournal).create",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:ircrelay",
+      "raw": "path"
+    },
+    {
       "file": "internal/providers/pin/pin.go",
       "primitive": "os.MkdirAll",
       "func": "WritePinRecord",
@@ -2933,11 +2943,11 @@
     }
   ],
   "summary": {
-    "total": 293,
+    "total": 294,
     "cog": 124,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 110,
+    "unanchored": 111,
     "dynamic": 45,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 13,
@@ -2946,7 +2956,7 @@
       "os.CreateTemp": 13,
       "os.MkdirAll": 92,
       "os.MkdirTemp": 3,
-      "os.OpenFile": 36,
+      "os.OpenFile": 37,
       "os.Rename": 44,
       "os.Symlink": 1,
       "os.WriteFile": 70,

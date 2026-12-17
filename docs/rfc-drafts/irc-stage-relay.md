@@ -6,8 +6,8 @@ register UI resources.
 
 ## Current substrate
 
-Cog node is the Linux CogOS instance on Eclipse. Stage Python is retired
-and must not be restarted, proxied, or treated as a deployment dependency.
+The pilot targets native CogOS Stage on Linux. It does not use the retired
+Python Stage service as a deployment dependency.
 The source baseline is CogOS main at 722046e35. The native Go Stage tool
 registry is internal/engine/mcp_stage_tools.go; the named Stage MCP catalog
 and isolated MCP sessions are in mcp_tool_sets.go. The native shell's routes
