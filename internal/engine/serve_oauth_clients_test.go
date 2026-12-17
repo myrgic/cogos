@@ -36,7 +36,7 @@ const (
 
 var oauthClientRedirectEnvs = []string{
 	"STAGE_OAUTH_DSH_REDIRECT_URI", "STAGE_OAUTH_COG_DUET_REDIRECT_URI", "STAGE_OAUTH_COG_CODEX_REDIRECT_URI",
-	"STAGE_OAUTH_STAGE_WEB_REDIRECT_URI",
+	"STAGE_OAUTH_STAGE_WEB_REDIRECT_URI", "STAGE_OAUTH_COG_GEMINI_REDIRECT_URI",
 }
 
 // clearOAuthClientEnv unsets the redirect env vars for the test.
@@ -60,6 +60,7 @@ func TestOAuthClients_RegistryMirrorsStage(t *testing.T) {
 		{"cog-duet", "/oauth/clients/cog-duet", "STAGE_OAUTH_COG_DUET_REDIRECT_URI"},
 		{"cog-codex", "/oauth/clients/cog-codex", "STAGE_OAUTH_COG_CODEX_REDIRECT_URI"},
 		{"stage-web", "/oauth/clients/stage-web", "STAGE_OAUTH_STAGE_WEB_REDIRECT_URI"},
+		{"cog-gemini", "/oauth/clients/cog-gemini", "STAGE_OAUTH_COG_GEMINI_REDIRECT_URI"},
 	}
 	if len(oauthStageClients) != len(want) {
 		t.Fatalf("%d clients, want %d", len(oauthStageClients), len(want))
@@ -107,6 +108,7 @@ func TestOAuthClients_DocumentsMatchPythonBytes(t *testing.T) {
 func TestOAuthClients_ClientIDIsTheServedURL(t *testing.T) {
 	clearOAuthClientEnv(t)
 	t.Setenv("STAGE_OAUTH_COG_DUET_REDIRECT_URI", "https://claude.ai/api/mcp/auth_callback")
+	t.Setenv("STAGE_OAUTH_COG_GEMINI_REDIRECT_URI", "https://oauth-redirect.googleusercontent.com/r/gemini-test")
 	for _, resource := range []string{"https://stage.example.test/mcp", "https://other.example.test/mcp/", "https://h.example.test:8443/x/mcp"} {
 		cfg := &Config{WorkspaceRoot: "/nonexistent-oauth-test"}
 		cfg.OAuth = OAuthConfig{Enabled: true, Issuer: "https://issuer.example.test", Resource: resource}

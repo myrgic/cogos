@@ -98,6 +98,7 @@ func TestOAuthListenerPath_ExactAllowlist(t *testing.T) {
 		"/oauth/authorize/status/oar-0123456789abcdef",
 		"/oauth/authorize/status/X_y-9",
 		"/oauth/token",
+		"/oauth/register",
 	}
 	for _, p := range yes {
 		if !isOAuthListenerPath(p) {
@@ -106,7 +107,7 @@ func TestOAuthListenerPath_ExactAllowlist(t *testing.T) {
 	}
 	no := []string{
 		// The prefix helper would have admitted every /oauth/... one of these.
-		"/oauth/", "/oauth", "/oauth/anything-else", "/oauth/register", "/oauth/revoke",
+		"/oauth/", "/oauth", "/oauth/anything-else", "/oauth/register/", "/oauth/revoke",
 		"/oauth/token/", "/oauth/token/x", "/oauth/authorize/", "/oauth/authorize/x",
 		"/oauth/authorize/status", "/oauth/authorize/status/",
 		"/oauth/authorize/status/a/b", "/oauth/authorize/status/a/", "/oauth/authorize/status/a.b",
@@ -218,7 +219,6 @@ func TestOAuthListener_NoOtherOAuthPathIsServed(t *testing.T) {
 		{"POST", "/v1/oauth/requests/oar-1/deny"},
 		{"GET", "/v1/oauth"},
 		{"GET", "/oauth/anything-else"},
-		{"POST", "/oauth/register"},
 		{"GET", "/oauth/"},
 		{"GET", "/oauth/token/"},
 		{"POST", "/oauth/token/x"},

@@ -43,7 +43,7 @@
 // (it is refused before the MCP handler, and scopedLocked would give an
 // unknown set zero tools anyway). Attribution follows mcp_connector._attribution:
 // the legacy claude.ai client is claude-web; a seat (cog-dot, cog-duet,
-// cog-codex, stage-web) is recorded as the seat under the principal, owner-attributed with
+// cog-codex, stage-web, cog-gemini) is recorded as the seat under the principal, owner-attributed with
 // the client as a non-authoritative origin tag. The client never grants
 // authority.
 //
@@ -70,15 +70,17 @@ const (
 	stageOAuthDuetClient     = "https://stage.myrgic.com/oauth/clients/cog-duet"
 	stageOAuthCodexClient    = "https://stage.myrgic.com/oauth/clients/cog-codex"
 	stageOAuthStageWebClient = "https://stage.myrgic.com/oauth/clients/stage-web"
+	stageOAuthGeminiClient   = "https://stage.myrgic.com/oauth/clients/cog-gemini"
 )
 
 // stageOAuthSeats is connector_seats.SEATS plus the kernel-only stage-web
-// seat: client_id -> the seat's actor id.
+// seat and the kernel-only cog-gemini seat: client_id -> the seat's actor id.
 var stageOAuthSeats = map[string]string{
 	stageOAuthDotClient:      "cog-dot",
 	stageOAuthDuetClient:     "cog-duet",
 	stageOAuthCodexClient:    "cog-codex",
 	stageOAuthStageWebClient: "stage-web",
+	stageOAuthGeminiClient:   "cog-gemini",
 }
 
 // stageOAuthRegistered reports whether clientID is a registered connector

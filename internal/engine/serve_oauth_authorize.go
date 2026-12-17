@@ -55,6 +55,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -423,7 +424,15 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		oauthAuthorizeError(w, r, http.StatusBadRequest, "invalid_request", "client_id and redirect_uri are required")
 		return
 	}
-	if !oauthRedirectAllowed(set.RedirectURIs, redirectURI) {
+	// A rule client (cog-gemini) is checked against its own pin or rule, not
+	// the global exact list (serve_oauth_register.go).
+	ruleClient, isRule := oauthRuleClientFor(clientID, set)
+	if isRule {
+		if !ruleClient.redirectAcceptable(redirectURI, set, os.Getenv) {
+			oauthAuthorizeError(w, r, http.StatusBadRequest, "invalid_request", "redirect_uri is not registered")
+			return
+		}
+	} else if !oauthRedirectAllowed(set.RedirectURIs, redirectURI) {
 		oauthAuthorizeError(w, r, http.StatusBadRequest, "invalid_request", "redirect_uri is not registered")
 		return
 	}
@@ -462,9 +471,21 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	// after every cheap local check has passed.
 	// A client_id naming one of the kernel's own client documents is resolved
 	// in process (serve_oauth_clients.go); any other goes out under the guard.
-	meta, local, err := s.oauthLocalClientMetadata(clientID, set)
-	if !local {
-		meta, err = st.cimd.Fetch(r.Context(), clientID, set.AllowedClientHosts)
+	var meta *oauthClientMetadata
+	var err error
+	if isRule {
+		// The kernel's own client, resolved in process; its redirect has
+		// already passed the pin or rule above, so that one URI is the
+		// client's registered redirect for this request.
+		if _, err = validateClientIDURL(clientID, set.AllowedClientHosts); err == nil {
+			meta = &oauthClientMetadata{ClientID: clientID, ClientName: ruleClient.Name, RedirectURIs: []string{redirectURI}}
+		}
+	} else {
+		var local bool
+		meta, local, err = s.oauthLocalClientMetadata(clientID, set)
+		if !local {
+			meta, err = st.cimd.Fetch(r.Context(), clientID, set.AllowedClientHosts)
+		}
 	}
 	if err != nil {
 		slog.Warn("oauth: client metadata rejected", "client_id", clientID, "err", err)
