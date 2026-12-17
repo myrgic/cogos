@@ -21,8 +21,10 @@ import (
 )
 
 // DefaultTTL is how long a hold stays answerable when Config.TTL is zero. It
-// matches the kernel's managed-session PermissionTimeout default.
-const DefaultTTL = 30 * time.Minute
+// matches the kernel's managed-session PermissionTimeout default, and the
+// owner's ruling (2026-12-17): "one minute is way too short, let's default to
+// 5m". kernel.yaml approval.wait overrides both together.
+const DefaultTTL = 5 * time.Minute
 
 // keepTerminal is how long a finished hold stays in memory (so a late answer
 // is refused as consumed or expired rather than unknown). The Recorder keeps

@@ -132,8 +132,9 @@ type HermesACPDriverConfig struct {
 	// PermissionTimeout passes, then resolves cancelled (a deny).
 	Approvals *approval.Broker
 	// PermissionTimeout is how long a permission request waits in the kernel
-	// for an answer before resolving as cancelled. Default 30 minutes — long
-	// enough to survive a stage restart, short enough not to wedge a turn.
+	// for an answer before resolving as cancelled. Default approval.DefaultTTL
+	// (5 minutes), the same as the broker's hold, so a hold the owner sees is
+	// one the agent still waits on. kernel.yaml approval.wait sets both.
 	PermissionTimeout time.Duration
 	// InitTimeout bounds initialize + session/new|fork|load. Default 3 min.
 	InitTimeout time.Duration
@@ -192,7 +193,7 @@ func (c *HermesACPDriverConfig) defaults() {
 		c.RingSize = DefaultManagedEventRingSize
 	}
 	if c.PermissionTimeout <= 0 {
-		c.PermissionTimeout = 30 * time.Minute
+		c.PermissionTimeout = approval.DefaultTTL
 	}
 	if c.InitTimeout <= 0 {
 		c.InitTimeout = 3 * time.Minute

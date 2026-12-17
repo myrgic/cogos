@@ -68,6 +68,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,6 +124,7 @@ func (s *Server) approvalState() *approvalNativeState {
 		st.broker = approval.NewBroker(approval.Config{
 			Owner:    approval.Principal{Kind: approval.PrincipalPerson, ID: oauthActor, Role: "owner"},
 			Allowed:  []approval.Source{approval.SourcePairedDevicePage},
+			TTL:      s.approvalWait(),
 			Recorder: approvalLedgerRecorder(root),
 		})
 		// Python Stage holds the importer left (approval.ImportedHoldsPath)
@@ -317,13 +319,133 @@ type approvalCard struct {
 	State       string               `json:"state"`
 	CreatedAt   string               `json:"created_at"`
 	ExpiresAt   string               `json:"expires_at"`
-	CSRF        string               `json:"csrf,omitempty"`
+	// ExpiresUnix is ExpiresAt in Unix seconds, for the live page's countdown.
+	ExpiresUnix int64 `json:"expires_unix"`
+	// Asker is who is asking: the managed session's profile, room and class,
+	// when the session is still known to the kernel. Display only.
+	Asker *approvalAsker `json:"asker,omitempty"`
+	// Summary is what is asked, read off the held request (tool kind, the
+	// exact command, the files it touches, a short preview). Display only:
+	// the answer is bound to ContentHash, never to the summary.
+	Summary *approvalSummary `json:"summary,omitempty"`
+	CSRF    string           `json:"csrf,omitempty"`
+}
+
+type approvalAsker struct {
+	Profile string `json:"profile,omitempty"`
+	Room    string `json:"room,omitempty"`
+	Class   string `json:"class,omitempty"`
+}
+
+type approvalSummary struct {
+	Kind    string   `json:"kind,omitempty"`
+	Command string   `json:"command,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
+	Preview string   `json:"preview,omitempty"`
+}
+
+// approvalSummaryOf reads the fields the owner decides on out of an ACP
+// session/request_permission params object. Everything is clipped and
+// cleaned; a request that does not parse gets no summary (the page still
+// shows the request itself).
+func approvalSummaryOf(req json.RawMessage) *approvalSummary {
+	var p struct {
+		ToolCall struct {
+			Kind      string          `json:"kind"`
+			RawInput  json.RawMessage `json:"rawInput"`
+			Locations []struct {
+				Path string `json:"path"`
+			} `json:"locations"`
+			Content []struct {
+				Type    string `json:"type"`
+				Path    string `json:"path"`
+				NewText string `json:"newText"`
+				Content struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"content"`
+		} `json:"toolCall"`
+	}
+	if json.Unmarshal(req, &p) != nil {
+		return nil
+	}
+	tc := p.ToolCall
+	out := &approvalSummary{Kind: oauthCleanText(tc.Kind, 40)}
+	var in map[string]any
+	if json.Unmarshal(tc.RawInput, &in) == nil {
+		for _, k := range []string{"command", "cmd", "script"} {
+			if v, ok := in[k].(string); ok && v != "" {
+				out.Command = approvalClip(v, 600)
+				break
+			}
+		}
+		for _, k := range []string{"path", "file_path", "filePath", "target"} {
+			if v, ok := in[k].(string); ok && v != "" {
+				out.Paths = append(out.Paths, approvalClip(v, 300))
+				break
+			}
+		}
+	}
+	for _, l := range tc.Locations {
+		if l.Path != "" && !slices.Contains(out.Paths, l.Path) && len(out.Paths) < 8 {
+			out.Paths = append(out.Paths, approvalClip(l.Path, 300))
+		}
+	}
+	for _, c := range tc.Content {
+		switch {
+		case c.Type == "diff" && c.Path != "":
+			if !slices.Contains(out.Paths, c.Path) && len(out.Paths) < 8 {
+				out.Paths = append(out.Paths, approvalClip(c.Path, 300))
+			}
+			if out.Preview == "" {
+				out.Preview = approvalClip(c.NewText, 600)
+			}
+		case c.Type == "content" && c.Content.Type == "text" && out.Preview == "":
+			out.Preview = approvalClip(c.Content.Text, 600)
+		}
+	}
+	if out.Kind == "" && out.Command == "" && len(out.Paths) == 0 && out.Preview == "" {
+		return nil
+	}
+	return out
+}
+
+// approvalClip keeps newlines (commands and diffs are multi-line) but drops
+// other control characters, and cuts at n runes.
+func approvalClip(v string, n int) string {
+	var b strings.Builder
+	i := 0
+	for _, r := range v {
+		if i >= n {
+			b.WriteString("…")
+			break
+		}
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)) {
+			b.WriteRune(r)
+		}
+		i++
+	}
+	return b.String()
+}
+
+// approvalCardFor is approvalCardOf plus who is asking, from the managed
+// session the hold names.
+func (s *Server) approvalCardFor(h approval.Hold) approvalCard {
+	c := approvalCardOf(h)
+	if s.managedSessions != nil && h.SessionID != "" {
+		if ms := s.managedSessions.Get(h.SessionID); ms != nil {
+			c.Asker = &approvalAsker{Profile: ms.profile, Room: ms.room, Class: ms.class}
+		}
+	}
+	return c
 }
 
 func approvalCardOf(h approval.Hold) approvalCard {
 	c := approvalCard{HoldID: string(h.ID), SessionID: h.SessionID, Title: oauthCleanText(h.Title, 200), Request: h.Request,
 		ContentHash: h.ContentHash, State: string(h.State), CreatedAt: h.CreatedAt.Format(time.RFC3339),
-		ExpiresAt: h.ExpiresAt.Format(time.RFC3339), Options: []approvalOptionView{}}
+		ExpiresAt: h.ExpiresAt.Format(time.RFC3339), ExpiresUnix: h.ExpiresAt.Unix(), Options: []approvalOptionView{},
+		Summary: approvalSummaryOf(h.Request)}
 	for _, o := range h.Options {
 		c.Options = append(c.Options, approvalOptionView{OptionID: string(o.OptionId), Name: oauthCleanText(o.Name, 80), Kind: string(o.Kind)})
 	}
@@ -331,7 +453,7 @@ func approvalCardOf(h approval.Hold) approvalCard {
 }
 
 func (s *Server) handleApprovalPending(w http.ResponseWriter, r *http.Request) {
-	_, p, ok := s.approvalDevice(w, r)
+	l, p, ok := s.approvalDevice(w, r)
 	if !ok {
 		return
 	}
@@ -339,11 +461,23 @@ func (s *Server) handleApprovalPending(w http.ResponseWriter, r *http.Request) {
 	if !s.approvalOwnerView(w, st.broker, p) {
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSONResp(w, http.StatusOK, s.approvalPendingBody(st, l))
+}
+
+// approvalPendingBody is the pending list as both surfaces serve it: each held
+// request with who asks, what is asked and an answer token minted for this
+// device (so the live page can answer inline), and the kernel's clock and the
+// approval wait (so the page counts down against the kernel, not the phone).
+func (s *Server) approvalPendingBody(st *approvalNativeState, l *ShareLink) map[string]any {
+	now := st.now()
 	cards := []approvalCard{}
 	for _, h := range st.broker.Pending() {
-		cards = append(cards, approvalCardOf(h))
+		c := s.approvalCardFor(h)
+		c.CSRF = st.csrf(h.ID, h.ContentHash, l.LinkID, now.Add(approvalCSRFTTL))
+		cards = append(cards, c)
 	}
-	writeJSONResp(w, http.StatusOK, map[string]any{"holds": cards})
+	return map[string]any{"holds": cards, "now_unix": now.Unix(), "wait_seconds": int64(s.approvalWait() / time.Second)}
 }
 
 func (s *Server) handleApprovalCard(w http.ResponseWriter, r *http.Request) {
@@ -361,7 +495,7 @@ func (s *Server) handleApprovalCard(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, string(approval.CodeUnknownHold), "no such request")
 		return
 	}
-	c := approvalCardOf(h)
+	c := s.approvalCardFor(h)
 	if h.State == approval.StateHeld {
 		c.CSRF = st.csrf(h.ID, h.ContentHash, l.LinkID, st.now().Add(approvalCSRFTTL))
 	}
@@ -480,6 +614,8 @@ type approvalConfigSection struct {
 	// RootDevices are the share-link ids of the owner's own paired screens
 	// (approval_device_trust.go). Also read by native OAuth consent.
 	RootDevices []string `yaml:"root_devices"`
+	// Wait is how long an approval waits for the owner ("5m"; default 5m).
+	Wait string `yaml:"wait"`
 }
 
 // applyApprovalSection overlays a kernel.yaml approval block onto cfg.
@@ -489,6 +625,46 @@ func applyApprovalSection(cfg *Config, s *approvalConfigSection) {
 	}
 	cfg.ApprovalNative = s.Native
 	cfg.ApprovalRootDevices = append([]string(nil), s.RootDevices...)
+	cfg.ApprovalWait = parseApprovalWait(s.Wait)
+}
+
+// The bounds of approval.wait. Below the minimum the owner could not reach a
+// screen in time; above the maximum a turn would sit wedged for a day.
+const (
+	ApprovalWaitMin = 30 * time.Second
+	ApprovalWaitMax = 24 * time.Hour
+)
+
+// parseApprovalWait reads approval.wait. Empty is the default (zero, which
+// means approval.DefaultTTL); a value that does not parse is logged and the
+// default kept; a value outside the bounds is clamped and logged.
+func parseApprovalWait(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		slog.Error("approval: approval.wait is not a positive duration; using the default", "value", v, "default", approval.DefaultTTL.String())
+		return 0
+	}
+	if d < ApprovalWaitMin {
+		slog.Warn("approval: approval.wait below the minimum; clamped", "value", v, "min", ApprovalWaitMin.String())
+		return ApprovalWaitMin
+	}
+	if d > ApprovalWaitMax {
+		slog.Warn("approval: approval.wait above the maximum; clamped", "value", v, "max", ApprovalWaitMax.String())
+		return ApprovalWaitMax
+	}
+	return d
+}
+
+// approvalWait is the effective wait: approval.wait, or approval.DefaultTTL.
+func (s *Server) approvalWait() time.Duration {
+	if s.cfg != nil && s.cfg.ApprovalWait > 0 {
+		return s.cfg.ApprovalWait
+	}
+	return approval.DefaultTTL
 }
 
 // ─── the page ────────────────────────────────────────────────────────────────
