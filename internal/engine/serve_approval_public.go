@@ -55,7 +55,7 @@ const (
 // isApprovalPublicPath reports whether p (as received) is one of the three
 // public approval paths. The {id} segment must be a hold id.
 func isApprovalPublicPath(p string) bool {
-	if p == approvalPublicListPath {
+	if p == approvalPublicListPath || p == approvalAutonomyPath {
 		return true
 	}
 	rest, ok := strings.CutPrefix(p, approvalPublicPrefix)
@@ -82,6 +82,7 @@ func (s *Server) approvalPublicHandler() http.Handler {
 	reg("GET "+approvalPublicListPath, s.handleApprovalPublicList)
 	reg("GET "+approvalPublicPrefix+"{id}", s.handleApprovalPublicCard)
 	reg("POST "+approvalPublicPrefix+"{id}"+approvalAnswerSuffix, s.handleApprovalPublicAnswer)
+	reg("POST "+approvalAutonomyPath, s.handleApprovalPublicAutonomy)
 	return mux
 }
 
@@ -229,7 +230,6 @@ const approvalPublicRefusedPage = `<!doctype html><meta charset="utf-8"><title>N
 	`<h1>Not your approval screen</h1><p>Approvals can only be answered from a screen paired as yours for approvals.</p>` +
 	`<p class="dim">Nothing was approved.</p>`
 
-
 // approvalLiveStyle is the live list's own layout, on top of oauthPageStyle.
 const approvalLiveStyle = `<style>` +
 	`.hold{border:1px solid #ddd;border-radius:.75rem;padding:.9rem 1rem;margin:1rem 0}` +
@@ -244,6 +244,14 @@ const approvalLiveStyle = `<style>` +
 	`.left{font-variant-numeric:tabular-nums}.soon{color:#cf222e;font-weight:600}` +
 	`.line{font-size:.9rem;margin:.4rem 0 0}.bar{display:flex;justify-content:space-between;align-items:center;gap:1rem}` +
 	`#alerts{font-size:.85rem;padding:.35rem .7rem;border-radius:.5rem;border:1px solid #bbb;background:#fff;cursor:pointer}` +
+	`.sec{font-size:1.15rem;margin:2rem 0 .3rem}.note{background:#fff8c5;padding:.4rem .6rem;border-radius:.4rem;font-size:.85rem}` +
+	`.room{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;border-top:1px solid #eee;padding:.6rem 0}` +
+	`.room b{min-width:8rem}.room .st{flex:1;font-size:.9rem;color:#555}.on{color:#1a7f37!important;font-weight:600}` +
+	`.small{font:500 .9rem system-ui,sans-serif;padding:.45rem .8rem;border-radius:.5rem;border:1px solid #bbb;background:#fff;cursor:pointer}` +
+	`.small.go{background:#1a7f37;color:#fff;border-color:#1a7f37}.small.stop{background:#cf222e;color:#fff;border-color:#cf222e}` +
+	`input.num{width:6rem;font:1rem system-ui,sans-serif;padding:.35rem}input.txt{width:10rem;font:1rem system-ui,sans-serif;padding:.35rem}` +
+	`.dev{border:1px dashed #bf8700;border-radius:.6rem;padding:.6rem .8rem;margin:.8rem 0}` +
+	`.auto{font-size:.85rem;border-top:1px solid #eee;padding:.35rem 0}` +
 	`</style>`
 
 // approvalPublicListTmpl is the live approval list. The server renders the
@@ -260,6 +268,10 @@ var approvalPublicListTmpl = template.Must(template.New("approvals").Parse(`<!do
 	`<div id="list">{{if .Holds}}{{range .Holds}}<p><a href="/approvals/{{.HoldID}}">{{.Title}}</a><br>` +
 	`<span class="dim">{{.HoldID}}, session {{.SessionID}}, expires {{.ExpiresAt}}</span></p>{{end}}` +
 	`{{else}}<p class="dim">Nothing is waiting.</p>{{end}}</div>` +
+	`<h2 class="sec">Room autonomy (YOLO)</h2>` +
+	`<p class="dim">While YOLO is on for a room, the kernel approves that room's requests one at a time (allow once, never always) ` +
+	`and lists each one below. Requests that touch protected files still wait for you. Everything here turns off when the kernel restarts.</p>` +
+	`<div id="auto"><p class="dim">Loading…</p></div><p id="autoline" class="line dim"></p><div id="dev"></div><div id="recent"></div>` +
 	`<script nonce="{{.Nonce}}">
 "use strict";
 const list=document.getElementById("list"),status=document.getElementById("status"),head=document.getElementById("head"),alertsBtn=document.getElementById("alerts");
@@ -288,6 +300,7 @@ function build(h){
   if(s.command){ box.append(el("pre","",s.command)); }
   if(s.paths&&s.paths.length){ box.append(el("pre","",s.paths.join("\n"))); }
   if(s.preview&&!s.command){ box.append(el("pre","",s.preview)); }
+  if(h.yolo_note){ box.append(el("p","note",h.yolo_note)); }
   const t=el("p","line"); entry.timer=el("span","left",""); t.append("Expires in ",entry.timer," · ");
   const more=el("a","dim","full request"); more.href="/approvals/"+encodeURIComponent(h.hold_id); t.append(more); box.append(t);
   const row=el("div","row"), ok=pick(h.options,["allow_once"]), no=pick(h.options,["reject_once","reject_always"]);
@@ -326,6 +339,7 @@ async function pollOnce(){
     const n=build(h); cards.set(h.hold_id,n); list.querySelector(".empty")?.remove(); list.append(n.el); if(!first) alertNew(h); }
   for(const [id,e] of cards){ if(!seen.has(id)&&!e.done){ e.done=true; e.line.textContent="No longer waiting: answered elsewhere, or the agent stopped asking.";
       for(const b of e.el.querySelectorAll("button"))b.disabled=true; setTimeout(()=>{e.el.remove(); cards.delete(id); render();},4000); } }
+  if(j.autonomy){ autonomy=j.autonomy; renderAuto(); }
   first=false; render(); tick();
   status.textContent="Live. Checked "+new Date().toLocaleTimeString([], {hour:"numeric",minute:"2-digit",second:"2-digit"})+".";
 }
@@ -333,5 +347,56 @@ function schedule(){ clearTimeout(timer); timer=setTimeout(poll, document.hidden
 document.addEventListener("visibilitychange",()=>{ if(!document.hidden&&!stopped) poll(); });
 if(window.Notification&&Notification.permission==="default"){ alertsBtn.hidden=false;
   alertsBtn.onclick=async()=>{ try{ await Notification.requestPermission(); }catch(e){} alertsBtn.hidden=Notification.permission!=="default"; }; }
-setInterval(tick,1000); poll();
+const autoBox=document.getElementById("auto"),autoLine=document.getElementById("autoline"),devBox=document.getElementById("dev"),recentBox=document.getElementById("recent");
+let autonomy=null, autoSig="", autoTimers=[];
+function roomName(r){return r==="*"?"Every room":r;}
+function grantText(g){ if(!g)return "Off"; const used=g.used?" · approved "+g.used:"";
+  if(!g.until_unix)return "On until you turn it off"+used; return "On · "+fmt(Math.max(0,Math.round(g.until_unix-(Date.now()/1000+skew))))+" left"+used; }
+async function setting(body){
+  if(!autonomy)return; autoLine.textContent="Saving…"; let r,j={};
+  for(const b of document.querySelectorAll("#auto button,#dev button"))b.disabled=true;
+  try{ r=await fetch("/approvals/autonomy",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",cache:"no-store",
+    body:JSON.stringify(Object.assign({csrf:autonomy.csrf},body))}); try{ j=await r.json(); }catch(e){} }
+  catch(e){ autoLine.textContent="Could not reach the kernel. Nothing changed."; autoSig=""; renderAuto(); return; }
+  if(r.status===200&&j.autonomy){ autonomy=j.autonomy; autoLine.textContent="Saved."; }
+  else autoLine.textContent=(j.error&&j.error.message)||("Refused ("+r.status+"). Nothing changed.");
+  autoSig=""; renderAuto();
+}
+function num(id){ const v=document.getElementById(id); return v?Number(v.value):NaN; }
+function renderAuto(){
+  if(!autonomy)return; const a=autonomy, sig=JSON.stringify(Object.assign({},a,{csrf:""}));
+  if(sig===autoSig){ for(const [span,g] of autoTimers)span.textContent=grantText(g); return; }
+  autoSig=sig; autoTimers=[]; const grants=new Map(a.grants.map(g=>[g.room,g]));
+  const rooms=[...new Set([...(a.grants.some(g=>g.room==="*")?["*"]:[]),...a.rooms,...a.grants.map(g=>g.room)])];
+  const box=document.createDocumentFragment();
+  if(!rooms.length) box.append(el("p","dim","No agent rooms are running right now."));
+  for(const room of rooms){ const g=grants.get(room), row=el("div","room"); row.append(el("b","",roomName(room)));
+    const st=el("span","st"+(g?" on":""),grantText(g)); autoTimers.push([st,g]); row.append(st);
+    if(g){ const b=el("button","small stop","Turn off"); b.onclick=()=>setting({action:"yolo_off",room:room}); row.append(b); }
+    else if(room!=="*"){ for(const m of a.presets){ const b=el("button","small",m+" min"); b.onclick=()=>setting({action:"yolo_on",room:room,minutes:m}); row.append(b); } }
+    box.append(row); }
+  autoBox.replaceChildren(box);
+  const d=el("div","dev");
+  if(!a.developer){ d.append(el("p","dim","Developer mode lets you set any value here: any YOLO length or none, any room or every room, and the approval wait."));
+    const b=el("button","small","Turn on developer mode"); b.onclick=()=>setting({action:"developer_on"}); d.append(b); }
+  else{ d.append(el("p","","Developer mode is on. Protected files still wait for you, and all of this ends when the kernel restarts or you turn it off."));
+    const r1=el("div","row"), room=el("input","txt"), mins=el("input","num"), go=el("button","small go","Turn on YOLO");
+    room.id="devroom"; room.placeholder="room, or * for all"; mins.id="devmins"; mins.type="number"; mins.min="0"; mins.step="any"; mins.placeholder="minutes";
+    go.onclick=()=>{ const rm=room.value.trim(), m=num("devmins"); if(!rm||!(m>=0)){autoLine.textContent="Name a room and a number of minutes (0 means until you turn it off).";return;}
+      setting({action:"yolo_on",room:rm,minutes:m}); };
+    r1.append(room,mins,go); d.append(r1, el("p","dim","Minutes 0 means until you turn it off."));
+    const r2=el("div","row"), w=el("input","num"), set=el("button","small","Set wait");
+    w.id="devwait"; w.type="number"; w.min="0"; w.step="any"; w.placeholder="seconds";
+    set.onclick=()=>{ const v=num("devwait"); if(!(v>=0)){autoLine.textContent="The wait is a number of seconds (0 restores "+a.configured_wait_seconds+").";return;} setting({action:"wait",wait_seconds:v}); };
+    r2.append(el("span","st","Approval wait: "+a.wait_seconds+" s (configured "+a.configured_wait_seconds+" s)"),w,set); d.append(r2);
+    const off=el("button","small stop","Turn off developer mode"); off.onclick=()=>setting({action:"developer_off"}); d.append(el("div","row",undefined)); d.lastChild.append(off); }
+  devBox.replaceChildren(d);
+  const rec=document.createDocumentFragment();
+  if(a.recent.length){ rec.append(el("h2","sec","Approved by YOLO"));
+    for(const x of a.recent){ const s=x.summary||{}; const line=el("div","auto");
+      line.append(el("span","dim",new Date(x.at_unix*1000).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})+" · "+roomName(x.room)+" · "),
+        document.createTextNode(x.title||x.hold_id)); if(s.command)line.append(el("pre","",s.command)); rec.append(line); } }
+  recentBox.replaceChildren(rec);
+}
+setInterval(tick,1000); setInterval(renderAuto,1000); poll();
 </script>`))

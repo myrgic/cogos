@@ -98,6 +98,9 @@ type approvalNativeState struct {
 	csrfKey []byte
 	lim     *oauthConsentLimiter
 	now     func() time.Time
+	// autonomy is room autonomy (YOLO) and developer mode, in memory only
+	// (serve_approval_autonomy.go).
+	autonomy approvalAutonomy
 }
 
 // approvalCSRFTTL is how long a page's answer token stays good.
@@ -116,14 +119,17 @@ func (s *Server) approvalState() *approvalNativeState {
 			panic("approval: no randomness for the CSRF key: " + err.Error())
 		}
 		st.now = time.Now
+		st.autonomy.grants = map[string]*approvalGrant{}
 		st.lim = newOAuthConsentLimiter(oauthConsentAnswerLimit, oauthConsentAnswerWindow)
 		root := ""
 		if s.cfg != nil {
 			root = s.cfg.WorkspaceRoot
 		}
 		st.broker = approval.NewBroker(approval.Config{
-			Owner:    approval.Principal{Kind: approval.PrincipalPerson, ID: oauthActor, Role: "owner"},
-			Allowed:  []approval.Source{approval.SourcePairedDevicePage},
+			Owner: approval.Principal{Kind: approval.PrincipalPerson, ID: oauthActor, Role: "owner"},
+			// The standing source answers only under a grant the owner set from
+			// that page (serve_approval_autonomy.go), allow_once only.
+			Allowed:  []approval.Source{approval.SourcePairedDevicePage, approval.SourceStandingYOLO},
 			TTL:      s.approvalWait(),
 			Recorder: approvalLedgerRecorder(root),
 		})
@@ -168,6 +174,9 @@ func approvalLedgerRecorder(root string) approval.Recorder {
 			"source":       e.Source,
 			"outcome":      e.Outcome,
 		}
+		if e.Standing != "" {
+			data["standing"] = e.Standing
+		}
 		if e.Code != "" {
 			data["code"] = string(e.Code)
 		}
@@ -205,6 +214,9 @@ func (s *Server) isApprovalNativeRequest(r *http.Request) bool {
 		id, ok := strings.CutPrefix(p, approvalPrefix)
 		return ok && approvalHoldIDRe.MatchString(id)
 	case http.MethodPost:
+		if p == approvalNativeAutonomyPath {
+			return true
+		}
 		rest, ok := strings.CutPrefix(p, approvalPrefix)
 		if !ok {
 			return false
@@ -222,6 +234,7 @@ func (s *Server) registerApprovalRoutes(mux *http.ServeMux) {
 	s.route(mux, "GET "+approvalPendingPath, s.handleApprovalPending)
 	s.route(mux, "GET "+approvalPrefix+"{id}", s.handleApprovalCard)
 	s.route(mux, "POST "+approvalPrefix+"{id}"+approvalAnswerSuffix, s.handleApprovalAnswer)
+	s.route(mux, "POST "+approvalNativeAutonomyPath, s.handleApprovalAutonomy)
 }
 
 // approvalDevice authenticates the caller as a live, approval-capable paired
@@ -328,7 +341,10 @@ type approvalCard struct {
 	// exact command, the files it touches, a short preview). Display only:
 	// the answer is bound to ContentHash, never to the summary.
 	Summary *approvalSummary `json:"summary,omitempty"`
-	CSRF    string           `json:"csrf,omitempty"`
+	// YOLONote says why a room's standing grant left this request for the
+	// owner (a protected path, no allow-once choice). Display only.
+	YOLONote string `json:"yolo_note,omitempty"`
+	CSRF     string `json:"csrf,omitempty"`
 }
 
 type approvalAsker struct {
@@ -438,6 +454,9 @@ func (s *Server) approvalCardFor(h approval.Hold) approvalCard {
 			c.Asker = &approvalAsker{Profile: ms.profile, Room: ms.room, Class: ms.class}
 		}
 	}
+	if h.State == approval.StateHeld {
+		c.YOLONote = s.approvalSkipNote(h.ID)
+	}
 	return c
 }
 
@@ -477,7 +496,8 @@ func (s *Server) approvalPendingBody(st *approvalNativeState, l *ShareLink) map[
 		c.CSRF = st.csrf(h.ID, h.ContentHash, l.LinkID, now.Add(approvalCSRFTTL))
 		cards = append(cards, c)
 	}
-	return map[string]any{"holds": cards, "now_unix": now.Unix(), "wait_seconds": int64(s.approvalWait() / time.Second)}
+	return map[string]any{"holds": cards, "now_unix": now.Unix(), "wait_seconds": int64(st.broker.TTL() / time.Second),
+		"autonomy": s.approvalAutonomyViewFor(st, l)}
 }
 
 func (s *Server) handleApprovalCard(w http.ResponseWriter, r *http.Request) {
@@ -616,6 +636,9 @@ type approvalConfigSection struct {
 	RootDevices []string `yaml:"root_devices"`
 	// Wait is how long an approval waits for the owner ("5m"; default 5m).
 	Wait string `yaml:"wait"`
+	// YOLONever adds path or text fragments no standing grant (room
+	// autonomy) ever answers for, to the built-in list.
+	YOLONever []string `yaml:"yolo_never"`
 }
 
 // applyApprovalSection overlays a kernel.yaml approval block onto cfg.
@@ -626,6 +649,7 @@ func applyApprovalSection(cfg *Config, s *approvalConfigSection) {
 	cfg.ApprovalNative = s.Native
 	cfg.ApprovalRootDevices = append([]string(nil), s.RootDevices...)
 	cfg.ApprovalWait = parseApprovalWait(s.Wait)
+	cfg.ApprovalYOLONever = append([]string(nil), s.YOLONever...)
 }
 
 // The bounds of approval.wait. Below the minimum the owner could not reach a

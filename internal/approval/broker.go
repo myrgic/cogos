@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -83,6 +84,8 @@ type hold struct {
 type Broker struct {
 	cfg     Config
 	allowed map[Source]bool
+	// ttl is the wait new holds get; cfg.TTL at start, changed by SetTTL.
+	ttl atomic.Int64
 
 	mu    sync.Mutex
 	holds map[HoldID]*hold
@@ -109,7 +112,21 @@ func NewBroker(cfg Config) *Broker {
 		}
 		allowed[s] = true
 	}
-	return &Broker{cfg: cfg, allowed: allowed, holds: map[HoldID]*hold{}}
+	b := &Broker{cfg: cfg, allowed: allowed, holds: map[HoldID]*hold{}}
+	b.ttl.Store(int64(cfg.TTL))
+	return b
+}
+
+// TTL is the wait a newly raised hold gets.
+func (b *Broker) TTL() time.Duration { return time.Duration(b.ttl.Load()) }
+
+// SetTTL changes the wait for holds raised from now on (a hold already held
+// keeps its own deadline). Zero or negative restores the configured TTL.
+func (b *Broker) SetTTL(d time.Duration) {
+	if d <= 0 {
+		d = b.cfg.TTL
+	}
+	b.ttl.Store(int64(d))
 }
 
 // Owner returns the configured owner principal.
@@ -175,7 +192,7 @@ func (b *Broker) Raise(raw json.RawMessage) (Hold, error) {
 	}
 	h := &hold{Hold: Hold{
 		ID: id, SessionID: string(req.SessionId), Title: title, Request: canon, ContentHash: sum,
-		Options: append([]acp.PermissionOption(nil), req.Options...), CreatedAt: now, ExpiresAt: now.Add(b.cfg.TTL),
+		Options: append([]acp.PermissionOption(nil), req.Options...), CreatedAt: now, ExpiresAt: now.Add(b.TTL()),
 		State: StateHeld,
 	}, answer: make(chan acp.RequestPermissionResponse, 1)}
 	b.holds[id] = h
@@ -374,15 +391,25 @@ func (b *Broker) answerLocked(raw Response) (Hold, *Event, error) {
 	if subtle.ConstantTimeCompare([]byte(r.ContentHash), []byte(h.ContentHash)) != 1 {
 		return refuse(CodeHashMismatch, "the answer is for a different request than the one held")
 	}
-	offered := false
-	for _, o := range h.Options {
+	var picked *acp.PermissionOption
+	for i, o := range h.Options {
 		if o.OptionId == r.OptionID {
-			offered = true
+			picked = &h.Options[i]
 			break
 		}
 	}
-	if !offered {
+	if picked == nil {
 		return refuse(CodeOptionNotOffered, fmt.Sprintf("option %q was not offered by %s", shown.OptionID, h.ID))
+	}
+	// A standing grant answers allow_once and nothing else: it can never
+	// pick "always" (which would outlive the grant) or speak for a reject.
+	if r.Source == SourceStandingYOLO {
+		if r.Standing == "" {
+			return refuse(CodeSourceNotAllowed, "a standing answer must name the grant it was given under")
+		}
+		if picked.Kind != acp.PermissionOptionKindAllowOnce {
+			return refuse(CodeOptionNotOffered, fmt.Sprintf("a standing grant answers allow_once only, not %q", picked.Kind))
+		}
 	}
 	// Record before release: an approval the ledger does not hold did not happen.
 	ev := b.event(r, now, OutcomeSelected, "", "")
@@ -443,6 +470,7 @@ func boundResponse(r Response) Response {
 	r.ContentHash = bounded(r.ContentHash)
 	r.OptionID = acp.PermissionOptionId(bounded(string(r.OptionID)))
 	r.Source = Source(bounded(string(r.Source)))
+	r.Standing = bounded(r.Standing)
 	r.Principal = Principal{Kind: PrincipalKind(bounded(string(r.Principal.Kind))), ID: bounded(r.Principal.ID), Role: bounded(r.Principal.Role)}
 	return r
 }
@@ -460,7 +488,7 @@ func (b *Broker) isOwner(p Principal) bool {
 
 func (b *Broker) event(r Response, now time.Time, outcome string, code Code, reason string) Event {
 	return Event{At: now, HoldID: r.HoldID, ContentHash: r.ContentHash, OptionID: string(r.OptionID),
-		Principal: r.Principal.String(), Source: string(r.Source), Outcome: outcome, Code: code, Reason: reason}
+		Principal: r.Principal.String(), Source: string(r.Source), Standing: r.Standing, Outcome: outcome, Code: code, Reason: reason}
 }
 
 // recordLocked records with the lock held (raise, expiry, cancel: events whose

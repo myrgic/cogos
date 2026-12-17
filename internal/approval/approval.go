@@ -87,6 +87,13 @@ const (
 	// model's (or a relayed) text; an MCP tool call is made by a model.
 	SourceConnectorText Source = "connector/post_message-text"
 	SourceMCPTool       Source = "mcp/tool-call"
+
+	// SourceStandingYOLO is an answer the kernel gives under a standing grant
+	// the owner set from the paired approval page (room autonomy, "YOLO").
+	// It is typed, not text: the Response names the grant (Standing), and a
+	// Broker accepts it only for an allow_once option, never allow_always or
+	// a reject, so a standing grant can never widen itself.
+	SourceStandingYOLO Source = "kernel/approval-page/standing-yolo"
 )
 
 // Response is the typed approval record. See the package doc for each field.
@@ -96,6 +103,9 @@ type Response struct {
 	OptionID    acp.PermissionOptionId
 	Principal   Principal
 	Source      Source
+	// Standing names the standing grant an automatic answer was given under
+	// (SourceStandingYOLO only; empty for a person's own answer).
+	Standing string
 }
 
 // State is a hold's lifecycle state. A kernel hold is born StateHeld and ends
@@ -184,6 +194,7 @@ type Event struct {
 	OptionID    string
 	Principal   string
 	Source      string
+	Standing    string
 	Outcome     string
 	Code        Code
 	Reason      string

@@ -532,9 +532,20 @@ func TestApprovalNative_NoModelCallableApprovalPath(t *testing.T) {
 	}
 
 	// Source scan: outside internal/approval, only serve_approval_native.go
-	// may build a Response, name the page's source, or call Answer.
-	markers := []string{"approval.Response{", "SourcePairedDevicePage", ".Answer(approval."}
-	err := filepath.WalkDir("..", func(path string, d fs.DirEntry, err error) error {
+	// may build a Response, name the page's source, or call Answer. The one
+	// other door is room autonomy (serve_approval_autonomy.go): it answers
+	// only with the standing source, never the page's, and only it may name
+	// the standing source.
+	markers := []string{"approval.Response{", "SourcePairedDevicePage", ".Answer(approval.", "SourceStandingYOLO"}
+	auto, err := os.ReadFile("serve_approval_autonomy.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(auto, []byte("SourcePairedDevicePage")) || bytes.Count(auto, []byte("approval.Response{")) != 1 ||
+		!bytes.Contains(auto, []byte("Source: approval.SourceStandingYOLO, Standing: grant.ID")) {
+		t.Errorf("serve_approval_autonomy.go must answer only with the standing source, once, naming its grant")
+	}
+	err = filepath.WalkDir("..", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -544,7 +555,8 @@ func TestApprovalNative_NoModelCallableApprovalPath(t *testing.T) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") || filepath.Base(path) == "serve_approval_native.go" {
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") || filepath.Base(path) == "serve_approval_native.go" ||
+			filepath.Base(path) == "serve_approval_autonomy.go" {
 			return nil
 		}
 		raw, err := os.ReadFile(path)

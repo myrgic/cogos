@@ -316,6 +316,9 @@ type Config struct {
 	// kernel.yaml approval.wait (a duration such as "5m"); zero means
 	// approval.DefaultTTL. Clamped to [ApprovalWaitMin, ApprovalWaitMax].
 	ApprovalWait time.Duration
+	// ApprovalYOLONever (approval.yolo_never) adds fragments no standing
+	// grant answers for (serve_approval_autonomy.go).
+	ApprovalYOLONever []string
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.

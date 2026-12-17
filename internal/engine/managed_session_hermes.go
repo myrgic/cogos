@@ -136,6 +136,16 @@ type HermesACPDriverConfig struct {
 	// (5 minutes), the same as the broker's hold, so a hold the owner sees is
 	// one the agent still waits on. kernel.yaml approval.wait sets both.
 	PermissionTimeout time.Duration
+	// OnHeld is called once a permission request is held in Approvals, with
+	// the session's room and the hold. It may answer the hold under a
+	// standing grant (room autonomy) and returns what answered it ("" when
+	// it did not), which the ring records as "by". Nil: nothing answers
+	// automatically.
+	OnHeld func(room string, h approval.Hold) string
+	// WaitFromHold makes a held request wait until its hold's own deadline
+	// (the broker's TTL when it was raised, which developer mode on the
+	// owner's page can change) instead of PermissionTimeout.
+	WaitFromHold bool
 	// InitTimeout bounds initialize + session/new|fork|load. Default 3 min.
 	InitTimeout time.Duration
 	// CrashWindow, MaxRestarts, RestartBackoff: ADR-093 §4 restart policy.
@@ -629,6 +639,8 @@ type HermesACPSession struct {
 	ring      *EventRing
 	permTO    time.Duration
 	approvals *approval.Broker // nil = approval.native off: nothing can allow
+	onHeld    func(room string, h approval.Hold) string
+	waitHold  bool
 	mcp       []json.RawMessage
 
 	mu         sync.Mutex
@@ -1294,6 +1306,7 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 		answer:    make(chan string, 1),
 	}
 	broker := s.approvals
+	var held approval.Hold
 	if broker != nil {
 		h, err := broker.Raise(params)
 		if err != nil {
@@ -1305,6 +1318,7 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 			return ""
 		}
 		pp.HoldID, pp.ContentHash = string(h.ID), h.ContentHash
+		held = h
 	}
 	s.mu.Lock()
 	if s.perms == nil {
@@ -1332,7 +1346,21 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 			typed <- acpOutcome{}
 		}()
 	}
-	timer := time.NewTimer(s.permTO)
+	// The wait is the driver's, or with WaitFromHold the hold's own
+	// deadline (the broker's TTL when it was raised).
+	wait := s.permTO
+	if broker != nil && s.waitHold && !held.ExpiresAt.IsZero() {
+		wait = time.Until(held.ExpiresAt)
+	}
+	// A standing grant (room autonomy) may answer it now; the broker records
+	// that answer as such, and the select below releases it as usual.
+	answeredBy := "owner"
+	if broker != nil && s.onHeld != nil {
+		if by := s.onHeld(s.room, held); by != "" {
+			answeredBy = by
+		}
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case opt := <-pp.answer: // cancelled (ResolvePermission "", cancelAllPermissions)
@@ -1358,7 +1386,7 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 		}
 		s.noteActivity()
 		s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "selected", "option_id": o.option,
-			"by": "owner", "hold_id": pp.HoldID})
+			"by": answeredBy, "hold_id": pp.HoldID})
 		return o.option
 	case <-timer.C:
 		if broker != nil {
@@ -1694,7 +1722,7 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 	// session/update notifications, which must land in the ring.
 	sess := &HermesACPSession{
 		profile: opts.Profile, cwd: opts.Cwd, forkOf: opts.ForkOf, room: opts.Room, class: opts.Class, receipt: receipt, actor: opts.Actor, createdAt: time.Now().UTC(),
-		proc: proc, permTO: d.cfg.PermissionTimeout, approvals: d.cfg.Approvals, mcp: opts.McpServers, state: StateStarting,
+		proc: proc, permTO: d.cfg.PermissionTimeout, approvals: d.cfg.Approvals, onHeld: d.cfg.OnHeld, waitHold: d.cfg.WaitFromHold, mcp: opts.McpServers, state: StateStarting,
 		perms: map[string]*pendingPermission{},
 	}
 	sess.lastActivity = sess.createdAt
