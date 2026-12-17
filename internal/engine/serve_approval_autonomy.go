@@ -218,9 +218,12 @@ func (s *Server) approvalYOLOBlocked(h approval.Hold) string {
 const approvalYOLOMaxRequest = 1 << 20
 
 // approvalYOLOProseKeys are the request fields holding text that is written,
-// not run or resolved: file contents, diffs, titles and descriptions. They
-// are checked for protected fragments only; every other field is also
-// checked for indirection.
+// not run or resolved: file contents, diffs, titles and descriptions. No
+// tool runs these fields as a command or resolves them as a path (an edit
+// writes them into a file the request names in a non-prose field, which is
+// checked). They are checked for protected fragments only; every other
+// field is also checked for indirection. A script written here and run by a
+// later request is caught, if at all, when that later request is checked.
 var approvalYOLOProseKeys = map[string]bool{
 	"title": true, "description": true, "explanation": true, "reason": true, "summary": true, "message": true, "name": true,
 	"content": true, "contents": true, "text": true, "diff": true, "patch": true,
@@ -249,29 +252,73 @@ var (
 	approvalYOLOSlashRe = regexp.MustCompile(`/{2,}`)
 )
 
-// approvalYOLOIndirect reports whether a command or path could name a file
-// without spelling it: globs, variable or command expansion, brace
-// expansion, escapes, or decoding tools.
+// approvalYOLOIndirect reports whether a non-prose string could reach a
+// file without spelling it, or carry files out or up: globs, variable or
+// command expansion, braces, escapes, "..", "~", /proc, or (read word by
+// word, after quotes and backslashes are stripped, by the command's base
+// name so /bin/tar is tar) an interpreter, decoder, privilege tool, network
+// tool, or a recursive copy, move or archive.
 func approvalYOLOIndirect(v string) bool {
-	if strings.ContainsAny(v, "*?[{$`\\%") {
+	if strings.ContainsAny(v, "*?[{$`\\%") || approvalYOLOParentRe.MatchString(v) {
 		return true
 	}
-	if approvalYOLOParentRe.MatchString(v) || approvalYOLOCommandRe.MatchString(v) {
+	n := approvalYOLONormalize(v)
+	if strings.Contains(n, "~") || strings.Contains(n, "/proc/") {
 		return true
 	}
-	l := strings.ToLower(v)
-	for _, w := range []string{"eval", "base64", "xxd", "openssl", "printf", "python", "perl", "ruby", "node ", "awk", "sed ", "/proc/", "find ", "xargs", "~"} {
-		if strings.Contains(l, w) {
-			return true
+	for _, seg := range strings.FieldsFunc(n, func(r rune) bool { return strings.ContainsRune(";&|()<>\n", r) }) {
+		words := strings.Fields(seg)
+		for i, w := range words {
+			base := w[strings.LastIndexByte(w, '/')+1:]
+			if approvalYOLODenyWords[base] || (i == 0 && w == ".") {
+				return true
+			}
+			for _, p := range approvalYOLODenyPrefixes {
+				if strings.HasPrefix(base, p) {
+					return true
+				}
+			}
+			rest := words[i+1:]
+			switch base {
+			case "cp":
+				for _, f := range rest {
+					if f == "--recursive" || f == "--archive" || (strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "--") && strings.ContainsAny(f, "rRa")) {
+						return true
+					}
+				}
+			case "git":
+				if len(rest) > 0 && (rest[0] == "archive" || rest[0] == "bundle") {
+					return true
+				}
+			}
 		}
 	}
 	return false
 }
 
-// approvalYOLOCommandRe matches, as whole words, commands that escalate
-// privilege or copy or archive a directory tree (which can carry a protected
-// file out without naming it).
-var approvalYOLOCommandRe = regexp.MustCompile(`(?i)(^|[\s;&|(])(sudo|doas|su|pkexec|tar|rsync|scp|zip|7z)(\s|$)|(^|[\s;&|(])cp\s+-[a-z]*[ra]`)
+// approvalYOLODenyWords are command names (base names, lowercased) that make
+// a request wait for the owner under a standing grant. Every word is read,
+// not only the first, so a wrapper (nice, timeout, VAR=x) cannot hide one;
+// a word that merely looks like one (a path ending in /env) also waits,
+// which costs a tap, not a leak.
+var approvalYOLODenyWords = map[string]bool{
+	// privilege
+	"sudo": true, "doas": true, "su": true, "pkexec": true, "runuser": true,
+	// archive, recursive copy or move
+	"tar": true, "gtar": true, "bsdtar": true, "star": true, "cpio": true, "pax": true, "ditto": true,
+	"zip": true, "unzip": true, "7z": true, "7za": true, "7zr": true, "rar": true, "mv": true,
+	"rsync": true, "scp": true, "sftp": true, "dd": true,
+	// network
+	"curl": true, "wget": true, "nc": true, "ncat": true, "netcat": true, "socat": true, "ssh": true, "ftp": true,
+	// interpreters, decoders and indirection
+	"node": true, "nodejs": true, "deno": true, "bun": true, "php": true, "lua": true, "luajit": true,
+	"julia": true, "rscript": true, "tclsh": true, "osascript": true, "sed": true, "eval": true, "exec": true,
+	"source": true, "env": true, "xargs": true, "find": true, "base64": true, "base32": true,
+	"xxd": true, "openssl": true, "printf": true, "sh": true, "bash": true, "zsh": true, "dash": true, "fish": true,
+}
+
+// approvalYOLODenyPrefixes catch versioned names (python3.12, perl5, gawk).
+var approvalYOLODenyPrefixes = []string{"python", "perl", "ruby", "awk", "gawk", "mawk", "nawk", "pwsh", "powershell"}
 
 // approvalYOLOParentRe matches a ".." path segment (not Go's "./...").
 var approvalYOLOParentRe = regexp.MustCompile(`(^|[/\s=])\.\.(/|\s|$)`)
