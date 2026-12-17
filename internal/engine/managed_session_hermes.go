@@ -141,7 +141,7 @@ type HermesACPDriverConfig struct {
 	// standing grant (room autonomy) and returns what answered it ("" when
 	// it did not), which the ring records as "by". Nil: nothing answers
 	// automatically.
-	OnHeld func(room string, h approval.Hold) string
+	OnHeld func(sessionID, room string, h approval.Hold) string
 	// WaitFromHold makes a held request wait until its hold's own deadline
 	// (the broker's TTL when it was raised, which developer mode on the
 	// owner's page can change) instead of PermissionTimeout.
@@ -639,7 +639,7 @@ type HermesACPSession struct {
 	ring      *EventRing
 	permTO    time.Duration
 	approvals *approval.Broker // nil = approval.native off: nothing can allow
-	onHeld    func(room string, h approval.Hold) string
+	onHeld    func(sessionID, room string, h approval.Hold) string
 	waitHold  bool
 	mcp       []json.RawMessage
 
@@ -1356,7 +1356,7 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 	// that answer as such, and the select below releases it as usual.
 	answeredBy := "owner"
 	if broker != nil && s.onHeld != nil {
-		if by := s.onHeld(s.room, held); by != "" {
+		if by := s.onHeld(s.id, s.room, held); by != "" {
 			answeredBy = by
 		}
 	}
@@ -1532,6 +1532,11 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
 		}
 		opts.Class = existing.class
+		if opts.Room != "" && opts.Room != existing.room {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: a resume cannot change a session's room", ErrManagedSessionForbidden)
+		}
+		opts.Room = existing.room
 		// Same resume shape as a cold load, from the registered session.
 		rec := existing.sessionRecord()
 		if opts.Class == "" && opts.Profile == "" {
@@ -1563,6 +1568,13 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
 		}
 		opts.Class = rec.Class
+		if rec.Room != "" {
+			if opts.Room != "" && opts.Room != rec.Room {
+				d.mu.Unlock()
+				return nil, fmt.Errorf("%w: a resume cannot change a session's room", ErrManagedSessionForbidden)
+			}
+			opts.Room = rec.Room
+		}
 		// The recorded creation shape fills what the request left out: a
 		// default-class session comes back under the profile it was created
 		// with (a class owns its profile, so a classed one never takes it

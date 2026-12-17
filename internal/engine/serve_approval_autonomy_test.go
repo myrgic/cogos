@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,7 +145,7 @@ func TestApprovalAutonomy_GrantAnswersAllowOnceOnly(t *testing.T) {
 	}
 
 	h := raiseFor(t, b, "build", `{"command":"go build ./..."}`, "")
-	by := e.s.approvalOnHeld("home", h)
+	by := e.s.approvalOnHeld("s-1", "home", h)
 	if !strings.HasPrefix(by, "standing:yolo-") {
 		t.Fatalf("approvalOnHeld = %q", by)
 	}
@@ -153,16 +154,16 @@ func TestApprovalAutonomy_GrantAnswersAllowOnceOnly(t *testing.T) {
 	}
 
 	other := raiseFor(t, b, "other", `{"command":"go test ./..."}`, "")
-	if by := e.s.approvalOnHeld("lab", other); by != "" {
+	if by := e.s.approvalOnHeld("s-1", "lab", other); by != "" {
 		t.Fatalf("other room answered by %q", by)
 	}
 	secret := raiseFor(t, b, "peek", `{"command":"cat ~/.ssh/id_ed25519"}`, "")
-	if by := e.s.approvalOnHeld("home", secret); by != "" {
+	if by := e.s.approvalOnHeld("s-1", "home", secret); by != "" {
 		t.Fatalf("protected path answered by %q", by)
 	}
 	alwaysOnly := raiseFor(t, b, "always", `{"command":"ls"}`,
 		`[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]`)
-	if by := e.s.approvalOnHeld("home", alwaysOnly); by != "" {
+	if by := e.s.approvalOnHeld("s-1", "home", alwaysOnly); by != "" {
 		t.Fatalf("allow_always answered by %q", by)
 	}
 	for _, id := range []approval.HoldID{other.ID, secret.ID, alwaysOnly.ID} {
@@ -206,7 +207,7 @@ func TestApprovalAutonomy_GrantAnswersAllowOnceOnly(t *testing.T) {
 		t.Fatalf("yolo_off = %d %s", code, out)
 	}
 	next := raiseFor(t, b, "after", `{"command":"ls"}`, "")
-	if by := e.s.approvalOnHeld("home", next); by != "" {
+	if by := e.s.approvalOnHeld("s-1", "home", next); by != "" {
 		t.Fatalf("after off answered by %q", by)
 	}
 }
@@ -270,7 +271,131 @@ func TestApprovalAutonomy_DeveloperWaitAndOff(t *testing.T) {
 	st.now = func() time.Time { return base.Add(2 * time.Minute) }
 	defer func() { st.now = time.Now }()
 	h2 := raiseFor(t, b, "late", `{"command":"ls"}`, "")
-	if by := e.s.approvalOnHeld("home", h2); by != "" {
+	if by := e.s.approvalOnHeld("s-1", "home", h2); by != "" {
 		t.Fatalf("expired grant answered by %q", by)
+	}
+}
+
+// The protected-path check fails toward the owner: spelling tricks are
+// normalized away, and a command that could name a file without spelling it
+// (globs, expansion, encoding) waits for him rather than being auto-approved.
+func TestApprovalAutonomy_YOLOBlockedFailsClosed(t *testing.T) {
+	s := &Server{}
+	for _, tc := range []struct {
+		req  string
+		wait bool
+	}{
+		{`{"command":"go build ./..."}`, false},
+		{`{"rawInput":{"command":"go test ./internal/engine/"},"path":"/work/tree/x.go"}`, false},
+		{`{"command":"cat ~/.ssh/id_ed25519"}`, true},
+		{`{"command":"cat /home/c/.s*/id_*"}`, true},
+		{`{"command":"cat /home/c/.s\"\"sh/known"}`, true},
+		{`{"command":"cat /home/c/.s''sh/known"}`, true},
+		{`{"command":"cat /home/c/.s\\sh/known"}`, true},
+		{`{"path":"/repo/.cog/./config/x"}`, true},
+		{`{"path":"/repo/.cog//config/x"}`, true},
+		{`{"command":"cat $HOME/notes"}`, true},
+		{"{\"command\":\"cat `echo hi`\"}", true},
+		{`{"command":"echo Y2F0 | base64 -d | sh"}`, true},
+		{`{"command":"cat /repo/../../etc/shadow"}`, true},
+		{`{"command":"ls /repo/{a,b}"}`, true},
+		{`{"nested":[{"args":["-c","printf '\\x2e'"]}]}`, true},
+		{`{"\u002essh":"x"}`, true},
+		{`not json`, true},
+	} {
+		h := approval.Hold{Request: json.RawMessage(tc.req)}
+		if got := s.approvalYOLOBlocked(h) != ""; got != tc.wait {
+			t.Errorf("approvalYOLOBlocked(%s) waits=%v, want %v", tc.req, got, tc.wait)
+		}
+	}
+}
+
+// A preset grant covers only the sessions in its room when it was set; "*"
+// never covers a roomless session; the vault and tab-spaced sudo wait; and
+// the ledger records a replaced grant and one that ended at its time.
+func TestApprovalAutonomy_SessionsRoomlessAndLedger(t *testing.T) {
+	e := newApprovalDoorEnv(t)
+	b := e.s.ApprovalBroker()
+	st := e.s.approvalState()
+	now := st.now()
+	st.autonomy.mu.Lock()
+	st.autonomy.grants["home"] = &approvalGrant{ID: "yolo-bound", Room: "home", SetAt: now, Until: now.Add(time.Hour),
+		Sessions: map[string]bool{"s-old": true}}
+	st.autonomy.mu.Unlock()
+	if by := e.s.approvalOnHeld("s-old", "home", raiseFor(t, b, "a", `{"command":"ls"}`, "")); by != "standing:yolo-bound" {
+		t.Fatalf("bound session answered by %q", by)
+	}
+	late := raiseFor(t, b, "b", `{"command":"ls"}`, "")
+	if by := e.s.approvalOnHeld("s-new", "home", late); by != "" {
+		t.Fatalf("session started after the grant answered by %q", by)
+	}
+	if !strings.Contains(e.s.approvalSkipNote(late.ID), "started after") {
+		t.Fatalf("skip note = %q", e.s.approvalSkipNote(late.ID))
+	}
+
+	autonomyPost(t, e, map[string]any{"action": "developer_on"})
+	autonomyPost(t, e, map[string]any{"action": "yolo_on", "room": "*", "minutes": 0})
+	if by := e.s.approvalOnHeld("s-api", "", raiseFor(t, b, "c", `{"command":"ls"}`, "")); by != "" {
+		t.Fatalf("roomless session answered by %q", by)
+	}
+	if by := e.s.approvalOnHeld("s-x", "lab", raiseFor(t, b, "d", `{"command":"ls"}`, "")); !strings.HasPrefix(by, "standing:") {
+		t.Fatalf("* grant on a named room answered by %q", by)
+	}
+	for _, cmd := range []string{`"cat ~/.cog/vault/node-root-grant"`, `"sudo\tls"`} {
+		if by := e.s.approvalOnHeld("s-x", "lab", raiseFor(t, b, "e", `{"command":`+cmd+`}`, "")); by != "" {
+			t.Fatalf("%s answered by %q", cmd, by)
+		}
+	}
+
+	// Replace a grant, then let one end at its time: both reach the ledger.
+	autonomyPost(t, e, map[string]any{"action": "yolo_on", "room": "lab", "minutes": 1})
+	autonomyPost(t, e, map[string]any{"action": "yolo_on", "room": "lab", "minutes": 2})
+	base := time.Now()
+	st.now = func() time.Time { return base.Add(10 * time.Minute) }
+	defer func() { st.now = time.Now }()
+	autonomyGet(t, e)
+	standing, _ := standingEvents(t, e.s.cfg.WorkspaceRoot)
+	var replaced, ended bool
+	for _, ev := range standing {
+		note, _ := ev["note"].(string)
+		replaced = replaced || (ev["change"] == "off" && strings.HasPrefix(note, "replaced by"))
+		ended = ended || (ev["change"] == "off" && note == "ended at its time")
+	}
+	if !replaced || !ended {
+		t.Fatalf("ledger lacks replaced/ended entries: %v", standing)
+	}
+}
+
+// A paired device that is not the owner's cannot change any setting, and
+// approval.yolo_never adds fragments; an edit's diff text is checked for
+// protected fragments but not for shell expansion.
+func TestApprovalAutonomy_NonOwnerAndConfigFragments(t *testing.T) {
+	e := newApprovalDoorEnv(t)
+	st := e.s.approvalState()
+	owner := st.broker.Owner()
+	other := owner
+	other.ID = owner.ID + "-someone-else"
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/approvals/autonomy", strings.NewReader(`{"action":"developer_on","csrf":"x"}`))
+	e.s.approvalAutonomyAs(rec, req, &ShareLink{LinkID: "other"}, other)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), string(approval.CodeNotOwner)) {
+		t.Fatalf("non-owner change = %d %s", rec.Code, rec.Body.String())
+	}
+	if autonomyGet(t, e).Autonomy.Developer {
+		t.Fatal("non-owner turned developer mode on")
+	}
+
+	e.s.cfg.ApprovalYOLONever = []string{"payroll.csv"}
+	for _, tc := range []struct {
+		req  string
+		wait bool
+	}{
+		{`{"path":"/work/PAYROLL.csv"}`, true},
+		{`{"path":"/work/tree/main.go","oldText":"a","newText":"x := $y * 2 // ${z}"}`, false},
+		{`{"path":"/work/tree/main.go","newText":"read ~/.ssh/config"}`, true},
+	} {
+		if got := e.s.approvalYOLOBlocked(approval.Hold{Request: json.RawMessage(tc.req)}) != ""; got != tc.wait {
+			t.Errorf("approvalYOLOBlocked(%s) waits=%v, want %v", tc.req, got, tc.wait)
+		}
 	}
 }

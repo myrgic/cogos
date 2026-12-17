@@ -177,7 +177,7 @@ func TestHermesACPDriver_OnHeldAndWaitFromHold(t *testing.T) {
 	var seen []approval.HoldID
 	d := fakeHermesDriver(t, func(c *HermesACPDriverConfig) {
 		c.Approvals, c.PermissionTimeout, c.WaitFromHold = b, time.Hour, true
-		c.OnHeld = func(room string, h approval.Hold) string {
+		c.OnHeld = func(_, room string, h approval.Hold) string {
 			seen = append(seen, h.ID)
 			return ""
 		}
@@ -196,7 +196,7 @@ func TestHermesACPDriver_OnHeldAndWaitFromHold(t *testing.T) {
 		Allowed: []approval.Source{approval.SourcePairedDevicePage, approval.SourceStandingYOLO}})
 	d2 := fakeHermesDriver(t, func(c *HermesACPDriverConfig) {
 		c.Approvals, c.WaitFromHold = b2, true
-		c.OnHeld = func(room string, h approval.Hold) string {
+		c.OnHeld = func(_, room string, h approval.Hold) string {
 			if _, err := b2.Answer(approval.Response{HoldID: h.ID, ContentHash: h.ContentHash, OptionID: h.Options[0].OptionId,
 				Principal: approvalTestOwner, Source: approval.SourceStandingYOLO, Standing: "yolo-test"}); err != nil {
 				t.Errorf("standing answer: %v", err)

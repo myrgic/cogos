@@ -270,7 +270,7 @@ var approvalPublicListTmpl = template.Must(template.New("approvals").Parse(`<!do
 	`{{else}}<p class="dim">Nothing is waiting.</p>{{end}}</div>` +
 	`<h2 class="sec">Room autonomy (YOLO)</h2>` +
 	`<p class="dim">While YOLO is on for a room, the kernel approves that room's requests one at a time (allow once, never always) ` +
-	`and lists each one below. Requests that touch protected files still wait for you. Everything here turns off when the kernel restarts.</p>` +
+	`and lists each one below. Requests that name a protected file (keys, the vault, kernel config), or use wildcards or expansion, still wait for you; this catches text, it is not a sandbox. Outside developer mode a grant covers only the agent sessions running in the room when you turn it on. Everything here turns off when the kernel restarts.</p>` +
 	`<div id="auto"><p class="dim">Loading…</p></div><p id="autoline" class="line dim"></p><div id="dev"></div><div id="recent"></div>` +
 	`<script nonce="{{.Nonce}}">
 "use strict";
@@ -350,7 +350,7 @@ if(window.Notification&&Notification.permission==="default"){ alertsBtn.hidden=f
 const autoBox=document.getElementById("auto"),autoLine=document.getElementById("autoline"),devBox=document.getElementById("dev"),recentBox=document.getElementById("recent");
 let autonomy=null, autoSig="", autoTimers=[];
 function roomName(r){return r==="*"?"Every room":r;}
-function grantText(g){ if(!g)return "Off"; const used=g.used?" · approved "+g.used:"";
+function grantText(g){ if(!g)return "Off"; const used=(g.used?" · approved "+g.used:"")+(g.sessions<0?" · any session naming this room":(" · "+g.sessions+(g.sessions===1?" session":" sessions")));
   if(!g.until_unix)return "On until you turn it off"+used; return "On · "+fmt(Math.max(0,Math.round(g.until_unix-(Date.now()/1000+skew))))+" left"+used; }
 async function setting(body){
   if(!autonomy)return; autoLine.textContent="Saving…"; let r,j={};

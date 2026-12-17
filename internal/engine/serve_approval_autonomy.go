@@ -15,9 +15,17 @@
 //     set under it and restores the configured wait.
 //   - A standing answer is allow_once only (the broker refuses anything else),
 //     so a grant never turns into an "always".
-//   - A request that touches a protected path (kernel config, credentials,
-//     keys, the agent's own config, approval.yolo_never) is never answered by
-//     a grant, developer mode or not: it waits for the owner as usual.
+//   - A request whose text names a protected fragment (kernel config,
+//     credentials, keys, the vault, the agent's own config,
+//     approval.yolo_never), or whose command uses wildcards, expansion or
+//     encoding, is not answered by a grant: it waits for the owner. This is
+//     a seatbelt, not a sandbox: it catches text that names a listed
+//     fragment, and cannot prove what a command will touch.
+//   - Outside developer mode a grant covers only the room's agent sessions
+//     running when it was turned on (a room is a label any session creator
+//     can name, and a resume cannot move a session to another room). A
+//     developer-mode grant follows the room label. No grant, not even "*",
+//     covers a session with no room.
 //   - Turning a grant on is refused if the ledger cannot record it; turning
 //     one off always works.
 //   - Only an approval-capable paired device of the owner, same-origin, with
@@ -73,6 +81,7 @@ var approvalRoomRe = regexp.MustCompile(`^[A-Za-z0-9_.:@/-]{1,128}$`)
 var approvalYOLONever = []string{
 	".cog/config", "kernel.yaml", ".hermes", ".env", ".ssh", ".gnupg", ".aws/", ".kube/config", ".netrc",
 	"id_rsa", "id_ed25519", "authorized_keys", "credential", "secret", "password", "/etc/sudoers", "sudo ",
+	".cog/vault", "vault", "grant", "private_key",
 }
 
 type approvalGrant struct {
@@ -83,6 +92,12 @@ type approvalGrant struct {
 	Device string
 	Dev    bool // set under developer mode (ends when it is turned off)
 	Used   int
+	// Sessions are the agent sessions the grant covers: those in the room
+	// when it was turned on. A session started (or moved) into the room
+	// later is not covered, because a room is only a label any session
+	// creator can name. Nil (developer mode only) covers whatever session
+	// names the room.
+	Sessions map[string]bool
 }
 
 type approvalAutoRecord struct {
@@ -107,43 +122,149 @@ type approvalAutonomy struct {
 
 // grantForLocked is the live grant covering room (its own, else "*"),
 // dropping grants whose time is up.
-func (a *approvalAutonomy) grantForLocked(room string, now time.Time) *approvalGrant {
-	a.pruneLocked(now)
-	if g := a.grants[room]; g != nil && room != "" {
-		return g
+// A session with no room (API or automation sessions) is never covered, not
+// even by "*". The caller records what pruning ended (approvalRecordEnded).
+func (a *approvalAutonomy) grantForLocked(room string, now time.Time) (*approvalGrant, []*approvalGrant) {
+	ended := a.pruneLocked(now)
+	if room == "" {
+		return nil, ended
 	}
-	return a.grants[approvalAllRooms]
+	if g := a.grants[room]; g != nil {
+		return g, ended
+	}
+	return a.grants[approvalAllRooms], ended
 }
 
-func (a *approvalAutonomy) pruneLocked(now time.Time) {
+// pruneLocked removes grants past their time and returns them.
+func (a *approvalAutonomy) pruneLocked(now time.Time) []*approvalGrant {
+	var ended []*approvalGrant
 	for room, g := range a.grants {
 		if !g.Until.IsZero() && !now.Before(g.Until) {
 			delete(a.grants, room)
+			ended = append(ended, g)
 			slog.Info("approval: standing grant ended at its time", "room", room, "grant", g.ID)
+		}
+	}
+	return ended
+}
+
+// approvalRecordEnded writes an "off" ledger entry for each grant that ended
+// at its time. Call it without the autonomy lock held.
+func (s *Server) approvalRecordEnded(at time.Time, ended []*approvalGrant) {
+	for _, g := range ended {
+		if err := s.approvalRecordStanding(at, "off", g, "", "ended at its time"); err != nil {
+			slog.Error("approval: standing grant ended, not recorded", "grant", g.ID, "err", err)
 		}
 	}
 }
 
 // approvalYOLOBlocked returns why a standing grant may not answer h, or "".
+//
+// It is a seatbelt, not a sandbox: a grant lets the room's agent act, and no
+// text check can prove what a shell command touches. So it fails toward the
+// owner: every string in the request (decoded, so JSON escapes hide nothing)
+// is lowercased and stripped of quotes and backslashes, "/./" and "//"
+// collapse, and a protected fragment anywhere sends the request to him; and a
+// command or path that uses wildcards, expansion or encoding (which could
+// name a protected path without spelling it) also waits for him.
 func (s *Server) approvalYOLOBlocked(h approval.Hold) string {
-	text := strings.ToLower(string(h.Request) + "\x00" + h.Title)
 	never := approvalYOLONever
 	if s.cfg != nil && len(s.cfg.ApprovalYOLONever) > 0 {
 		never = append(slices.Clone(never), s.cfg.ApprovalYOLONever...)
 	}
-	for _, p := range never {
-		p = strings.ToLower(strings.TrimSpace(p))
-		if p != "" && strings.Contains(text, p) {
-			return "YOLO is on for this room, but this request touches a protected path (" + p + "), so it waits for you."
+	var all any
+	if err := json.Unmarshal(h.Request, &all); err != nil {
+		return "YOLO is on for this room, but this request could not be read, so it waits for you."
+	}
+	var why string
+	check := func(key, v string) bool {
+		n := approvalYOLONormalize(v)
+		for _, p := range never {
+			if p = approvalYOLONormalize(strings.TrimSpace(p)); p != "" && strings.Contains(n, p) {
+				why = "YOLO is on for this room, but this request touches a protected path (" + p + "), so it waits for you."
+				return true
+			}
 		}
+		if approvalYOLOShellKeys[strings.ToLower(key)] && approvalYOLOIndirect(v) {
+			why = "YOLO is on for this room, but this command uses wildcards, expansion or encoding, so it waits for you."
+			return true
+		}
+		return false
+	}
+	if check("title", h.Title) || approvalYOLOWalk("", all, check) {
+		return why
 	}
 	return ""
+}
+
+// approvalYOLOShellKeys are the request fields that name a command or a path.
+var approvalYOLOShellKeys = map[string]bool{
+	"command": true, "cmd": true, "script": true, "args": true, "argv": true,
+	"path": true, "paths": true, "file_path": true, "filepath": true, "target": true, "cwd": true,
+}
+
+func approvalYOLONormalize(v string) string {
+	v = strings.ToLower(v)
+	v = strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(v)
+	// Any run of whitespace reads as one space, so "sudo\t" is "sudo ".
+	v = strings.Join(strings.Fields(v), " ")
+	for {
+		w := strings.ReplaceAll(strings.ReplaceAll(v, "/./", "/"), "//", "/")
+		if w == v {
+			return v
+		}
+		v = w
+	}
+}
+
+// approvalYOLOIndirect reports whether a command or path could name a file
+// without spelling it: globs, variable or command expansion, brace
+// expansion, escapes, or decoding tools.
+func approvalYOLOIndirect(v string) bool {
+	if strings.ContainsAny(v, "*?[{$`\\%") {
+		return true
+	}
+	if approvalYOLOParentRe.MatchString(v) {
+		return true
+	}
+	l := strings.ToLower(v)
+	for _, w := range []string{"eval", "base64", "xxd", "openssl", "printf", "python", "perl", "ruby", "node ", "awk", "sed ", "/proc/", "find ", "xargs", "~"} {
+		if strings.Contains(l, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// approvalYOLOParentRe matches a ".." path segment (not Go's "./...").
+var approvalYOLOParentRe = regexp.MustCompile(`(^|[/\s=])\.\.(/|\s|$)`)
+
+// approvalYOLOWalk calls f on every string (and object key) in v, with the
+// key it sits under; it stops when f returns true.
+func approvalYOLOWalk(key string, v any, f func(key, s string) bool) bool {
+	switch t := v.(type) {
+	case string:
+		return f(key, t)
+	case []any:
+		for _, x := range t {
+			if approvalYOLOWalk(key, x, f) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, x := range t {
+			if f("", k) || approvalYOLOWalk(k, x, f) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // approvalOnHeld is the driver's OnHeld hook: answer h under the room's
 // standing grant if there is one and the request is not protected. Returns
 // the "by" the ring records, or "" (the hold waits for the owner).
-func (s *Server) approvalOnHeld(room string, h approval.Hold) string {
+func (s *Server) approvalOnHeld(sessionID, room string, h approval.Hold) string {
 	if !s.approvalNativeOn() || h.ID == "" {
 		return ""
 	}
@@ -151,13 +272,19 @@ func (s *Server) approvalOnHeld(room string, h approval.Hold) string {
 	a := &st.autonomy
 	now := st.now()
 	a.mu.Lock()
-	g := a.grantForLocked(room, now)
+	g, ended := a.grantForLocked(room, now)
 	var grant approvalGrant
 	if g != nil {
 		grant = *g
 	}
 	a.mu.Unlock()
+	s.approvalRecordEnded(now, ended)
 	if g == nil {
+		return ""
+	}
+	if grant.Sessions != nil && !grant.Sessions[sessionID] {
+		s.approvalNoteSkip(h.ID, "YOLO is on for this room, but this agent session started after you turned it on, so it waits for you.")
+		slog.Info("approval: standing grant held back for a session it does not cover", "hold", string(h.ID), "room", room, "session", sessionID)
 		return ""
 	}
 	if why := s.approvalYOLOBlocked(h); why != "" {
@@ -233,6 +360,9 @@ type approvalGrantView struct {
 	SetAtUnix int64  `json:"set_at_unix"`
 	Dev       bool   `json:"dev"`
 	Used      int    `json:"used"`
+	// Sessions is how many agent sessions the grant covers; -1 means any
+	// session that names the room (developer mode).
+	Sessions int `json:"sessions"`
 }
 
 type approvalAutoRecordView struct {
@@ -255,7 +385,7 @@ func (s *Server) approvalAutonomyViewFor(st *approvalNativeState, l *ShareLink) 
 		}
 	}
 	a.mu.Lock()
-	a.pruneLocked(now)
+	ended := a.pruneLocked(now)
 	v := approvalAutonomyView{Developer: a.developer, WaitSeconds: int64(st.broker.TTL() / time.Second),
 		ConfiguredWaitSeconds: int64(s.approvalWait() / time.Second), Presets: approvalPresetMinutes,
 		Grants: []approvalGrantView{}, Recent: []approvalAutoRecordView{}}
@@ -263,7 +393,10 @@ func (s *Server) approvalAutonomyViewFor(st *approvalNativeState, l *ShareLink) 
 		if room != approvalAllRooms {
 			rooms[room] = true
 		}
-		gv := approvalGrantView{Room: room, SetAtUnix: g.SetAt.Unix(), Dev: g.Dev, Used: g.Used}
+		gv := approvalGrantView{Room: room, SetAtUnix: g.SetAt.Unix(), Dev: g.Dev, Used: g.Used, Sessions: len(g.Sessions)}
+		if g.Sessions == nil {
+			gv.Sessions = -1
+		}
 		if !g.Until.IsZero() {
 			gv.UntilUnix = g.Until.Unix()
 		}
@@ -279,6 +412,7 @@ func (s *Server) approvalAutonomyViewFor(st *approvalNativeState, l *ShareLink) 
 		}
 	}
 	a.mu.Unlock()
+	s.approvalRecordEnded(now, ended)
 	for r := range rooms {
 		v.Rooms = append(v.Rooms, r)
 	}
@@ -391,8 +525,11 @@ func (s *Server) approvalApplyAutonomy(st *approvalNativeState, l *ShareLink, bo
 		if room == approvalAllRooms && !dev {
 			return bad("developer_mode_required", "every room at once is a developer-mode setting")
 		}
-		if !dev && !s.approvalKnownRoom(room) {
-			return bad("unknown_room", "that room has no agent session on this kernel; developer mode can name any room")
+		var sessions map[string]bool
+		if !dev {
+			if sessions = s.approvalRoomSessions(room); len(sessions) == 0 {
+				return bad("unknown_room", "that room has no agent session on this kernel; developer mode can name any room")
+			}
 		}
 		if body.Minutes == nil || math.IsNaN(*body.Minutes) || *body.Minutes < 0 {
 			return bad("invalid_minutes", "minutes must be a number, 0 or more")
@@ -416,7 +553,7 @@ func (s *Server) approvalApplyAutonomy(st *approvalNativeState, l *ShareLink, bo
 		}
 		a.mu.Lock()
 		a.seq++
-		g := &approvalGrant{ID: fmt.Sprintf("yolo-%d-%d", now.Unix(), a.seq), Room: room, Until: until, SetAt: now, Device: l.LinkID, Dev: dev}
+		g := &approvalGrant{ID: fmt.Sprintf("yolo-%d-%d", now.Unix(), a.seq), Room: room, Until: until, SetAt: now, Device: l.LinkID, Dev: dev, Sessions: sessions}
 		a.mu.Unlock()
 		// Record first: a grant the ledger does not hold is not turned on.
 		if err := s.approvalRecordStanding(now, "on", g, l.LinkID, ""); err != nil {
@@ -424,8 +561,21 @@ func (s *Server) approvalApplyAutonomy(st *approvalNativeState, l *ShareLink, bo
 			return http.StatusInternalServerError, "record_failed", fmt.Errorf("%w: it could not be recorded, so it was not turned on", errApprovalStanding)
 		}
 		a.mu.Lock()
+		if g.Dev && !a.developer {
+			// Developer mode ended while this was being recorded: a
+			// developer-mode grant must not outlive it.
+			a.mu.Unlock()
+			_ = s.approvalRecordStanding(now, "off", g, l.LinkID, "developer mode ended before it was turned on")
+			return bad("developer_mode_required", "developer mode was turned off, so this grant was not turned on")
+		}
+		replaced := a.grants[room]
 		a.grants[room] = g
 		a.mu.Unlock()
+		if replaced != nil {
+			if err := s.approvalRecordStanding(now, "off", replaced, l.LinkID, "replaced by "+g.ID); err != nil {
+				slog.Error("approval: replaced standing grant, not recorded", "grant", replaced.ID, "err", err)
+			}
+		}
 		slog.Info("approval: standing grant on", "room", room, "grant", g.ID, "until", until, "device", l.LinkID, "developer", dev)
 		return 0, "", nil
 
@@ -470,11 +620,17 @@ func (s *Server) approvalApplyAutonomy(st *approvalNativeState, l *ShareLink, bo
 		if err := s.approvalRecordStanding(now, "wait", nil, l.LinkID, d.String()); err != nil {
 			return http.StatusInternalServerError, "record_failed", fmt.Errorf("%w: it could not be recorded, so it was not changed", errApprovalStanding)
 		}
+		a.mu.Lock()
+		if !a.developer {
+			a.mu.Unlock()
+			return bad("developer_mode_required", "developer mode was turned off, so the wait was not changed")
+		}
 		if d == 0 {
 			st.broker.SetTTL(s.approvalWait())
 		} else {
 			st.broker.SetTTL(d)
 		}
+		a.mu.Unlock()
 		slog.Info("approval: wait changed in developer mode", "wait", st.broker.TTL(), "device", l.LinkID)
 		return 0, "", nil
 	}
@@ -495,8 +651,8 @@ func (s *Server) approvalDeveloperOff(st *approvalNativeState, device, why strin
 		}
 	}
 	a.developer, a.devDevice = false, ""
-	a.mu.Unlock()
 	st.broker.SetTTL(s.approvalWait())
+	a.mu.Unlock()
 	for _, g := range ended {
 		_ = s.approvalRecordStanding(now, "off", g, device, "developer mode off")
 	}
@@ -506,16 +662,18 @@ func (s *Server) approvalDeveloperOff(st *approvalNativeState, device, why strin
 	slog.Info("approval: developer mode off", "grants_ended", len(ended), "device", device)
 }
 
-func (s *Server) approvalKnownRoom(room string) bool {
-	if s.managedSessions == nil {
-		return false
+// approvalRoomSessions lists the agent sessions in room right now.
+func (s *Server) approvalRoomSessions(room string) map[string]bool {
+	out := map[string]bool{}
+	if s.managedSessions == nil || room == "" {
+		return out
 	}
 	for _, info := range s.managedSessions.List() {
 		if info.Room == room {
-			return true
+			out[info.SessionID] = true
 		}
 	}
-	return false
+	return out
 }
 
 // approvalRecordStanding records a settings change in the approvals ledger
@@ -531,6 +689,14 @@ func (s *Server) approvalRecordStanding(at time.Time, change string, g *approval
 	data := map[string]interface{}{"change": change, "device": device}
 	if g != nil {
 		data["grant"], data["room"], data["developer"] = g.ID, g.Room, g.Dev
+		if g.Sessions != nil {
+			ids := make([]string, 0, len(g.Sessions))
+			for id := range g.Sessions {
+				ids = append(ids, id)
+			}
+			slices.Sort(ids)
+			data["sessions"] = ids
+		}
 		if g.Until.IsZero() {
 			data["until"] = "turned off"
 		} else {
