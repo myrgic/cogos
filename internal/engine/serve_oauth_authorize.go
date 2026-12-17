@@ -478,7 +478,10 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		// already passed the pin or rule above, so that one URI is the
 		// client's registered redirect for this request.
 		if _, err = validateClientIDURL(clientID, set.AllowedClientHosts); err == nil {
-			meta = &oauthClientMetadata{ClientID: clientID, ClientName: ruleClient.Name, RedirectURIs: []string{redirectURI}}
+			// The consent screen shows the callback under the rule, so the
+			// owner can see which redirect he is approving (review of #827).
+			name := ruleClient.Name + " → " + strings.TrimPrefix(redirectURI, "https://")
+			meta = &oauthClientMetadata{ClientID: clientID, ClientName: name, RedirectURIs: []string{redirectURI}}
 		}
 	} else {
 		var local bool

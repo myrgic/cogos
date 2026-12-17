@@ -178,6 +178,9 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, u := range req.RedirectURIs {
 		if !oauthGoogleConnectedAppsRedirect(u) {
+			if len(u) > 200 { // unauthenticated input: bound what reaches the log
+				u = u[:200] + "…"
+			}
 			slog.Warn("oauth: registration refused: redirect_uri is not a Google Connected Apps callback", "redirect_uri", u)
 			oauthRegisterError(w, http.StatusBadRequest, "invalid_redirect_uri",
 				"this server registers only Google Connected Apps callbacks")

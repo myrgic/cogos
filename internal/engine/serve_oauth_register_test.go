@@ -207,7 +207,7 @@ func TestOAuthAuthorize_GeminiSignsInUnderTheRule(t *testing.T) {
 	env.mu.Lock()
 	n := env.notices[len(env.notices)-1]
 	env.mu.Unlock()
-	if n.ClientName != "Cog Gemini" || n.ClientID != testGeminiClientID {
+	if n.ClientName != "Cog Gemini → oauth-redirect.googleusercontent.com/r/gemini-connected-apps" || n.ClientID != testGeminiClientID {
 		t.Errorf("consent notice = %+v", n)
 	}
 
