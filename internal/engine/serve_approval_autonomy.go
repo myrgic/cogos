@@ -193,6 +193,11 @@ func (s *Server) approvalYOLOBlocked(h approval.Hold) string {
 		return "YOLO is on for this room, but this request could not be read, so it waits for you."
 	}
 	var why string
+	// A field that carries code to run (execute_code and the like) is not
+	// checkable by text at all: it always waits.
+	if k := approvalYOLOCodeField(all); k != "" {
+		return "YOLO is on for this room, but this request runs code (" + k + "), so it waits for you."
+	}
 	check := func(key, v string) bool {
 		n := approvalYOLONormalize(v)
 		for _, p := range never {
@@ -207,10 +212,73 @@ func (s *Server) approvalYOLOBlocked(h approval.Hold) string {
 		}
 		return false
 	}
-	if check("title", h.Title) || approvalYOLOWalk("", all, check) {
+	// An argv array is also read as one command line, so ["cp","-r"] reads
+	// as "cp -r".
+	if check("title", h.Title) || approvalYOLOWalk("", all, check) || approvalYOLOArgv(all, check) {
 		return why
 	}
 	return ""
+}
+
+// approvalYOLOCodeKeys are fields whose value is code for an interpreter.
+var approvalYOLOCodeKeys = map[string]bool{
+	"code": true, "source": true, "source_code": true, "program": true, "script": true, "snippet": true,
+	"expression": true, "expr": true, "sql": true, "query_code": true,
+}
+
+// approvalYOLOCodeField returns the first code-carrying key with a non-empty
+// value anywhere in v, or "".
+func approvalYOLOCodeField(v any) string {
+	switch t := v.(type) {
+	case []any:
+		for _, x := range t {
+			if k := approvalYOLOCodeField(x); k != "" {
+				return k
+			}
+		}
+	case map[string]any:
+		for k, x := range t {
+			if approvalYOLOCodeKeys[strings.ToLower(k)] {
+				if str, ok := x.(string); !ok || strings.TrimSpace(str) != "" {
+					return k
+				}
+			}
+			if kk := approvalYOLOCodeField(x); kk != "" {
+				return kk
+			}
+		}
+	}
+	return ""
+}
+
+// approvalYOLOArgv checks every array of strings in v, under a non-prose
+// key, as one space-joined command line.
+func approvalYOLOArgv(v any, f func(key, s string) bool) bool {
+	var walk func(key string, v any) bool
+	walk = func(key string, v any) bool {
+		switch t := v.(type) {
+		case []any:
+			parts := make([]string, 0, len(t))
+			for _, x := range t {
+				if str, ok := x.(string); ok {
+					parts = append(parts, str)
+				} else if walk(key, x) {
+					return true
+				}
+			}
+			if len(parts) > 1 && !approvalYOLOProseKeys[strings.ToLower(key)] && f(key, strings.Join(parts, " ")) {
+				return true
+			}
+		case map[string]any:
+			for k, x := range t {
+				if walk(k, x) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk("", v)
 }
 
 // approvalYOLOMaxRequest bounds the request the check reads; a larger one
@@ -280,20 +348,40 @@ func approvalYOLOIndirect(v string) bool {
 			}
 			rest := words[i+1:]
 			switch base {
-			case "cp":
+			case "cp", "grep", "egrep", "fgrep", "diff", "ls", "chmod", "chown", "rm":
+				// Recursive forms reach a whole tree without naming what is in it.
+				short := "rR"
+				if base == "cp" {
+					short = "rRa"
+				}
 				for _, f := range rest {
-					if f == "--recursive" || f == "--archive" || (strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "--") && strings.ContainsAny(f, "rRa")) {
+					if approvalYOLOLongFlag(f, "--recursive") || (base == "cp" && approvalYOLOLongFlag(f, "--archive")) ||
+						(base == "grep" && approvalYOLOLongFlag(f, "--dereference-recursive")) ||
+						(strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "--") && strings.ContainsAny(f, short)) {
 						return true
 					}
 				}
 			case "git":
-				if len(rest) > 0 && (rest[0] == "archive" || rest[0] == "bundle") {
-					return true
+				// Any later word, so git -C x archive or git -c k=v archive
+				// cannot hide it; an alias can run anything.
+				for _, f := range rest {
+					if f == "archive" || f == "bundle" || f == "clone" || strings.HasPrefix(f, "alias.") || strings.Contains(f, "=!") {
+						return true
+					}
 				}
 			}
 		}
 	}
 	return false
+}
+
+// approvalYOLOLongFlag reports whether f is long flag full or an
+// abbreviation of it that GNU tools accept (at least "--" and three letters).
+func approvalYOLOLongFlag(f, full string) bool {
+	if i := strings.IndexByte(f, '='); i >= 0 {
+		f = f[:i]
+	}
+	return len(f) >= 5 && strings.HasPrefix(full, f)
 }
 
 // approvalYOLODenyWords are command names (base names, lowercased) that make
@@ -315,10 +403,16 @@ var approvalYOLODenyWords = map[string]bool{
 	"julia": true, "rscript": true, "tclsh": true, "osascript": true, "sed": true, "eval": true, "exec": true,
 	"source": true, "env": true, "xargs": true, "find": true, "base64": true, "base32": true,
 	"xxd": true, "openssl": true, "printf": true, "sh": true, "bash": true, "zsh": true, "dash": true, "fish": true,
+	"ksh": true, "mksh": true, "csh": true, "tcsh": true, "ash": true, "busybox": true,
+	"ipython": true, "irb": true, "jshell": true, "java": true, "jar": true, "groovy": true, "scala": true, "ghci": true,
+	"gdb": true, "lldb": true, "strace": true, "expect": true, "script": true,
+	"vi": true, "vim": true, "nvim": true, "view": true, "emacs": true, "ed": true, "ex": true, "nano": true,
+	"gzip": true, "gunzip": true, "zstd": true, "xz": true, "bzip2": true, "lz4": true, "7zz": true,
+	"rg": true, "ag": true, "ack": true, "crontab": true, "at": true, "systemctl": true, "launchctl": true,
 }
 
 // approvalYOLODenyPrefixes catch versioned names (python3.12, perl5, gawk).
-var approvalYOLODenyPrefixes = []string{"python", "perl", "ruby", "awk", "gawk", "mawk", "nawk", "pwsh", "powershell"}
+var approvalYOLODenyPrefixes = []string{"python", "pypy", "perl", "ruby", "awk", "gawk", "mawk", "nawk", "pwsh", "powershell", "sqlite", "psql", "mysql"}
 
 // approvalYOLOParentRe matches a ".." path segment (not Go's "./...").
 var approvalYOLOParentRe = regexp.MustCompile(`(^|[/\s=])\.\.(/|\s|$)`)
