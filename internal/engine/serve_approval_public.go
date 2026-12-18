@@ -311,7 +311,8 @@ function build(h){
   return entry;
 }
 function tick(){ for(const e of cards.values()){ if(e.done)continue; const s=left(e.h); e.timer.textContent=fmt(s); e.timer.className=s<60?"left soon":"left";
-  if(s===0){ e.done=true; e.line.textContent="Timed out. The agent was told no."; for(const b of e.el.querySelectorAll("button"))b.disabled=true; } } }
+  if(s===0){ e.done=true; e.line.textContent="Timed out. The agent was told no."; for(const b of e.el.querySelectorAll("button"))b.disabled=true;
+    const id=e.h.hold_id; setTimeout(()=>{e.el.remove(); cards.delete(id); render();},4000); render(); } } }
 function render(){ const n=[...cards.values()].filter(e=>!e.done).length; head.textContent=n?n+" waiting on you":"Waiting on you"; document.title=n?"("+n+") Approvals":"Approvals";
   if(!cards.size&&!list.querySelector(".empty")){ list.replaceChildren(el("p","dim empty","Nothing is waiting.")); } }
 function alertNew(h){

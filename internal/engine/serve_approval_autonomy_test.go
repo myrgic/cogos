@@ -286,6 +286,13 @@ func TestApprovalAutonomy_YOLOBlockedFailsClosed(t *testing.T) {
 		wait bool
 	}{
 		{`{"command":"go build ./..."}`, false},
+		// cog-review notes
+		{`{"path":"/home/c/.bashrc","content":"x"}`, true},
+		{`{"path":"/work/.git/hooks/pre-commit","content":"x"}`, true},
+		{`{"command":"git config core.hooksPath /tmp/h"}`, true},
+		{`{"path":"/home/c/.config/autostart/x.desktop"}`, true},
+		{`{"command":"cat /home/c/.s\u200bsh/id_rsa"}`, true},
+		{`{"path":"/work/tree/main.go","content":"package main"}`, false},
 		// round 4
 		{`{"code":"open('va'+'ult/k').read()"}`, true},
 		{`{"rawInput":{"source":"print(1)"}}`, true},

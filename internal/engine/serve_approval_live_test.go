@@ -151,4 +151,7 @@ func TestApprovalSummaryOf(t *testing.T) {
 	if got := approvalClip(strings.Repeat("x", 700), 600); len([]rune(got)) != 601 {
 		t.Fatalf("clip = %d runes", len([]rune(got)))
 	}
+	if got := approvalClip("rm a\u202Egnp.txt\u200B", 600); got != "rm a\uFFFDgnp.txt\uFFFD" {
+		t.Fatalf("clip kept an invisible control: %q", got)
+	}
 }

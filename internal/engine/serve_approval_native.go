@@ -429,6 +429,11 @@ func approvalSummaryOf(req json.RawMessage) *approvalSummary {
 
 // approvalClip keeps newlines (commands and diffs are multi-line) but drops
 // other control characters, and cuts at n runes.
+// approvalInvisible reports bidi controls and zero-width characters.
+func approvalInvisible(r rune) bool {
+	return (r >= 0x200B && r <= 0x200F) || (r >= 0x202A && r <= 0x202E) || (r >= 0x2060 && r <= 0x2069) || r == 0xFEFF || r == 0x061C
+}
+
 func approvalClip(v string, n int) string {
 	var b strings.Builder
 	i := 0
@@ -437,7 +442,11 @@ func approvalClip(v string, n int) string {
 			b.WriteString("…")
 			break
 		}
-		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)) {
+		if approvalInvisible(r) {
+			// Bidi overrides and zero-width marks can make the shown text
+			// differ from the text that runs; show them as a visible mark.
+			b.WriteRune('\uFFFD')
+		} else if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)) {
 			b.WriteRune(r)
 		}
 		i++

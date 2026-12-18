@@ -83,6 +83,11 @@ var approvalYOLONever = []string{
 	"id_rsa", "id_ed25519", "authorized_keys", "credential", "secret", "password", "/etc/sudoers", "sudo ",
 	".cog/vault", "vault", "grant", "private_key", "token", "api_key", "apikey",
 	".npmrc", ".pypirc", ".pgpass", ".docker/", ".git-credentials",
+	// Files that run later on their own: shell start-up files, git hooks and
+	// config, scheduled jobs and service or login items.
+	".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", ".zlogin",
+	"/.config/fish", ".git/hooks", "hookspath", ".git/config", ".gitconfig",
+	"crontab", "/cron", "systemd/", "autostart", "launchagents", "launchdaemons", "/etc/",
 }
 
 type approvalGrant struct {
@@ -300,6 +305,12 @@ var approvalYOLOProseKeys = map[string]bool{
 
 func approvalYOLONormalize(v string) string {
 	v = strings.ToLower(v)
+	v = strings.Map(func(r rune) rune {
+		if approvalInvisible(r) {
+			return -1
+		}
+		return r
+	}, v)
 	v = strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(v)
 	// Any run of whitespace reads as one space, so "sudo\t" is "sudo ".
 	v = strings.Join(strings.Fields(v), " ")

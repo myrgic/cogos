@@ -85,7 +85,7 @@ Total sites: 295  (cog: 125, home: 2, elsewhere: 12, unanchored: 111, dynamic: 4
 | `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.MkdirAll`) | internal/engine/run_exec_hermes.go:601 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.CreateTemp`) | internal/engine/run_exec_hermes.go:608 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/runs/{runID}/report.md` | writeRunReport (`os.Rename`) | internal/engine/run_exec_hermes.go:621 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/approvals/events.jsonl` | (*Server).approvalRecordStanding (`engine.AppendEvent(bucket)`) | internal/engine/serve_approval_autonomy.go:893 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/approvals/events.jsonl` | (*Server).approvalRecordStanding (`engine.AppendEvent(bucket)`) | internal/engine/serve_approval_autonomy.go:904 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/approvals/events.jsonl` | func literal (line 165) (`engine.AppendEvent(bucket)`) | internal/engine/serve_approval_native.go:197 | internal:engine |
 | `<WorkspaceRoot>/.cog/run` | newAttentionLog (`os.MkdirAll`) | internal/engine/serve_attention.go:46 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/attention.jsonl` | (*attentionLog).append (`os.OpenFile`) | internal/engine/serve_attention.go:53 | internal:engine |
