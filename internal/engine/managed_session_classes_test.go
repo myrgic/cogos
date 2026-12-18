@@ -884,3 +884,33 @@ func TestRuntimeClass_ForkRefusesRequestMcpServers(t *testing.T) {
 		}
 	}
 }
+
+// A resume keeps the room the session was created in: naming another room is
+// refused (live attach of a stopped session and cold load alike), and naming
+// none comes back in the recorded room. A standing approval grant is per
+// room, so a reaped session must not reappear in another one.
+func TestManagedSession_ResumeCannotChangeRoom(t *testing.T) {
+	rec := t.TempDir()
+	d1, _ := classDriverAt(t, rec)
+	s, err := d1.Create(context.Background(), HermesACPOpts{Class: "chat", Cwd: t.TempDir(), Room: "room-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := s.ID()
+	d1.Close()
+	d2, _ := classDriverAt(t, rec)
+	allow := func(string) bool { return true }
+	if _, err := d2.Create(context.Background(), HermesACPOpts{Load: id, Room: "room-b", AllowClass: allow}); !errors.Is(err, ErrManagedSessionForbidden) {
+		t.Fatalf("cold resume into another room: err = %v, want forbidden", err)
+	}
+	if d2.Get(id) != nil {
+		t.Fatal("refused resume must not register a session")
+	}
+	s2, err := d2.Create(context.Background(), HermesACPOpts{Load: id, AllowClass: allow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s2.Info().Room; got != "room-a" {
+		t.Fatalf("resumed room = %q, want room-a", got)
+	}
+}

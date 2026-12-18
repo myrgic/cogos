@@ -167,3 +167,47 @@ func TestApprovalNative_ManagedSessionDriverUsesBroker(t *testing.T) {
 		t.Fatal("approval.native off: the driver has a broker")
 	}
 }
+
+// OnHeld sees each hold once raised; an answer it gives through the broker
+// releases the agent like an owner's, and the ring names who answered.
+// WaitFromHold makes the hold's own deadline the wait.
+func TestHermesACPDriver_OnHeldAndWaitFromHold(t *testing.T) {
+	b := approval.NewBroker(approval.Config{Owner: approvalTestOwner, TTL: 40 * time.Millisecond,
+		Allowed: []approval.Source{approval.SourcePairedDevicePage, approval.SourceStandingYOLO}})
+	var seen []approval.HoldID
+	d := fakeHermesDriver(t, func(c *HermesACPDriverConfig) {
+		c.Approvals, c.PermissionTimeout, c.WaitFromHold = b, time.Hour, true
+		c.OnHeld = func(_, room string, h approval.Hold) string {
+			seen = append(seen, h.ID)
+			return ""
+		}
+	})
+	// Not answered: the hold's 40ms deadline, not the hour, ends it.
+	s, req, p := promptForPermission(t, d)
+	waitEvent(t, s, req.Seq, func(ev ManagedSessionEvent) bool {
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "permission:cancelled:")
+	})
+	if len(seen) != 1 || string(seen[0]) != p.HoldID {
+		t.Fatalf("OnHeld saw %v, want %s", seen, p.HoldID)
+	}
+
+	// Answered by the hook under a standing grant.
+	b2 := approval.NewBroker(approval.Config{Owner: approvalTestOwner,
+		Allowed: []approval.Source{approval.SourcePairedDevicePage, approval.SourceStandingYOLO}})
+	d2 := fakeHermesDriver(t, func(c *HermesACPDriverConfig) {
+		c.Approvals, c.WaitFromHold = b2, true
+		c.OnHeld = func(_, room string, h approval.Hold) string {
+			if _, err := b2.Answer(approval.Response{HoldID: h.ID, ContentHash: h.ContentHash, OptionID: h.Options[0].OptionId,
+				Principal: approvalTestOwner, Source: approval.SourceStandingYOLO, Standing: "yolo-test"}); err != nil {
+				t.Errorf("standing answer: %v", err)
+				return ""
+			}
+			return "standing:yolo-test"
+		}
+	})
+	s2, req2, _ := promptForPermission(t, d2)
+	res := waitEvent(t, s2, req2.Seq, kind(MSEventPermissionResolved))
+	if !strings.Contains(string(res.Data), `"outcome":"selected"`) || !strings.Contains(string(res.Data), `"by":"standing:yolo-test"`) {
+		t.Fatalf("resolved = %s", res.Data)
+	}
+}

@@ -42,6 +42,11 @@ type managedSessionRecord struct {
 	Cwd     string `json:"cwd,omitempty"`
 	Mode    string `json:"mode,omitempty"`
 	Model   string `json:"model,omitempty"`
+	// Room is the room the session was created in. A resume keeps it (a
+	// standing approval grant is per room, so a session must not change
+	// room by being reaped and resumed). Records written before this field
+	// have none and keep the old behaviour.
+	Room string `json:"room,omitempty"`
 }
 
 // managedSessionRecordPath addresses a record by a hash of the id: the id is
@@ -97,7 +102,7 @@ func (s *HermesACPSession) sessionRecord() managedSessionRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return managedSessionRecord{SessionID: s.id, Class: s.class, CreatedAt: s.createdAt,
-		Profile: s.profile, Cwd: s.cwd, Mode: s.mode, Model: s.model}
+		Profile: s.profile, Cwd: s.cwd, Mode: s.mode, Model: s.model, Room: s.room}
 }
 
 // persistSettings rewrites a live session's record after a client changed its

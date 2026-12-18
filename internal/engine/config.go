@@ -2,6 +2,8 @@
 package engine
 
 import (
+	"time"
+
 	"fmt"
 	"os"
 	"path/filepath"
@@ -309,6 +311,14 @@ type Config struct {
 	// a device's pairing chain must reach for it to answer approvals or OAuth
 	// consent as the owner. Empty: no device is trusted.
 	ApprovalRootDevices []string
+	// ApprovalWait is how long an approval waits for the owner's answer: the
+	// broker hold's TTL and the managed-session PermissionTimeout, together.
+	// kernel.yaml approval.wait (a duration such as "5m"); zero means
+	// approval.DefaultTTL. Clamped to [ApprovalWaitMin, ApprovalWaitMax].
+	ApprovalWait time.Duration
+	// ApprovalYOLONever (approval.yolo_never) adds fragments no standing
+	// grant answers for (serve_approval_autonomy.go).
+	ApprovalYOLONever []string
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.
