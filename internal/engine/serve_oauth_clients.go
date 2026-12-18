@@ -1,6 +1,7 @@
 // serve_oauth_clients.go — the kernel serving the CIMD client-metadata
 // documents (draft-ietf-oauth-client-id-metadata-document) for the OAuth
-// clients whose documents the stage hosts today: dsh, cog-duet, cog-codex, stage-web.
+// clients whose documents the stage hosts today: dsh, cog-duet, cog-codex, stage-web,
+// and the kernel-only cog-gemini.
 //
 // A port of stage-python oauth_clients.py. The kernel's own /authorize
 // (serve_oauth_cimd.go) FETCHES these documents over SSRF-guarded https and
@@ -59,10 +60,14 @@ type oauthStageClient struct {
 	Name            string // client_name declared in the document (display only)
 	RedirectEnv     string // env var holding this client's redirect URI
 	DefaultRedirect string // "" = none: must be configured to be served
+	// RedirectRule, when set, lets the client sign in with any redirect URI the
+	// rule accepts while no exact URI is pinned for it and oauth.registration
+	// is on (serve_oauth_register.go). Only cog-gemini has one.
+	RedirectRule func(uri string) bool
 }
 
 // oauthStageClients mirrors oauth_clients.CLIENTS, in order, then adds
-// stage-web, which is kernel-only and has no Python counterpart.
+// stage-web and cog-gemini, which are kernel-only and have no Python counterpart.
 var oauthStageClients = []oauthStageClient{
 	{
 		Key:             "dsh",
@@ -95,6 +100,17 @@ var oauthStageClients = []oauthStageClient{
 		Name:            "Stage Web",
 		RedirectEnv:     "STAGE_OAUTH_STAGE_WEB_REDIRECT_URI",
 		DefaultRedirect: "http://127.0.0.1:4300/oauth/callback",
+	},
+	{
+		// Cog Gemini (gemini.google.com custom Connected App): no default.
+		// It registers by POST /oauth/register and signs in under the Google
+		// callback rule until an exact URI is pinned (serve_oauth_register.go).
+		// Its document is served only once a URI is pinned.
+		Key:          oauthGeminiClientKey,
+		Path:         "/oauth/clients/cog-gemini",
+		Name:         "Cog Gemini",
+		RedirectEnv:  "STAGE_OAUTH_COG_GEMINI_REDIRECT_URI",
+		RedirectRule: oauthGoogleConnectedAppsRedirect,
 	},
 }
 

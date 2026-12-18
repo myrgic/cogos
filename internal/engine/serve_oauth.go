@@ -98,6 +98,12 @@ type OAuthConfig struct {
 	// non-empty (unchanged behaviour), else this entry, else the built-in
 	// default. An unknown key is ignored (logged at load).
 	ClientRedirectURIs map[string]string
+	// Registration turns on POST /oauth/register, the narrow RFC 7591
+	// endpoint that registers only the cog-gemini seat, and the Google
+	// callback rule that seat signs in under until a URI is pinned
+	// (serve_oauth_register.go). Default off; off, the path answers 404 and
+	// the discovery document names no registration_endpoint.
+	Registration bool
 }
 
 // oauthConfigSection is the `oauth:` block as written in kernel.yaml.
@@ -114,6 +120,8 @@ type oauthConfigSection struct {
 	ElicitationClients []string `yaml:"elicitation_clients"`
 	// ClientRedirectURIs: see OAuthConfig.ClientRedirectURIs.
 	ClientRedirectURIs map[string]string `yaml:"client_redirect_uris"`
+	// Registration: see OAuthConfig.Registration.
+	Registration bool `yaml:"registration"`
 }
 
 // applyOAuthSection overlays a kernel.yaml oauth block onto cfg.
@@ -139,6 +147,7 @@ func applyOAuthSection(cfg *Config, s *oauthConfigSection) {
 	}
 	cfg.OAuth.NativeConsent = s.NativeConsent
 	cfg.OAuth.ElicitationConsent = s.ElicitationConsent
+	cfg.OAuth.Registration = s.Registration
 	if len(s.ElicitationClients) > 0 {
 		cfg.OAuth.ElicitationClients = append([]string(nil), s.ElicitationClients...)
 	}
@@ -164,6 +173,7 @@ type oauthSettings struct {
 	StageNotifyURL     string
 	NativeConsent      bool
 	ClientRedirectURIs map[string]string
+	Registration       bool
 }
 
 // oauthSettings resolves the effective settings from the config.
@@ -180,6 +190,7 @@ func (s *Server) oauthSettings() oauthSettings {
 		StageNotifyURL:     c.StageNotifyURL,
 		NativeConsent:      c.NativeConsent,
 		ClientRedirectURIs: c.ClientRedirectURIs,
+		Registration:       c.Registration,
 	}
 	if out.Issuer == "" {
 		switch {
@@ -215,7 +226,7 @@ func (s *Server) oauthSettings() oauthSettings {
 // It is computed from config only; no request state is involved.
 func (s *Server) oauthASMetadata() map[string]any {
 	st := s.oauthSettings()
-	return map[string]any{
+	m := map[string]any{
 		"issuer":                   st.Issuer,
 		"authorization_endpoint":   st.Issuer + oauthAuthorizePath,
 		"token_endpoint":           st.Issuer + oauthTokenPath,
@@ -230,6 +241,11 @@ func (s *Server) oauthASMetadata() map[string]any {
 		"client_id_metadata_document_supported": true,
 		"scopes_supported":                      []string{OAuthScopeMCPConnector},
 	}
+	if st.Registration {
+		// The narrow cog-gemini registration (serve_oauth_register.go).
+		m["registration_endpoint"] = st.Issuer + oauthRegisterPath
+	}
+	return m
 }
 
 // registerOAuthRoutes registers the OAuth AS routes on mux. No-op unless
@@ -246,6 +262,7 @@ func (s *Server) registerOAuthRoutes(mux *http.ServeMux) {
 	s.route(mux, "GET "+oauthAuthorizePath, s.handleOAuthAuthorize)                    // K3
 	s.route(mux, "GET "+oauthAuthorizeStatusPath+"{id}", s.handleOAuthAuthorizeStatus) // K3
 	s.route(mux, "POST "+oauthTokenPath, s.handleOAuthToken)                           // K4
+	s.route(mux, "POST "+oauthRegisterPath, s.handleOAuthRegister)                     // 404 unless oauth.registration
 
 	// CIMD client-metadata documents, candidate only: API mux, not the public
 	// listener (serve_oauth_clients.go).

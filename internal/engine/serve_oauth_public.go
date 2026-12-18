@@ -75,7 +75,7 @@ var oauthTokenReadTimeout = 15 * time.Second
 // "/OAuth/token" are not on the list and fall through to the proxy.
 func isOAuthListenerPath(p string) bool {
 	switch p {
-	case oauthWellKnownASPath, oauthWellKnownPRPath, oauthAuthorizePath, oauthTokenPath:
+	case oauthWellKnownASPath, oauthWellKnownPRPath, oauthAuthorizePath, oauthTokenPath, oauthRegisterPath:
 		return true
 	}
 	if !strings.HasPrefix(p, oauthAuthorizeStatusPath) {
@@ -237,6 +237,7 @@ func (s *Server) oauthPublicHandler() http.Handler {
 	reg("GET "+oauthAuthorizePath, s.handleOAuthAuthorize)
 	reg("GET "+oauthAuthorizeStatusPath+"{id}", s.handleOAuthAuthorizeStatus)
 	reg("POST "+oauthTokenPath, s.handleOAuthToken)
+	reg("POST "+oauthRegisterPath, s.handleOAuthRegister) // 404 unless oauth.registration
 	// Served only where the listener serves the OAuth door natively (the
 	// listener's isOAuthNativeListenerPath branch decides; this mux is the
 	// second, independent allowlist): the stage-hosted CIMD documents and the
@@ -252,7 +253,9 @@ func (s *Server) oauthPublicHandler() http.Handler {
 	// same per-IP and global budget as on one (review of #793, S3).
 	lim := s.oauthPublicTokenLimiter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == oauthTokenPath {
+		// /oauth/register shares /oauth/token's read deadline and budget: both
+		// take an unauthenticated body from anyone on the internet.
+		if r.URL.Path == oauthTokenPath || r.URL.Path == oauthRegisterPath {
 			// The read deadline is armed FIRST, before the limiter: net/http
 			// drains an unread request body before it writes a response, so a
 			// caller the limiter is about to refuse could otherwise stall its
