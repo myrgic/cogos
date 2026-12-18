@@ -278,7 +278,7 @@ What this needs that doesn't exist yet:
 1. **Expressions vs strict literals.** `nodedecl` accepts literals only, on purpose. Module wiring needs references (`event.…`, `input.…`, `module.…`) and a few functions (`join`). Allow a fixed, kernel-defined set of references and functions, and nothing else?
 2. **HCL or YAML for workflows.** HCL composes better. Rooms could stay YAML. Do we allow both for both kinds, or one per kind?
 3. **Where `origin_seat` comes from** when a PR is opened by a human, or outside the kernel. Wake the room instead of a seat?
-4. **Run isolation.** Does an `on` block run inside the kernel, or dispatch to a worker (local runners on Eclipse, a cloud worker) through the dispatch tool? Probably both, chosen per step.
+4. **Run isolation.** Does an `on` block run inside the kernel, or dispatch to a worker (a local runner on a node, a cloud worker) through the dispatch tool? Probably both, chosen per step.
 5. **Exactly-once.** Events are recorded first, so a run can be replayed. Do steps need idempotency keys, or does the ledger's event id serve?
 6. **Relationship to the Declared Workflows RFC.** Is this an amendment to it, or does it replace that RFC's trigger model? Needs that RFC read against this one first.
 7. **The supported schema window.** Two majors, or something else?
