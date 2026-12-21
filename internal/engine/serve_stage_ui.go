@@ -223,6 +223,12 @@ type StageUIConfig struct {
 	// listener that proxies to the Python Stage it is ignored (and logged).
 	NativeDoors bool
 
+	// AppLanding enables the public root and owner-only IRC preflight on this
+	// native, no-upstream listener. Does not enable the relay or grant access.
+	AppLanding   bool
+	IRCBrowser   bool // temporary owner-only browser admission; off unless explicitly enabled
+	appFrontDoor http.Handler
+
 	// Supervise, when enabled, makes the kernel start and keep the Python
 	// Stage upstream alive (stage_ui_supervisor.go). An absent block leaves the
 	// listener proxying to whatever is already there, exactly as before.
@@ -330,6 +336,8 @@ type stageUISection struct {
 	ConnectorAuth  string                    `yaml:"connector_auth"`
 	ConnectorActor string                    `yaml:"connector_actor"`
 	NativeDoors    bool                      `yaml:"native_doors"`
+	AppLanding     *bool                     `yaml:"app_landing"`
+	IRCBrowser     *bool                     `yaml:"irc_browser"`
 	Supervise      *stageUISupervisorSection `yaml:"supervise"`
 }
 
@@ -373,6 +381,12 @@ func applyStageUISection(cfg *Config, s *stageUISection) {
 	}
 	if s.ConnectorAuth != "" {
 		cfg.StageUI.ConnectorAuth = s.ConnectorAuth
+	}
+	if s.IRCBrowser != nil {
+		cfg.StageUI.IRCBrowser = *s.IRCBrowser
+	}
+	if s.AppLanding != nil {
+		cfg.StageUI.AppLanding = *s.AppLanding
 	}
 	if s.NativeDoors {
 		cfg.StageUI.NativeDoors = true
@@ -699,6 +713,14 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 					info.conn = &v
 				}
 			}
+		}
+		// The app front door is an exact, per-listener opt-in. It handles no
+		// other path, never consumes a legacy upstream root, and never dials.
+		if noUpstream && c.NativeDoors && c.AppLanding && c.appFrontDoor != nil &&
+			isStageAppPath(r.URL.EscapedPath(), c.IRCBrowser) {
+			tally.noteKernel(r.URL.Path)
+			c.appFrontDoor.ServeHTTP(w, r)
+			return
 		}
 		// The public OAuth AS paths (K5): answered by the kernel, after the
 		// guard (host/lockout) and before static and the proxy. Exact
@@ -1059,6 +1081,7 @@ func (s *Server) startStageUIPrimary() {
 	c.grants = func() *IdentityGrantRegistry { return s.identityGrants }
 	c.oauthPublic = s.oauthPublicHandler
 	c.oauthNativeConsent = s.nativeConsentOn
+	c.appFrontDoor = s.stageAppHandler(c)
 	c.approvalPublic = s.approvalPublicHandler
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }

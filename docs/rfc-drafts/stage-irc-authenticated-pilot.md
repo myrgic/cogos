@@ -76,3 +76,21 @@ is still valid. Use the matched raw IDs only in the operator-managed 0600
 IRC configuration. Disable the receipt flag after pairing. The receipt is
 not accepted by any authorization or IRC send endpoint. An app that does
 not list the two IRC tools still needs its own approved catalog refresh.
+
+### Browser front door (no channel admission yet)
+
+On an isolated native Stage listener, `app_landing: true` opts in to
+two exact GET/HEAD routes. It requires `native_doors: true` and
+`upstream: none`; it does not claim a legacy proxy's homepage. The default
+is off. The public root is a quiet information page listing no rooms,
+channels, identities or apps. A direct visit to `/irc` uses only this
+browser's existing paired-device cookie. For a trusted owner it says the
+IRC app is not yet available (503); other screens see the public information
+page (404). Neither route starts a relay, mints credentials or approves
+anything. There is intentionally no generic OAuth or command approval button.
+
+The remaining gate is an IRC-specific, revocable admission bound to the
+authenticated browser and the exact live Stage Web seat grant. The homepage
+should list IRC only when the app can enforce that admission; the page must not
+borrow the adapter's sign-in for everyone who can reach the URL. This slice
+does not publish a host, add a channel grant or verify live chat.
