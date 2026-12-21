@@ -661,6 +661,24 @@ func TestRound4GateFindings_NeverElsewhere(t *testing.T) {
 		return s
 	}
 
+	// Keep the named write and its original classification pinned without
+	// treating unrelated source lines above the function as part of its identity.
+	wantCogDocWrite := func(t *testing.T, primitive string) Site {
+		t.Helper()
+		var match Site
+		n := 0
+		for _, s := range report.Sites {
+			if s.File == "internal/engine/mcp_server.go" && s.Func == "WriteCogDoc" && s.Primitive == primitive {
+				match = s
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("WriteCogDoc %s: found %d matching inventory rows, want 1", primitive, n)
+		}
+		return wantNeverElsewhere(t, match.File, match.Line)
+	}
+
 	cases := []struct {
 		name  string
 		gate  string
@@ -680,9 +698,9 @@ func TestRound4GateFindings_NeverElsewhere(t *testing.T) {
 			name: "mcp_server.go:1646 (WriteCogDoc's os.MkdirAll) — REGRESSION GUARD: this exact site was the round-4 gate's headline finding (stamped elsewhere under a MORE specific, MORE false heading) and must never relapse",
 			gate: `internal/engine/mcp_server.go:1600 (os.MkdirAll, pattern "dirname()") ... Both stamped resolved:true, category:"elsewhere". REGRESSION: the prior gate had these in the DYNAMIC honesty margin.`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1666) // was :1646, then :1656, then :1660, before the asset and Stage MCP tools were registered above it
+				s := wantCogDocWrite(t, "os.MkdirAll")
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/mem") {
-					t.Errorf("mcp_server.go:1660 = category %q pattern %q, want cog / .cog/mem (containedJoin's filepath.Clean(full) branch, not its own \"\", err guard)", s.Category, s.Pattern)
+					t.Errorf("WriteCogDoc os.MkdirAll = category %q pattern %q, want cog / .cog/mem (containedJoin's filepath.Clean(full) branch, not its own \"\", err guard)", s.Category, s.Pattern)
 				}
 			},
 		},
@@ -690,9 +708,9 @@ func TestRound4GateFindings_NeverElsewhere(t *testing.T) {
 			name: "mcp_server.go:1698 (WriteCogDoc's os.WriteFile) — REGRESSION GUARD, same call chain as :1646",
 			gate: `internal/engine/mcp_server.go:1652 (os.WriteFile, pattern "") ... Both stamped resolved:true, category:"elsewhere".`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1718) // was :1698, then :1708, then :1712
+				s := wantCogDocWrite(t, "os.WriteFile")
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/mem") {
-					t.Errorf("mcp_server.go:1712 = category %q pattern %q, want cog / .cog/mem", s.Category, s.Pattern)
+					t.Errorf("WriteCogDoc os.WriteFile = category %q pattern %q, want cog / .cog/mem", s.Category, s.Pattern)
 				}
 			},
 		},
