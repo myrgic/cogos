@@ -32,7 +32,8 @@ Set `COG_STAGE_IRC_CONFIG` to an operator-managed 0600 JSON file:
 | `ca_cert_pem` | PEM private CA certificate for this listener |
 | `journal_dir` | Absolute path to a dedicated 0700 directory on durable local storage |
 | `chaz` | Object with `grant_id` for the authorized Stage Web grant and `password` for the IRC account Chaz |
-| `cogdot` | Object with `grant_id` for the authorized CogDot grant and a different `password` for the IRC account CogDot |
+| `cogdot` | In the default two-seat mode, an object with `grant_id` for the authorized CogDot grant and a different `password` for the IRC account CogDot |
+| `owner_only` | Explicitly set to `true` for the Chaz-only pilot; omit `cogdot` entirely. CogDot cannot authorize even if its OAuth grant is live. Defaults to the existing two-seat mode. |
 
 Supply the file via the host's approved secret provisioning, never through
 the connector or the browser. Omit it to disable the pilot. This file is
@@ -70,7 +71,7 @@ seat does not receive the field, do not select a grant by date or client alone.
 The operator matches the fingerprint against their local, authoritative
 inventory of live grants for that exact client. The fingerprint input is
 `cogos-stage-irc-pairing/v1`, one NUL byte, then the grant ID. Require one
-exact match per authenticated caller and check that the paired-device approval
+exact match per configured seat (only Stage Web in owner-only mode) and check that the paired-device approval
 is still valid. Use the matched raw IDs only in the operator-managed 0600
 IRC configuration. Disable the receipt flag after pairing. The receipt is
 not accepted by any authorization or IRC send endpoint. An app that does

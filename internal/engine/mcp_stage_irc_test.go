@@ -2,7 +2,13 @@ package engine
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -107,5 +113,85 @@ func TestStageIRCToolsRegisterAndFailClosedWhenUnconfigured(t *testing.T) {
 		if err != nil || !result.IsError || probeResultText(result) != ircrelay.ErrDenied.Error() {
 			t.Fatalf("unconfigured %s: %+v %v", name, result, err)
 		}
+	}
+}
+
+func TestStageIRCConfigOwnerOnlyIsExplicitAndFailClosed(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "irc.json")
+	base := stageIRCConfig{
+		Address: "127.0.0.1:16697", ServerName: "irc.test",
+		JournalDir: dir,
+		CACertPEM:  string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		Chaz:       stageIRCLogin{GrantID: "CHAZ_GRANT", Password: "fixture-chaz"},
+	}
+	dot := &stageIRCLogin{GrantID: "DOT_GRANT", Password: "fixture-dot"}
+	for _, tt := range []struct {
+		name      string
+		ownerOnly bool
+		dot       *stageIRCLogin
+		valid     bool
+	}{
+		{"default still requires two seats", false, nil, false},
+		{"default allows two distinct seats", false, dot, true},
+		{"default rejects identical grants", false, &stageIRCLogin{"CHAZ_GRANT", "fixture-dot"}, false},
+		{"default rejects identical passwords", false, &stageIRCLogin{"DOT_GRANT", "fixture-chaz"}, false},
+		{"owner only allows Chaz", true, nil, true},
+		{"owner only rejects configured Dot seat", true, dot, false},
+		{"owner only rejects empty Dot object", true, &stageIRCLogin{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base
+			cfg.OwnerOnly, cfg.CogDot = tt.ownerOnly, tt.dot
+			body, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := loadStageIRC(path)
+			if !tt.valid {
+				if err == nil || got != nil {
+					t.Fatalf("invalid configuration accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || got == nil {
+				t.Fatalf("valid configuration refused: %v", err)
+			}
+			session := func(client, grant string) context.Context {
+				return withStageOAuthGrant(t.Context(), stageOAuthPrincipal{
+					Actor: oauthActor, ClientID: client, GrantID: grant,
+				})
+			}
+			if seat, ok := got.authorize(session(stageOAuthStageWebClient, "CHAZ_GRANT"), stageIRCChannel); !ok || seat.name != "Chaz" {
+				t.Fatal("configured Stage Web identity refused or misattributed")
+			}
+			if seat, ok := got.authorize(session(stageOAuthDotClient, "DOT_GRANT"), stageIRCChannel); ok == tt.ownerOnly || (ok && seat.name != "CogDot") {
+				t.Fatal("CogDot authorization did not match the declared mode")
+			}
+			for _, denied := range []context.Context{
+				t.Context(),
+				session(stageOAuthDotClient, "CHAZ_GRANT"),
+				session(stageOAuthStageWebClient, "OTHER_GRANT"),
+			} {
+				if _, ok := got.authorize(denied, stageIRCChannel); ok {
+					t.Fatal("unconfigured client or grant authorized")
+				}
+			}
+			if _, ok := got.authorize(session(stageOAuthStageWebClient, "CHAZ_GRANT"), "#other"); ok {
+				t.Fatal("unconfigured channel authorized")
+			}
+		})
 	}
 }
