@@ -204,5 +204,9 @@ func (m *MCPServer) stageListRoomsText(ctx context.Context, in stageListRoomsIn)
 			{"bound", r.Bound}, {"last_activity_ts", last},
 		})
 	}
-	return pyJSON(pyObj{{"count", len(list)}, {"total", total}, {"truncated", total > len(list)}, {"rooms", list}})
+	out := pyObj{{"count", len(list)}, {"total", total}, {"truncated", total > len(list)}, {"rooms", list}}
+	if receipt, ok := stageIRCPairingReceipt(ctx); ok {
+		out = append(out, pyKV{"irc_pairing_receipt", receipt})
+	}
+	return pyJSON(out)
 }

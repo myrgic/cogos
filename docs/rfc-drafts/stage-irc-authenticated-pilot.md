@@ -56,3 +56,22 @@ that both accounts see the same message ID from their independent reads and
 that reopening the browser does not resubmit a message. Check hostname/ACL
 denials and see that revoking a pilot grant blocks reads and sends without
 changing unrelated Stage access.
+
+## Verify the live OAuth grants before binding
+
+Temporarily enable `COG_STAGE_IRC_PAIRING_RECEIPT=1` on an authorized node.
+Each pilot caller can then run the existing read-only `list_rooms` tool.
+Its own native OAuth session receives an additive `irc_pairing_receipt` with
+the seat and a purpose-separated SHA-256 fingerprint of the admitted grant.
+The raw grant ID and token are not returned. The legacy key door, local
+operator calls and other OAuth clients receive no receipt. If an expected
+seat does not receive the field, do not select a grant by date or client alone.
+
+The operator matches the fingerprint against their local, authoritative
+inventory of live grants for that exact client. The fingerprint input is
+`cogos-stage-irc-pairing/v1`, one NUL byte, then the grant ID. Require one
+exact match per authenticated caller and check that the paired-device approval
+is still valid. Use the matched raw IDs only in the operator-managed 0600
+IRC configuration. Disable the receipt flag after pairing. The receipt is
+not accepted by any authorization or IRC send endpoint. An app that does
+not list the two IRC tools still needs its own approved catalog refresh.
