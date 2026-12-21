@@ -11,6 +11,8 @@
 //   - MCPToolSetStage: a named allow-list for external seats (the Stage
 //     connector). It lists the Stage tools the kernel implements natively
 //     (mcp_stage_tools.go); the rest are still only on the Python Stage.
+//   - MCPToolSetIRC: only the private-channel read and send tools. No
+//     listener selects this set yet. A tool set never grants a channel.
 //   - Any other name, "operator" included: no tools and no resources (fail
 //     closed).
 //
@@ -49,6 +51,10 @@ type MCPToolSet string
 // supply or influence ever reaches the full catalog.
 const MCPToolSetStage MCPToolSet = "stage"
 
+// MCPToolSetIRC limits discovery and dispatch to IRC, independent of the
+// authenticated client, channel grant, and delivery checks inside the handlers.
+const MCPToolSetIRC MCPToolSet = "irc"
+
 // defaultMCPToolSetAllow returns the allow-list of each named set.
 // A name listed here is served only if it was registered through
 // addScopedTool; an unrecognised set name is not a key here and gets no
@@ -63,6 +69,7 @@ func defaultMCPToolSetAllow() map[MCPToolSet]map[string]bool {
 	}
 	return map[MCPToolSet]map[string]bool{
 		MCPToolSetStage: stage,
+		MCPToolSetIRC:   {"irc_sync": true, "irc_send": true},
 	}
 }
 
