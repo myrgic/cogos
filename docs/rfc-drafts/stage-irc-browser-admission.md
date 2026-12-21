@@ -1,9 +1,9 @@
 # Owner-only IRC browser admission
 
-**Proposal, not a deployed or implemented consent flow.** This follows the
-owner-only relay in #842 and the read-only front door in #843. Paired owners
-still see “IRC is not available on this screen yet.” Do not wire an approve
-button to the preflight until the protected application consumes the grant.
+**Pilot candidate, not deployed.** This follows the owner-only relay in #842
+and the read-only front door in #843. The candidate implements temporary
+browser consent and its native consumer together (see the last section).
+The durable lifecycle below remains a proposal.
 
 ## Why a new narrow record
 
@@ -92,3 +92,23 @@ a guarded capability.
   another unique line from the peer; verify both are observed once in Stage
   under the correct identities. A transport delivery response alone isn't
   proof of the round trip. Turn off the pilot if any prerequisite fails.
+
+## Temporary pilot implementation
+
+The current candidate deliberately uses **no durable browser authority**:
+admission is in memory on the opted-in listener, expires after one hour, and
+does not survive listener restart. The page says so. This is narrower than
+the persisted lifecycle above. Read-only is the default; posting requires
+an explicit checkbox and a fresh one-use proof when sending. A verified IRC
+receipt is distinct from being approved to send. No background/automatic
+retries. Both read and send use the configured provider and native send
+journal, not the standalone Stage Web renderer.
+
+Only with `upstream: none`, `native_doors: true`, `app_landing: true`,
+`irc_browser: true`, and the listener's canonical HTTPS DNS hostname can
+the native app be served. It additionally requires #842's explicit
+owner-only backend, a live exact Stage Web relay grant and trusted owner
+screen, and remains off in the checked-in config. The next deployment
+decision, after formal review, is whether this temporary, device-local
+permission is right for the private phone pilot. Do not treat this as
+approval for durable browser grants, public routing or inviting anyone.

@@ -226,6 +226,7 @@ type StageUIConfig struct {
 	// AppLanding enables the public root and owner-only IRC preflight on this
 	// native, no-upstream listener. Does not enable the relay or grant access.
 	AppLanding   bool
+	IRCBrowser   bool // temporary owner-only browser admission; off unless explicitly enabled
 	appFrontDoor http.Handler
 
 	// Supervise, when enabled, makes the kernel start and keep the Python
@@ -336,6 +337,7 @@ type stageUISection struct {
 	ConnectorActor string                    `yaml:"connector_actor"`
 	NativeDoors    bool                      `yaml:"native_doors"`
 	AppLanding     *bool                     `yaml:"app_landing"`
+	IRCBrowser     *bool                     `yaml:"irc_browser"`
 	Supervise      *stageUISupervisorSection `yaml:"supervise"`
 }
 
@@ -379,6 +381,9 @@ func applyStageUISection(cfg *Config, s *stageUISection) {
 	}
 	if s.ConnectorAuth != "" {
 		cfg.StageUI.ConnectorAuth = s.ConnectorAuth
+	}
+	if s.IRCBrowser != nil {
+		cfg.StageUI.IRCBrowser = *s.IRCBrowser
 	}
 	if s.AppLanding != nil {
 		cfg.StageUI.AppLanding = *s.AppLanding
@@ -712,7 +717,7 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		// The app front door is an exact, per-listener opt-in. It handles no
 		// other path, never consumes a legacy upstream root, and never dials.
 		if noUpstream && c.NativeDoors && c.AppLanding && c.appFrontDoor != nil &&
-			(r.URL.EscapedPath() == "/" || r.URL.EscapedPath() == "/irc") {
+			isStageAppPath(r.URL.EscapedPath(), c.IRCBrowser) {
 			tally.noteKernel(r.URL.Path)
 			c.appFrontDoor.ServeHTTP(w, r)
 			return
@@ -1076,7 +1081,7 @@ func (s *Server) startStageUIPrimary() {
 	c.grants = func() *IdentityGrantRegistry { return s.identityGrants }
 	c.oauthPublic = s.oauthPublicHandler
 	c.oauthNativeConsent = s.nativeConsentOn
-	c.appFrontDoor = http.HandlerFunc(s.serveStageAppFrontDoor)
+	c.appFrontDoor = s.stageAppHandler(c)
 	c.approvalPublic = s.approvalPublicHandler
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }

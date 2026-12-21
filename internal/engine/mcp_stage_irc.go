@@ -119,6 +119,10 @@ func (s *stageIRC) sync(ctx context.Context, _ *mcp.CallToolRequest, in ircSyncI
 	if !ok {
 		return nil, ircSyncOutput{}, ircrelay.ErrDenied
 	}
+	return s.syncSeat(ctx, seat, in)
+}
+
+func (s *stageIRC) syncSeat(ctx context.Context, seat stageIRCSeat, in ircSyncInput) (*mcp.CallToolResult, ircSyncOutput, error) {
 	history, err := seat.client.Sync(ctx, in.Channel, in.Cursor)
 	if err != nil {
 		if errors.Is(err, ircrelay.ErrInvalid) {
@@ -134,11 +138,17 @@ func (s *stageIRC) send(ctx context.Context, _ *mcp.CallToolRequest, in ircSendI
 	if !ok {
 		return nil, ircSendOutput{}, ircrelay.ErrDenied
 	}
+	return s.sendSeat(ctx, seat, in, func() bool {
+		current, ok := s.authorize(ctx, in.Channel)
+		return ok && current.grantID == seat.grantID
+	})
+}
+
+func (s *stageIRC) sendSeat(ctx context.Context, seat stageIRCSeat, in ircSendInput, authorize func() bool) (*mcp.CallToolResult, ircSendOutput, error) {
 	who := ircrelay.Identity{Principal: oauthActor, Seat: seat.name}
 	relay := ircrelay.Relay{Channel: stageIRCChannel, Journal: s.journal, Transport: seat.client,
-		MaySend: func(ctx context.Context, actor ircrelay.Identity, channel string) bool {
-			current, ok := s.authorize(ctx, channel)
-			return ok && actor == who && current.grantID == seat.grantID
+		MaySend: func(_ context.Context, actor ircrelay.Identity, channel string) bool {
+			return actor == who && channel == stageIRCChannel && authorize()
 		},
 	}
 	receipt, err := relay.Send(ctx, who, in.Channel, in.RequestID, in.Text)
