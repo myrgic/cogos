@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
@@ -96,6 +98,9 @@ func TestStageIRCRequiresExactClientAndGrantForEachIdentity(t *testing.T) {
 func TestStageIRCToolsRegisterAndFailClosedWhenUnconfigured(t *testing.T) {
 	t.Setenv("COG_STAGE_IRC_CONFIG", "")
 	m, _ := newToolSetTestServer(t)
+	if m.stageIRC != nil {
+		t.Fatal("unconfigured server retained an IRC backend")
+	}
 	srv := serveWithToolSets(t, m)
 	client := connectAs(t, srv.URL, strp(string(MCPToolSetStage)))
 	for _, name := range []string{"irc_sync", "irc_send"} {
@@ -107,5 +112,44 @@ func TestStageIRCToolsRegisterAndFailClosedWhenUnconfigured(t *testing.T) {
 		if err != nil || !result.IsError || probeResultText(result) != ircrelay.ErrDenied.Error() {
 			t.Fatalf("unconfigured %s: %+v %v", name, result, err)
 		}
+	}
+}
+
+// Configuration loads one native provider and retains it for the lifetime of
+// the server. No fixture here dials an IRC service.
+func TestStageIRCRetainsConfiguredProvider(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "relay.json")
+	testCA := newFakeCIMDHost(t).srv.Certificate()
+	conf := map[string]any{
+		"address": "127.0.0.1:1", "server_name": testCIMDHost,
+		"ca_cert_pem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: testCA.Raw})),
+		"journal_dir": filepath.Join(dir, "journal"),
+		"chaz":        stageIRCLogin{GrantID: "fixture-chaz", Password: "test-only-chaz"},
+		"cogdot":      stageIRCLogin{GrantID: "fixture-cogdot", Password: "test-only-cogdot"},
+	}
+	raw, err := json.Marshal(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COG_STAGE_IRC_CONFIG", path)
+	m, _ := newToolSetTestServer(t)
+	provider := m.stageIRC
+	if provider == nil {
+		t.Fatal("configured provider was not retained")
+	}
+	journal, ok := provider.journal.(ircrelay.LocalJournal)
+	if !ok || journal.Dir != conf["journal_dir"] {
+		t.Fatal("configured journal was not retained")
+	}
+	if seat, ok := provider.authorize(t.Context(), stageIRCChannel); ok || seat.client != nil {
+		t.Fatal("presence of the provider granted authority")
+	}
+	p := stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthStageWebClient, GrantID: "fixture-chaz"}
+	if seat, ok := provider.authorize(withStageOAuthGrant(t.Context(), p), stageIRCChannel); !ok || seat.name != "Chaz" {
+		t.Fatal("exact configured seat was not retained")
 	}
 }
