@@ -56,6 +56,12 @@ type MCPServer struct {
 	cogdocSvc       *CogDocService
 	agentController AgentController // optional; nil when the kernel has no live agent
 
+	// stageIRC is the optional native IRC provider loaded once while building
+	// the Stage tools. Retaining the exact instance keeps a future app
+	// consumer on the same clients and send journal; possession of this
+	// provider is not an authorization decision.
+	stageIRC *stageIRC
+
 	// Session management backends (see SetSessionsBackend). Optional —
 	// NewMCPServer without a live HTTP server skips wiring and the
 	// session tools return a graceful "not configured" error.
