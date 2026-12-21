@@ -21,12 +21,13 @@ type stageIRCLogin struct {
 }
 
 type stageIRCConfig struct {
-	Address    string        `json:"address"`
-	ServerName string        `json:"server_name"`
-	CACertPEM  string        `json:"ca_cert_pem"`
-	JournalDir string        `json:"journal_dir"`
-	Chaz       stageIRCLogin `json:"chaz"`
-	CogDot     stageIRCLogin `json:"cogdot"`
+	Address    string         `json:"address"`
+	ServerName string         `json:"server_name"`
+	CACertPEM  string         `json:"ca_cert_pem"`
+	JournalDir string         `json:"journal_dir"`
+	OwnerOnly  bool           `json:"owner_only,omitempty"`
+	Chaz       stageIRCLogin  `json:"chaz"`
+	CogDot     *stageIRCLogin `json:"cogdot,omitempty"`
 }
 
 type stageIRCClient interface {
@@ -62,22 +63,32 @@ func loadStageIRC(path string) (*stageIRC, error) {
 	if err := d.Decode(&config); err != nil || d.Decode(new(any)) != io.EOF {
 		return nil, bad
 	}
-	if config.Chaz.GrantID == "" || config.CogDot.GrantID == "" || config.Chaz.GrantID == config.CogDot.GrantID ||
-		config.Chaz.Password == config.CogDot.Password || !filepath.IsAbs(config.JournalDir) {
+	if config.Chaz.GrantID == "" || !filepath.IsAbs(config.JournalDir) {
+		return nil, bad
+	}
+	if config.OwnerOnly {
+		if config.CogDot != nil {
+			return nil, bad
+		}
+	} else if config.CogDot == nil || config.CogDot.GrantID == "" || config.Chaz.GrantID == config.CogDot.GrantID ||
+		config.Chaz.Password == config.CogDot.Password {
 		return nil, bad
 	}
 	chaz, err := ircrelay.NewClient(config.Address, config.ServerName, []byte(config.CACertPEM), "Chaz", config.Chaz.Password)
 	if err != nil {
 		return nil, bad
 	}
-	dot, err := ircrelay.NewClient(config.Address, config.ServerName, []byte(config.CACertPEM), "CogDot", config.CogDot.Password)
-	if err != nil {
-		return nil, bad
-	}
-	return &stageIRC{journal: ircrelay.LocalJournal{Dir: config.JournalDir}, seats: map[string]stageIRCSeat{
+	seats := map[string]stageIRCSeat{
 		stageOAuthStageWebClient: {grantID: config.Chaz.GrantID, name: "Chaz", client: chaz},
-		stageOAuthDotClient:      {grantID: config.CogDot.GrantID, name: "CogDot", client: dot},
-	}}, nil
+	}
+	if !config.OwnerOnly {
+		dot, err := ircrelay.NewClient(config.Address, config.ServerName, []byte(config.CACertPEM), "CogDot", config.CogDot.Password)
+		if err != nil {
+			return nil, bad
+		}
+		seats[stageOAuthDotClient] = stageIRCSeat{grantID: config.CogDot.GrantID, name: "CogDot", client: dot}
+	}
+	return &stageIRC{journal: ircrelay.LocalJournal{Dir: config.JournalDir}, seats: seats}, nil
 }
 
 func (s *stageIRC) authorize(ctx context.Context, channel string) (stageIRCSeat, bool) {
