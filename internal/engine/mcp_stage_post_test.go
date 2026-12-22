@@ -76,6 +76,7 @@ func (f fakeBindings) ResolveStageBinding(_ context.Context, id string) (StageBi
 type fakeTurner struct {
 	mu    sync.Mutex
 	items []StageTurnItem
+	done  map[string]bool // message ids whose turn finish() ended
 	busy  atomic.Bool
 	err   error
 }
@@ -90,6 +91,24 @@ func (f *fakeTurner) QueueFrontTurn(_ context.Context, it StageTurnItem) error {
 	return nil
 }
 func (f *fakeTurner) FrontBusy(string) bool { return f.busy.Load() }
+func (f *fakeTurner) FrontTurnPending(roomID, mid string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, it := range f.items {
+		if it.RoomID == roomID && it.MessageID == mid {
+			return !f.done[mid]
+		}
+	}
+	return false
+}
+func (f *fakeTurner) finish(mid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.done == nil {
+		f.done = map[string]bool{}
+	}
+	f.done[mid] = true
+}
 func (f *fakeTurner) queued() []StageTurnItem {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -465,7 +484,7 @@ func TestStagePostTurnNoneRecordsWithoutATurn(t *testing.T) {
 	}
 }
 
-func TestStagePostReplyQueuesTurnAndAwaitInfersCompletion(t *testing.T) {
+func TestStagePostReplyQueuesTurnAndAwaitFollowsIt(t *testing.T) {
 	f := newStagePostFixture(t, true)
 	out := f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "what's next?"})
 	rid, _ := out["run_id"].(string)
@@ -482,32 +501,37 @@ func TestStagePostReplyQueuesTurnAndAwaitInfersCompletion(t *testing.T) {
 		t.Fatalf("lines = %d, want 1", n)
 	}
 
-	// Not yet seen busy: still running (the queue has not reached it).
-	a := f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 0.01})
-	if a["state"] != "running" || a["run_id"] != rid || a["cursor"] == nil {
-		t.Fatalf("await before the turn = %v", a)
+	await := func(rid any, timeout float64) map[string]any {
+		return f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": timeout})
 	}
-	// Idle again without ever being seen busy: still running, never falsely done.
-	if a := f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 0.01}); a["state"] != "running" {
-		t.Fatalf("await, never busy = %v", a)
-	}
-	f.turner.busy.Store(true)
-	if a := f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 0.01}); a["state"] != "running" {
-		t.Fatalf("await, busy = %v", a)
+	// Queued behind something else, whether the front reads idle or busy.
+	for _, busy := range []bool{false, true, false} {
+		f.turner.busy.Store(busy)
+		if a := await(rid, 0.01); a["state"] != "running" || a["run_id"] != rid || a["cursor"] == nil {
+			t.Fatalf("await while the turn is queued, busy=%v = %v", busy, a)
+		}
 	}
 	// The turn ends while await_run is blocked: it returns done within a poll.
-	go func() { time.Sleep(200 * time.Millisecond); f.turner.busy.Store(false) }()
+	mid := q[0].MessageID
+	go func() { time.Sleep(200 * time.Millisecond); f.turner.finish(mid) }()
 	start := time.Now()
-	if a := f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 10}); a["state"] != "done" {
-		t.Fatalf("await after idle = %v", a)
+	if a := await(rid, 10); a["state"] != "done" {
+		t.Fatalf("await after the turn = %v", a)
 	}
 	if el := time.Since(start); el > 3*time.Second {
-		t.Fatalf("await took %v after the front went idle", el)
+		t.Fatalf("await took %v after the turn ended", el)
 	}
 	// Done stays done even if the front is busy again with something else.
 	f.turner.busy.Store(true)
-	if a := f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 0.01}); a["state"] != "done" {
+	if a := await(rid, 0.01); a["state"] != "done" {
 		t.Fatalf("a done run reverted: %v", a)
+	}
+	// A turn already over by the first look, with the front never seen busy.
+	f.turner.busy.Store(false)
+	quick := f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "quick one"})
+	f.turner.finish(quick["message_id"].(string))
+	if a := await(quick["run_id"], 0.01); a["state"] != "done" {
+		t.Fatalf("await on a turn that ended before the first poll = %v", a)
 	}
 }
 
@@ -758,11 +782,11 @@ func TestStagePostTurnerFailure(t *testing.T) {
 }
 
 func TestStageFrontRunsCapAndGC(t *testing.T) {
+	over := func(string, string) bool { return false }
 	now := time.Unix(1_000_000, 0)
 	r := newStageFrontRuns(func() time.Time { return now })
 	first := r.begin("room", "m-1")
-	r.state("room", first, true)
-	r.state("room", first, false) // ended
+	r.state("room", first, over) // ended
 	for i := 0; i < stageFrontRunMax-1; i++ {
 		now = now.Add(time.Second)
 		r.begin("room", "m")
@@ -776,8 +800,7 @@ func TestStageFrontRunsCapAndGC(t *testing.T) {
 		t.Errorf("runs = %d, want %d", n, stageFrontRunMax)
 	}
 	old := r.begin("other", "m")
-	r.state("other", old, true)
-	r.state("other", old, false)
+	r.state("other", old, over)
 	running := r.begin("other", "m")
 	now = now.Add(2 * time.Hour)
 	r.gc("other")
