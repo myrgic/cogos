@@ -8,11 +8,22 @@ import (
 )
 
 // The live gate's names, as .github/workflows/pr-review.yml publishes them.
+// Its publish step authenticates with GITHUB_TOKEN, so the review's author is
+// github-actions[bot] and the check run's app is github-actions.
 const (
 	CogReviewCheck  = "cog-review"
 	CogReviewAuthor = "github-actions[bot]"
+	CogReviewApp    = "github-actions"
 	cogReviewMarker = "<!-- cog-review:v1"
 )
+
+// PairWindow bounds how long after a review its check run may complete and
+// still count as the same gate run. pr-review.yml's publish step submits the
+// review first and creates the already-completed cog-review check run in the
+// next API call, so in one run the review's submitted_at is at or before the
+// check's completed_at, seconds apart. The window leaves room for a slow API
+// call, and no more.
+const PairWindow = 5 * time.Minute
 
 // CheckRun is the part of a GitHub check run this reader uses, in the shape
 // GET /repos/{owner}/{repo}/commits/{sha}/check-runs returns.
@@ -22,6 +33,9 @@ type CheckRun struct {
 	Status      string    `json:"status"`
 	Conclusion  string    `json:"conclusion"`
 	CompletedAt time.Time `json:"completed_at"`
+	App         struct {
+		Slug string `json:"slug"`
+	} `json:"app"`
 }
 
 // Review is the part of a GitHub pull request review this reader uses, in
@@ -35,10 +49,20 @@ type Review struct {
 }
 
 // GitHubInput is everything FromGitHub needs about one head.
+//
+// The caller must paginate: GitHub returns check runs and reviews a page at a
+// time, and a newer verdict can sit on a page the caller never fetched. The
+// caller sets CheckRunsComplete and ReviewsComplete only once it has read
+// every page of that list. FromGitHub cannot tell a short list from a cut one,
+// so it reads anything not marked complete as unreviewed.
 type GitHubInput struct {
 	Head      string
 	CheckRuns []CheckRun
 	Reviews   []Review
+	// CheckRunsComplete says CheckRuns holds every check run on Head.
+	CheckRunsComplete bool
+	// ReviewsComplete says Reviews holds every review on the pull request.
+	ReviewsComplete bool
 	// Model is the reviewer model the gate is configured with
 	// (vars.COG_REVIEW_MODEL). The gate's own output does not name it.
 	Model string
@@ -49,10 +73,14 @@ type GitHubInput struct {
 // FromGitHub reads the live cog-review gate's verdict on exactly in.Head.
 //
 // It trusts only what pr-review.yml says is unforgeable: the cog-review check
-// run on that head, and reviews by github-actions[bot] pinned to that head.
-// The marker JSON in a review body is display data and is used for evidence
-// only, never for the verdict. Anything inconsistent or missing reads as
-// COMMENT with provenance unreviewed, never as APPROVE.
+// run that the github-actions app posted on that head, and reviews by
+// github-actions[bot] pinned to that head. The latest such review and the
+// latest such check must come from the same gate run: the review submitted
+// at or before the check completed, within PairWindow, with the review's
+// marker naming the same verdict and head. The pairing can only take a
+// verdict away, never give one. The marker's findings are evidence only.
+// Anything inconsistent, missing or incomplete reads as COMMENT with
+// provenance unreviewed, never as APPROVE.
 func FromGitHub(in GitHubInput) Record {
 	head := NormalizeHead(in.Head)
 	rec := Record{
@@ -67,23 +95,30 @@ func FromGitHub(in GitHubInput) Record {
 		Harness:        "github-actions/cog-review",
 		Scope:          "pr",
 		Provenance:     Unreviewed,
+		At:             time.Unix(0, 0).UTC(),
 		AuthorFamily:   in.AuthorFamily,
 		ReviewerFamily: family(in.Model),
+	}
+	if !in.CheckRunsComplete || !in.ReviewsComplete {
+		// A page the caller never read may hold a newer verdict.
+		return rec.Normalize()
 	}
 
 	check, ok := latestCheck(in.CheckRuns, head)
 	if !ok {
-		rec.At = time.Unix(0, 0).UTC()
-		return rec
+		return rec.Normalize()
 	}
-	rec.At = check.CompletedAt.UTC()
-	if rec.At.IsZero() {
-		rec.At = time.Unix(0, 0).UTC()
+	if !check.CompletedAt.IsZero() {
+		rec.At = check.CompletedAt.UTC()
 	}
 	review, hasReview := latestReview(in.Reviews, head)
+	// A review that is not from the same run as the check says nothing
+	// about the check's verdict; drop it, which can only deny.
+	hasReview = hasReview && sameRun(review, check, head)
 	if hasReview {
 		rec.Evidence = markerFindings(review.Body)
-		if review.SubmittedAt.After(rec.At) {
+		// Freshness runs from the older of the two times.
+		if review.SubmittedAt.Before(check.CompletedAt) {
 			rec.At = review.SubmittedAt.UTC()
 		}
 	}
@@ -110,20 +145,45 @@ func FromGitHub(in GitHubInput) Record {
 	return rec.Normalize()
 }
 
+// sameRun reports whether review and check were published by one run of
+// pr-review.yml's publish step: the review first, the check after it within
+// PairWindow, and the review's marker naming the verdict its state stands
+// for, on head.
+func sameRun(r Review, c CheckRun, head string) bool {
+	if r.SubmittedAt.IsZero() || c.CompletedAt.IsZero() {
+		return false
+	}
+	gap := c.CompletedAt.Sub(r.SubmittedAt)
+	if gap < 0 || gap > PairWindow {
+		return false
+	}
+	verdict, markerHead, ok := markerVerdict(r.Body)
+	if !ok || NormalizeHead(markerHead) != head {
+		return false
+	}
+	want := map[string]string{"APPROVED": "approve", "CHANGES_REQUESTED": "request_changes", "COMMENTED": "comment"}[r.State]
+	return want != "" && verdict == want
+}
+
+// latestCheck picks the newest completed cog-review check run the
+// github-actions app posted on head. On equal completion times the later
+// item in input order wins.
 func latestCheck(runs []CheckRun, head string) (CheckRun, bool) {
 	var best CheckRun
 	found := false
 	for _, c := range runs {
-		if c.Name != CogReviewCheck || NormalizeHead(c.HeadSHA) != head || c.Status != "completed" {
+		if c.Name != CogReviewCheck || c.App.Slug != CogReviewApp || NormalizeHead(c.HeadSHA) != head || c.Status != "completed" {
 			continue
 		}
-		if !found || c.CompletedAt.After(best.CompletedAt) {
+		if !found || !c.CompletedAt.Before(best.CompletedAt) {
 			best, found = c, true
 		}
 	}
 	return best, found
 }
 
+// latestReview picks the newest github-actions[bot] review pinned to head.
+// On equal submission times the later item in input order wins.
 func latestReview(reviews []Review, head string) (Review, bool) {
 	var best Review
 	found := false
@@ -136,23 +196,49 @@ func latestReview(reviews []Review, head string) (Review, bool) {
 		default:
 			continue
 		}
-		if !found || r.SubmittedAt.After(best.SubmittedAt) {
+		if !found || !r.SubmittedAt.Before(best.SubmittedAt) {
 			best, found = r, true
 		}
 	}
 	return best, found
 }
 
-// markerFindings reads the findings from the cog-review marker at the end of
-// a review body. A missing or malformed marker gives no findings.
-func markerFindings(body string) []Finding {
+// markerJSON returns the JSON inside the cog-review marker at the end of a
+// review body.
+func markerJSON(body string) ([]byte, bool) {
 	i := strings.LastIndex(body, cogReviewMarker)
 	if i < 0 {
-		return []Finding{}
+		return nil, false
 	}
 	rest := strings.TrimSpace(body[i+len(cogReviewMarker):])
 	j := strings.LastIndex(rest, "-->")
 	if j < 0 {
+		return nil, false
+	}
+	return []byte(strings.TrimSpace(rest[:j])), true
+}
+
+// markerVerdict reads the verdict and head_sha from the cog-review marker.
+func markerVerdict(body string) (verdict, head string, ok bool) {
+	raw, ok := markerJSON(body)
+	if !ok {
+		return "", "", false
+	}
+	var m struct {
+		Verdict string `json:"verdict"`
+		HeadSHA string `json:"head_sha"`
+	}
+	if json.Unmarshal(raw, &m) != nil || m.Verdict == "" {
+		return "", "", false
+	}
+	return m.Verdict, m.HeadSHA, true
+}
+
+// markerFindings reads the findings from the cog-review marker at the end of
+// a review body. A missing or malformed marker gives no findings.
+func markerFindings(body string) []Finding {
+	raw, ok := markerJSON(body)
+	if !ok {
 		return []Finding{}
 	}
 	var m struct {
@@ -163,7 +249,7 @@ func markerFindings(body string) []Finding {
 			Scenario string `json:"scenario"`
 		} `json:"findings"`
 	}
-	if json.Unmarshal([]byte(strings.TrimSpace(rest[:j])), &m) != nil {
+	if json.Unmarshal(raw, &m) != nil {
 		return []Finding{}
 	}
 	out := make([]Finding, 0, len(m.Findings))

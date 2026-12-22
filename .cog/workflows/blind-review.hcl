@@ -44,6 +44,7 @@ workflow "blind-review" {
   }
   step "escalate" {
     uses     = "review/escalate"
+    needs    = ["combine"]
     when     = "combine.flagged"
     reviewer = "opus"
   }

@@ -174,11 +174,19 @@ func TestPassesFailsClosed(t *testing.T) {
 	}
 }
 
-func TestMechanicalProvenancePasses(t *testing.T) {
+func TestMechanicalProvenanceDoesNotPass(t *testing.T) {
 	r := localRecord()
 	r.Provenance = FromMechanical
-	if !Passes(r, headA, time.Hour, now) {
-		t.Fatal("a mechanical approve did not pass")
+	r.Model, r.Reviewers = "", nil
+	if r.Validate() != nil {
+		t.Fatalf("mechanical record refused: %v", r.Validate())
+	}
+	if Passes(r, headA, time.Hour, now) {
+		t.Fatal("a mechanical-only approve with no reviewer passed")
+	}
+	r.Model = model
+	if Passes(r, headA, time.Hour, now) {
+		t.Fatal("a mechanical approve passed because it named a model")
 	}
 }
 
@@ -205,6 +213,17 @@ func TestFromLocalRefuses(t *testing.T) {
 		"no evidence":  []byte(strings.Replace(string(mustJSON(t, base)), `"evidence":[],`, ``, 1)),
 		"unrated":      mustJSON(t, func() Record { r := base; r.Evidence = []Finding{{Issue: "x"}}; return r }()),
 		"bad head":     mustJSON(t, func() Record { r := base; r.Head = "deadbeef"; return r }()),
+		"trailing }":   append(mustJSON(t, base), '}'),
+		"trailing ]]":  append(mustJSON(t, base), []byte("]]")...),
+		"duplicate key": []byte(strings.Replace(string(mustJSON(t, base)), `"verdict":"APPROVE"`,
+			`"verdict":"REQUEST_CHANGES","verdict":"APPROVE"`, 1)),
+		"duplicate nested key": []byte(strings.Replace(string(mustJSON(t, base)), `"evidence":[]`,
+			`"evidence":[{"issue":"x","severity":"major","severity":"nit"}]`, 1)),
+		"case-mismatched key": []byte(strings.Replace(string(mustJSON(t, base)), `"verdict"`, `"Verdict"`, 1)),
+		"case-mismatched nested key": []byte(strings.Replace(string(mustJSON(t, base)), `"evidence":[]`,
+			`"evidence":[{"Issue":"x","severity":"nit"}]`, 1)),
+		"object in a string list": []byte(strings.Replace(string(mustJSON(t, base)), `"reviewers":[`,
+			`"reviewers":[{"a":1},`, 1)),
 	}
 	for name, raw := range cases {
 		if _, err := FromLocal(raw); err == nil {
@@ -214,7 +233,20 @@ func TestFromLocalRefuses(t *testing.T) {
 }
 
 func check(conclusion, head string, at time.Time) CheckRun {
-	return CheckRun{Name: CogReviewCheck, HeadSHA: head, Status: "completed", Conclusion: conclusion, CompletedAt: at}
+	c := CheckRun{Name: CogReviewCheck, HeadSHA: head, Status: "completed", Conclusion: conclusion, CompletedAt: at}
+	c.App.Slug = CogReviewApp
+	return c
+}
+
+// marker is a review body as pr-review.yml's publish step writes it.
+func marker(verdict, head string) string {
+	return "### cog-review\n\nsummary\n\n<!-- cog-review:v1 {\"verdict\":\"" + verdict + "\",\"head_sha\":\"" + head + "\",\"findings\":[],\"unverified_notes\":[]} -->"
+}
+
+// complete marks both lists as fully paginated, as a correct caller would.
+func complete(in GitHubInput) GitHubInput {
+	in.CheckRunsComplete, in.ReviewsComplete = true, true
+	return in
 }
 
 func review(state, head, login string, at time.Time, body string) Review {
@@ -223,16 +255,16 @@ func review(state, head, login string, at time.Time, body string) Review {
 	return r
 }
 
-const markerBody = "### cog-review\n\nlooks fine\n\n<!-- cog-review:v1 {\"verdict\":\"approve\",\"head_sha\":\"x\",\"findings\":[{\"file\":\"a.go\",\"line\":\"12\",\"issue\":\"nit\",\"scenario\":\"s\"}],\"unverified_notes\":[]} -->"
+const markerBody = "### cog-review\n\nlooks fine\n\n<!-- cog-review:v1 {\"verdict\":\"approve\",\"head_sha\":\"" + headA + "\",\"findings\":[{\"file\":\"a.go\",\"line\":\"12\",\"issue\":\"nit\",\"scenario\":\"s\"}],\"unverified_notes\":[]} -->"
 
 func TestFromGitHubApprove(t *testing.T) {
 	at := now.Add(-10 * time.Minute)
-	r := FromGitHub(GitHubInput{
+	r := FromGitHub(complete(GitHubInput{
 		Head:      headA,
 		CheckRuns: []CheckRun{check("success", headA, at)},
 		Reviews:   []Review{review("APPROVED", headA, CogReviewAuthor, at, markerBody)},
 		Model:     model, AuthorFamily: "claude",
-	})
+	}))
 	if r.Verdict != Approve || r.Provenance != FromReviewer || r.Model != model {
 		t.Fatalf("got %+v", r)
 	}
@@ -253,23 +285,26 @@ func TestFromGitHubApprove(t *testing.T) {
 func TestFromGitHubFailsClosed(t *testing.T) {
 	at := now.Add(-10 * time.Minute)
 	ok := check("success", headA, at)
-	appr := review("APPROVED", headA, CogReviewAuthor, at, "")
+	appr := review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))
 	cases := map[string]GitHubInput{
 		"no check":             {Head: headA, Reviews: []Review{appr}, Model: model},
 		"check on other head":  {Head: headA, CheckRuns: []CheckRun{check("success", headB, at)}, Reviews: []Review{appr}, Model: model},
 		"check not completed":  {Head: headA, CheckRuns: []CheckRun{{Name: CogReviewCheck, HeadSHA: headA, Status: "in_progress", Conclusion: "success"}}, Reviews: []Review{appr}, Model: model},
 		"other check name":     {Head: headA, CheckRuns: []CheckRun{{Name: "mechanical", HeadSHA: headA, Status: "completed", Conclusion: "success", CompletedAt: at}}, Reviews: []Review{appr}, Model: model},
 		"success no review":    {Head: headA, CheckRuns: []CheckRun{ok}, Model: model},
-		"review by a person":   {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{review("APPROVED", headA, "someone", at, "")}, Model: model},
-		"review on other head": {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{review("APPROVED", headB, CogReviewAuthor, at, "")}, Model: model},
+		"review by a person":   {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{review("APPROVED", headA, "someone", at, marker("approve", headA))}, Model: model},
+		"review on other head": {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{review("APPROVED", headB, CogReviewAuthor, at, marker("approve", headA))}, Model: model},
 		"failure with approve": {Head: headA, CheckRuns: []CheckRun{check("failure", headA, at)}, Reviews: []Review{appr}, Model: model},
-		"success with changes": {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, "")}, Model: model},
+		"success with changes": {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))}, Model: model},
 		"unnamed model":        {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{appr}},
 		"neutral check":        {Head: headA, CheckRuns: []CheckRun{check("neutral", headA, at)}, Reviews: []Review{appr}, Model: model},
-		"dismissed review":     {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{review("DISMISSED", headA, CogReviewAuthor, at, "")}, Model: model},
+		"dismissed review":     {Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{review("DISMISSED", headA, CogReviewAuthor, at, marker("approve", headA))}, Model: model},
+	}
+	if r := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{ok}, Reviews: []Review{appr}, Model: model})); r.Verdict != Approve {
+		t.Fatalf("control: a clean pair did not approve: %+v", r)
 	}
 	for name, in := range cases {
-		r := FromGitHub(in)
+		r := FromGitHub(complete(in))
 		if r.Verdict == Approve || Passes(r, headA, time.Hour, now) {
 			t.Errorf("%s: read as a pass: %+v", name, r)
 		}
@@ -281,24 +316,133 @@ func TestFromGitHubFailsClosed(t *testing.T) {
 
 func TestFromGitHubTakesLatestOnHead(t *testing.T) {
 	early, late := now.Add(-30*time.Minute), now.Add(-5*time.Minute)
-	r := FromGitHub(GitHubInput{
+	r := FromGitHub(complete(GitHubInput{
 		Head:      headA,
 		CheckRuns: []CheckRun{check("success", headA, early), check("failure", headA, late)},
 		Reviews: []Review{
-			review("APPROVED", headA, CogReviewAuthor, early, ""),
-			review("CHANGES_REQUESTED", headA, CogReviewAuthor, late, ""),
+			review("APPROVED", headA, CogReviewAuthor, early, marker("approve", headA)),
+			review("CHANGES_REQUESTED", headA, CogReviewAuthor, late, marker("request_changes", headA)),
 		},
 		Model: model,
-	})
+	}))
 	if r.Verdict != RequestChanges || r.Provenance != FromReviewer {
 		t.Fatalf("latest verdict not used: %+v", r)
 	}
 }
 
 func TestFromGitHubInfraErrorIsUnreviewed(t *testing.T) {
-	r := FromGitHub(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("failure", headA, now)}, Model: model})
+	r := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("failure", headA, now)}, Model: model}))
 	if r.Verdict != Comment || r.Provenance != Unreviewed {
 		t.Fatalf("got %+v", r)
+	}
+}
+
+// The latest check and the latest review are each picked on their own; they
+// count only when they come from the same publish step.
+func TestFromGitHubRequiresOneGateRun(t *testing.T) {
+	at := now.Add(-10 * time.Minute)
+	pass := func(rv Review, ck CheckRun) GitHubInput {
+		return complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{ck}, Reviews: []Review{rv}, Model: model})
+	}
+	appr := review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))
+	if r := FromGitHub(pass(appr, check("success", headA, at.Add(3*time.Second)))); r.Verdict != Approve {
+		t.Fatalf("control: review then check seconds later did not approve: %+v", r)
+	}
+	cases := map[string]GitHubInput{
+		// run 1 approved; run 2's review was lost (fallback comment) but its
+		// check succeeded on a different verdict path.
+		"different runs": complete(GitHubInput{Head: headA,
+			CheckRuns: []CheckRun{check("failure", headA, at.Add(-time.Hour)), check("success", headA, at)},
+			Reviews:   []Review{review("APPROVED", headA, CogReviewAuthor, at.Add(-time.Hour-time.Second), marker("approve", headA))},
+			Model:     model}),
+		"review after check":     pass(review("APPROVED", headA, CogReviewAuthor, at.Add(time.Second), marker("approve", headA)), check("success", headA, at)),
+		"outside window":         pass(review("APPROVED", headA, CogReviewAuthor, at.Add(-PairWindow-time.Second), marker("approve", headA)), check("success", headA, at)),
+		"marker verdict differs": pass(review("APPROVED", headA, CogReviewAuthor, at, marker("request_changes", headA)), check("success", headA, at)),
+		"marker head differs":    pass(review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headB)), check("success", headA, at)),
+		"no marker":              pass(review("APPROVED", headA, CogReviewAuthor, at, "looks good"), check("success", headA, at)),
+		"zero review time":       pass(review("APPROVED", headA, CogReviewAuthor, time.Time{}, marker("approve", headA)), check("success", headA, at)),
+	}
+	for name, in := range cases {
+		r := FromGitHub(in)
+		if r.Verdict != Comment || r.Provenance != Unreviewed || Passes(r, headA, time.Hour, now) {
+			t.Errorf("%s: got %s/%s", name, r.Verdict, r.Provenance)
+		}
+	}
+}
+
+func TestFromGitHubIgnoresChecksFromOtherApps(t *testing.T) {
+	at := now.Add(-10 * time.Minute)
+	for _, slug := range []string{"", "some-other-app"} {
+		c := check("success", headA, at)
+		c.App.Slug = slug
+		r := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{c},
+			Reviews: []Review{review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))}, Model: model}))
+		if r.Verdict == Approve || r.Provenance != Unreviewed {
+			t.Errorf("app %q: got %s/%s", slug, r.Verdict, r.Provenance)
+		}
+	}
+	// A newer success from another app must not shadow the gate's own failure.
+	other := check("success", headA, at.Add(time.Minute))
+	other.App.Slug = "some-other-app"
+	r := FromGitHub(complete(GitHubInput{Head: headA,
+		CheckRuns: []CheckRun{check("failure", headA, at), other},
+		Reviews:   []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))}, Model: model}))
+	if r.Verdict != RequestChanges {
+		t.Fatalf("other app's check displaced the gate's: %+v", r)
+	}
+}
+
+func TestFromGitHubIncompleteListsFailClosed(t *testing.T) {
+	at := now.Add(-10 * time.Minute)
+	in := complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("success", headA, at)},
+		Reviews: []Review{review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))}, Model: model})
+	if FromGitHub(in).Verdict != Approve {
+		t.Fatal("control: complete lists did not approve")
+	}
+	for name, mut := range map[string]func(*GitHubInput){
+		"check runs": func(in *GitHubInput) { in.CheckRunsComplete = false },
+		"reviews":    func(in *GitHubInput) { in.ReviewsComplete = false },
+	} {
+		x := in
+		mut(&x)
+		r := FromGitHub(x)
+		if r.Verdict != Comment || r.Provenance != Unreviewed {
+			t.Errorf("%s not complete: got %s/%s", name, r.Verdict, r.Provenance)
+		}
+		if err := r.Validate(); err != nil {
+			t.Errorf("%s: invalid record: %v", name, err)
+		}
+	}
+}
+
+func TestFromGitHubFreshnessUsesOlderTime(t *testing.T) {
+	reviewed, checked := now.Add(-61*time.Minute), now.Add(-59*time.Minute)
+	r := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("success", headA, checked)},
+		Reviews: []Review{review("APPROVED", headA, CogReviewAuthor, reviewed, marker("approve", headA))}, Model: model}))
+	if r.Verdict != Approve || !r.At.Equal(reviewed) {
+		t.Fatalf("at %v, want the review's %v (%s)", r.At, reviewed, r.Verdict)
+	}
+	if Passes(r, headA, time.Hour, now) {
+		t.Fatal("a review older than max age passed on its check's newer time")
+	}
+}
+
+func TestFromGitHubTiesPreferLaterItem(t *testing.T) {
+	at := now.Add(-10 * time.Minute)
+	r := FromGitHub(complete(GitHubInput{Head: headA,
+		CheckRuns: []CheckRun{check("success", headA, at), check("failure", headA, at)},
+		Reviews:   []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))}, Model: model}))
+	if r.Verdict != RequestChanges {
+		t.Errorf("check tie: earlier item kept: %+v", r)
+	}
+	r = FromGitHub(complete(GitHubInput{Head: headA,
+		CheckRuns: []CheckRun{check("failure", headA, at)},
+		Reviews: []Review{
+			review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA)),
+			review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA)),
+		}, Model: model}))
+	if r.Verdict != RequestChanges {
+		t.Errorf("review tie: earlier item kept: %+v", r)
 	}
 }
 
@@ -316,7 +460,7 @@ func TestMarkerFindingsMalformed(t *testing.T) {
 
 func TestCompare(t *testing.T) {
 	at := now.Add(-10 * time.Minute)
-	gh := FromGitHub(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("success", headA, at)}, Reviews: []Review{review("APPROVED", headA, CogReviewAuthor, at, "")}, Model: model})
+	gh := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("success", headA, at)}, Reviews: []Review{review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))}, Model: model}))
 	local := localRecord()
 	c := Compare(strings.ToUpper(headA), []Record{local, gh}, time.Hour, now)
 	if !c.Agree || c.Head != headA || len(c.Results) != 2 || c.Status != Status {
@@ -333,6 +477,15 @@ func TestCompare(t *testing.T) {
 	other.Head = headB
 	if Compare(headA, []Record{other, gh}, time.Hour, now).Agree {
 		t.Fatal("a record on another head counted as agreeing")
+	}
+	if c := Compare(headA, []Record{localRecord(), localRecord()}, time.Hour, now); c.Agree {
+		t.Fatal("two records from the same source agreed")
+	}
+	// Both on headB, so both fail on headA: equal decisions, wrong commit.
+	ghB := gh
+	ghB.Head = headB
+	if c := Compare(headA, []Record{other, ghB}, time.Hour, now); c.Agree {
+		t.Fatal("records on another head agreed")
 	}
 }
 
@@ -361,9 +514,32 @@ func TestWriteShadow(t *testing.T) {
 	if _, err := WriteShadow(root, bad); err == nil {
 		t.Fatal("wrote a non-prototype record")
 	}
+	nilEv := localRecord()
+	nilEv.Evidence = nil
+	if _, err := WriteShadow(root, nilEv); err == nil {
+		t.Fatal("wrote a record with nil evidence (Normalize repaired it)")
+	}
 	entries, _ := os.ReadDir(filepath.Join(root, ".cog", "reviews-shadow"))
 	if len(entries) != 1 {
 		t.Fatalf("store holds %d entries, want 1 (no temp files left)", len(entries))
+	}
+}
+
+func TestWriteShadowFailureRemovesTemp(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, ".cog", "reviews-shadow")
+	// A non-empty directory where the record goes makes the rename fail.
+	if err := os.MkdirAll(filepath.Join(dir, headA+".local.json", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteShadow(root, localRecord()); err == nil {
+		t.Fatal("rename onto a directory succeeded")
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			t.Fatalf("temp file %s left behind", e.Name())
+		}
 	}
 }
 
@@ -386,12 +562,17 @@ func TestWorkflowRefusesLiveDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutants := map[string]string{
-		"live status":     strings.Replace(string(src), `status  = "prototype"`, `status  = "live"`, 1),
-		"github delivery": strings.Replace(string(src), `deliver "local" {`, `deliver "github" {`, 1),
-		"live store":      strings.Replace(string(src), `path = ".cog/reviews-shadow"`, `path = ".cog/reviews"`, 1),
-		"unknown attr":    strings.Replace(string(src), `version = 1`, "version = 1\n  required = true", 1),
-		"bad needs":       strings.Replace(string(src), `needs = ["mechanical",`, `needs = ["later",`, 1),
-		"string version":  strings.Replace(string(src), `version = 1`, `version = "1"`, 1),
+		"live status":        strings.Replace(string(src), `status  = "prototype"`, `status  = "live"`, 1),
+		"github delivery":    strings.Replace(string(src), `deliver "local" {`, `deliver "github" {`, 1),
+		"live store":         strings.Replace(string(src), `path = ".cog/reviews-shadow"`, `path = ".cog/reviews"`, 1),
+		"unknown attr":       strings.Replace(string(src), `version = 1`, "version = 1\n  required = true", 1),
+		"bad needs":          strings.Replace(string(src), `needs = ["mechanical",`, `needs = ["later",`, 1),
+		"string version":     strings.Replace(string(src), `version = 1`, `version = "1"`, 1),
+		"when without needs": strings.Replace(string(src), "    needs    = [\"combine\"]\n", "", 1),
+		"when names other":   strings.Replace(string(src), `when     = "combine.flagged"`, `when     = "mechanical.flagged"`, 1),
+		"when malformed":     strings.Replace(string(src), `when     = "combine.flagged"`, `when     = "combine"`, 1),
+		"unknown reviewer":   strings.Replace(string(src), `reviewer = "opus"`, `reviewer = "gpt"`, 1),
+		"empty reviewer tok": strings.Replace(string(src), `reviewer = "sonnet|local"`, `reviewer = "sonnet||local"`, 1),
 	}
 	dir := t.TempDir()
 	for name, s := range mutants {
@@ -433,6 +614,7 @@ func TestNothingImportsReviewShadow(t *testing.T) {
 		}
 		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
 		if err != nil {
+			t.Errorf("%s: cannot parse, so cannot prove it does not import the prototype: %v", p, err)
 			return nil
 		}
 		for _, im := range f.Imports {
@@ -446,8 +628,15 @@ func TestNothingImportsReviewShadow(t *testing.T) {
 		t.Fatal(err)
 	}
 	wf, _ := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
+	if len(wf) == 0 {
+		t.Fatal("found no GitHub workflows to check")
+	}
 	for _, p := range wf {
-		b, _ := os.ReadFile(p)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Errorf("%s: %v", p, err)
+			continue
+		}
 		if strings.Contains(string(b), "reviewshadow") || strings.Contains(string(b), "reviews-shadow") {
 			t.Errorf("%s names the shadow-only prototype", p)
 		}

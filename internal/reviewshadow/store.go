@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/myrgic/cogos/internal/nodedecl"
@@ -26,21 +28,31 @@ type Result struct {
 
 // Comparison sets the sources' verdicts on one head side by side.
 type Comparison struct {
-	Schema  string    `json:"schema"`
-	Status  string    `json:"status"`
-	Head    string    `json:"head"`
-	Results []Result  `json:"results"`
-	Agree   bool      `json:"agree"`
-	At      time.Time `json:"at"`
+	Schema  string   `json:"schema"`
+	Status  string   `json:"status"`
+	Head    string   `json:"head"`
+	Results []Result `json:"results"`
+	Agree   bool     `json:"agree"`
+	// Reason says why the records could not be compared, when they could not.
+	Reason string    `json:"reason,omitempty"`
+	At     time.Time `json:"at"`
 }
 
 // Compare reports whether every record on head reaches the same pass or fail
 // decision. Records for another head, or malformed ones, are listed as not
-// passing. Fewer than two results never agree: there is nothing to compare.
+// passing. It claims agreement only between records that are all on head and
+// come from at least two distinct sources: one source agreeing with itself,
+// or records about different commits, prove nothing.
 func Compare(head string, records []Record, maxAge time.Duration, now time.Time) Comparison {
 	h := NormalizeHead(head)
 	c := Comparison{Schema: Schema, Status: Status, Head: h, Results: []Result{}, At: now.UTC()}
+	srcs := map[Source]bool{}
+	onHead := shaRe.MatchString(h)
 	for _, r := range records {
+		srcs[r.Source] = true
+		if NormalizeHead(r.Head) != h {
+			onHead = false
+		}
 		c.Results = append(c.Results, Result{
 			Source:     r.Source,
 			Verdict:    r.Normalize().Verdict,
@@ -49,7 +61,15 @@ func Compare(head string, records []Record, maxAge time.Duration, now time.Time)
 			Model:      r.Model,
 		})
 	}
-	if len(c.Results) < 2 {
+	switch {
+	case len(c.Results) < 2:
+		c.Reason = "fewer than two records"
+		return c
+	case len(srcs) < 2:
+		c.Reason = "fewer than two distinct sources"
+		return c
+	case !onHead:
+		c.Reason = "not every record is on the compared head"
 		return c
 	}
 	c.Agree = true
@@ -62,8 +82,13 @@ func Compare(head string, records []Record, maxAge time.Duration, now time.Time)
 }
 
 // WriteShadow writes a record to <root>/.cog/reviews-shadow/<head>.<source>.json,
-// atomically. It refuses a record that is not a valid prototype record.
+// atomically and durably. It refuses a record that is not a valid prototype
+// record as given, before normalizing it, so normalizing cannot repair input
+// that Validate would refuse.
 func WriteShadow(root string, r Record) (string, error) {
+	if err := r.Validate(); err != nil {
+		return "", fmt.Errorf("reviewshadow: refusing to write: %w", err)
+	}
 	r = r.Normalize()
 	if err := r.Validate(); err != nil {
 		return "", fmt.Errorf("reviewshadow: refusing to write: %w", err)
@@ -81,17 +106,39 @@ func WriteShadow(root string, r Record) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, werr := tmp.Write(append(b, '\n'))
-	cerr := tmp.Close()
-	if err := errors.Join(werr, cerr); err != nil {
-		os.Remove(tmp.Name())
+	renamed := false
+	defer func() {
+		if !renamed {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
-		os.Remove(tmp.Name())
 		return "", err
 	}
+	renamed = true
+	if err := syncDir(dir); err != nil {
+		return "", fmt.Errorf("reviewshadow: %s written but its directory did not sync: %w", path, err)
+	}
 	return path, nil
+}
+
+// syncDir makes a rename in dir durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }
 
 // WorkflowDecl is the decoded body of a `workflow "<name>"` block.
@@ -138,7 +185,9 @@ type DeliverDecl struct {
 
 // LoadWorkflow reads the blind-review declaration and refuses it unless it is
 // a prototype that delivers only to the local shadow store, every step's
-// needs name a step declared before it, and its output is this schema.
+// needs name a step declared before it, every when names a field of a step
+// in that step's needs, every reviewer is made of known tokens, and its
+// output is this schema.
 func LoadWorkflow(path string) (WorkflowDecl, error) {
 	f, err := nodedecl.Load(path)
 	if err != nil {
@@ -161,6 +210,12 @@ func LoadWorkflow(path string) (WorkflowDecl, error) {
 	return w, w.check()
 }
 
+var (
+	whenRe = regexp.MustCompile(`^([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)$`)
+	// reviewerTokens are the reviewer classes a step may name, joined by |.
+	reviewerTokens = map[string]bool{"sonnet": true, "local": true, "opus": true}
+)
+
 func (w WorkflowDecl) check() error {
 	var errs []error
 	if w.Status != Status {
@@ -179,9 +234,27 @@ func (w WorkflowDecl) check() error {
 		if seen[s.Name] {
 			errs = append(errs, fmt.Errorf("step %q is declared twice", s.Name))
 		}
+		needs := map[string]bool{}
 		for _, n := range s.Needs {
 			if !seen[n] {
 				errs = append(errs, fmt.Errorf("step %q needs %q, which is not declared before it", s.Name, n))
+			}
+			needs[n] = true
+		}
+		if s.When != "" {
+			m := whenRe.FindStringSubmatch(s.When)
+			switch {
+			case m == nil:
+				errs = append(errs, fmt.Errorf("step %q: when %q is not of the form <step>.<field>", s.Name, s.When))
+			case !needs[m[1]]:
+				errs = append(errs, fmt.Errorf("step %q: when %q names step %q, which is not in its needs", s.Name, s.When, m[1]))
+			}
+		}
+		if s.Reviewer != "" {
+			for _, tok := range strings.Split(s.Reviewer, "|") {
+				if !reviewerTokens[tok] {
+					errs = append(errs, fmt.Errorf("step %q: reviewer %q has unknown token %q", s.Name, s.Reviewer, tok))
+				}
 			}
 		}
 		seen[s.Name] = true
