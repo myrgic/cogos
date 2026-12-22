@@ -175,6 +175,7 @@ var reservedLedgerBuckets = map[string]bool{
 	connectorBindingsLedgerSession: true,
 	RoomMetaLedgerBucket:           true,
 	StageRoomMapLedgerBucket:       true,
+	StageNativeRoomsLedgerBucket:   true,
 }
 
 // isReservedLedgerBucket reports whether sessionID resolves to a reserved

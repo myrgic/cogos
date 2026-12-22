@@ -509,8 +509,10 @@ var roomOpKinds = map[string]room.Kind{
 
 // hlc stamps a kernel-authored entry. The counter is 0: entries written in one
 // millisecond still order by (log, seq), which is their causal order.
-func (st *RoomBoardStore) hlc() string {
-	return st.now().UTC().Format("2006-01-02T15:04:05.000Z") + "/0"
+func (st *RoomBoardStore) hlc() string { return st.hlcN(0) }
+
+func (st *RoomBoardStore) hlcN(counter int) string {
+	return fmt.Sprintf("%s/%d", st.now().UTC().Format("2006-01-02T15:04:05.000Z"), counter)
 }
 
 // nodeName is this node's name in a room spec's nodes map. It is derived from
@@ -570,14 +572,19 @@ func (st *RoomBoardStore) CreateRoom(alias, title string, caller RoomCaller) (ro
 		// cannot own a new room.
 		return "", false, fmt.Errorf("%w: a grant actor is required to own a new room", ErrRoomInvalid)
 	}
-	app := room.NewAppender("", st.key.deviceID, st.key.priv)
-	g, err := app.Genesis(room.Actor{Person: owner}, st.key.genesisBody(owner, title), st.hlc())
-	if err != nil {
-		return "", false, fmt.Errorf("%w: %v", ErrRoomInvalid, err)
-	}
-	id, err := g.ID()
-	if err != nil {
-		return "", false, fmt.Errorf("%w: %v", ErrRoomInvalid, err)
+	// A room's id is its genesis's content, so a second room with this owner
+	// and title in the same millisecond would be the first one over again: the
+	// HLC counter sets them apart.
+	var g *room.Entry
+	var id string
+	for n := 0; id == "" || st.rooms[id] != nil; n++ {
+		app := room.NewAppender("", st.key.deviceID, st.key.priv)
+		if g, err = app.Genesis(room.Actor{Person: owner}, st.key.genesisBody(owner, title), st.hlcN(n)); err != nil {
+			return "", false, fmt.Errorf("%w: %v", ErrRoomInvalid, err)
+		}
+		if id, err = g.ID(); err != nil {
+			return "", false, fmt.Errorf("%w: %v", ErrRoomInvalid, err)
+		}
 	}
 	raw, err := json.Marshal(g)
 	if err != nil {

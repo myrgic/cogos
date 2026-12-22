@@ -204,8 +204,10 @@ type stageWiring struct {
 	// boards is write_board's rate cap, a limiter of its own so its keys
 	// share no namespace with post_message's (a client id is free text).
 	boards *stagePostLimiter
-	runs   *stageFrontRuns
-	now    func() time.Time
+	// creates is create_room's hourly cap, per seat.
+	creates *stagePostLimiter
+	runs    *stageFrontRuns
+	now     func() time.Time
 	// beforeBoardApply, when set (tests only; nothing else sets it), runs in
 	// write_board after its dry run and before the locked write.
 	beforeBoardApply func()
@@ -222,7 +224,9 @@ func (m *MCPServer) SetStageBackend(b *StageBackend) {
 	if now == nil {
 		now = time.Now
 	}
-	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), boards: newStagePostLimiter(now), runs: newStageFrontRuns(now), now: now})
+	creates := newStagePostLimiter(now)
+	creates.window = stageCreateRoomWindow
+	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), boards: newStagePostLimiter(now), creates: creates, runs: newStageFrontRuns(now), now: now})
 }
 
 func (m *MCPServer) stageWiring() *atomic.Pointer[stageWiring] { return &m.stage }
@@ -245,6 +249,8 @@ type stagePostLimiter struct {
 	mu  sync.Mutex
 	ts  map[string][]time.Time
 	now func() time.Time
+	// window is how long a slot counts (stagePostRateWindow unless set).
+	window time.Duration
 	// takes counts calls to take since the last sweep (see sweepLocked).
 	takes int
 }
@@ -255,7 +261,7 @@ type stagePostLimiter struct {
 const stagePostLimiterSweepEvery = 256
 
 func newStagePostLimiter(now func() time.Time) *stagePostLimiter {
-	return &stagePostLimiter{ts: make(map[string][]time.Time), now: now}
+	return &stagePostLimiter{ts: make(map[string][]time.Time), now: now, window: stagePostRateWindow}
 }
 
 // allow records a post and reports true if key is under cap in the last
@@ -273,7 +279,7 @@ func (l *stagePostLimiter) take(key string, cap int) (time.Time, bool) {
 	now := l.now()
 	kept := l.ts[key][:0]
 	for _, t := range l.ts[key] {
-		if now.Sub(t) < stagePostRateWindow {
+		if now.Sub(t) < l.window {
 			kept = append(kept, t)
 		}
 	}
@@ -302,7 +308,7 @@ func (l *stagePostLimiter) sweepLocked(now time.Time) {
 	for k, ts := range l.ts {
 		live := false
 		for _, t := range ts {
-			if now.Sub(t) < stagePostRateWindow {
+			if now.Sub(t) < l.window {
 				live = true
 				break
 			}

@@ -114,6 +114,12 @@
 // stageRoomMapLockTimeout when another process holds the file lock), the
 // replay and the append all happen under the writer mutex alone, so a seat's
 // lookup is answered from the current state while a Write or Retire waits.
+//
+// Rooms made in the kernel. create_room's rooms are not in this bucket: they
+// live in a bucket of their own (stage_native_rooms.go), which this one never
+// mentions, so its format is unchanged. Lookup, Access and PythonRoomIDs
+// answer for both. A native room is served only while a map is current, and a
+// room the map names always wins over a native one with the same id.
 package engine
 
 import (
@@ -190,10 +196,11 @@ type stageRoomMapState struct {
 	writtenBy string
 	wrote     map[string]bool // every attempt that has written
 	retired   map[string]bool
+	named     map[string]bool // every room id any map named, retired ones included
 }
 
 func newStageRoomMapState() stageRoomMapState {
-	return stageRoomMapState{wrote: map[string]bool{}, retired: map[string]bool{}}
+	return stageRoomMapState{wrote: map[string]bool{}, retired: map[string]bool{}, named: map[string]bool{}}
 }
 
 // checkWrite says whether attempt may write now.
@@ -212,6 +219,9 @@ func (s *stageRoomMapState) checkWrite(attempt string) error {
 func (s *stageRoomMapState) applyWrite(attempt string, entries map[string]string, access map[string]StageRoomAccess, at time.Time, by string) {
 	s.attempt, s.entries, s.access, s.writtenAt, s.writtenBy = attempt, entries, access, at, by
 	s.wrote[attempt] = true
+	for id := range entries {
+		s.named[id] = true
+	}
 }
 
 // checkRetire says whether a retire event must be appended (noop false), is
@@ -242,12 +252,13 @@ type StageRoomMap struct {
 	// the whole transition, the bucket lock wait included. It is taken before
 	// mu and never while mu is held.
 	writeMu sync.Mutex
-	// mu guards st. Readers hold it for one read; a transition holds it only
+	// mu guards st and native. Readers hold it for one read; a transition holds it only
 	// to check and change an in-memory map, or to swap in a state whose event
 	// is already in the bucket. It is never held across the bucket's locks.
 	mu            sync.RWMutex
 	st            stageRoomMapState
-	workspaceRoot string // "" = in memory only
+	native        *stageNativeRooms // rooms made in the kernel; replaced, never changed
+	workspaceRoot string            // "" = in memory only
 	appendEvent   identityGrantAppendFunc
 	now           func() time.Time
 	// unusable is set by OpenStageRoomMap when the bucket could not be
@@ -261,6 +272,7 @@ type StageRoomMap struct {
 func NewStageRoomMap(workspaceRoot string) *StageRoomMap {
 	return &StageRoomMap{
 		st:            newStageRoomMapState(),
+		native:        newStageNativeRooms(),
 		workspaceRoot: workspaceRoot,
 		appendEvent:   appendReservedLedgerEvent,
 		now:           func() time.Time { return time.Now().UTC() },
@@ -289,7 +301,8 @@ func (m *StageRoomMap) CurrentAttempt() string {
 }
 
 // Lookup returns the kernel room a Python room id maps to. It answers false
-// for every id while no map is current, and for an id the map does not name.
+// for every id while no map is current, and for an id that neither the map nor
+// a finished native room carries.
 func (m *StageRoomMap) Lookup(pythonRoomID string) (kernelRoom string, ok bool) {
 	if m == nil {
 		return "", false
@@ -299,8 +312,11 @@ func (m *StageRoomMap) Lookup(pythonRoomID string) (kernelRoom string, ok bool) 
 	if m.st.attempt == "" {
 		return "", false
 	}
-	kernelRoom, ok = m.st.entries[pythonRoomID]
-	return kernelRoom, ok
+	if kernelRoom, ok = m.st.entries[pythonRoomID]; ok {
+		return kernelRoom, true
+	}
+	n, ok := m.native.made(pythonRoomID)
+	return n.kernelRoom, ok
 }
 
 // Access returns the visibility record the current map carries for a Python
@@ -315,12 +331,16 @@ func (m *StageRoomMap) Access(pythonRoomID string) (StageRoomAccess, bool) {
 	if m.st.attempt == "" {
 		return StageRoomAccess{}, false
 	}
-	a, ok := m.st.access[pythonRoomID]
-	return a, ok
+	if _, mapped := m.st.entries[pythonRoomID]; mapped {
+		a, ok := m.st.access[pythonRoomID]
+		return a, ok
+	}
+	n, ok := m.native.made(pythonRoomID)
+	return n.access, ok
 }
 
-// PythonRoomIDs returns the Python room ids the current map names, sorted. It
-// is empty while no map is current.
+// PythonRoomIDs returns the room ids the current map names and those of the
+// native rooms, sorted. It is empty while no map is current.
 func (m *StageRoomMap) PythonRoomIDs() []string {
 	if m == nil {
 		return nil
@@ -334,11 +354,18 @@ func (m *StageRoomMap) PythonRoomIDs() []string {
 	for id := range m.st.entries {
 		ids = append(ids, id)
 	}
+	for id := range m.native.rooms {
+		_, mapped := m.st.entries[id]
+		if _, ok := m.native.made(id); ok && !mapped {
+			ids = append(ids, id)
+		}
+	}
 	sort.Strings(ids)
 	return ids
 }
 
 // Len is the number of rooms the current map names (0 when none is current).
+// Native rooms are not counted.
 func (m *StageRoomMap) Len() int {
 	if m == nil {
 		return 0
@@ -631,6 +658,30 @@ var stageRoomMapCutTornTail = func(path string, bodyLen int64) error {
 	return f.Close()
 }
 
+// stageRoomMapLines splits a bucket into its lines and the torn final
+// fragment, if there is one (see the file header).
+func stageRoomMapLines(raw []byte) ([][]byte, stageRoomMapTornTail) {
+	// body is every newline-terminated line; tail is what follows the last
+	// newline (empty when the file ends in one).
+	body, tail := raw, []byte(nil)
+	if i := bytes.LastIndexByte(raw, '\n'); i < len(raw)-1 {
+		body, tail = raw[:i+1], raw[i+1:]
+	}
+	lines := bytes.Split(body, []byte("\n"))
+	if len(body) > 0 {
+		lines = lines[:len(lines)-1] // Split yields one empty element after the final newline
+	}
+	trimmed := bytes.TrimSpace(tail)
+	if len(trimmed) == 0 {
+		return lines, stageRoomMapTornTail{}
+	}
+	if json.Valid(trimmed) {
+		// A whole event still waiting for its newline: an ordinary line.
+		return append(lines, trimmed), stageRoomMapTornTail{}
+	}
+	return lines, stageRoomMapTornTail{bodyLen: int64(len(body)), bytes: len(tail)}
+}
+
 // replayStageRoomMap folds the bucket through the state machine. No bucket is
 // the empty state. Anything the machine could not have produced is an error
 // (and is logged with its reason), except a torn final fragment, which is
@@ -659,25 +710,7 @@ func replayStageRoomMapBucket(workspaceRoot string) (stageRoomMapState, stageRoo
 		slog.Error("stage-room-map: bucket cannot be replayed; serving no rooms", "line", line, "reason", reason)
 		return newStageRoomMapState(), none, fmt.Errorf("stage-room-map ledger line %d: %s", line, reason)
 	}
-	// body is every newline-terminated line; tail is what follows the last
-	// newline (empty when the file ends in one).
-	body, tail := raw, []byte(nil)
-	if i := bytes.LastIndexByte(raw, '\n'); i < len(raw)-1 {
-		body, tail = raw[:i+1], raw[i+1:]
-	}
-	lines := bytes.Split(body, []byte("\n"))
-	if len(body) > 0 {
-		lines = lines[:len(lines)-1] // Split yields one empty element after the final newline
-	}
-	torn := none
-	if trimmed := bytes.TrimSpace(tail); len(trimmed) > 0 {
-		if json.Valid(trimmed) {
-			// A whole event still waiting for its newline: an ordinary line.
-			lines = append(lines, trimmed)
-		} else {
-			torn = stageRoomMapTornTail{bodyLen: int64(len(body)), bytes: len(tail)}
-		}
-	}
+	lines, torn := stageRoomMapLines(raw)
 	for n, rawLine := range lines {
 		n++ // 1-based, as in the file
 		line := bytes.TrimSpace(rawLine)
@@ -768,6 +801,11 @@ func OpenStageRoomMap(workspaceRoot string) (*StageRoomMap, error) {
 	m := NewStageRoomMap(workspaceRoot)
 	if workspaceRoot == "" {
 		return m, nil
+	}
+	// A native bucket that cannot be replayed hides the native rooms alone
+	// (the reason is logged) and refuses create_room; the map is served.
+	if native, _, err := replayStageNativeRooms(workspaceRoot); err == nil {
+		m.native = native
 	}
 	st, err := replayStageRoomMap(workspaceRoot)
 	if err != nil {

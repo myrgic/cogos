@@ -244,6 +244,11 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 	if got := f.call(sess, "list_rooms", map[string]any{}); !strings.Contains(got, `"rooms": []`) {
 		t.Errorf("list_rooms on an empty Stage = %s, want no room", got)
 	}
+	// create_room is native (mcp_stage_create_room.go); it makes no room
+	// beside a missing map.
+	if got := f.call(sess, "create_room", map[string]any{"title": "t"}); !strings.Contains(got, `"error"`) {
+		t.Errorf("create_room on an empty Stage = %s, want a refusal", got)
+	}
 	// read_board and write_board are native (mcp_stage_board.go); with no
 	// map every binding is unknown, and the board write is refused at the
 	// binding, before the write fence (the room-entry check below holds).

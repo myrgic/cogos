@@ -377,11 +377,17 @@ func stageRoomVisible(ctx context.Context, acc StageRoomAccess, known bool) bool
 	if !acc.Private {
 		return true
 	}
-	mark := a.ClientID
-	if a.Legacy {
-		mark = a.By
-	}
+	mark := a.stageCreatorMark()
 	return mark != "" && acc.CreatedBy == mark
+}
+
+// stageCreatorMark is Python's _creator_mark: what a room this caller creates
+// records as created_by. "" never matches a room.
+func (a StageAttribution) stageCreatorMark() string {
+	if a.Legacy {
+		return a.By
+	}
+	return a.ClientID
 }
 
 // TouchStageBinding implements StageBindingTable: Python's _touch_binding,
