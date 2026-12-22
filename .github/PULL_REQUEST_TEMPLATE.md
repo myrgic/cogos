@@ -9,6 +9,10 @@ that don't apply to your PR.
 
 Fixes #
 
+<!-- If implementing an RFC present on the target branch, add one standalone
+line per document, e.g. RFC: docs/rfcs/0010-owner-only-stage-irc-browser-pilot.md.
+Otherwise omit this marker. A link records provenance, not approval. -->
+
 ## How
 
 <!-- Brief description of the approach. If the change is non-obvious, walk
