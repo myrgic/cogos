@@ -54,6 +54,7 @@ var stageToolNames = []string{
 	"memory_search",
 	"read_cogdoc",
 	"research_search",
+	"observatory_read",
 	"post_message",
 	"await_run",
 	"delegate_task",
@@ -129,6 +130,7 @@ func (m *MCPServer) registerStageTools() {
 	}, m.stageMemorySearchRaw(withToolObserver(m, "memory_search", m.toolStageMemorySearch)))
 	m.registerStageCogdocTools()
 	m.registerStageResearchSearch()
+	m.registerStageObservatoryTools()
 	m.registerStagePostTools()
 	m.registerStageWorkTools()
 	m.registerStageSyncTools()
