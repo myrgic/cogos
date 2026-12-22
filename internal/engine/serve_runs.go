@@ -132,6 +132,7 @@ func (s *Server) handleRunOpen(w http.ResponseWriter, r *http.Request) {
 	if !decodeRunBody(w, r, &in) {
 		return
 	}
+	in.Stage = nil // only delegate_task ties a run to a Stage seat
 	actor := runActorFromRequest(r)
 	if in.Executor.Kind != RunExecutorHermesFork {
 		// Open accepts manual and refuses every other kind.
@@ -252,7 +253,14 @@ func (s *Server) handleRunDelivered(w http.ResponseWriter, r *http.Request) {
 	if !decodeRunBody(w, r, &d) {
 		return
 	}
-	run, err := st.Delivered(r.PathValue("id"), d, runActorFromRequest(r))
+	id := r.PathValue("id")
+	if run, ok := st.Get(id); ok && run.Stage != nil {
+		// Its delivery says the result line is in the room, which only the
+		// kernel's own projector knows (stage_work_projector.go).
+		writeJSONError(w, http.StatusConflict, "conflict", "the kernel delivers this run's result to its room itself")
+		return
+	}
+	run, err := st.Delivered(id, d, runActorFromRequest(r))
 	if err != nil {
 		writeRunStoreError(w, err)
 		return

@@ -200,6 +200,15 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 		})
 		return fmt.Errorf("run %s: encode brief: %w", runID, err)
 	}
+	e.mu.Lock()
+	cancelled, reason := a.cancelled, a.reason
+	e.mu.Unlock()
+	if cancelled {
+		// Cancel came while the session was being set up. There is no turn for
+		// it to stop, so the prompt must not start one.
+		e.closeRun(runID, a, runEndForTurn(true, reason, runTurnEnd{}, false))
+		return nil
+	}
 	turnID, err := sess.Prompt(brief)
 	if err != nil {
 		// The turn never started, so no turn_end will arrive: report the
@@ -218,7 +227,7 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 
 	turn, seen, text := e.awaitTurnEnd(ctx, sess, sub, baseline, turnID)
 	e.mu.Lock()
-	cancelled, reason := a.cancelled, a.reason
+	cancelled, reason = a.cancelled, a.reason
 	e.mu.Unlock()
 	end := runEndForTurn(cancelled, reason, turn, seen)
 	if seen || cancelled {

@@ -216,6 +216,9 @@ type StageBackend struct {
 	// Keys is the share-link store revoke_keys plans and revokes through
 	// (mcp_stage_keys.go); nil revokes nothing.
 	Keys StageKeyStore
+	// Work is the room's worker runs (mcp_stage_work.go); nil starts and lists
+	// none.
+	Work *stageWork
 	Now  func() time.Time
 }
 
@@ -891,9 +894,10 @@ func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) stri
 		return stageErr("run_id required", false)
 	}
 	deadline := time.Now().Add(stageAwaitBudget(in.TimeoutS))
-	// Only front runs are native; a delegate_task run lands with
-	// delegate_task, and reads as unknown here until then.
 	if !w.runs.has(binding.RoomID, in.RunID) {
+		if _, ok := w.b.Work.run(binding.RoomID, in.RunID); ok {
+			return w.awaitWork(ctx, binding.RoomID, in.RunID, deadline)
+		}
 		return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
 	}
 	for {

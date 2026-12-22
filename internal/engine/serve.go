@@ -99,6 +99,11 @@ type Server struct {
 	stageFrontMu sync.Mutex
 	stageFront   *KernelStageFrontTurner
 
+	// stageWork is the worker runs started from Stage rooms
+	// (stage_work_projector.go); nil without a run board or a room board.
+	stageWorkOnce sync.Once
+	stageWork     *stageWork
+
 	// relayWaker nudges the seats a Stage line names (stage_relay_wake.go).
 	relayWakeOnce sync.Once
 	relayWaker    *relaywake.Waker
@@ -818,6 +823,7 @@ func (s *Server) startBackground() {
 	s.bgWG = wg
 	s.startSessionReaper(ctx, defaultSessionReapTTL, defaultSessionReapInterval)
 	s.startRunExecutorLocked(ctx)
+	s.startStageWorkProjector(ctx, wg) // after the boot sweep: its first pass reports what that closed
 	s.startOAuthJournalFlusher(ctx, wg, oauthJournalFlushInterval)
 	// ADR-093 §4: the managed-session reaper (idle_timeout + client leases),
 	// the kernel's backstop for session end-of-life (managed_session_reaper.go).

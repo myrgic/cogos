@@ -524,6 +524,8 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	// write into that same metadata store a seat has. Both nil when absent.
 	b.Blobs = s.BlobStore()
 	b.FilesWriter = serverRoomFilesWriter(s)
+	// delegate_task and its reads: the server's run board and executor.
+	b.Work = s.stageWorkFor()
 	return b
 }
 
