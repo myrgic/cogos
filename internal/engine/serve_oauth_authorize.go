@@ -116,6 +116,7 @@ type oauthAuthRequest struct {
 	secretH     [sha256.Size]byte
 	clientID    string
 	clientName  string
+	gemini      bool
 	redirectURI string
 	state       string // the client's state param, echoed back
 	challenge   string
@@ -423,7 +424,8 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		oauthAuthorizeError(w, r, http.StatusBadRequest, "invalid_request", "client_id and redirect_uri are required")
 		return
 	}
-	if !oauthRedirectAllowed(set.RedirectURIs, redirectURI) {
+	gemini := set.PersonalGemini.matches(clientID, redirectURI)
+	if !gemini && (oauthGeminiOrigin(clientID, true) || oauthGeminiOrigin(redirectURI, false) || !oauthRedirectAllowed(set.RedirectURIs, redirectURI)) {
 		oauthAuthorizeError(w, r, http.StatusBadRequest, "invalid_request", "redirect_uri is not registered")
 		return
 	}
@@ -448,7 +450,11 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clientState := q.Get("state")
-	if len(clientState) > oauthStateMax || strings.ContainsAny(clientState, "\r\n\x00") {
+	stateMax := oauthStateMax
+	if gemini {
+		stateMax = oauthGeminiStateMax
+	}
+	if len(clientState) > stateMax || strings.ContainsAny(clientState, "\r\n\x00") {
 		oauthAuthorizeError(w, r, http.StatusBadRequest, "invalid_request", "state is too long or malformed")
 		return
 	}
@@ -464,10 +470,18 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	// in process (serve_oauth_clients.go); any other goes out under the guard.
 	meta, local, err := s.oauthLocalClientMetadata(clientID, set)
 	if !local {
-		meta, err = st.cimd.Fetch(r.Context(), clientID, set.AllowedClientHosts)
+		hosts := set.AllowedClientHosts
+		if gemini {
+			hosts = []string{oauthGeminiMetadataHost}
+		}
+		meta, err = st.cimd.Fetch(r.Context(), clientID, hosts)
 	}
 	if err != nil {
-		slog.Warn("oauth: client metadata rejected", "client_id", clientID, "err", err)
+		if gemini {
+			slog.Warn("oauth: personal Gemini client metadata rejected")
+		} else {
+			slog.Warn("oauth: client metadata rejected", "client_id", clientID, "err", err)
+		}
 		oauthAuthorizeError(w, r, http.StatusBadRequest, "invalid_client", "the client could not be verified")
 		return
 	}
@@ -486,6 +500,7 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		secretH:     sha256.Sum256([]byte(secret)),
 		clientID:    clientID,
 		clientName:  meta.ClientName,
+		gemini:      gemini,
 		redirectURI: redirectURI,
 		state:       clientState,
 		challenge:   q.Get("code_challenge"),
@@ -548,7 +563,11 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		oauthAuthorizeError(w, r, http.StatusServiceUnavailable, "temporarily_unavailable", "stage unreachable: the approval request could not be delivered")
 		return
 	}
-	slog.Info("oauth: authorization request pending", "request_id", req.id, "client_id", req.clientID)
+	clientLabel := req.clientID
+	if req.gemini {
+		clientLabel = oauthGeminiSeat
+	}
+	slog.Info("oauth: authorization request pending", "request_id", req.id, "client_id", clientLabel)
 
 	w.Header().Set("Cache-Control", "no-store")
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {
@@ -854,10 +873,17 @@ func (s *Server) oauthApproveLocked(st *oauthASState, req *oauthAuthRequest, app
 		return nil, &oauthDecisionError{http.StatusInternalServerError, "server_error", "entropy unavailable"}
 	}
 	codeHash := sha256Hex(rawCode)
+	delegate := oauthDelegate
+	if req.gemini {
+		if !s.oauthSettings().PersonalGemini.matches(req.clientID, req.redirectURI) {
+			return nil, &oauthDecisionError{http.StatusForbidden, "invalid_client", "personal Gemini enrollment is not configured"}
+		}
+		delegate = oauthGeminiSeat
+	}
 	grant, err := s.oauth.CreateGrant(OAuthGrantInput{
 		ClientID: req.clientID,
 		Actor:    oauthActor,
-		Delegate: oauthDelegate,
+		Delegate: delegate,
 		Scope:    req.scope,
 		Resource: req.resource,
 		Consent: OAuthConsent{

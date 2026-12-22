@@ -294,6 +294,7 @@ type StageUIConfig struct {
 	// leaves the /mcp door undecided (the key door needs only shareLinks).
 	oauth         func() *OAuthStore
 	oauthResource func() string
+	oauthGemini   func() OAuthGeminiConfig
 
 	// kernelRoutes is the listener's own Stage mux: an owned path that a
 	// pattern there matches is served by the kernel instead of answering 502
@@ -1166,6 +1167,7 @@ func (s *Server) startStageUIPrimary() {
 	c.approvalPublic = s.approvalPublicHandler
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
+	c.oauthGemini = func() OAuthGeminiConfig { return s.oauthSettings().PersonalGemini }
 	c.kernelRoutes = s.stageUIKernelRoutes()
 	c = s.prepareStageNativeDoors(c)
 	// newStageUIHandlerG validates OwnedPrefixes and refuses to start on a

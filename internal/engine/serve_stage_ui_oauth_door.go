@@ -97,20 +97,25 @@ type stageOAuthPrincipal struct {
 	Actor    string // the grant's actor (act.sub): always oauthActor
 	ClientID string // the registered client the grant was issued to (origin tag)
 	GrantID  string // the grant: what an MCP session is bound to
+	Gemini   bool   // exact currently configured client, verified at authorization
 }
 
 // stageOAuthPrincipalOf is principal_of on a resolved grant: the principal, or
 // false. Only the grant's own fields are read.
-func stageOAuthPrincipalOf(g *OAuthGrant) (stageOAuthPrincipal, bool) {
-	if g == nil || g.Actor != oauthActor || !stageOAuthRegistered(g.ClientID) {
+func stageOAuthPrincipalOf(g *OAuthGrant, pairs ...OAuthGeminiConfig) (stageOAuthPrincipal, bool) {
+	if g == nil || g.Actor != oauthActor {
 		return stageOAuthPrincipal{}, false
 	}
-	return stageOAuthPrincipal{Actor: g.Actor, ClientID: g.ClientID, GrantID: g.GrantID}, true
+	gemini := len(pairs) == 1 && pairs[0].valid() && g.ClientID == pairs[0].ClientID && g.Delegate == oauthGeminiSeat
+	if !gemini && !stageOAuthRegistered(g.ClientID) {
+		return stageOAuthPrincipal{}, false
+	}
+	return stageOAuthPrincipal{Actor: g.Actor, ClientID: g.ClientID, GrantID: g.GrantID, Gemini: gemini}, true
 }
 
 // stageOAuthToolSetFor is the one place an OAuth principal becomes a tool set.
 func stageOAuthToolSetFor(p stageOAuthPrincipal, ok bool) (MCPToolSet, bool) {
-	if !ok || p.Actor != oauthActor || !stageOAuthRegistered(p.ClientID) {
+	if !ok || p.Actor != oauthActor || (!p.Gemini && !stageOAuthRegistered(p.ClientID)) {
 		return "", false
 	}
 	return MCPToolSetStage, true
@@ -136,7 +141,12 @@ func stageOAuthAttribution(p stageOAuthPrincipal) StageAttribution {
 		cid = cid[:300]
 	}
 	origin := map[string]any{"kind": "oauth-client", "client_id": cid, "label": host}
-	if seat, ok := stageOAuthSeats[p.ClientID]; ok {
+	if p.Gemini {
+		// Identify the seat without publishing its user-bound Google identifier.
+		origin["actor"] = oauthGeminiSeat
+		origin["principal"] = p.Actor
+		origin["client_id"] = oauthGeminiSeat
+	} else if seat, ok := stageOAuthSeats[p.ClientID]; ok {
 		origin["actor"] = seat
 		origin["principal"] = p.Actor
 	}
@@ -161,7 +171,7 @@ type stageOAuthDoorRefusal struct {
 
 // stageOAuthDecide runs the decision of the file header for one request.
 // store nil is the 503 case (decided=false).
-func stageOAuthDecide(r *http.Request, store *OAuthStore, links *ShareLinkStore, resource string) (p stageOAuthPrincipal, refusal *stageOAuthDoorRefusal, decided bool) {
+func stageOAuthDecide(r *http.Request, store *OAuthStore, links *ShareLinkStore, resource string, pairs ...OAuthGeminiConfig) (p stageOAuthPrincipal, refusal *stageOAuthDoorRefusal, decided bool) {
 	tok, ok := bearerToken(r)
 	if !ok {
 		return p, &stageOAuthDoorRefusal{http.StatusUnauthorized, "unauthorized: bearer token required", "", "no-bearer"}, true
@@ -179,7 +189,7 @@ func stageOAuthDecide(r *http.Request, store *OAuthStore, links *ShareLinkStore,
 	if strings.TrimRight(info.Grant.Resource, "/") != strings.TrimRight(strings.TrimSpace(resource), "/") || resource == "" {
 		return p, &stageOAuthDoorRefusal{http.StatusUnauthorized, "unauthorized: token not issued for this resource", "invalid_token", "audience"}, true
 	}
-	p, ok = stageOAuthPrincipalOf(info.Grant)
+	p, ok = stageOAuthPrincipalOf(info.Grant, pairs...)
 	if !info.Grant.HasScope(OAuthScopeMCPConnector) || !ok {
 		return stageOAuthPrincipal{}, &stageOAuthDoorRefusal{http.StatusForbidden, "forbidden: insufficient scope", "insufficient_scope", "scope-or-principal"}, true
 	}
@@ -212,7 +222,11 @@ func (d *stageNativeDoors) serveOAuthDoor(w http.ResponseWriter, r *http.Request
 	if d.challenge.oauth != nil {
 		store = d.challenge.oauth()
 	}
-	p, rf, decided := stageOAuthDecide(r, store, d.links(), d.challenge.resourceURL())
+	var gemini OAuthGeminiConfig
+	if d.gemini != nil {
+		gemini = d.gemini()
+	}
+	p, rf, decided := stageOAuthDecide(r, store, d.links(), d.challenge.resourceURL(), gemini)
 	if !decided {
 		body := stageOAuthRefusalBody("authorization server unavailable, retry")
 		w.Header().Set("Content-Type", "application/json")

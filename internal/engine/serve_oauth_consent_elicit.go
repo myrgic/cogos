@@ -60,7 +60,7 @@ func (s *Server) elicitConsentOn() bool {
 // oauthElicitationClientAdmitted reports whether clientID's sessions may show
 // the consent form.
 func (s *Server) oauthElicitationClientAdmitted(clientID string) bool {
-	if clientID == "" || oauthElicitationNeverClients[clientID] {
+	if clientID == "" || oauthElicitationNeverClients[clientID] || oauthGeminiOrigin(clientID, true) {
 		return false
 	}
 	list := oauthElicitationDefaultClients

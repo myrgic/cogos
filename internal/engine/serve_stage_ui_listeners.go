@@ -328,6 +328,7 @@ func (s *Server) startStageUIListener(name string) error {
 	c.approvalPublic = s.approvalPublicHandler
 	c.oauth = func() *OAuthStore { return s.oauth }
 	c.oauthResource = func() string { return s.oauthSettings().Resource }
+	c.oauthGemini = func() OAuthGeminiConfig { return s.oauthSettings().PersonalGemini }
 	c.kernelRoutes = s.stageUIKernelRoutes()
 	// native_doors on an entry: the same honouring and wiring as the primary
 	// (prepareStageNativeDoors before the handler, wireStageNativeDoors after
