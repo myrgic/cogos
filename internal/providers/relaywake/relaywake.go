@@ -4,9 +4,11 @@
 // room. The seat reads the line from the room itself.
 //
 // The room is the record. A nudge is a hint: it may be lost, refused or
-// arrive twice, and nothing here retries one. What happened to it goes to the
-// ledger as fixed words, so a nudge whose answer never came reads as unknown,
-// never as delivered.
+// arrive twice, and nothing here retries one. Every call is in the ledger
+// before it is made, and how it ended follows as fixed words, so a nudge whose
+// answer never came reads as unknown, never as delivered. A kernel that stops
+// before the call, while the token is being read, leaves no record of it: the
+// line in the room is then all there is.
 //
 // It is off until the workspace declares a seat in .cog/config/relay-wake.hcl:
 //
@@ -62,7 +64,7 @@ const (
 
 // Decision states: what Wake did about one named seat.
 const (
-	StateQueued         = "queued"           // a call is being made
+	StateQueued         = "queued"           // a call is about to be made; the ledger says if it was
 	StateOff            = "off"              // no declaration file, or no seats in it
 	StateInvalid        = "invalid"          // the declaration does not validate
 	StateNotDeclared    = "not_declared"     // this seat is not in it
@@ -96,6 +98,7 @@ var (
 	roomID    = regexp.MustCompile(`^[0-9a-f]{6}$`)
 	entryID   = regexp.MustCompile(`^m-[0-9a-f]{8}$`)
 	tokenForm = regexp.MustCompile(`^[\x21-\x7e]{16,512}$`)
+	declLine  = regexp.MustCompile(`relay-wake\.hcl:(\d+),`)
 	sessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 )
 
@@ -124,24 +127,26 @@ type declSeat struct {
 }
 
 // Load reads the declaration under root. An absent file is no seats and no
-// error. One bad seat refuses the whole file.
+// error. One bad seat refuses the whole file. An error names the seat and the
+// field but never repeats a value: the file is where a token is most likely to
+// be pasted by mistake, and Wake logs the error.
 func Load(root string) (map[string]Seat, error) {
 	f, err := nodedecl.Load(filepath.Join(root, filepath.FromSlash(DeclPath)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, declError(err)
 	}
 	var d declFile
 	if err := f.Root().Decode(&d); err != nil {
-		return nil, err
+		return nil, declError(err)
 	}
 	seats := make(map[string]Seat, len(d.Seats))
 	routines := map[string]string{}
 	for _, s := range d.Seats {
 		if !seatName.MatchString(s.Name) {
-			return nil, fmt.Errorf("seat %q: not a valid seat name", s.Name)
+			return nil, errors.New("a seat's name is not a valid seat name")
 		}
 		if _, dup := seats[s.Name]; dup {
 			return nil, fmt.Errorf("seat %q is declared twice", s.Name)
@@ -155,14 +160,14 @@ func Load(root string) (map[string]Seat, error) {
 		}
 		routines[s.Routine] = s.Name
 		if err := vaultitem.Check(s.TokenItem, VaultPrefix); err != nil {
-			return nil, fmt.Errorf("seat %q: token_item: %w", s.Name, err)
+			return nil, fmt.Errorf("seat %q: token_item is not the name of a vault item under %s", s.Name, VaultPrefix)
 		}
 		if len(s.Rooms) == 0 {
 			return nil, fmt.Errorf("seat %q: rooms names no room", s.Name)
 		}
 		for _, r := range s.Rooms {
 			if !roomID.MatchString(r) {
-				return nil, fmt.Errorf("seat %q: room %q is not a room id", s.Name, r)
+				return nil, fmt.Errorf("seat %q: rooms holds something that is not a room id", s.Name)
 			}
 		}
 		limit := defaultMaxPerHour
@@ -175,6 +180,19 @@ func Load(root string) (map[string]Seat, error) {
 		seats[s.Name] = Seat{Name: s.Name, Routine: s.Routine, TokenItem: s.TokenItem, Rooms: s.Rooms, MaxPerHour: limit}
 	}
 	return seats, nil
+}
+
+// declError keeps the line an HCL error points at and drops its text, which
+// can quote the file. An error from opening the file holds only its path.
+func declError(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return err
+	}
+	if m := declLine.FindStringSubmatch(err.Error()); m != nil {
+		return fmt.Errorf("line %s: not a valid seat declaration", m[1])
+	}
+	return errors.New("not a valid seat declaration")
 }
 
 // Record writes one event to the ledger.
@@ -291,6 +309,8 @@ func (w *Waker) reserve(seat Seat) string {
 	return ""
 }
 
+// hold keeps the routine from being called for as long as the service asked. A
+// later, shorter answer never cuts a longer pause short.
 func (w *Waker) hold(routine, retryAfter string) {
 	now := w.now()
 	d := defaultHold
@@ -301,7 +321,9 @@ func (w *Waker) hold(routine, retryAfter string) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.held[routine] = now.Add(d)
+	if until := now.Add(d); until.After(w.held[routine]) {
+		w.held[routine] = until
+	}
 }
 
 // wait blocks until every call Wake started has ended (tests).

@@ -319,7 +319,16 @@ func TestOutcomes(t *testing.T) {
 		"200 other type":  {status(200, `{"type":"x","claude_code_session_id":"session_1"}`), OutcomeUnknown, "unexpected_answer", 200},
 		"200 odd session": {status(200, `{"type":"routine_fire","claude_code_session_id":"`+leak+` now"}`), OutcomeUnknown, "unexpected_answer", 200},
 		"dropped":         {func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, OutcomeUnknown, "transport", nil},
-		"redirect ignored": {func(rw http.ResponseWriter, r *http.Request) {
+		// The client would follow a 302 on its own; a 307 it only would with a
+		// body it can rewind.
+		"302 not followed": {func(rw http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/elsewhere" {
+				fmt.Fprint(rw, `{"type":"routine_fire","claude_code_session_id":"session_1"}`)
+				return
+			}
+			http.Redirect(rw, r, "/elsewhere", http.StatusFound)
+		}, OutcomeUnknown, "status", 302},
+		"307 not followed": {func(rw http.ResponseWriter, r *http.Request) {
 			http.Redirect(rw, r, "/elsewhere", http.StatusTemporaryRedirect)
 		}, OutcomeUnknown, "status", 307},
 	} {
@@ -379,6 +388,42 @@ func TestRetryAfterHoldsTheSeat(t *testing.T) {
 	}
 }
 
+// Two calls in flight can both be told to pause; the longer pause stands.
+func TestAShorterPauseDoesNotCutALongerOne(t *testing.T) {
+	f := newFixture(t, goodDecl)
+	f.w.hold(testRoutine, "1800")
+	f.w.hold(testRoutine, "")
+	f.advance(30*time.Minute - time.Millisecond)
+	if got := f.wake(); got != StateHeld {
+		t.Errorf("inside the longer pause = %q", got)
+	}
+	f.advance(time.Millisecond)
+	if got := f.wake(); got != StateQueued {
+		t.Errorf("after it = %q", got)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// net/http sends a request again on its own only when it can rewind the body.
+func TestTheRequestCannotBeSentAgain(t *testing.T) {
+	f := newFixture(t, goodDecl)
+	sent := 0
+	f.w.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		sent++
+		if r.Body == nil || r.Body == http.NoBody || r.GetBody != nil {
+			t.Errorf("the transport can rewind the body")
+		}
+		return nil, errors.New("dropped")
+	})
+	f.wake()
+	if sent != 1 {
+		t.Errorf("sent = %d", sent)
+	}
+}
+
 func TestNoUsableTokenSendsNothing(t *testing.T) {
 	for name, c := range map[string]struct {
 		value  string
@@ -430,6 +475,49 @@ func TestTheTokenStaysOutOfLogs(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), testToken) {
 		t.Error("a log line carries the token")
+	}
+}
+
+// A token pasted into the declaration, whichever field it lands in, refuses the
+// file without being repeated in the error or the log.
+func TestAPastedTokenIsNotRepeated(t *testing.T) {
+	const pasted = "sk-ant-oat01-Pasted_by-Mistake00"
+	var buf strings.Builder
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(old)
+	for name, decl := range map[string]string{
+		"seat name":           strings.Replace(goodDecl, `"duet"`, `"`+pasted+`"`, 1),
+		"routine":             strings.Replace(goodDecl, testRoutine, pasted, 1),
+		"token_item":          strings.Replace(goodDecl, "relay-wake/duet", pasted, 1),
+		"token_item prefixed": strings.Replace(goodDecl, "relay-wake/duet", "relay-wake/"+pasted, 1),
+		"rooms":               strings.Replace(goodDecl, testRoom, pasted, 1),
+		"rooms not a list":    strings.Replace(goodDecl, `["e354e6"]`, `"`+pasted+`"`, 1),
+		"max_per_hour":        strings.Replace(goodDecl, "= 2", `= "`+pasted+`"`, 1),
+		"attribute":           strings.Replace(goodDecl, "max_per_hour = 2", `token = "`+pasted+`"`, 1),
+		"attribute name":      strings.Replace(goodDecl, "max_per_hour = 2", pasted+` = 1`, 1),
+		"bare":                goodDecl + pasted + "\n",
+	} {
+		if !strings.Contains(decl, pasted) {
+			t.Fatalf("%s: nothing was pasted", name)
+		}
+		f := newFixture(t, decl)
+		buf.Reset()
+		_, err := Load(f.root)
+		if err == nil || strings.Contains(err.Error(), pasted) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if got := f.wake(); got != StateInvalid || !strings.Contains(buf.String(), "does not validate") || strings.Contains(buf.String(), pasted) {
+			t.Errorf("%s: state %q, log %s", name, got, buf.String())
+		}
+	}
+}
+
+// What an HCL error keeps is where to look.
+func TestADeclarationErrorNamesTheLine(t *testing.T) {
+	f := newFixture(t, strings.Replace(goodDecl, "max_per_hour = 2", `token = "x"`, 1))
+	if _, err := Load(f.root); err == nil || err.Error() != "line 6: not a valid seat declaration" {
+		t.Errorf("err = %v", err)
 	}
 }
 
