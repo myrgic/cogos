@@ -26,7 +26,8 @@ func newStageServer(t *testing.T, k *Kernel) *engine.Server {
 	writeFile(t, filepath.Join(k.Root, "projects/cog_lab_package/identities/identity_test.md"), "# Test\nRole: tester\n")
 	cfg := &engine.Config{WorkspaceRoot: k.Root, CogDir: filepath.Join(k.Root, ".cog"), Port: 0,
 		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90,
-		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: true}
+		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: true,
+		AllowedHosts: []string{"example.com"}} // httptest.NewRequest's Host; the kernel's Host allowlist refuses unlisted names
 	nuc := &engine.Nucleus{Name: "Test", Role: "tester", Card: "# Test\n", WorkspaceRoot: k.Root, LoadedAt: time.Now()}
 	srv := engine.NewServer(cfg, nuc, engine.NewProcess(cfg, nuc))
 	if err := k.AttachServer(srv); err != nil {
