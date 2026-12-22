@@ -521,7 +521,7 @@ func TestStageListFiles_ToolsList(t *testing.T) {
 	if want := `{"properties":{"result":{"title":"Result","type":"string"}},"required":["result"],"title":"list_filesOutput","type":"object"}`; string(b) != want {
 		t.Errorf("list_files outputSchema = %s", b)
 	}
-	if !strings.Contains(tool.Description, "Read-only") || !strings.Contains(tool.Description, "not fetched") {
+	if !strings.Contains(tool.Description, "Read-only") || !strings.Contains(tool.Description, "fetch_attachment") {
 		t.Errorf("list_files description = %q", tool.Description)
 	}
 }

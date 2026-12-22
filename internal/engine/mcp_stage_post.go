@@ -128,6 +128,19 @@ func (a StageAttribution) stageRateCap() int {
 	return stagePostRateMax
 }
 
+// stageLineBody is a line from this caller, attributed to it.
+func (a StageAttribution) stageLineBody(mid, text, session string) map[string]any {
+	body := map[string]any{"mid": mid, "text": text, "by": a.By, "source": a.Source, "via": "typed"}
+	if a.Origin != nil {
+		body["origin"] = a.Origin
+		body["via"] = "connector"
+	}
+	if session != "" {
+		body["session"] = session
+	}
+	return body
+}
+
 // StageBinding is a resolved connector binding.
 type StageBinding struct {
 	RoomID  string // the kernel room id the binding names
@@ -189,6 +202,11 @@ type StageBackend struct {
 	// Files is the room files index list_files reads (mcp_stage_files.go),
 	// read-only; nil lists nothing.
 	Files RoomFilesReader
+	// FilesWriter adds to that index, and Blobs holds the files' bytes
+	// (mcp_stage_file_transfer.go). Without Blobs fetch_attachment reads
+	// nothing; without either upload_file refuses.
+	FilesWriter RoomFilesWriter
+	Blobs       *BlobStore
 	// SignIns is what review_sign_ins reads and answers through
 	// (mcp_stage_signin.go); nil offers nothing.
 	SignIns StageSignInSource
@@ -771,19 +789,10 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	}
 
 	mid := "m-" + stageRandHex(4)
-	body := map[string]any{"mid": mid, "text": text, "by": a.By, "source": a.Source}
-	if a.Origin != nil {
-		body["origin"] = a.Origin
-		body["via"] = "connector"
-	} else {
-		body["via"] = "typed"
-	}
+	body := a.stageLineBody(mid, text, binding.Session)
 	relay = relay && a.Legacy
 	if relay {
 		body["relay"] = map[string]any{"person": stageRelayPerson, "via": stageClaudeWeb}
-	}
-	if binding.Session != "" {
-		body["session"] = binding.Session
 	}
 	stagePostAddress(body, in.To)
 	// The line takes the room's next rev (and a ts), as Python's Room.msg

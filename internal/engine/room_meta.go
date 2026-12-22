@@ -39,8 +39,9 @@
 // only its files index, read-only (RoomFilesReader, read by the Stage
 // connector's list_files, mcp_stage_files.go). The in-process Stage import
 // takes its view of the same instance (ServerStageImportMeta), so list_files
-// sees an import at once. No route serves this store and nothing else reads
-// it.
+// sees an import at once, and so does the connector's upload_file, whose view
+// (RoomFilesWriter) can only add a file. No route serves this store and
+// nothing else reads it.
 package engine
 
 import (
@@ -620,31 +621,42 @@ func (st *RoomMetaStore) SetLegacy(roomID, key string, value []byte, changedBy, 
 // record again writes nothing; a different record with the same identity (ID,
 // or blob+name) is ErrRoomMetaConflict.
 func (st *RoomMetaStore) AddFile(roomID string, f RoomFile, changedBy, reason string) (RoomFile, error) {
-	changedBy, reason, err := st.begin(roomID, changedBy, reason)
+	rec, _, err := st.AddFileOnce(roomID, f, changedBy, reason)
 	if err != nil {
 		return RoomFile{}, err
+	}
+	if !rec.equal(f) {
+		return RoomFile{}, fmt.Errorf("%w: file %q is already recorded with different content", ErrRoomMetaConflict, f.Name)
+	}
+	return rec, nil
+}
+
+// AddFileOnce records f unless the room already has a record with its
+// identity, and returns the record the room then has. added is true for the
+// one call that recorded it, however many arrive at once.
+func (st *RoomMetaStore) AddFileOnce(roomID string, f RoomFile, changedBy, reason string) (rec RoomFile, added bool, err error) {
+	changedBy, reason, err = st.begin(roomID, changedBy, reason)
+	if err != nil {
+		return RoomFile{}, false, err
 	}
 	defer st.mu.Unlock()
 	f = f.clone()
 	if err := validateRoomFile(f); err != nil {
-		return RoomFile{}, err
+		return RoomFile{}, false, err
 	}
 	if cur := st.rooms[roomID]; cur != nil {
 		if i, ok := cur.fileIdx[f.key()]; ok {
-			if cur.files[i].equal(f) {
-				return cur.files[i].clone(), nil
-			}
-			return RoomFile{}, fmt.Errorf("%w: file %q is already recorded with different content", ErrRoomMetaConflict, f.Name)
+			return cur.files[i].clone(), false, nil
 		}
 	}
 	if err := st.checkBlobsLocked([]RoomFile{f}); err != nil {
-		return RoomFile{}, err
+		return RoomFile{}, false, err
 	}
 	if err := st.commitLocked(roomMetaChange{Room: roomID, Op: roomMetaOpFile, ChangedBy: changedBy, Reason: reason,
 		At: st.now(), Files: []RoomFile{f}}); err != nil {
-		return RoomFile{}, err
+		return RoomFile{}, false, err
 	}
-	return f.clone(), nil
+	return f.clone(), true, nil
 }
 
 // Import records one room's snapshot metadata as a single atomic change.
@@ -888,10 +900,10 @@ func (st *RoomMetaStore) Broken() bool {
 	return st.broken
 }
 
-// RoomFilesReader is the files index, read-only: the one view of this store
-// the Stage connector holds (StageBackend.Files, list_files). It has no
-// method that writes, and none that reaches the archived flag's writers or
-// the legacy bag.
+// RoomFilesReader is the files index, read-only: the view of this store the
+// Stage connector reads (StageBackend.Files, list_files). It has no method
+// that writes, and none that reaches the archived flag's writers or the
+// legacy bag.
 type RoomFilesReader interface {
 	Files(roomID string) ([]RoomFile, error)
 }
@@ -901,6 +913,31 @@ type RoomFilesReader interface {
 type roomFilesView struct{ st *RoomMetaStore }
 
 func (v roomFilesView) Files(roomID string) ([]RoomFile, error) { return v.st.Files(roomID) }
+
+// RoomFilesWriter adds a file to the index and does nothing else: the view
+// the Stage connector's upload_file writes through
+// (StageBackend.FilesWriter). It replaces and removes no record.
+type RoomFilesWriter interface {
+	AddFileOnce(roomID string, f RoomFile, changedBy, reason string) (rec RoomFile, added bool, err error)
+}
+
+// roomFilesWriterView is RoomFilesWriter over a store, held as roomFilesView
+// holds it.
+type roomFilesWriterView struct{ st *RoomMetaStore }
+
+func (v roomFilesWriterView) AddFileOnce(roomID string, f RoomFile, changedBy, reason string) (RoomFile, bool, error) {
+	return v.st.AddFileOnce(roomID, f, changedBy, reason)
+}
+
+// serverRoomFilesWriter is RoomFilesWriter over the store s opened at boot,
+// nil when s holds none.
+func serverRoomFilesWriter(s *Server) RoomFilesWriter {
+	files, ok := s.roomFiles.(roomFilesView)
+	if !ok || files.st == nil {
+		return nil
+	}
+	return roomFilesWriterView{st: files.st}
+}
 
 // openServerRoomMeta replays the metadata log under workspaceRoot for the
 // Server (the only store a Server opens) and returns its read-only files
