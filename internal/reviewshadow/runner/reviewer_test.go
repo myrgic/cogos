@@ -42,6 +42,10 @@ func TestMain(m *testing.M) {
 	// variable set runs itself again without it (dropLoginToken); the go
 	// command that started it still holds it.
 	dropLoginToken()
+	// The CLI's fixed-path files (checkCLIFixedFiles) live under a home
+	// this host may give another user; the suite checks a path no one has,
+	// and TestCLIFixedFilesAreChecked the check itself.
+	cliFixedHome = "/nonexistent-cog-review-shadow-fixed-home"
 	// A config given the login token resolves a bare "claude" in PATH and
 	// checks who can write it; put a harmless fake first in PATH so those
 	// configs load without any real CLI installed.
@@ -56,9 +60,15 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// drainStdin reads the prompt with shell builtins only: a fake reviewer
+// must not depend on a host program (cat, touch) being in the checked PATH
+// the child gets, which on some hosts (a CI runner, say) can leave out
+// every system directory.
+const drainStdin = "while IFS= read -r _; do :; done\n"
+
 // fakeClaudeScript is a stand-in Claude Code CLI: it reads the prompt and
 // prints an approving verdict, whatever it is asked.
-const fakeClaudeScript = "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"verdict\":\"approve\",\"summary\":\"fake claude\",\"findings\":[],\"escalate\":false}'\n"
+const fakeClaudeScript = "#!/bin/sh\n" + drainStdin + "printf '%s' '{\"verdict\":\"approve\",\"summary\":\"fake claude\",\"findings\":[],\"escalate\":false}'\n"
 
 // fakeClaudeDir makes a fresh 0700 directory holding an executable fake
 // "claude" (fakeClaudeScript) and returns it.
@@ -108,6 +118,10 @@ func helper(mode string, args []string) int {
 		}
 		wd, _ := os.Getwd()
 		fmt.Print(verdict(strings.Join(names, ",") + "|" + os.Getenv("PWD") + "|" + wd + "|" + os.Getenv("HOME") + "|" + os.Getenv("TMPDIR")))
+	case "token-env":
+		// Whether this process sees the login token in its environment,
+		// and whether it is set more than once with different values.
+		fmt.Printf("held=%t once=%t", tokenInRunnerEnv(), checkTokenSetOnce() == nil)
 	case "oauth-sum":
 		// The login token's digest, never the token, for the parent to
 		// compare.

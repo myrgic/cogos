@@ -2375,11 +2375,11 @@
       "file": "internal/reviewshadow/runner/reviewer.go",
       "primitive": "os.MkdirTemp",
       "func": "(CLIReviewer).newReviewDirs",
-      "pattern": "{rc.Workdir}",
+      "pattern": "{base}",
       "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:reviewshadow",
-      "raw": "c.Workdir"
+      "raw": "base"
     },
     {
       "file": "internal/reviewshadow/runner/reviewer.go",

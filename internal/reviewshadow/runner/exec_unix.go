@@ -309,15 +309,17 @@ func safePATH(path string) (safe []string, dropped []droppedEntry) {
 // passing checkSafeDir) as a PATH entry of the child when any entry in it
 // could run, or be made to run, a file another user controls. Each entry
 // is checked as checkExecutable checks a program, except that it need not
-// be executable (its owner could make it so) and need not be a regular
-// file (a directory or device cannot be run, and only this user or root,
-// who can write dir, could replace it):
+// be executable (its owner could make it so) and an entry that is not a
+// link need not be a regular file (a directory or device cannot be run,
+// and only this user or root, who can write dir, could replace it):
 //
 //   - a link must be owned by this user or root and resolve, link by link,
 //     through directories checkAncestors passes (resolveChecked); a link
 //     that leads nowhere is accepted only when the directory the missing
 //     name would be made in passes checkSafeDir, so only this user or root
-//     could create it;
+//     could create it; whatever its target's type, the target must be
+//     owned by this user or root in a directory checkSafeDir passes, and a
+//     directory target must pass checkSafeDir itself;
 //   - a regular file (a link's target included) must be owned by this user
 //     or root and writable by neither its group nor others, in a directory
 //     checkSafeDir passes.
@@ -364,6 +366,24 @@ func checkPathEntry(p string, cc *checkCache) error {
 			return err
 		}
 	}
+	if real != p {
+		// A link's target, whatever its type, must sit in a directory
+		// only this user or root can change, or its owner could put a
+		// program there later; a directory target must pass the same
+		// check itself (as /usr/bin/X11 -> . does).
+		if err := cc.safeDir(filepath.Dir(real)); err != nil {
+			return fmt.Errorf("%s: %w", real, err)
+		}
+		if fi.IsDir() {
+			if err := cc.safeDir(real); err != nil {
+				return fmt.Errorf("%s: %w", real, err)
+			}
+			return nil
+		}
+		if err := ownedByUserOrRoot(fi); err != nil {
+			return fmt.Errorf("%s: %w", real, err)
+		}
+	}
 	if !fi.Mode().IsRegular() {
 		return nil
 	}
@@ -372,11 +392,6 @@ func checkPathEntry(p string, cc *checkCache) error {
 	}
 	if fi.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("%s is writable by its group or by others", real)
-	}
-	if real != p {
-		if err := cc.safeDir(filepath.Dir(real)); err != nil {
-			return fmt.Errorf("%s: %w", real, err)
-		}
 	}
 	return nil
 }
@@ -482,4 +497,54 @@ func envProgram(args []string) (string, error) {
 func isExecutableFile(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+}
+
+// checkCLIFixedFiles refuses a review given the login token when another
+// user could put a file the CLI reads at a fixed path (cliFixedFiles under
+// cliFixedHome), or could create one there later. Walking each path from
+// /, every component that exists must not be a link and must be owned by
+// this user or root; a directory on the way must be writable by neither its
+// group nor others unless sticky (as /tmp is), and not at all (sticky or
+// not, since others could then add the missing name) when the next
+// component is missing; the file itself, when it exists, must be writable
+// by neither.
+func checkCLIFixedFiles() error {
+	for _, f := range cliFixedFiles {
+		p := filepath.Join(cliFixedHome, f)
+		why := fmt.Sprintf("on the way to %s, which the Claude Code CLI reads whatever HOME is (a key there chooses the account the review runs as)", p)
+		comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
+		cur := "/"
+		for i := 0; ; i++ {
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				return fmt.Errorf("checking %s: %w", p, err)
+			}
+			if fi.Mode()&fs.ModeSymlink != 0 {
+				return fmt.Errorf("%s, %s, is a link", cur, why)
+			}
+			if err := ownedByUserOrRoot(fi); err != nil {
+				return fmt.Errorf("%s, %s: %w", cur, why, err)
+			}
+			if i == len(comps) {
+				if fi.Mode().Perm()&0o022 != 0 {
+					return fmt.Errorf("%s, %s, is writable by its group or by others", cur, why)
+				}
+				break
+			}
+			next := filepath.Join(cur, comps[i])
+			_, err = os.Lstat(next)
+			missing := errors.Is(err, fs.ErrNotExist)
+			if err != nil && !missing {
+				return fmt.Errorf("checking %s: %w", p, err)
+			}
+			if fi.Mode().Perm()&0o022 != 0 && (missing || fi.Mode()&fs.ModeSticky == 0) {
+				return fmt.Errorf("directory %s, %s, is writable by its group or by others", cur, why)
+			}
+			if missing {
+				break
+			}
+			cur = next
+		}
+	}
+	return nil
 }

@@ -96,12 +96,14 @@ type ReviewerConfig struct {
 	// a non-empty EnvAllow (a variable such as ANTHROPIC_BASE_URL, a proxy
 	// setting or NODE_OPTIONS could redirect or capture the token), and
 	// when the variable is unset or empty. Workdir, when set, must then be
-	// a directory owned by this user with mode 0700 (not a link), under
+	// a directory owned by this user with mode 0700, with no link anywhere
+	// in its path, under
 	// directories each writable by neither its group nor others unless
 	// sticky and owned by this user or root; left empty, each review's
 	// folder is a fresh private one under the system temp directory, which
-	// with every directory above it must pass the same check
-	// (checkTokenBase). Prefer a private Workdir below directories no one
+	// must have no link in its path and with every directory above it
+	// must pass the same check (checkTokenBase); a TMPDIR reached through
+	// a link (macOS's) is refused, so set a workdir there. Prefer a private Workdir below directories no one
 	// else can write: anyone who can write a shared directory above the
 	// folder (sticky or not, the system temp directory among them) can
 	// stop token reviews by putting an instruction file or a .git there
@@ -124,11 +126,17 @@ type ReviewerConfig struct {
 	// can write. Off unix it is always refused, since those owners and
 	// modes cannot be checked there.
 	//
-	// While CLAUDE_CODE_OAUTH_TOKEN is set in the runner's environment,
-	// every cli reviewer, with this option or not, must pass the same
-	// workdir, argv and program checks (home and env_allow stay allowed
-	// without it), since any program it runs could read the token from the
-	// runner's process; a reviewer that does not is refused.
+	// While CLAUDE_CODE_OAUTH_TOKEN (in any entry) or a configured
+	// grant_env value is set in the runner's environment, every cli
+	// reviewer, with this option or not, must pass the same workdir, argv
+	// and program checks (home and env_allow stay allowed without it, but
+	// home may have no link in its path and env_allow may not name a
+	// variable that changes what runs or where requests go:
+	// checkStrictEnvAllow), since any program it runs could read the
+	// credential from the runner's process; a reviewer that does not is
+	// refused. A review given the token is also refused when another user
+	// could plant a file the CLI reads at a fixed path whatever HOME is
+	// (checkCLIFixedFiles).
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
 	// GrantEnv (http) names an environment variable of the runner whose
 	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel
@@ -296,9 +304,13 @@ func (c Config) BuildReviewers() (map[string]Reviewer, error) {
 			}
 		}
 	}
+	// While the runner's environment holds the login token or a
+	// configured grant, any program a CLI reviewer runs could read it, so
+	// every CLI reviewer gets the token reviewer's checks.
+	held := heldCredentials(guard)
 	for _, name := range names {
 		rc := c.Reviewers[name]
-		r, err := rc.build(guard)
+		r, err := rc.build(guard, held)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("runner config: reviewer %q: %w", name, err))
 			continue
@@ -335,7 +347,7 @@ func (c Config) BuildReviewers() (map[string]Reviewer, error) {
 	return out, errors.Join(errs...)
 }
 
-func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
+func (rc ReviewerConfig) build(guard, held []string) (Reviewer, error) {
 	if strings.TrimSpace(rc.Model) == "" {
 		return nil, errors.New("model is empty")
 	}
@@ -374,10 +386,16 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			if len(rc.EnvAllow) != 0 {
 				return nil, errEnvAllowWithToken
 			}
-			if err := checkTokenBase(rc.Workdir); err != nil {
+			if _, err := checkTokenBase(rc.Workdir); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
 			if _, _, err := credentialFromEnv(ClaudeOAuthEnv); err != nil {
+				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
+			}
+			if err := checkTokenSetOnce(); err != nil {
+				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
+			}
+			if err := checkCLIFixedFiles(); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
 			if err := checkCLIArgv(expandCommand(rc.Command, rc.Model)); err != nil {
@@ -386,10 +404,11 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			if _, err := planCLIExec(rc.Command[0]); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
-		} else if tokenInRunnerEnv() {
-			// The token is in the runner's own environment, which any
-			// program this reviewer runs can read; see checkTokenEnvCLI.
-			if err := checkTokenEnvCLI(rc.Command, rc.Model, rc.Workdir, true); err != nil {
+		} else if len(held) > 0 {
+			// The token or a grant is in the runner's own environment,
+			// which any program this reviewer runs can read; see
+			// checkStrictCLI.
+			if err := checkStrictCLI(held, rc.Command, rc.Model, rc.Workdir, rc.Home, rc.EnvAllow, true); err != nil {
 				return nil, err
 			}
 		}

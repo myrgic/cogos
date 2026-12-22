@@ -279,10 +279,12 @@ func stripFence(b []byte) []byte {
 //     user), which is why its tools must be off.
 //   - Home, when set, is a dedicated login profile for this reviewer alone:
 //     an existing directory owned by the user with mode 0700, not a link,
-//     and not the operator's home or inside it (CheckHome). It persists, so
-//     the reviewer's own sessions accumulate there; BuildReviewers refuses
-//     two reviewers sharing or nesting one, so neither profile holds the
-//     other reviewer's sessions.
+//     under directories checkAncestors passes, and not the operator's home
+//     or inside it (CheckHome); while a credential is in the runner's
+//     environment no link may be anywhere in its path (checkNoLinks). It
+//     persists, so the reviewer's own sessions accumulate there;
+//     BuildReviewers refuses two reviewers sharing or nesting one, so
+//     neither profile holds the other reviewer's sessions.
 //   - The environment is an allowlist (reviewerEnv): PATH, locale and
 //     terminal settings, the per-review HOME/PWD/TMPDIR, and the names in
 //     EnvAllow, which CheckEnvAllow screens with a best-effort denylist.
@@ -296,13 +298,18 @@ func stripFence(b []byte) []byte {
 //     EnvAllow cannot name it. With it, the child also gets
 //     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, DISABLE_AUTOUPDATER,
 //     DISABLE_TELEMETRY and DISABLE_ERROR_REPORTING set to 1; a set Workdir
-//     must be a directory owned by the user with mode 0700
-//     (checkPrivateDir) and every directory above it, or with no Workdir
-//     the system temp directory and every directory above it, must pass
-//     checkAncestors (checkTokenBase); the review folder is checked to be
-//     the directory made for it, 0700 and the user's, and no directory
-//     above it may hold an instruction file the CLI would load
-//     (checkNoInstructionFiles), just before each run of the command; and
+//     must have no link anywhere in its path (checkNoLinks) and be a
+//     directory owned by the user with mode 0700 (checkPrivateDir), and
+//     every directory above it, or with no Workdir the system temp
+//     directory (no link in its path either) and every directory above it,
+//     must pass checkAncestors (checkTokenBase), and that path is the one
+//     the review folder is made in; the review folder is checked to be the
+//     directory made for it, 0700 and the user's, every directory above it
+//     the same as when it was made, and no directory above it may hold an
+//     instruction file the CLI would load (checkNoInstructionFiles), just
+//     before each run of the command; no file the CLI reads at a fixed
+//     path whatever HOME is may be another user's to plant
+//     (checkCLIFixedFiles); and
 //     the folder's path may hold no white space or quote, so the mention
 //     canary's path is one mention. At config load and again in Review the
 //     command's argv must be the Claude Code CLI with an allowlist of flags
@@ -316,13 +323,16 @@ func stripFence(b []byte) []byte {
 //     another user owns or can write. Off unix every review given the
 //     token is refused, since none of those owners and modes can be
 //     checked there.
-//   - While the runner's environment holds CLAUDE_CODE_OAUTH_TOKEN, a
-//     reviewer not given it gets the same checks (checkTokenEnvCLI, the
-//     private review folder, the recheck and planCLIExec before each run),
-//     apart from the Home and EnvAllow rules, since any program it runs
-//     could read the token from the runner's process. With no Workdir, or
-//     one below a shared directory, the recheck also refuses a .git above
-//     the review folder, since the CLI would run git there.
+//   - While the runner's environment holds CLAUDE_CODE_OAUTH_TOKEN (in any
+//     entry) or a configured grant (the names in GuardEnv), a reviewer not
+//     given the token gets the same checks (checkStrictCLI, the private
+//     review folder, the recheck and planCLIExec before each run), apart
+//     from the Home and EnvAllow rules (Home must still have no link in
+//     its path, and EnvAllow may not name a variable checkStrictEnvAllow
+//     refuses), since any program it runs could read the credential from
+//     the runner's process. With no Workdir, or one below a shared
+//     directory, the recheck also refuses a .git above the review folder,
+//     since the CLI would run git there.
 //   - Before the command starts, any variable it would inherit (base or
 //     EnvAllow) whose value contains a guarded credential's value (in any
 //     form the guard decodes) is refused.
@@ -634,6 +644,7 @@ type reviewDirs struct {
 	root, work, home, tmp string
 	xdg                   map[string]string
 	made                  fs.FileInfo
+	above                 []fs.FileInfo // each directory above root, nearest first, as made
 	private               bool
 	git                   bool // recheck also refuses a .git above the folder
 }
@@ -658,10 +669,33 @@ var tokenChildEnv = map[string]string{
 // recheck refuses to run the command when the review folder is no longer
 // the directory made for it: it must still not be a link, be a directory
 // owned by this user with mode 0700, be the same file (os.SameFile) as when
-// it was made, and have no instruction file the CLI would load in any
-// directory above it. It runs just before each run of a command given the
-// login token.
+// it was made, every directory above it must still pass checkAncestors (no
+// link, owners and modes) and be the same file as when the folder was
+// made, and no directory above it may hold an instruction file the CLI
+// would load. It runs just before each run of a command given the login
+// token (or run while a credential is in the runner's environment), so the
+// command's working directory and HOME are, by path, what was checked.
 func (d reviewDirs) recheck() error {
+	if err := checkAncestors(filepath.Dir(d.root)); err != nil {
+		return fmt.Errorf("review folder %s: %w", d.root, err)
+	}
+	i := 0
+	for p := filepath.Dir(d.root); ; p = filepath.Dir(p) {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return fmt.Errorf("review folder %s: %w", d.root, err)
+		}
+		if i >= len(d.above) || !os.SameFile(fi, d.above[i]) {
+			return fmt.Errorf("the directory %s above review folder %s was replaced after the folder was made", p, d.root)
+		}
+		i++
+		if next := filepath.Dir(p); next == p {
+			break
+		}
+	}
+	if i != len(d.above) {
+		return fmt.Errorf("the directories above review folder %s changed after it was made", d.root)
+	}
 	fi, err := os.Lstat(d.root)
 	if err != nil {
 		return fmt.Errorf("review folder: %w", err)
@@ -741,8 +775,9 @@ func reviewerEnv(extra []string, d reviewDirs, oauth string, g secretGuard) ([]s
 
 // CheckHome refuses a reviewer login profile directory unless it is an
 // absolute path to an existing directory (not a link) owned by this user
-// with mode 0700, every directory above it is writable by no one else (or
-// sticky, like /tmp), and it neither is, holds nor lies inside the
+// with mode 0700, every directory above it (links resolved) passes
+// checkAncestors (writable by no one else unless sticky, like /tmp, and
+// owned by this user or root), and it neither is, holds nor lies inside the
 // operator's home. The operator's home is taken both from $HOME and from
 // the user database, and compared by path and by file identity (os.SameFile),
 // so a bind mount of it is caught too.
@@ -767,18 +802,10 @@ func CheckHome(path string) error {
 	if err != nil {
 		return fmt.Errorf("home: %w", err)
 	}
-	// Someone else who can write a parent could swap the directory out.
-	for dir := filepath.Dir(real); ; dir = filepath.Dir(dir) {
-		st, err := os.Stat(dir)
-		if err != nil {
-			return fmt.Errorf("home: %w", err)
-		}
-		if st.Mode().Perm()&0o022 != 0 && st.Mode()&fs.ModeSticky == 0 {
-			return fmt.Errorf("home %q: parent %s is writable by others", path, dir)
-		}
-		if next := filepath.Dir(dir); next == dir {
-			break
-		}
+	// Someone else who can write or owns a parent could swap the
+	// directory out.
+	if err := checkAncestors(filepath.Dir(real)); err != nil {
+		return fmt.Errorf("home %q: %w", path, err)
 	}
 	for _, op := range operatorHomes() {
 		if overlaps(real, op) {
@@ -869,10 +896,12 @@ func within(p, dir string) bool {
 	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
 }
 
-// newReviewDirs makes one review's private directories, each 0700: work,
-// tmp and, unless Home is set, home and the xdgDirs.
-func (c CLIReviewer) newReviewDirs() (reviewDirs, error) {
-	root, err := os.MkdirTemp(c.Workdir, "cog-review-shadow-*")
+// newReviewDirs makes one review's private directories under base ("" for
+// the system temp directory), each 0700: work, tmp and, unless home (the
+// configured Home, as checked) is set, home and the xdgDirs. It records
+// every directory above the review folder, which recheck compares against.
+func (c CLIReviewer) newReviewDirs(base, home string) (reviewDirs, error) {
+	root, err := os.MkdirTemp(base, "cog-review-shadow-*")
 	if err != nil {
 		return reviewDirs{}, err
 	}
@@ -882,9 +911,20 @@ func (c CLIReviewer) newReviewDirs() (reviewDirs, error) {
 		return reviewDirs{}, err
 	}
 	d := reviewDirs{root: root, work: filepath.Join(root, "work"), home: filepath.Join(root, "home"), tmp: filepath.Join(root, "tmp"), made: made}
+	for p := filepath.Dir(root); ; p = filepath.Dir(p) {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			os.RemoveAll(root)
+			return reviewDirs{}, err
+		}
+		d.above = append(d.above, fi)
+		if next := filepath.Dir(p); next == p {
+			break
+		}
+	}
 	subs := []string{d.work, d.tmp}
-	if c.Home != "" {
-		d.home = c.Home
+	if home != "" {
+		d.home = home
 	} else {
 		subs = append(subs, d.home)
 		d.xdg = map[string]string{}
@@ -1049,11 +1089,22 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 	if c.PassClaudeOAuth && len(c.EnvAllow) != 0 {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", errEnvAllowWithToken)
 	}
-	// strict: the token is passed, or is in the runner's environment where
-	// the command could read it anyway; either way the same checks apply.
-	strict := c.PassClaudeOAuth || tokenInRunnerEnv()
+	// strict: the token is passed, or it or a configured grant is in the
+	// runner's environment where the command could read it anyway; either
+	// way the same checks apply.
+	held := heldCredentials(c.GuardEnv)
+	strict := c.PassClaudeOAuth || len(held) > 0
+	base := c.Workdir
 	if c.PassClaudeOAuth {
-		if err := checkTokenBase(c.Workdir); err != nil {
+		b, err := checkTokenBase(c.Workdir)
+		if err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+		base = b
+		if err := checkTokenSetOnce(); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+		if err := checkCLIFixedFiles(); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 		}
 		if !c.allowAnyArgv {
@@ -1066,9 +1117,14 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 		if len(c.Command) == 0 {
 			return ReviewerVerdict{}, errors.New("cli reviewer: no command configured")
 		}
-		if err := checkTokenEnvCLI(c.Command, c.ModelID, c.Workdir, !c.allowAnyArgv); err != nil {
+		if err := checkStrictCLI(held, c.Command, c.ModelID, c.Workdir, c.Home, c.EnvAllow, !c.allowAnyArgv); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 		}
+		b, err := checkTokenBase(c.Workdir)
+		if err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+		base = b
 	}
 	own := ""
 	if c.PassClaudeOAuth {
@@ -1079,20 +1135,30 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 	}
-	v, err := c.review(ctx, in, oauth, strict, g)
+	v, err := c.review(ctx, in, base, oauth, strict, g)
 	return g.check("cli reviewer", v, err)
 }
 
-func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, strict bool, g secretGuard) (v ReviewerVerdict, err error) {
+// review runs one review with its folder under base: when strict, the
+// path checkTokenBase returned (no link in it), and otherwise the
+// configured Workdir ("" for the system temp directory).
+func (c CLIReviewer) review(ctx context.Context, in BlindInput, base, oauth string, strict bool, g secretGuard) (v ReviewerVerdict, err error) {
 	if len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
 		return ReviewerVerdict{}, errors.New("cli reviewer: no command configured")
 	}
 	if c.Envelope != "" && c.Envelope != "result" {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: unknown envelope %q", c.Envelope)
 	}
-	if c.Home != "" {
-		if err := CheckHome(c.Home); err != nil {
+	home := c.Home
+	if home != "" {
+		if err := CheckHome(home); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+		if strict {
+			// The child's HOME is used by this path: no link may be in it.
+			if home, err = checkNoLinks("home", home); err != nil {
+				return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+			}
 		}
 	}
 	if err := CheckWorkdir(c.Workdir, c.Home); err != nil {
@@ -1102,7 +1168,7 @@ func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, st
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 	}
-	d, err := c.newReviewDirs()
+	d, err := c.newReviewDirs(base, home)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: work directory: %w", err)
 	}
@@ -1126,7 +1192,7 @@ func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, st
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: the review folder %q holds white space or a quote, so the tool canary's @ mention of a file in it would not name the file", d.root)
 		}
 		d.private = true
-		d.git = c.Workdir == "" || sharedAncestor(c.Workdir)
+		d.git = c.Workdir == "" || sharedAncestor(base)
 	}
 	env, err := reviewerEnv(c.EnvAllow, d, oauth, g)
 	if err != nil {

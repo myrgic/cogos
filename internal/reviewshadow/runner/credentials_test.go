@@ -1031,10 +1031,19 @@ func TestOAuthRefusesEnvAllow(t *testing.T) {
 			t.Errorf("config: %s: %v", name, err)
 		}
 		noValue(t, name, err, "FAKE-TOKEN-123")
-		// Without the token the same name is the operator's choice.
-		if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "env_allow": ["`+name+`"]`))); err != nil {
-			t.Errorf("config without the token: %s: %v", name, err)
+		// A reviewer not given the token, while the token is in the
+		// runner's environment, may pass only a name that changes
+		// neither what runs nor where requests go (checkStrictEnvAllow).
+		_, err = ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "env_allow": ["`+name+`"]`)))
+		if steers := name != "SHELL" && name != "EXTRA_OK"; steers != (err != nil) || (steers && !strings.Contains(err.Error(), "could change what the command runs")) {
+			t.Errorf("config, token in the environment but not given: %s: %v", name, err)
 		}
+		// Without the token anywhere the same name is the operator's choice.
+		withoutToken(t, func() {
+			if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "env_allow": ["`+name+`"]`))); err != nil {
+				t.Errorf("config without the token: %s: %v", name, err)
+			}
+		})
 	}
 	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true, "env_allow": []`))); err != nil {
 		t.Errorf("empty env_allow: %v", err)

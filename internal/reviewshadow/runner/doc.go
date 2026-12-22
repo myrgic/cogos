@@ -65,9 +65,13 @@
 //     found only in an entry the child does not get is refused. The child
 //     is run by that resolved absolute path, never looked up again, and
 //     gets a PATH of only the runner's PATH entries that are absolute and
-//     pass the same directory check (links resolved, no repeats), so a
-//     program the CLI itself starts by name (git, a shell) cannot come from
-//     a directory another local user can write. Without this, another user
+//     pass the same directory check (links resolved, no repeats) and hold
+//     no entry another user could change or point elsewhere (each file
+//     this user's or root's and writable by no one else; each link's
+//     target, whatever its type, in a directory that passes the directory
+//     check, and a directory target passing it itself), so a program the
+//     CLI itself starts by name (git, a shell) cannot come from, or lead
+//     to, a file another local user can write. Without this, another user
 //     who could write the directory argv[0] names, or any PATH entry ahead
 //     of the real CLI, could plant a "claude" that receives the token. It
 //     checks owners and modes only: a program this user or root installed
@@ -82,15 +86,23 @@
 //     a file outside the working directory and refuses the review if its
 //     contents come back.
 //   - A reviewer given the login token works under a private directory: a
-//     configured workdir must be an absolute path to a directory (not a
-//     link) owned by this user with mode 0700, and every directory above
-//     it must be writable by neither its group nor others unless sticky,
-//     and owned by this user or root; with no workdir, the system temp
-//     directory and every directory above it must pass the same check (a
-//     sticky /tmp owned by root does). Each review's folder is made 0700,
-//     and just before each run of the command (the tool canary and the
-//     review) it is checked to be the directory made for it (not a link,
-//     the same file), this user's and 0700. Its path may hold no white
+//     configured workdir must be an absolute path with no symbolic link
+//     anywhere in it (this user's or anyone's: filepath.EvalSymlinks must
+//     return the path unchanged, and no component may be a link), to a
+//     directory owned by this user with mode 0700, and every directory
+//     above it must be writable by neither its group nor others unless
+//     sticky, and owned by this user or root; with no workdir, the system
+//     temp directory must have no link in its path either (a TMPDIR
+//     reached through one, as macOS's under /var is, is refused: set a
+//     workdir) and, with every directory above it, pass the same check (a
+//     sticky /tmp owned by root does). That path, as checked, is the one
+//     the review folder is made in and the command started in, so no link
+//     can be pointed elsewhere between the check and its use. Each review's
+//     folder is made 0700, and just before each run of the command (the
+//     tool canary and the review) it is checked to be the directory made
+//     for it (not a link, the same file), this user's and 0700, and every
+//     directory above it to be the same file as when the folder was made,
+//     still passing the same owner and mode checks, with no link. Its path may hold no white
 //     space or quote, so the canary's @ mention of a file in it names that
 //     file. The command gets a fresh, empty, 0700 HOME, XDG_CONFIG_HOME,
 //     XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and TMPDIR in that
@@ -122,6 +134,16 @@
 //     system prompt, next to the pull request; it turns off fsmonitor and
 //     hooks for those git calls, so they run no repository code, but the
 //     text reaches the model. Keep the workdir outside any repository.
+//     The CLI also reads /home/claude/.claude/remote/.api_key and
+//     .session_ingress_token whatever HOME is; a key planted there makes it
+//     send that key instead of the login token (the token does not leak,
+//     but whoever planted it chooses the account the review runs as). A
+//     review given the token is therefore refused, at config load and at
+//     review time, when any existing component of those paths is a link,
+//     is owned by anyone but this user or root, or is writable by its group
+//     or others (a directory on the way only if not sticky, and not at all
+//     where the next component is missing, since another user could then
+//     create it).
 //   - The HTTP grant path must not be configured yet, and grant_env is
 //     refused unless unsafe_grant_before_kernel_fix is also true, so the
 //     warning below cannot be missed. A reviewer sending a
@@ -234,12 +256,24 @@
 // Because the login token sits in the runner's own environment, which any
 // program a CLI reviewer starts as the operator can read (os.Unsetenv does
 // not clear /proc/<pid>/environ), every CLI reviewer is held to the token
-// reviewer's checks while the runner's environment holds the token,
-// whether or not that reviewer is given it, at config load and at review
-// time: the argv allowlist (tools off, --restricted), the checked program
-// and the filtered child PATH, the private review folder and its checks
-// before each run. A reviewer that fails them is refused, naming it. Its
-// home and env_allow stay allowed, since it is not given the token. The
+// reviewer's checks while the runner's environment holds the token or a
+// configured grant_env value, whether or not that reviewer is given it, at
+// config load and at review time: the argv allowlist (tools off,
+// --restricted), the checked program and the filtered child PATH, the
+// private review folder with no link in its path and its checks before
+// each run. The token counts as held when any CLAUDE_CODE_OAUTH_TOKEN
+// entry of the runner's environment, as it is now or (on Linux, from
+// /proc/self/environ) as it was started, is not blank: Go keeps only the
+// first entry of a name set twice, so an empty first entry could hide a
+// real token from os.Getenv, and a token set twice with different values
+// is refused. A reviewer that fails them is refused, naming it. Its home
+// and env_allow stay allowed, since it is not given the token, except that
+// its home may have no link in its path and its env_allow may name nothing
+// that changes what runs, what loads or where requests go (LD_*, DYLD_*,
+// GIT_*, BASH_ENV, ENV, NODE_OPTIONS, NODE_PATH, PYTHON*, PERL5*, PERLLIB,
+// RUBYOPT, RUBYLIB, ANTHROPIC_*, CLAUDE_*, HTTP_PROXY, HTTPS_PROXY,
+// ALL_PROXY, NO_PROXY in any case, SSL_CERT_*, NODE_EXTRA_CA_CERTS, PATH,
+// HOME, XDG_* and TMPDIR). The
 // child's PATH keeps only directories that no other user can write and
 // that hold no file another user owns or can write (links resolved), and
 // with no workdir, or a workdir below a shared directory (one its group or
