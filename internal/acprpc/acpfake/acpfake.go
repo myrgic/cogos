@@ -4,7 +4,7 @@
 // the session/cancel notification, and the agent→client
 // session/request_permission request — over newline-delimited JSON-RPC.
 //
-// Prompt text drives behaviour:
+// Prompt text drives behaviour (behind a "[from <name>] " label, if it has one):
 //
 //	"permission ..." → asks the client for permission, then reports the outcome
 //	"slow ..."       → streams nothing until session/cancel, then stopReason "cancelled"
@@ -247,8 +247,12 @@ func (a *agent) prompt(p sessionParams) (any, error) {
 		a.update(p.SessionID, chunk("Redirected the active turn with your correction."))
 		return map[string]any{"stopReason": "end_turn"}, nil
 	}
+	cmd := text
+	if _, rest, ok := strings.Cut(text, "] "); ok && strings.HasPrefix(text, "[from ") {
+		cmd = rest
+	}
 	switch {
-	case strings.HasPrefix(text, "redir"):
+	case strings.HasPrefix(cmd, "redir"):
 		inbox := make(chan string, 1)
 		ch := make(chan struct{})
 		a.mu.Lock()
@@ -270,14 +274,14 @@ func (a *agent) prompt(p sessionParams) (any, error) {
 			a.update(p.SessionID, chunk(note))
 		}
 		return map[string]any{"stopReason": stop}, nil
-	case strings.HasPrefix(text, "sleep"):
+	case strings.HasPrefix(cmd, "sleep"):
 		ms, _ := strconv.Atoi(strings.TrimPrefix(strings.Fields(text)[0], "sleep"))
 		a.update(p.SessionID, chunk("sleeping..."))
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 		return map[string]any{"stopReason": "end_turn"}, nil
-	case strings.HasPrefix(text, "crash") && a.subprocess:
+	case strings.HasPrefix(cmd, "crash") && a.subprocess:
 		os.Exit(3)
-	case strings.HasPrefix(text, "slow"):
+	case strings.HasPrefix(cmd, "slow"):
 		ch := make(chan struct{})
 		a.mu.Lock()
 		a.cancels[p.SessionID] = ch
@@ -285,14 +289,14 @@ func (a *agent) prompt(p sessionParams) (any, error) {
 		a.update(p.SessionID, chunk("working..."))
 		<-ch
 		return map[string]any{"stopReason": "cancelled"}, nil
-	case strings.HasPrefix(text, "ignore_cancel"):
+	case strings.HasPrefix(cmd, "ignore_cancel"):
 		// An agent that never honours session/cancel: it reports that it is
 		// working, then parks the turn forever. The process still exits when
 		// its stdin closes (MaybeRunMain), so a client that gives up and
 		// stops the session still sees the turn end.
 		a.update(p.SessionID, chunk("working..."))
 		select {}
-	case strings.HasPrefix(text, "permission"):
+	case strings.HasPrefix(cmd, "permission"):
 		var res struct {
 			Outcome struct {
 				Outcome  string `json:"outcome"`
@@ -312,7 +316,7 @@ func (a *agent) prompt(p sessionParams) (any, error) {
 		}
 		a.update(p.SessionID, chunk("permission:"+res.Outcome.Outcome+":"+res.Outcome.OptionID))
 		return map[string]any{"stopReason": "end_turn"}, nil
-	case strings.HasPrefix(text, "modelinfo"):
+	case strings.HasPrefix(cmd, "modelinfo"):
 		// Reports what THIS agent process holds for the session, and how many
 		// set_model requests it has received: a caller that applies a model
 		// before the prompt shows both here.
@@ -321,14 +325,14 @@ func (a *agent) prompt(p sessionParams) (any, error) {
 		a.mu.Unlock()
 		a.update(p.SessionID, chunk(fmt.Sprintf("modelinfo:model=%s:set_model_calls=%d", model, calls)))
 		return map[string]any{"stopReason": "end_turn"}, nil
-	case strings.HasPrefix(text, "huge"):
+	case strings.HasPrefix(cmd, "huge"):
 		// Agent text far past the kernel's report cap (hugeChunks *
 		// hugeChunkBytes = 1.25 MiB), in chunks the size of a real update.
 		for i := 0; i < hugeChunks; i++ {
 			a.update(p.SessionID, chunk(strings.Repeat("x", hugeChunkBytes)))
 		}
 		return map[string]any{"stopReason": "end_turn"}, nil
-	case strings.HasPrefix(text, "settings"):
+	case strings.HasPrefix(cmd, "settings"):
 		// Reports what THIS agent process holds for the session (a fresh
 		// process after a crash knows only what was re-applied to it).
 		a.mu.Lock()

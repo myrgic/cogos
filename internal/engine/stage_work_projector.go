@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +41,8 @@ import (
 
 const (
 	// stageWorkRetry is how long the projector waits before it tries again a
-	// run it could not deliver yet (writes not admitted, a failed append).
+	// run it could not deliver yet (writes not admitted, a room that is closed,
+	// a failed append).
 	stageWorkRetry = 30 * time.Second
 	// stageWorkLineHead bounds the report text a result line carries, so the
 	// whole line stays within stage_sync's stageInboxTextCap.
@@ -72,9 +74,7 @@ type stageWork struct {
 	// mu makes delegate_task's look (request_id, caps), open and card one step.
 	mu sync.Mutex
 
-	// Used by the projector goroutine only.
-	closed map[string]bool   // runs whose room is gone or closed: not tried again
-	logged map[string]string // the last failure logged per run
+	logged map[string]string // the last failure logged per run; the projector goroutine's own
 }
 
 // stageWorkFor returns the server's stageWork, or nil without a run board or a
@@ -92,7 +92,7 @@ func (s *Server) stageWorkFor() *stageWork {
 func newStageWork(runs *RunBoardStore, rooms *RoomBoardStore, roomMap func() *StageRoomMap, mayWrite func(string) bool,
 	executor func() (*HermesRunExecutor, context.Context), cwd string, now func() time.Time) *stageWork {
 	return &stageWork{runs: runs, rooms: rooms, roomMap: roomMap, mayWrite: mayWrite, executor: executor, cwd: cwd, now: now,
-		closed: map[string]bool{}, logged: map[string]string{}}
+		logged: map[string]string{}}
 }
 
 // startStageWorkProjector runs the projector until ctx is done, joined to wg.
@@ -136,26 +136,51 @@ func (k *stageWork) project(ctx context.Context) {
 	}
 }
 
+// stageWorkPrompt is what a run's agent is sent: the brief, and for a worker
+// started from a Stage room its sender's label in front, as a posted turn has
+// it (stageFrontPrompt). The label is the kernel's; a line of the task that
+// imitates one has its bracket turned into a parenthesis. Unlike a posted turn
+// the task keeps its line breaks, which code and lists need.
+func stageWorkPrompt(r *Run) string {
+	if r.Stage == nil {
+		return r.Brief
+	}
+	label, ok := stageFrontFromLabel(stageFrontOwnerPeople, StageTurnItem{Who: r.Stage.Who, Origin: r.Stage.Origin})
+	if !ok {
+		return r.Brief
+	}
+	return "[from " + label + "] " + stageWorkFakeLabel.ReplaceAllString(r.Brief, "$1($2")
+}
+
+// stageWorkFakeLabel matches the start of a line that reads as a speaker's
+// label, behind the marks stageFrontDefang looks past.
+var stageWorkFakeLabel = regexp.MustCompile(`(?i)((?:^|[\n\r\v\f\x{85}\x{2028}\x{2029}])[\s\p{Z}\p{Cf}*>#-]*)[\[［]+([\s\p{Z}\p{Cf}]*from\b)`)
+
+// stageWorkShutdownEnd is the end of a run whose turn did not finish: end, or
+// "lost" for a worker started from a Stage room when this kernel is on its way
+// down, which is what the next boot would have written of it (BootSweep). The
+// worker did not fail, and its room must not be told that it did.
+func (e *HermesRunExecutor) stageWorkShutdownEnd(ctx context.Context, r *Run, end RunEnd) RunEnd {
+	if r.Stage == nil || end.Outcome == RunOutcomeOK || (ctx.Err() == nil && !e.driver.draining.Load()) {
+		return end
+	}
+	return RunEnd{Outcome: RunOutcomeLost, Reason: "the kernel shut down while it ran", ObservedBy: runExecObservedBy, Evidence: end.Reason}
+}
+
 // deliverEnded delivers every ended run not delivered yet, and reports whether
 // one of them is worth another try later.
 func (k *stageWork) deliverEnded(ctx context.Context) (retry bool) {
-	for _, r := range k.runs.StageRuns(func(r *Run) bool { return r.End != nil && r.Delivered == nil && !k.closed[r.ID] }) {
+	for _, r := range k.runs.StageRuns(func(r *Run) bool { return r.End != nil && r.Delivered == nil }) {
 		if ctx.Err() != nil {
 			return false
 		}
 		err := k.deliver(r)
-		switch {
-		case err == nil:
+		if err == nil {
 			delete(k.logged, r.ID)
 			continue
-		case errors.Is(err, errStageWorkRoomClosed), errors.Is(err, ErrRoomNotFound):
-			// Said once and left undelivered. A later boot looks again, which
-			// is how a room that was reopened gets its line.
-			k.closed[r.ID] = true
-			slog.Warn("stage work: a worker's result has no room to go to; it stays readable on the run board",
-				"run", r.ID, "room", r.Room, "outcome", r.End.Outcome)
-			continue
 		}
+		// Every failure is tried again, a closed room's too: that is how a room
+		// opened again gets its line. Each is said once.
 		retry = true
 		if k.logged[r.ID] != err.Error() {
 			k.logged[r.ID] = err.Error()

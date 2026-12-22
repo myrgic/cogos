@@ -173,6 +173,9 @@ type RunStage struct {
 	Request string `json:"request,omitempty"`
 	// At is when the run was started (RFC 3339, UTC).
 	At string `json:"at"`
+	// Who is the seat's principal, as a posted turn carries it (StageTurnItem):
+	// the worker's prompt names its sender from it and Origin.
+	Who string `json:"who,omitempty"`
 	// By, Source, Origin and Session attribute the run's card and result line
 	// as a post from the same seat would be (StageAttribution).
 	By      string         `json:"by"`

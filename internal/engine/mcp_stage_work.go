@@ -12,8 +12,10 @@
 // Profile, working directory and room are the ones the room's own front turn
 // runs with (stage_front_turner.go), and a class, a resumed or forked session
 // and MCP servers are never set, so a worker can do what a posted message could
-// already have asked Cog to do and no more. Its permission requests are parked
-// and answered as any managed session's are.
+// already have asked Cog to do and no more: its prompt names the sender the way
+// a posted turn's does (stageWorkPrompt), so a task never reads as the owner's
+// own words. Its permission requests are parked and answered as any managed
+// session's are.
 //
 // The worker's session is labelled with the room but its owner is
 // stage:work:<run>. The turner finds a room's front session in its own table,
@@ -288,9 +290,8 @@ func (m *MCPServer) stageDelegateTaskText(ctx context.Context, in stageDelegateT
 		return stageErr(fmt.Sprintf("task too long (max %d bytes); nothing was started", maxRunBriefBytes), false)
 	}
 	if strings.HasPrefix(task, "/") || strings.HasPrefix(task, "!") {
-		// The task is the session's first prompt, where such a line is a
-		// command to the agent and not work.
-		return stageErr("a task starting with / or ! would run as a command; describe the work in words. Nothing was started", false)
+		// Such a line is a command to an agent, and not work.
+		return stageErr("a task starting with / or ! reads as a command; describe the work in words. Nothing was started", false)
 	}
 	title := strings.TrimFunc(in.Title, pyIsSpace)
 	if len([]rune(title)) > stageWorkTitleMax {
@@ -337,7 +338,7 @@ func (m *MCPServer) stageDelegateTaskText(ctx context.Context, in stageDelegateT
 		Executor: RunExecutor{Kind: RunExecutorHermesFork},
 		Model:    stageWorkModelPrefix + intentAliases[tier].ModelOverride,
 		Origin:   RunOrigin{By: a.By},
-		Stage:    &RunStage{Seat: seat, By: a.By, Source: a.Source, Origin: a.Origin, Session: binding.Session},
+		Stage:    &RunStage{Seat: seat, Who: a.Who, By: a.By, Source: a.Source, Origin: a.Origin, Session: binding.Session},
 	}
 	if requestID != "" {
 		open.Stage.Request = sha256Hex(seat + "\x00" + binding.RoomID + "\x00" + requestID)
@@ -425,6 +426,9 @@ func stageWorkTitle(task string) string {
 	first = strings.TrimFunc(first, pyIsSpace)
 	if len([]rune(first)) > stageWorkTitleMax {
 		first = clipRunes(first, stageWorkTitleMax-1) + "…"
+	}
+	if first == "" { // nothing but control characters
+		return "Worker task"
 	}
 	return first
 }

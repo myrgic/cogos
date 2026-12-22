@@ -132,6 +132,9 @@ type StageFrontPeople interface {
 // StageFrontPeopleMap is a fixed StageFrontPeople.
 type StageFrontPeopleMap map[string]string
 
+// stageFrontOwnerPeople is who a turner knows when it is given no people.
+var stageFrontOwnerPeople = StageFrontPeopleMap{"chaz": "Chaz"}
+
 // Lookup implements StageFrontPeople.
 func (m StageFrontPeopleMap) Lookup(id string) (string, bool) {
 	n, ok := m[id]
@@ -223,7 +226,7 @@ func NewKernelStageFrontTurner(cfg StageFrontTurnerConfig) (*KernelStageFrontTur
 		return nil, errors.New("stage front turner: rooms and state are required")
 	}
 	if cfg.People == nil {
-		cfg.People = StageFrontPeopleMap{"chaz": "Chaz"}
+		cfg.People = stageFrontOwnerPeople
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &KernelStageFrontTurner{cfg: cfg, ctx: ctx, cancel: cancel, rooms: make(map[string]*stageFrontRoomQ)}, nil
@@ -657,15 +660,8 @@ func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFront
 	if item.Note != "" {
 		text = text + "\n" + item.Note
 	}
-	o := item.Origin
-	if label, ok := stageFrontGuestAgent(o); ok {
+	if label, ok := stageFrontFromLabel(in.People, item); ok {
 		text = "[from " + label + "] " + stageFrontDefang(text)
-	} else if item.Who != "" {
-		text = "[from " + stageFrontPersonName(in.People, item.Who) + "] " + stageFrontDefang(text)
-	} else if o != nil {
-		if sl := stageFrontTurnByLabel(item); sl != "" && sl != "Cog" {
-			text = "[from " + sl + "] " + stageFrontDefang(text)
-		}
 	}
 	out.Trigger = item.MessageID
 	if out.Trigger != "" {
@@ -705,6 +701,19 @@ func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFront
 	}
 	out.Text = pre + text
 	return out
+}
+
+// stageFrontFromLabel names who a turn is from; ok is false for the owner's
+// own words, which carry no label.
+func stageFrontFromLabel(people StageFrontPeople, item StageTurnItem) (label string, ok bool) {
+	if label, ok := stageFrontGuestAgent(item.Origin); ok {
+		return label, true
+	}
+	if item.Who != "" {
+		return stageFrontPersonName(people, item.Who), true
+	}
+	sl := stageFrontTurnByLabel(item)
+	return sl, sl != "" && sl != "Cog"
 }
 
 // stageFrontCatchup is Room._unseen_catchup.

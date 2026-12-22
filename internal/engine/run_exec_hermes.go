@@ -140,8 +140,8 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 		// ends here: a run that cannot start must not stay open, uncancellable,
 		// until the next boot sweep (cog-review on #701). A concurrent end is
 		// fine (the conflict means someone already closed it).
-		if _, endErr := e.board.End(runID, RunEnd{Outcome: RunOutcomeFail, Reason: "create session: " + err.Error(),
-			ObservedBy: runExecObservedBy}, runExecActor); endErr != nil && !errors.Is(endErr, ErrRunConflict) {
+		if _, endErr := e.board.End(runID, e.stageWorkShutdownEnd(ctx, run, RunEnd{Outcome: RunOutcomeFail,
+			Reason: "create session: " + err.Error(), ObservedBy: runExecObservedBy}), runExecActor); endErr != nil && !errors.Is(endErr, ErrRunConflict) {
 			return fmt.Errorf("run %s: create session: %w (and ending the run: %v)", runID, err, endErr)
 		}
 		return fmt.Errorf("run %s: create session: %w", runID, err)
@@ -176,10 +176,10 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 	// does, rather than running on a model the caller did not ask for.
 	if run.Model != "" {
 		if err := sess.SetModel(ctx, run.Model); err != nil {
-			e.closeRun(runID, a, RunEnd{
+			e.closeRun(runID, a, e.stageWorkShutdownEnd(ctx, run, RunEnd{
 				Outcome: RunOutcomeFail, Reason: "set model " + run.Model + ": " + err.Error(),
 				ObservedBy: runExecObservedBy,
-			})
+			}))
 			return fmt.Errorf("run %s: set model: %w", runID, err)
 		}
 	}
@@ -193,7 +193,7 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 		e.afterSubscribe(sess)
 	}
 
-	brief, err := json.Marshal(run.Brief)
+	brief, err := json.Marshal(stageWorkPrompt(run))
 	if err != nil {
 		e.closeRun(runID, a, RunEnd{
 			Outcome: RunOutcomeFail, Reason: "encode brief: " + err.Error(), ObservedBy: runExecObservedBy,
@@ -218,7 +218,7 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 		if errors.Is(err, ErrSessionNotLive) || sess.State() == StateCrashed {
 			end.Outcome, end.Reason = RunOutcomeCrash, runAgentExited
 		}
-		e.closeRun(runID, a, end)
+		e.closeRun(runID, a, e.stageWorkShutdownEnd(ctx, run, end))
 		return fmt.Errorf("run %s: first prompt: %w", runID, err)
 	}
 	e.mu.Lock()
@@ -230,6 +230,9 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 	cancelled, reason = a.cancelled, a.reason
 	e.mu.Unlock()
 	end := runEndForTurn(cancelled, reason, turn, seen)
+	if !cancelled {
+		end = e.stageWorkShutdownEnd(ctx, run, end)
+	}
 	if seen || cancelled {
 		// The run ended with a turn: either its turn_end was observed, or this
 		// kernel's own cancel ended it — a forced stop can close the ring
