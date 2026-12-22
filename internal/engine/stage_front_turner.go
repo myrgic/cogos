@@ -197,6 +197,9 @@ type KernelStageFrontTurner struct {
 type stageFrontRoomQ struct {
 	queue   []StageTurnItem
 	running bool
+	// current is the message whose turn the loop is running, "" between turns
+	// (and for a turn queued with no message).
+	current string
 	busy    bool
 	// busySince is when busy last went on (Python's _fl["t0"]).
 	busySince time.Time
@@ -273,6 +276,30 @@ func (t *KernelStageFrontTurner) FrontBusy(roomID string) bool {
 	return q != nil && q.busy
 }
 
+// FrontTurnPending reports whether the turn queued for messageID is still
+// waiting or running. It goes false only once runTurn has returned, so the
+// turn's reply (or its error line) is already in the room by then.
+func (t *KernelStageFrontTurner) FrontTurnPending(roomID, messageID string) bool {
+	if messageID == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	q := t.rooms[roomID]
+	if q == nil {
+		return false
+	}
+	if q.current == messageID {
+		return true
+	}
+	for _, item := range q.queue {
+		if item.MessageID == messageID {
+			return true
+		}
+	}
+	return false
+}
+
 // FrontTurnAge is how long the room's front turn has been running (Python's
 // front_turn_age_s); ok is false while the front is idle.
 func (t *KernelStageFrontTurner) FrontTurnAge(roomID string) (time.Duration, bool) {
@@ -305,8 +332,12 @@ func (t *KernelStageFrontTurner) loop(roomID string, q *stageFrontRoomQ) {
 		}
 		item := q.queue[0]
 		q.queue = q.queue[1:]
+		q.current = item.MessageID
 		t.mu.Unlock()
 		t.runTurn(roomID, q, item)
+		t.mu.Lock()
+		q.current = ""
+		t.mu.Unlock()
 	}
 }
 
@@ -314,6 +345,7 @@ func (t *KernelStageFrontTurner) loop(roomID string, q *stageFrontRoomQ) {
 type stageFrontTurnResult struct {
 	accepted bool
 	text     string
+	early    string // the stop reason of a turn that ended before the agent was finished; "" = it finished
 }
 
 // runTurn is one pass of Room.run's loop body.
@@ -397,6 +429,22 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 			_ = t.cfg.Rooms.AppendFrontSys(ctx, roomID, "error: "+stageFrontTrunc(err.Error(), 200))
 		} else if t.cfg.OnReply != nil {
 			t.cfg.OnReply(roomID, reply, item.Source)
+		}
+	}
+	// Every turn leaves its outcome in the room: the reply, or a line saying
+	// why there is none or why it stops short. Python left a cut-off or
+	// wordless turn silent, which read as a finished answer.
+	short := ""
+	switch {
+	case res.early != "":
+		short = "turn ended early: " + res.early
+	case reply == "":
+		short = "turn ended with no reply"
+	}
+	if short != "" {
+		slog.Warn("stage front turner: "+short, "room", roomID, "trigger", trigger, "reply_chars", len(reply))
+		if err := t.cfg.Rooms.AppendFrontSys(ctx, roomID, "error: "+short); err != nil {
+			slog.Warn("stage front turner: append sys", "room", roomID, "err", err)
 		}
 	}
 }
@@ -525,6 +573,9 @@ func stageFrontPromptAndWait(ctx context.Context, sess stageFrontSession, blocks
 		res.text = text.String()
 		if end.Error != "" {
 			return res, errors.New(end.Error)
+		}
+		if end.StopReason != "" && end.StopReason != "end_turn" {
+			res.early = end.StopReason // cancelled, max_tokens, max_turn_requests, refusal
 		}
 		return res, nil
 	}

@@ -24,12 +24,12 @@
 // names the kernel as the owner of group:stage-writes (amendment §5.1 step
 // 0), which stays python until the cutover's step 6.
 //
-// Run completion is inferred, as in Python: a front run is done once the
-// room's front has been seen busy after the run began and then seen idle
-// (_front_run_state). There is no turn-complete event in Python, and none is
-// added here. It inherits Python's blind spot: a turn that starts and ends
-// between two polls is never seen busy, so its run reads "running" until the
-// record ages out.
+// Run completion is the one deliberate difference from Python, which infers
+// it from the room's front going busy and then idle (_front_run_state). That
+// misses a turn that starts and ends between two polls, and credits a queued
+// run with the turn ahead of it. Here the turner is asked about the run's own
+// message: the run is done once that message's turn is no longer queued or
+// running (FrontTurnPending).
 package engine
 
 import (
@@ -163,10 +163,13 @@ type StageTurnItem struct {
 // not cog_dispatch_to_harness: that dispatches a task into the generic
 // harness with a named tool scope and returns the answer to the caller; a
 // front turn answers in the room. QueueFrontTurn must not block on the
-// reply. FrontBusy is the front_busy read the run state is inferred from.
+// reply. FrontBusy is Python's front_busy. FrontTurnPending is what a run's
+// state is read from: true from QueueFrontTurn's return until the turn queued
+// for messageID has finished and its reply, or its error line, is in the room.
 type StageFrontTurner interface {
 	QueueFrontTurn(ctx context.Context, item StageTurnItem) error
 	FrontBusy(roomID string) bool
+	FrontTurnPending(roomID, messageID string) bool
 }
 
 // StageBackend is what the native connector tools run on. Rooms, Bindings,
@@ -189,7 +192,10 @@ type StageBackend struct {
 	// SignIns is what review_sign_ins reads and answers through
 	// (mcp_stage_signin.go); nil offers nothing.
 	SignIns StageSignInSource
-	Now     func() time.Time
+	// Wake nudges the seats a post_message names in `to`
+	// (stage_relay_wake.go); nil wakes nobody.
+	Wake StageSeatWaker
+	Now  func() time.Time
 }
 
 type stageWiring struct {
@@ -336,10 +342,9 @@ func stageApprovalShaped(text string) bool {
 // ─── front runs ──────────────────────────────────────────────────────────
 
 type stageFrontRun struct {
-	mid      string
-	t0       time.Time
-	seenBusy bool
-	ended    bool
+	mid   string
+	t0    time.Time
+	ended bool
 }
 
 // stageFrontRuns is _FRONT_RUNS: in memory, so a restart forgets every run
@@ -409,18 +414,17 @@ func (r *stageFrontRuns) has(roomID, rid string) bool {
 	return ok
 }
 
-// state is _front_run_state's state field: "running" or "done", ok false
-// for an unknown run.
-func (r *stageFrontRuns) state(roomID, rid string, busy bool) (string, bool) {
+// state is _front_run_state's state field: "running" while pending says the
+// run's own message still has a turn to finish, then "done" for good. ok is
+// false for an unknown run.
+func (r *stageFrontRuns) state(roomID, rid string, pending func(roomID, mid string) bool) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	run := r.runs[roomID][rid]
 	if run == nil {
 		return "", false
 	}
-	if busy {
-		run.seenBusy = true
-	} else if run.seenBusy && !run.ended {
+	if !run.ended && !pending(roomID, run.mid) {
 		run.ended = true
 	}
 	if run.ended {
@@ -442,6 +446,7 @@ type stagePostIn struct {
 	Text      string
 	Relay     bool
 	Turn      string
+	To        []string
 }
 
 const stagePostMessageDescription = "Post a message into the bound room. turn=\"reply\" (default) gives Cog a turn, and its reply lands in the room\n" +
@@ -454,7 +459,7 @@ const stagePostMessageDescription = "Post a message into the bound room. turn=\"
 	"    Rate: each client may post 20 times per 60 s, either turn value; past that the call is refused with retryable=true.\n" +
 	"    Output JSON: {message_id, run_id, summary} (run_id is null for turn=\"none\").\n" +
 	"    run_id's completion is INFERRED (the front goes idle), not signalled \u2014 there is no turn-complete event in this\n" +
-	"    codebase today; see await_run's docstring."
+	"    codebase today; see await_run's docstring." + stagePostToDescription
 
 const stageAwaitRunDescription = "Block until `run_id` (from post_message or delegate_task) finishes OR `timeout_s` elapses, whichever is\n" +
 	"    first \u2014 the thing to call right after post_message/delegate_task so a late reply wakes claude-web with no\n" +
@@ -487,6 +492,7 @@ func (m *MCPServer) registerStagePostTools() {
 				"text":       {Type: "string", Title: "Text"},
 				"relay":      {Type: "boolean", Title: "Relay", Default: json.RawMessage("false")},
 				"turn":       {Type: "string", Title: "Turn", Default: json.RawMessage(`"reply"`)},
+				"to":         stagePostToSchema(),
 			},
 			Required: []string{"binding_id", "text"},
 		},
@@ -673,7 +679,8 @@ func pyLaxFloat(v json.RawMessage) (float64, error) {
 }
 
 // stagePostArgs is FastMCP's handling of post_message(binding_id: str,
-// text: str, relay: bool = False, turn: str = "reply").
+// text: str, relay: bool = False, turn: str = "reply"), plus the kernel's own
+// `to` (stage_relay_wake.go).
 func stagePostArgs(raw json.RawMessage) (stagePostIn, error) {
 	var in stagePostIn
 	args, err := stageArgObject(raw)
@@ -693,6 +700,9 @@ func stagePostArgs(raw json.RawMessage) (stagePostIn, error) {
 	}
 	reply := "reply"
 	if in.Turn, err = stageStrArg(args, "turn", &reply); err != nil {
+		return in, err
+	}
+	if in.To, err = stagePostToArg(args["to"]); err != nil {
 		return in, err
 	}
 	return in, nil
@@ -728,6 +738,9 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 		}
 		if strings.HasPrefix(text, "/") || strings.HasPrefix(text, "!") {
 			return stageErr("a line starting with / or ! is a command; commands are not available on a guest connector", false)
+		}
+		if len(in.To) > 0 {
+			return stageErr("to is not available on a guest connector", false)
 		}
 		relay = false // relay authority is claude-web's alone
 	}
@@ -772,14 +785,17 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	if binding.Session != "" {
 		body["session"] = binding.Session
 	}
+	stagePostAddress(body, in.To)
 	// The line takes the room's next rev (and a ts), as Python's Room.msg
 	// stamps them, so a stage_sync cursor sees it.
 	if _, err := b.Rooms.AppendStageLine(binding.RoomID, body, w.now(), RoomCaller{Admin: true}); err != nil {
 		return stageErr(fmt.Sprintf("submit failed: %v", err), true)
 	}
+	// The line is in the room, so the seats it names may be told of it.
+	wakes := stagePostWake(b.Wake, binding.PythonRoom, mid, in.To)
 	if noTurn {
-		return pyJSON(pyObj{{"message_id", mid}, {"run_id", nil},
-			{"summary", `posted; recorded in the room without waking Cog (turn="none").`}})
+		return pyJSON(append(pyObj{{"message_id", mid}, {"run_id", nil},
+			{"summary", `posted; recorded in the room without waking Cog (turn="none").`}}, wakes...))
 	}
 	item := StageTurnItem{RoomID: binding.RoomID, MessageID: mid, Text: text, Who: a.Who,
 		Source: a.Source, Origin: a.Origin, Session: binding.Session}
@@ -787,12 +803,13 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 		item.Note = stageRelayNote
 	}
 	if err := b.Turner.QueueFrontTurn(ctx, item); err != nil {
-		return stageErr(fmt.Sprintf("the line was recorded as %s, but its turn was not queued: %v", mid, err), false)
+		return pyJSON(append(pyObj{{"error", fmt.Sprintf("the line was recorded as %s, but its turn was not queued: %v", mid, err)},
+			{"retryable", false}}, wakes...))
 	}
 	w.runs.gc(binding.RoomID)
 	rid := w.runs.begin(binding.RoomID, mid)
-	return pyJSON(pyObj{{"message_id", mid}, {"run_id", rid},
-		{"summary", "posted; Cog has the turn. Read its reply via stage_sync, or await_run(run_id)."}})
+	return pyJSON(append(pyObj{{"message_id", mid}, {"run_id", rid},
+		{"summary", "posted; Cog has the turn. Read its reply via stage_sync, or await_run(run_id)."}}, wakes...))
 }
 
 // ─── await_run ───────────────────────────────────────────────────────────
@@ -862,8 +879,8 @@ func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) stri
 		return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
 	}
 	for {
-		busy := w.b.Turner != nil && w.b.Turner.FrontBusy(binding.RoomID)
-		st, ok := w.runs.state(binding.RoomID, in.RunID, busy)
+		// A run exists only because a turner took its turn, so Turner is set.
+		st, ok := w.runs.state(binding.RoomID, in.RunID, w.b.Turner.FrontTurnPending)
 		if !ok {
 			return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
 		}

@@ -53,6 +53,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/myrgic/cogos/internal/providers/relaywake"
 	"github.com/myrgic/cogos/ui/canvas"
 	"github.com/myrgic/cogos/ui/dashboard"
 	"go.opentelemetry.io/otel"
@@ -97,6 +98,10 @@ type Server struct {
 	// (stage_front_backend.go); built on first use, closed by Shutdown.
 	stageFrontMu sync.Mutex
 	stageFront   *KernelStageFrontTurner
+
+	// relayWaker nudges the seats a Stage line names (stage_relay_wake.go).
+	relayWakeOnce sync.Once
+	relayWaker    *relaywake.Waker
 	// stageEvents is the MCP Events service (stage_mcp_events.go) the OAuth
 	// door and the front turner share; built on first use.
 	stageEventsMu   sync.Mutex

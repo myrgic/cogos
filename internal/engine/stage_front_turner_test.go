@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -276,8 +277,9 @@ func (s *fakeFrontSession) say(text string) {
 	s.ring.Append(MSEventSessionUpdate, map[string]any{"sessionUpdate": "agent_message_chunk",
 		"content": map[string]any{"type": "text", "text": text}})
 }
-func (s *fakeFrontSession) end(turn, errText string) {
-	s.ring.Append(MSEventTurnEnd, map[string]any{"turn_id": turn, "stop_reason": "end_turn", "error": errText})
+func (s *fakeFrontSession) end(turn, errText string) { s.endWith(turn, "end_turn", errText) }
+func (s *fakeFrontSession) endWith(turn, stop, errText string) {
+	s.ring.Append(MSEventTurnEnd, map[string]any{"turn_id": turn, "stop_reason": stop, "error": errText})
 }
 
 type fakeFrontSessions struct {
@@ -530,6 +532,109 @@ func TestStageFrontBusyWindow(t *testing.T) {
 	}
 	if tr.FrontBusy("other") {
 		t.Error("an unknown room reads busy")
+	}
+}
+
+// FrontTurnPending follows one message's turn: true while it waits behind
+// another turn and while it runs, false once its own reply is in the room.
+func TestStageFrontTurnPendingFollowsItsOwnMessage(t *testing.T) {
+	const room = "a1b2c3"
+	started, release := make(chan struct{}), make(chan struct{})
+	tr, rooms, _, _ := newTestFrontTurner(t, func(s *fakeFrontSession, _ string) (string, error) {
+		started <- struct{}{}
+		<-release
+		s.say("ok")
+		s.end("", "")
+		return "", nil
+	})
+	want := func(when string, first, second bool) {
+		t.Helper()
+		if a, b := tr.FrontTurnPending(room, "m-1"), tr.FrontTurnPending(room, "m-2"); a != first || b != second {
+			t.Errorf("%s: pending = %v, %v, want %v, %v", when, a, b, first, second)
+		}
+	}
+	want("before any turn", false, false)
+	for _, mid := range []string{"m-1", "m-2"} {
+		if err := tr.QueueFrontTurn(context.Background(), StageTurnItem{RoomID: room, MessageID: mid, Text: mid}); err != nil {
+			t.Fatal(err)
+		}
+		want("just queued "+mid, true, mid == "m-2")
+	}
+	<-started
+	want("first turn running", true, true)
+	release <- struct{}{}
+	<-started // the second turn's prompt: the first turn is over
+	want("second turn running", false, true)
+	release <- struct{}{}
+	deadline := time.Now().Add(5 * time.Second)
+	for tr.FrontTurnPending(room, "m-2") {
+		if time.Now().After(deadline) {
+			t.Fatal("second turn never finished")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rooms.mu.Lock()
+	n := len(rooms.replies)
+	rooms.mu.Unlock()
+	if n != 2 {
+		t.Errorf("replies in the room once nothing is pending = %d, want 2", n)
+	}
+	if tr.FrontTurnPending(room, "") || tr.FrontTurnPending("other", "m-1") {
+		t.Error("an empty message or an unknown room reads pending")
+	}
+}
+
+// A turn that fails is over too: its error line is in the room, and the run
+// must not read running for ever.
+func TestStageFrontTurnPendingClearedOnError(t *testing.T) {
+	const room = "a1b2c3"
+	tr, rooms, _, _ := newTestFrontTurner(t, func(*fakeFrontSession, string) (string, error) {
+		return "", errors.New("boom")
+	})
+	if err := tr.QueueFrontTurn(context.Background(), StageTurnItem{RoomID: room, MessageID: "m-1", Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFrontIdle(t, tr, room)
+	rooms.mu.Lock()
+	n := len(rooms.sys)
+	rooms.mu.Unlock()
+	if tr.FrontTurnPending(room, "m-1") || n != 1 {
+		t.Errorf("after a failed turn: pending = %v, error lines = %d", tr.FrontTurnPending(room, "m-1"), n)
+	}
+}
+
+// Every turn leaves an outcome in the room: a turn that was cut off, or ended
+// without a word, says so instead of passing for a finished answer.
+func TestStageFrontTurnAlwaysLeavesAnOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, say, stop string
+		reply, sys      []string
+	}{
+		{"finished", "all done", "end_turn", []string{"all done"}, nil},
+		{"no stop reason reported", "all done", "", []string{"all done"}, nil},
+		{"cut off mid-answer keeps what was said", "I'll look it up", "cancelled", []string{"I'll look it up"}, []string{"error: turn ended early: cancelled"}},
+		{"cut off before a word", "", "cancelled", nil, []string{"error: turn ended early: cancelled"}},
+		{"ran out of tokens", "half an ans", "max_tokens", []string{"half an ans"}, []string{"error: turn ended early: max_tokens"}},
+		{"finished without a word", "", "end_turn", nil, []string{"error: turn ended with no reply"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, rooms, _, _ := newTestFrontTurner(t, func(s *fakeFrontSession, _ string) (string, error) {
+				if tc.say != "" {
+					s.say(tc.say)
+				}
+				s.endWith("", tc.stop, "")
+				return "", nil
+			})
+			if err := tr.QueueFrontTurn(context.Background(), StageTurnItem{RoomID: "a1b2c3", MessageID: "m-1", Text: "x"}); err != nil {
+				t.Fatal(err)
+			}
+			waitFrontIdle(t, tr, "a1b2c3")
+			rooms.mu.Lock()
+			defer rooms.mu.Unlock()
+			if !slices.Equal(rooms.replies, tc.reply) || !slices.Equal(rooms.sys, tc.sys) {
+				t.Errorf("room has replies %q, sys %q, want %q, %q", rooms.replies, rooms.sys, tc.reply, tc.sys)
+			}
+		})
 	}
 }
 
