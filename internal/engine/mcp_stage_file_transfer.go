@@ -25,8 +25,9 @@
 //  2. a record in the room's files index, with the author fields a posted
 //     line carries, so list_files shows it;
 //  3. a line in the room's signed log, attributed as post_message attributes
-//     one, with the file in `files` (the key stage_sync, fetch_message and
-//     room_events already show), so a client that follows the room sees it.
+//     one, with the file and its digest in `files` (the key stage_sync,
+//     fetch_message and room_events already show), so a client that follows
+//     the room can fetch it without asking list_files.
 //
 // The same content under the same name is one file: a repeat answers with the
 // file as recorded and writes no second record or line.
@@ -455,7 +456,7 @@ func (m *MCPServer) stageUploadFileText(ctx context.Context, in stageUploadFileI
 	now := w.now()
 	mid := "m-" + stageRandHex(4)
 	line := a.stageLineBody(mid, "uploaded "+name, binding.Session)
-	line["files"] = []any{map[string]any{"id": id, "name": name, "mime": mimeType, "size": len(content)}}
+	line["files"] = []any{map[string]any{"id": id, "name": name, "mime": mimeType, "size": len(content), "digest": "sha256:" + hash}}
 	// The record the index keeps beside the file, with the keys list_files
 	// reads (ts, by, origin) as the line has them.
 	meta := map[string]any{"id": id, "name": name, "mime": mimeType, "size": len(content), "ts": now.Unix(),

@@ -382,7 +382,7 @@ func TestStageUploadFile_RecordAndRoomLine(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := fmt.Sprintf(`"files": [{"id": %q, "name": %q, "mime": "text/markdown", "size": %v}]`, up["id"], name, up["size"])
+		want := fmt.Sprintf(`"files": [{"id": %q, "name": %q, "mime": "text/markdown", "size": %v, "digest": %q}]`, up["id"], name, up["size"], up["digest"])
 		for tool, got := range map[string]string{"stage_sync": page, "fetch_message": f.m.stageFetchMessageText(tc.ctx, in),
 			"room_events": f.roomEvents(tc.ctx, map[string]any{"binding_id": syncBinding, "limit": 200})} {
 			if !strings.Contains(got, want) {
