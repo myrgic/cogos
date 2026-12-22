@@ -22,7 +22,9 @@ const (
 // review first and creates the already-completed cog-review check run in the
 // next API call, so in one run the review's submitted_at is at or before the
 // check's completed_at, seconds apart. The window leaves room for a slow API
-// call, and no more.
+// call, and no more. The lower bound is strict on purpose: a check that
+// completed before its review is not paired, clock skew or not, and the
+// shadow data will show whether skew ever denies a real approval.
 const PairWindow = 5 * time.Minute
 
 // CheckRun is the part of a GitHub check run this reader uses, in the shape
@@ -168,39 +170,64 @@ func sameRun(r Review, c CheckRun, head string) bool {
 }
 
 // latestCheck picks the newest completed cog-review check run the
-// github-actions app posted on head. On equal completion times the later
-// item in input order wins.
+// github-actions app posted on head. Input order means nothing (GitHub lists
+// check runs newest first), so a tie at the newest time is settled only if
+// every tied check has the same conclusion; otherwise there is no latest
+// check and the reader denies.
 func latestCheck(runs []CheckRun, head string) (CheckRun, bool) {
-	var best CheckRun
-	found := false
+	var tied []CheckRun
 	for _, c := range runs {
 		if c.Name != CogReviewCheck || c.App.Slug != CogReviewApp || NormalizeHead(c.HeadSHA) != head || c.Status != "completed" {
 			continue
 		}
-		if !found || !c.CompletedAt.Before(best.CompletedAt) {
-			best, found = c, true
+		switch {
+		case len(tied) == 0 || c.CompletedAt.After(tied[0].CompletedAt):
+			tied = []CheckRun{c}
+		case c.CompletedAt.Equal(tied[0].CompletedAt):
+			tied = append(tied, c)
 		}
 	}
-	return best, found
+	if len(tied) == 0 {
+		return CheckRun{}, false
+	}
+	for _, c := range tied[1:] {
+		if c.Conclusion != tied[0].Conclusion {
+			return CheckRun{}, false
+		}
+	}
+	return tied[0], true
 }
 
 // latestReview picks the newest github-actions[bot] review pinned to head,
 // whatever its state. A DISMISSED (or any other) state is kept, not skipped:
 // dismissing the newest approval must not let an older one stand in for it,
-// and sameRun pairs no such state with a check. On equal submission times
-// the later item in input order wins.
+// and sameRun pairs no such state with a check. A tie at the newest time is
+// settled only if every tied review has the same state and the same marker
+// verdict; otherwise there is no latest review and the reader denies.
 func latestReview(reviews []Review, head string) (Review, bool) {
-	var best Review
-	found := false
+	var tied []Review
 	for _, r := range reviews {
 		if r.User.Login != CogReviewAuthor || NormalizeHead(r.CommitID) != head {
 			continue
 		}
-		if !found || !r.SubmittedAt.Before(best.SubmittedAt) {
-			best, found = r, true
+		switch {
+		case len(tied) == 0 || r.SubmittedAt.After(tied[0].SubmittedAt):
+			tied = []Review{r}
+		case r.SubmittedAt.Equal(tied[0].SubmittedAt):
+			tied = append(tied, r)
 		}
 	}
-	return best, found
+	if len(tied) == 0 {
+		return Review{}, false
+	}
+	v0, _, ok0 := markerVerdict(tied[0].Body)
+	for _, r := range tied[1:] {
+		v, _, ok := markerVerdict(r.Body)
+		if r.State != tied[0].State || v != v0 || ok != ok0 {
+			return Review{}, false
+		}
+	}
+	return tied[0], true
 }
 
 // markerJSON returns the JSON inside the cog-review marker at the end of a

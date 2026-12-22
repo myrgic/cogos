@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/myrgic/cogos/internal/nodedecl"
 )
 
@@ -44,16 +46,16 @@ type Comparison struct {
 // passing. It claims agreement only between records that are all on head and
 // come from at least two distinct sources: one source agreeing with itself,
 // or records about different commits, prove nothing. Only a record that
-// validates, names a known source and has a judgment behind it (provenance
-// neither unreviewed nor materialized) counts as a source, so a record that
-// judged nothing cannot "agree" with another's denial.
+// validates, names a known source and has reviewer provenance counts as a
+// source, so a record no blind reviewer judged (mechanical, unreviewed or
+// materialized) cannot "agree" with another's verdict.
 func Compare(head string, records []Record, maxAge time.Duration, now time.Time) Comparison {
 	h := NormalizeHead(head)
 	c := Comparison{Schema: Schema, Status: Status, Head: h, Results: []Result{}, At: now.UTC()}
 	srcs := map[Source]bool{}
 	onHead := shaRe.MatchString(h)
 	for _, r := range records {
-		if r.Validate() == nil && sources[r.Source] && r.Provenance != Unreviewed && r.Provenance != Materialized {
+		if r.Validate() == nil && sources[r.Source] && r.Provenance == FromReviewer {
 			srcs[r.Source] = true
 		}
 		if NormalizeHead(r.Head) != h {
@@ -100,8 +102,15 @@ func WriteShadow(root string, r Record) (string, error) {
 		return "", fmt.Errorf("reviewshadow: refusing to write: %w", err)
 	}
 	dir := filepath.Join(root, filepath.FromSlash(ShadowDir))
+	// MkdirAll follows links, so check before it as well as after.
+	if err := refuseLinks(root, ShadowDir); err != nil {
+		return "", err
+	}
 	created := missingDirs(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	if err := refuseLinks(root, ShadowDir); err != nil {
 		return "", err
 	}
 	// Make each new directory's entry durable in its parent, deepest first.
@@ -143,6 +152,31 @@ func WriteShadow(root string, r Record) (string, error) {
 		return "", fmt.Errorf("reviewshadow: %s written but its directory did not sync: %w", path, err)
 	}
 	return path, nil
+}
+
+// refuseLinks refuses a symlink, or anything but a directory, at any step of
+// rel below root, so a write cannot leave the shadow store through a link.
+// root itself is the caller's to choose. A step that does not exist yet ends
+// the check: MkdirAll will create it and everything under it as directories.
+func refuseLinks(root, rel string) error {
+	p := root
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		p = filepath.Join(p, part)
+		fi, err := os.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("reviewshadow: refusing to write: %s is a symlink", p)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("reviewshadow: refusing to write: %s is not a directory", p)
+		}
+	}
+	return nil
 }
 
 // missingDirs lists dir and each of its ancestors that does not exist yet,
@@ -218,6 +252,9 @@ type DeliverDecl struct {
 // in that step's needs, every reviewer is made of known tokens, and its
 // output is this schema.
 func LoadWorkflow(path string) (WorkflowDecl, error) {
+	if err := onlyWorkflowBlocks(path); err != nil {
+		return WorkflowDecl{}, err
+	}
 	f, err := nodedecl.Load(path)
 	if err != nil {
 		return WorkflowDecl{}, err
@@ -237,6 +274,33 @@ func LoadWorkflow(path string) (WorkflowDecl, error) {
 	return w, w.check()
 }
 
+// onlyWorkflowBlocks refuses a file whose top level holds any attribute, or
+// any block that is not a workflow block.
+func onlyWorkflowBlocks(path string) error {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	f, diags := hclsyntax.ParseConfig(src, path, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return fmt.Errorf("parse %s: %s", path, diags.Error())
+	}
+	body, ok := f.Body.(*hclsyntax.Body)
+	if !ok {
+		return fmt.Errorf("parse %s: not native HCL syntax", path)
+	}
+	var errs []error
+	for name := range body.Attributes {
+		errs = append(errs, fmt.Errorf("%s: top-level attribute %q: only the workflow block is allowed", path, name))
+	}
+	for _, b := range body.Blocks {
+		if b.Type != "workflow" {
+			errs = append(errs, fmt.Errorf("%s: top-level %s block: only the workflow block is allowed", path, b.Type))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 var (
 	whenRe = regexp.MustCompile(`^([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)$`)
 	// reviewerTokens are the reviewer classes a step may name, joined by |.
@@ -246,7 +310,23 @@ var (
 	stepFields = map[string]map[string]bool{"review/combine": {"flagged": true}}
 	// events are the triggers a workflow may name in on.
 	events = map[string]bool{"pr.opened": true, "pr.updated": true, "worker.branch_done": true}
+	// runners are the runners runs_on may prefer.
+	runners = map[string]bool{"kernel": true, "github-actions": true}
+	// stepReviewers lists every step a workflow may use, with the reviewer
+	// tokens it may name; nil means the step takes no reviewer. The blind
+	// steps (review/ai) must name one, from sonnet and local only; opus is
+	// for escalation alone. No step here posts to GitHub.
+	stepReviewers = map[string]map[string]bool{
+		"review/mechanical": nil,
+		"review/gates":      nil,
+		"review/ai":         {"sonnet": true, "local": true},
+		"review/combine":    nil,
+		"review/escalate":   {"sonnet": true, "local": true, "opus": true},
+	}
 )
+
+// blindStep is the step a blind reviewer runs; a workflow needs two of them.
+const blindStep = "review/ai"
 
 // knownReviewer reports whether v is one or more reviewer tokens joined by |.
 func knownReviewer(v string) bool {
@@ -281,7 +361,25 @@ func (w WorkflowDecl) check() error {
 			errs = append(errs, fmt.Errorf("workflow on %q: unknown event", e))
 		}
 	}
-	if w.RunsOn != nil {
+	if len(w.On) == 0 {
+		errs = append(errs, errors.New("workflow on is empty"))
+	}
+	for _, in := range w.Inputs {
+		if in.Type != "commit" {
+			errs = append(errs, fmt.Errorf("input %q type %q: only \"commit\" is allowed", in.Name, in.Type))
+		}
+	}
+	if w.RunsOn == nil {
+		errs = append(errs, errors.New("workflow has no runs_on block"))
+	} else {
+		if len(w.RunsOn.Prefer) == 0 {
+			errs = append(errs, errors.New("runs_on prefer is empty"))
+		}
+		for _, p := range w.RunsOn.Prefer {
+			if !runners[p] {
+				errs = append(errs, fmt.Errorf("runs_on prefer %q: unknown runner", p))
+			}
+		}
 		for _, req := range w.RunsOn.Require {
 			if !knownRequirement(req) {
 				errs = append(errs, fmt.Errorf("runs_on require %q: unknown requirement", req))
@@ -299,6 +397,7 @@ func (w WorkflowDecl) check() error {
 	seen := map[string]bool{}
 	uses := map[string]string{}
 	reviewed := false
+	blind := 0
 	for _, s := range w.Steps {
 		if seen[s.Name] {
 			errs = append(errs, fmt.Errorf("step %q is declared twice", s.Name))
@@ -321,10 +420,26 @@ func (w WorkflowDecl) check() error {
 				errs = append(errs, fmt.Errorf("step %q: when %q: step %q (%s) produces no field %q", s.Name, s.When, m[1], uses[m[1]], m[2]))
 			}
 		}
+		allowed, known := stepReviewers[s.Uses]
+		if !known {
+			errs = append(errs, fmt.Errorf("step %q uses %q, which is not a known step", s.Name, s.Uses))
+		}
+		if s.Uses == blindStep {
+			blind++
+			if s.Reviewer == "" {
+				errs = append(errs, fmt.Errorf("step %q is a blind review with no reviewer", s.Name))
+			}
+		}
 		if s.Reviewer != "" {
 			reviewed = true
 			if !knownReviewer(s.Reviewer) {
 				errs = append(errs, fmt.Errorf("step %q: reviewer %q has an unknown token", s.Name, s.Reviewer))
+			} else if known {
+				for _, tok := range strings.Split(s.Reviewer, "|") {
+					if !allowed[tok] {
+						errs = append(errs, fmt.Errorf("step %q (%s) may not name reviewer %q", s.Name, s.Uses, tok))
+					}
+				}
 			}
 		}
 		seen[s.Name] = true
@@ -332,6 +447,12 @@ func (w WorkflowDecl) check() error {
 	}
 	if !reviewed {
 		errs = append(errs, errors.New("no step has a reviewer: a blind review needs one"))
+	}
+	if blind < 2 {
+		errs = append(errs, fmt.Errorf("workflow has %d %s steps, want at least two independent blind reviews", blind, blindStep))
+	}
+	if len(w.Outputs) != 1 {
+		errs = append(errs, fmt.Errorf("workflow has %d outputs, want exactly one", len(w.Outputs)))
 	}
 	ok := false
 	for _, o := range w.Outputs {

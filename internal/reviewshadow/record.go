@@ -204,6 +204,15 @@ func FromLocal(raw []byte) (Record, error) {
 	if err := checkKeys(raw); err != nil {
 		return Record{}, fmt.Errorf("reviewshadow: local record: %w", err)
 	}
+	// escalate defaults to false when left out, and false is the value that
+	// lets an APPROVE stand, so a local record must say it outright.
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return Record{}, fmt.Errorf("reviewshadow: local record: %w", err)
+	}
+	if v, ok := keys["escalate"]; !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+		return Record{}, errors.New("reviewshadow: local record: escalate must be present and true or false")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var r Record

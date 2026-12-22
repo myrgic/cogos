@@ -209,17 +209,19 @@ func TestFromLocalRoundTrip(t *testing.T) {
 func TestFromLocalRefuses(t *testing.T) {
 	base := localRecord()
 	cases := map[string][]byte{
-		"not json":     []byte("{"),
-		"unknown key":  []byte(strings.Replace(string(mustJSON(t, base)), `"schema"`, `"approved_by_operator":true,"schema"`, 1)),
-		"trailing":     append(mustJSON(t, base), []byte(` {}`)...),
-		"github label": mustJSON(t, func() Record { r := base; r.Source = SourceGitHub; return r }()),
-		"materialized": mustJSON(t, func() Record { r := base; r.Provenance = Materialized; return r }()),
-		"no evidence":  []byte(strings.Replace(string(mustJSON(t, base)), `"evidence":[],`, ``, 1)),
-		"unrated":      mustJSON(t, func() Record { r := base; r.Evidence = []Finding{{Issue: "x"}}; return r }()),
-		"bad head":     mustJSON(t, func() Record { r := base; r.Head = "deadbeef"; return r }()),
-		"upper head":   mustJSON(t, func() Record { r := base; r.Head = strings.ToUpper(headA); return r }()),
-		"trailing }":   append(mustJSON(t, base), '}'),
-		"trailing ]]":  append(mustJSON(t, base), []byte("]]")...),
+		"not json":      []byte("{"),
+		"unknown key":   []byte(strings.Replace(string(mustJSON(t, base)), `"schema"`, `"approved_by_operator":true,"schema"`, 1)),
+		"trailing":      append(mustJSON(t, base), []byte(` {}`)...),
+		"github label":  mustJSON(t, func() Record { r := base; r.Source = SourceGitHub; return r }()),
+		"materialized":  mustJSON(t, func() Record { r := base; r.Provenance = Materialized; return r }()),
+		"no evidence":   []byte(strings.Replace(string(mustJSON(t, base)), `"evidence":[],`, ``, 1)),
+		"unrated":       mustJSON(t, func() Record { r := base; r.Evidence = []Finding{{Issue: "x"}}; return r }()),
+		"bad head":      mustJSON(t, func() Record { r := base; r.Head = "deadbeef"; return r }()),
+		"upper head":    mustJSON(t, func() Record { r := base; r.Head = strings.ToUpper(headA); return r }()),
+		"no escalate":   []byte(strings.Replace(string(mustJSON(t, base)), `"escalate":false,`, ``, 1)),
+		"null escalate": []byte(strings.Replace(string(mustJSON(t, base)), `"escalate":false`, `"escalate":null`, 1)),
+		"trailing }":    append(mustJSON(t, base), '}'),
+		"trailing ]]":   append(mustJSON(t, base), []byte("]]")...),
 		"duplicate key": []byte(strings.Replace(string(mustJSON(t, base)), `"verdict":"APPROVE"`,
 			`"verdict":"REQUEST_CHANGES","verdict":"APPROVE"`, 1)),
 		"duplicate nested key": []byte(strings.Replace(string(mustJSON(t, base)), `"evidence":[]`,
@@ -465,22 +467,37 @@ func TestFromGitHubDismissedNewestReviewDenies(t *testing.T) {
 	}
 }
 
-func TestFromGitHubTiesPreferLaterItem(t *testing.T) {
+// GitHub lists check runs newest first, so input order cannot settle a tie:
+// a tie that disagrees denies in either order, and one that agrees stands.
+func TestFromGitHubTiesFailClosed(t *testing.T) {
 	at := now.Add(-10 * time.Minute)
-	r := FromGitHub(complete(GitHubInput{Head: headA,
-		CheckRuns: []CheckRun{check("success", headA, at), check("failure", headA, at)},
-		Reviews:   []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))}, Model: model}))
-	if r.Verdict != RequestChanges {
-		t.Errorf("check tie: earlier item kept: %+v", r)
+	appr := review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))
+	chg := review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))
+	in := func(checks []CheckRun, reviews []Review) GitHubInput {
+		return complete(GitHubInput{Head: headA, CheckRuns: checks, Reviews: reviews, Model: model})
 	}
-	r = FromGitHub(complete(GitHubInput{Head: headA,
-		CheckRuns: []CheckRun{check("failure", headA, at)},
-		Reviews: []Review{
-			review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA)),
-			review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA)),
-		}, Model: model}))
-	if r.Verdict != RequestChanges {
-		t.Errorf("review tie: earlier item kept: %+v", r)
+	fail, pass := check("failure", headA, at), check("success", headA, at)
+	cases := map[string]GitHubInput{
+		"checks failure,success / approve":  in([]CheckRun{fail, pass}, []Review{appr}),
+		"checks success,failure / approve":  in([]CheckRun{pass, fail}, []Review{appr}),
+		"checks failure,success / changes":  in([]CheckRun{fail, pass}, []Review{chg}),
+		"checks success,failure / changes":  in([]CheckRun{pass, fail}, []Review{chg}),
+		"reviews approve,changes / success": in([]CheckRun{pass}, []Review{appr, chg}),
+		"reviews changes,approve / success": in([]CheckRun{pass}, []Review{chg, appr}),
+		"reviews approve,changes / failure": in([]CheckRun{fail}, []Review{appr, chg}),
+		"reviews changes,approve / failure": in([]CheckRun{fail}, []Review{chg, appr}),
+		"reviews same state, marker differs": in([]CheckRun{pass}, []Review{appr,
+			review("APPROVED", headA, CogReviewAuthor, at, marker("request_changes", headA))}),
+	}
+	for name, x := range cases {
+		r := FromGitHub(x)
+		if r.Verdict != Comment || r.Provenance != Unreviewed {
+			t.Errorf("%s: got %s/%s", name, r.Verdict, r.Provenance)
+		}
+	}
+	r := FromGitHub(in([]CheckRun{pass, pass}, []Review{appr, appr}))
+	if r.Verdict != Approve || r.Provenance != FromReviewer {
+		t.Fatalf("agreeing tie: got %s/%s", r.Verdict, r.Provenance)
 	}
 }
 
@@ -542,6 +559,11 @@ func TestCompare(t *testing.T) {
 	}
 	ghDenial := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("failure", headA, at)},
 		Reviews: []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))}, Model: model}))
+	mech := localRecord()
+	mech.Provenance, mech.Model, mech.Reviewers = FromMechanical, "", nil
+	if c := Compare(headA, []Record{mech, ghDenial}, time.Hour, now); c.Agree || c.Reason == "" {
+		t.Fatalf("a mechanical record counted as a source: %+v", c)
+	}
 	if c := Compare(headA, []Record{denial, ghDenial}, time.Hour, now); !c.Agree {
 		t.Fatalf("control: two reviewed denials did not agree: %+v", c)
 	}
@@ -596,6 +618,24 @@ func TestMissingDirs(t *testing.T) {
 	}
 	if _, err := WriteShadow(root, localRecord()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWriteShadowRefusesSymlinks(t *testing.T) {
+	for _, link := range []string{filepath.Join(".cog", "reviews-shadow"), ".cog"} {
+		root, outside := t.TempDir(), t.TempDir()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, link)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := WriteShadow(root, localRecord()); err == nil {
+			t.Errorf("%s symlinked: wrote through the link", link)
+		}
+		if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+			t.Errorf("%s symlinked: %d entries written outside the store", link, len(entries))
+		}
 	}
 }
 
@@ -655,7 +695,21 @@ func TestWorkflowRefusesLiveDelivery(t *testing.T) {
 		"unknown require rv": strings.Replace(string(src), `"reviewer:sonnet|local"`, `"reviewer:sonnet|gpt"`, 1),
 		"unknown event":      strings.Replace(string(src), `"pr.opened"`, `"pr.merged"`, 1),
 		"version 2":          strings.Replace(string(src), `version = 1`, `version = 2`, 1),
-		"no reviewer step":   regexp.MustCompile(`(?m)^\s*reviewer\s*=.*\n`).ReplaceAllString(string(src), ""),
+		"top-level attr":     "x = 1\n" + string(src),
+		"top-level block":    string(src) + "\nnode \"x\" {\n}\n",
+		"unknown uses":       strings.Replace(string(src), `uses = "review/mechanical"`, `uses = "github/post-review"`, 1),
+		"blind no reviewer":  strings.Replace(string(src), "    uses     = \"review/ai\"\n    reviewer = \"sonnet|local\"\n", "    uses     = \"review/ai\"\n", 1),
+		"blind opus":         strings.Replace(string(src), `reviewer = "sonnet|local"`, `reviewer = "sonnet|opus"`, 1),
+		"reviewer on gates":  strings.Replace(string(src), "baseline = true", "baseline = true\n    reviewer = \"sonnet\"", 1),
+		"one blind step": strings.Replace(strings.Replace(string(src),
+			"  step \"blind_b\" {\n    uses     = \"review/ai\"\n    reviewer = \"sonnet|local\"\n  }\n", "", 1), `, "blind_b"`, ``, 1),
+		"two outputs":      strings.Replace(string(src), `output "verdict" {`, "output \"extra\" {\n    schema = \"cog.review.verdict/v1\"\n  }\n  output \"verdict\" {", 1),
+		"output schema":    strings.Replace(string(src), `schema = "cog.review.verdict/v1"`, `schema = "cog.review.verdict/v2"`, 1),
+		"input type":       strings.Replace(string(src), `type = "commit"`, `type = "string"`, 1),
+		"no runs_on":       regexp.MustCompile(`(?s)  runs_on \{.*?\n  \}\n`).ReplaceAllString(string(src), ""),
+		"unknown prefer":   strings.Replace(string(src), `prefer  = ["kernel",`, `prefer  = ["laptop",`, 1),
+		"empty on":         regexp.MustCompile(`on      = \[[^]]*\]`).ReplaceAllString(string(src), `on      = []`),
+		"no reviewer step": regexp.MustCompile(`(?m)^\s*reviewer\s*=.*\n`).ReplaceAllString(string(src), ""),
 	}
 	dir := t.TempDir()
 	for name, s := range mutants {
