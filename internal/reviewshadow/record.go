@@ -149,7 +149,7 @@ func (r Record) Validate() error {
 	if strings.TrimSpace(r.Runner) == "" {
 		errs = append(errs, errors.New("runner is empty"))
 	}
-	if r.Scope == "" {
+	if strings.TrimSpace(r.Scope) == "" {
 		errs = append(errs, errors.New("scope is empty"))
 	}
 	if r.At.IsZero() {

@@ -85,7 +85,7 @@ Total sites: 300  (cog: 125, home: 2, elsewhere: 12, unanchored: 112, dynamic: 4
 | `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.MkdirAll`) | internal/engine/run_exec_hermes.go:601 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.CreateTemp`) | internal/engine/run_exec_hermes.go:608 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/runs/{runID}/report.md` | writeRunReport (`os.Rename`) | internal/engine/run_exec_hermes.go:621 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/approvals/events.jsonl` | (*Server).approvalRecordStanding (`engine.AppendEvent(bucket)`) | internal/engine/serve_approval_autonomy.go:904 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/approvals/events.jsonl` | (*Server).approvalRecordStanding (`engine.AppendEvent(bucket)`) | internal/engine/serve_approval_autonomy.go:905 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/approvals/events.jsonl` | func literal (line 165) (`engine.AppendEvent(bucket)`) | internal/engine/serve_approval_native.go:197 | internal:engine |
 | `<WorkspaceRoot>/.cog/run` | newAttentionLog (`os.MkdirAll`) | internal/engine/serve_attention.go:46 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/attention.jsonl` | (*attentionLog).append (`os.OpenFile`) | internal/engine/serve_attention.go:53 | internal:engine |
@@ -337,9 +337,9 @@ These sites write to disk but this tool could not structurally resolve their pat
 | `<call:fmt.Sprintf>` | (*stageMCPEvents).load (`os.Rename`) | internal/engine/stage_mcp_events.go:248 | internal:engine |
 | `<max-depth>` | rehearsalRoot (`os.MkdirAll`) | internal/engine/stageimport/kernel.go:124 | internal:engine |
 | `{dst}/<call:filepath.Rel>` | func literal (line 939) (`os.MkdirAll`) | internal/providers/site/site.go:949 | provider:site |
-| `{root}/<call:filepath.FromSlash>` | WriteShadow (`os.MkdirAll`) | internal/reviewshadow/store.go:72 | internal:reviewshadow |
-| `{root}/<call:filepath.FromSlash>` | WriteShadow (`os.CreateTemp`) | internal/reviewshadow/store.go:80 | internal:reviewshadow |
-| `{root}/<call:filepath.FromSlash>/{r.Head}.<call:string>.json` | WriteShadow (`os.Rename`) | internal/reviewshadow/store.go:90 | internal:reviewshadow |
+| `{root}/<call:filepath.FromSlash>` | writeStoreFile (`os.MkdirAll`) | internal/reviewshadow/store.go:177 | internal:reviewshadow |
+| `{root}/<call:filepath.FromSlash>` | writeStoreFile (`os.CreateTemp`) | internal/reviewshadow/store.go:190 | internal:reviewshadow |
+| `{root}/<call:filepath.FromSlash>/<call:NormalizeHead>.comparison.json` | writeStoreFile (`os.Rename`) | internal/reviewshadow/store.go:210 | internal:reviewshadow |
 | `<call:t.TempDir>/projects/cog_lab_package/identities/identity_test.md` | makeMinimalWorkspace (`os.WriteFile`) | internal/testkernel/testkernel.go:588 | internal:testkernel |
 | `{m.nodeDir}/aliases.yaml.tmp.<call:fmt.Sprintf>` | writeFile (`os.WriteFile`) | pkg/alias/alias.go:328 | pkg:alias |
 | `<call:bep.ExpandCertDir>` | runGen (`os.MkdirAll`) | pkg/substrate/bep/cmd/bep-cert/main.go:103 | pkg:substrate |
@@ -353,7 +353,7 @@ These sites write to disk but this tool could not structurally resolve their pat
 
 v1 counts direct filesystem primitives + sqlite only (see the package doc). A spawned process can write anywhere its own logic chooses, which this tool cannot see without executing it — these sites are enumerated for visibility, with cmd.Dir resolved where possible, but are NOT classified into any bin above and do not contribute to the totals at the top of this document. Non-Go writers (shell/Python scripts this repo runs) are not enumerable by a Go source scanner at all and are not listed here either — see the package doc.
 
-Total subprocess sites: 92
+Total subprocess sites: 93
 
 | cmd.Dir | call | file:line | subsystem |
 |---|---|---|---|
@@ -441,6 +441,7 @@ Total subprocess sites: 92
 | `<TempDir>` | `exec.CommandContext(ctx, "python3", args...)` | internal/providers/site/site.go:853 | provider:site |
 | `<TempDir>` | `exec.CommandContext(ctx, "git", args...)` | internal/providers/site/site.go:929 | provider:site |
 | `{root}` | `exec.CommandContext(ctx, "python3", script, "get", item)` | internal/providers/vaultitem/vaultitem.go:68 | provider:vaultitem |
+| `<TempDir>` | `exec.CommandContext(ctx, c.Command[0], args...)` | internal/reviewshadow/runner/reviewer.go:303 | internal:reviewshadow |
 | `<WorkspaceRoot>` | `exec.Command("git", args...)` | internal/testkernel/experiment/injectors.go:64 | internal:testkernel |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "claude", args...)` | pkg/cogdoc_review/abstract.go:242 | pkg:cogdoc_review |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(command, args...)` | pkg/modality/wire.go:64 | pkg:modality |

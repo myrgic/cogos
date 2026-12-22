@@ -3,9 +3,11 @@
 // local kernel reviewer and for the live cog-review gate, and a comparison of
 // the two on the same head.
 //
-// It gates nothing. No live code path imports it (TestNothingImportsReviewShadow
-// enforces that), it writes only to .cog/reviews-shadow/, and it never posts to
-// GitHub. The live merge gate stays .github/workflows/pr-review.yml.
+// It gates nothing. No live code path imports it: its only importer is its
+// PROTOTYPE runner, internal/reviewshadow/runner, whose only importer is the
+// stand-alone cmd/cog-review-shadow tool (TestNothingImportsReviewShadow
+// enforces both). It writes only to .cog/reviews-shadow/, and it never posts
+// to GitHub. The live merge gate stays .github/workflows/pr-review.yml.
 //
 // Approved by the operator on Dec 8, 2026 as a prototype. It carries the design from
 // the stage-python prototype (merged there as #60) into cogos, with the fixes

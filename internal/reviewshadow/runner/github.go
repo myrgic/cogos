@@ -1,0 +1,331 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/myrgic/cogos/internal/reviewshadow"
+)
+
+// API is a read-only view of the GitHub REST API. PROTOTYPE.
+//
+// Get fetches one path (relative to the API root, query included) with the
+// given Accept media type and reports whether the response's Link header
+// names a next page. Tests inject fakes; GitHubAPI is the real one.
+type API interface {
+	Get(ctx context.Context, path, accept string) (body []byte, hasNext bool, err error)
+}
+
+// GitHubAPIHost is the only host the real API client will talk to.
+const GitHubAPIHost = "api.github.com"
+
+// maxResponseBytes bounds every GitHub response body the runner reads.
+const maxResponseBytes = 32 << 20
+
+// GitHubAPI is the real API: read-only REST calls to api.github.com.
+// Token is optional (a public repository reads without one); when set it is
+// sent as a bearer token, but the transport still refuses every method but
+// GET, so a token that could write never gets the chance.
+type GitHubAPI struct {
+	Token  string
+	Client *http.Client // nil means a client with a 60s timeout
+}
+
+// readOnly is the transport every real GitHub call goes through. It refuses
+// any method but GET and any host but GitHubAPIHost, over https only.
+type readOnly struct{ next http.RoundTripper }
+
+func (t readOnly) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet {
+		return nil, fmt.Errorf("runner: refusing %s %s: the shadow runner only reads GitHub", req.Method, req.URL.Redacted())
+	}
+	if req.URL.Scheme != "https" || req.URL.Host != GitHubAPIHost {
+		return nil, fmt.Errorf("runner: refusing %s: the shadow runner only reads %s over https", req.URL.Redacted(), GitHubAPIHost)
+	}
+	next := t.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	return next.RoundTrip(req)
+}
+
+func (g GitHubAPI) client() *http.Client {
+	c := &http.Client{Timeout: 60 * time.Second}
+	if g.Client != nil {
+		cp := *g.Client
+		c = &cp
+	}
+	c.Transport = readOnly{next: c.Transport}
+	return c
+}
+
+// Get implements API.
+func (g GitHubAPI) Get(ctx context.Context, path, accept string) ([]byte, bool, error) {
+	if !strings.HasPrefix(path, "/") {
+		return nil, false, fmt.Errorf("runner: API path %q must start with /", path)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+GitHubAPIHost+path, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("Accept", accept)
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "cog-review-shadow")
+	if g.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+g.Token)
+	}
+	resp, err := g.client().Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(body) > maxResponseBytes {
+		return nil, false, fmt.Errorf("runner: GET %s: response larger than %d bytes", path, maxResponseBytes)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("runner: GET %s: %s", path, resp.Status)
+	}
+	return body, hasNextLink(resp.Header.Get("Link")), nil
+}
+
+// hasNextLink reports whether a Link header names a rel="next" page.
+func hasNextLink(h string) bool {
+	for _, part := range strings.Split(h, ",") {
+		for _, p := range strings.Split(part, ";")[1:] {
+			if strings.EqualFold(strings.ReplaceAll(strings.TrimSpace(p), " ", ""), `rel="next"`) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Accept media types.
+const (
+	acceptJSON = "application/vnd.github+json"
+	acceptDiff = "application/vnd.github.diff"
+)
+
+// perPage is the page size asked for on every list; GitHub's maximum.
+const perPage = 100
+
+var (
+	repoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	shaRe  = regexp.MustCompile(`^[0-9a-f]{40}$`)
+)
+
+// CheckRun is a check run as the runner reads it: reviewshadow's fields plus
+// the id, which orders reruns of one check.
+type CheckRun struct {
+	ID int64 `json:"id"`
+	reviewshadow.CheckRun
+}
+
+// PR is everything the runner fetched about one pull request head.
+type PR struct {
+	Repo    string
+	Number  int
+	Title   string
+	Body    string
+	HeadSHA string
+	BaseSHA string
+	Diff    string
+
+	HeadCheckRuns         []CheckRun
+	HeadCheckRunsComplete bool
+	BaseCheckRuns         []CheckRun
+	BaseCheckRunsComplete bool
+	Reviews               []reviewshadow.Review
+	ReviewsComplete       bool
+}
+
+type prJSON struct {
+	Number int     `json:"number"`
+	Title  string  `json:"title"`
+	Body   *string `json:"body"`
+	Head   struct {
+		SHA string `json:"sha"`
+	} `json:"head"`
+	Base struct {
+		SHA string `json:"sha"`
+	} `json:"base"`
+}
+
+// Fetch reads one pull request head, read-only: its title, body and head,
+// the diff from its base to that head (three-dot, pinned to both commits),
+// every check run on the head and on the base, and every review. Each list is
+// paginated to the end; its Complete flag is set only when every page was
+// read (and, for check runs, the count matches GitHub's total_count) within
+// maxPages. The pull request is read again at the end, and Fetch fails if
+// its head moved meanwhile. expectHead, when set, must be the current head.
+func Fetch(ctx context.Context, api API, repo string, number int, expectHead string, maxPages int) (PR, error) {
+	if !repoRe.MatchString(repo) {
+		return PR{}, fmt.Errorf("runner: repo %q is not owner/name", repo)
+	}
+	if number <= 0 {
+		return PR{}, fmt.Errorf("runner: pull request number %d", number)
+	}
+	if maxPages <= 0 {
+		return PR{}, fmt.Errorf("runner: max pages %d", maxPages)
+	}
+	first, err := getPR(ctx, api, repo, number)
+	if err != nil {
+		return PR{}, err
+	}
+	if expectHead != "" && reviewshadow.NormalizeHead(expectHead) != first.Head.SHA {
+		return PR{}, fmt.Errorf("runner: pull request #%d is at %s, not the asked head %s", number, first.Head.SHA, expectHead)
+	}
+	pr := PR{Repo: repo, Number: number, Title: first.Title, HeadSHA: first.Head.SHA, BaseSHA: first.Base.SHA}
+	if first.Body != nil {
+		pr.Body = *first.Body
+	}
+
+	diff, _, err := api.Get(ctx, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, pr.BaseSHA, pr.HeadSHA), acceptDiff)
+	if err != nil {
+		return PR{}, fmt.Errorf("runner: diff: %w", err)
+	}
+	pr.Diff = string(diff)
+
+	if pr.HeadCheckRuns, pr.HeadCheckRunsComplete, err = fetchCheckRuns(ctx, api, repo, pr.HeadSHA, maxPages); err != nil {
+		return PR{}, fmt.Errorf("runner: check runs on head: %w", err)
+	}
+	if pr.BaseCheckRuns, pr.BaseCheckRunsComplete, err = fetchCheckRuns(ctx, api, repo, pr.BaseSHA, maxPages); err != nil {
+		return PR{}, fmt.Errorf("runner: check runs on base: %w", err)
+	}
+	if pr.Reviews, pr.ReviewsComplete, err = fetchReviews(ctx, api, repo, number, maxPages); err != nil {
+		return PR{}, fmt.Errorf("runner: reviews: %w", err)
+	}
+
+	again, err := getPR(ctx, api, repo, number)
+	if err != nil {
+		return PR{}, err
+	}
+	if again.Head.SHA != pr.HeadSHA || again.Base.SHA != pr.BaseSHA {
+		return PR{}, fmt.Errorf("runner: pull request #%d moved while it was read (%s to %s); run again", number, pr.HeadSHA, again.Head.SHA)
+	}
+	return pr, nil
+}
+
+func getPR(ctx context.Context, api API, repo string, number int) (prJSON, error) {
+	raw, _, err := api.Get(ctx, fmt.Sprintf("/repos/%s/pulls/%d", repo, number), acceptJSON)
+	if err != nil {
+		return prJSON{}, fmt.Errorf("runner: pull request: %w", err)
+	}
+	var p prJSON
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return prJSON{}, fmt.Errorf("runner: pull request: %w", err)
+	}
+	p.Head.SHA = reviewshadow.NormalizeHead(p.Head.SHA)
+	p.Base.SHA = reviewshadow.NormalizeHead(p.Base.SHA)
+	if p.Number != number || !shaRe.MatchString(p.Head.SHA) || !shaRe.MatchString(p.Base.SHA) {
+		return prJSON{}, errors.New("runner: pull request response names no full head and base, or another number")
+	}
+	return p, nil
+}
+
+// paginate reads pages 1..maxPages of path
+// and hands each body to page, which returns how many items it held. The
+// list is complete only when a page arrived with no next link within
+// maxPages; an empty page that still claims a next one stops the walk,
+// incomplete.
+func paginate(ctx context.Context, api API, path string, maxPages int, page func([]byte) (int, error)) (bool, error) {
+	for n := 1; n <= maxPages; n++ {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		raw, next, err := api.Get(ctx, fmt.Sprintf("%s%sper_page=%d&page=%d", path, sep, perPage, n), acceptJSON)
+		if err != nil {
+			return false, err
+		}
+		items, err := page(raw)
+		if err != nil {
+			return false, err
+		}
+		if !next {
+			return true, nil
+		}
+		if items == 0 {
+			return false, nil
+		}
+	}
+	return false, nil
+}
+
+func fetchCheckRuns(ctx context.Context, api API, repo, sha string, maxPages int) ([]CheckRun, bool, error) {
+	// filter=all: GitHub's default (latest) hides reruns, and the readers
+	// need every run to settle ties and pick the latest themselves.
+	path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?filter=all", repo, url.PathEscape(sha))
+	var all []CheckRun
+	total := -1
+	complete, err := paginate(ctx, api, path, maxPages, func(raw []byte) (int, error) {
+		var p struct {
+			TotalCount *int       `json:"total_count"`
+			CheckRuns  []CheckRun `json:"check_runs"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return 0, err
+		}
+		if p.TotalCount == nil || p.CheckRuns == nil {
+			return 0, errors.New("check-runs page has no total_count or check_runs")
+		}
+		total = *p.TotalCount
+		all = append(all, p.CheckRuns...)
+		return len(p.CheckRuns), nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return all, complete && total == len(all), nil
+}
+
+func fetchReviews(ctx context.Context, api API, repo string, number, maxPages int) ([]reviewshadow.Review, bool, error) {
+	var all []reviewshadow.Review
+	complete, err := paginate(ctx, api, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, number), maxPages, func(raw []byte) (int, error) {
+		var p []reviewshadow.Review
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return 0, err
+		}
+		if p == nil {
+			return 0, errors.New("reviews page is not a list")
+		}
+		all = append(all, p...)
+		return len(p), nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return all, complete, nil
+}
+
+// GitHubRecord builds the live gate's record for the fetched head through
+// reviewshadow.FromGitHub, passing on the completeness of each list.
+// gateModel is the live gate's effective reviewer model, from node-local
+// config; empty reads as unreviewed.
+func GitHubRecord(pr PR, gateModel, authorFamily string) reviewshadow.Record {
+	runs := make([]reviewshadow.CheckRun, len(pr.HeadCheckRuns))
+	for i, c := range pr.HeadCheckRuns {
+		runs[i] = c.CheckRun
+	}
+	return reviewshadow.FromGitHub(reviewshadow.GitHubInput{
+		Head:              pr.HeadSHA,
+		CheckRuns:         runs,
+		Reviews:           pr.Reviews,
+		CheckRunsComplete: pr.HeadCheckRunsComplete,
+		ReviewsComplete:   pr.ReviewsComplete,
+		Model:             gateModel,
+		AuthorFamily:      authorFamily,
+	})
+}

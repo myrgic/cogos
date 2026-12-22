@@ -35,43 +35,56 @@ type Comparison struct {
 	Status  string   `json:"status"`
 	Head    string   `json:"head"`
 	Results []Result `json:"results"`
+	// Ignored lists records that took no part in the comparison: any record
+	// that does not validate, names an unknown source or has no reviewer
+	// behind it. They are shown, never counted.
+	Ignored []Result `json:"ignored"`
 	Agree   bool     `json:"agree"`
 	// Reason says why the records could not be compared, when they could not.
 	Reason string    `json:"reason,omitempty"`
 	At     time.Time `json:"at"`
 }
 
-// Compare reports whether every record on head reaches the same pass or fail
-// decision. Records for another head, or malformed ones, are listed as not
-// passing. It claims agreement only between records that are all on head and
+// counts reports whether a record may take part in a comparison: it
+// validates, names a known source and a blind reviewer produced it.
+func counts(r Record) bool {
+	return r.Validate() == nil && sources[r.Source] && r.Provenance == FromReviewer
+}
+
+// Compare reports whether every reviewed record on head reaches the same
+// pass or fail decision. Only a record that validates, names a known source
+// and has reviewer provenance takes part; every other record (mechanical,
+// unreviewed, materialized or malformed) is listed under Ignored and plays no
+// part in the agreement, however many reviewed records sit beside it. It
+// claims agreement only between counted records that are all on head and
 // come from at least two distinct sources: one source agreeing with itself,
-// or records about different commits, prove nothing. Only a record that
-// validates, names a known source and has reviewer provenance counts as a
-// source, so a record no blind reviewer judged (mechanical, unreviewed or
-// materialized) cannot "agree" with another's verdict.
+// or records about different commits, prove nothing.
 func Compare(head string, records []Record, maxAge time.Duration, now time.Time) Comparison {
 	h := NormalizeHead(head)
-	c := Comparison{Schema: Schema, Status: Status, Head: h, Results: []Result{}, At: now.UTC()}
+	c := Comparison{Schema: Schema, Status: Status, Head: h, Results: []Result{}, Ignored: []Result{}, At: now.UTC()}
 	srcs := map[Source]bool{}
 	onHead := shaRe.MatchString(h)
 	for _, r := range records {
-		if r.Validate() == nil && sources[r.Source] && r.Provenance == FromReviewer {
-			srcs[r.Source] = true
-		}
-		if NormalizeHead(r.Head) != h {
-			onHead = false
-		}
-		c.Results = append(c.Results, Result{
+		res := Result{
 			Source:     r.Source,
 			Verdict:    r.Normalize().Verdict,
 			Provenance: r.Provenance,
 			Passes:     Passes(r, h, maxAge, now),
 			Model:      r.Model,
-		})
+		}
+		if !counts(r) {
+			c.Ignored = append(c.Ignored, res)
+			continue
+		}
+		srcs[r.Source] = true
+		if NormalizeHead(r.Head) != h {
+			onHead = false
+		}
+		c.Results = append(c.Results, res)
 	}
 	switch {
 	case len(c.Results) < 2:
-		c.Reason = "fewer than two records"
+		c.Reason = "fewer than two valid, reviewed records"
 		return c
 	case len(srcs) < 2:
 		c.Reason = "fewer than two distinct sources with a valid, reviewed record"
@@ -101,6 +114,60 @@ func WriteShadow(root string, r Record) (string, error) {
 	if err := r.Validate(); err != nil {
 		return "", fmt.Errorf("reviewshadow: refusing to write: %w", err)
 	}
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return writeStoreFile(root, r.Head+"."+string(r.Source)+".json", b)
+}
+
+// ComparisonFile is the name a comparison takes in the shadow store, next to
+// the records it compares: <head>.comparison.json.
+func ComparisonFile(head string) string { return NormalizeHead(head) + ".comparison.json" }
+
+// WriteComparison writes a comparison to
+// <root>/.cog/reviews-shadow/<head>.comparison.json, under the same rules as
+// WriteShadow: no symlinks on the way, atomic, durable. PROTOTYPE. It refuses
+// a comparison that is not this prototype's, names no full head, has no time,
+// or claims agreement it could not have reached (fewer than two counted
+// results, or a reason given alongside agreement).
+func WriteComparison(root string, c Comparison) (string, error) {
+	var errs []error
+	if c.Schema != Schema {
+		errs = append(errs, fmt.Errorf("schema %q, want %q", c.Schema, Schema))
+	}
+	if c.Status != Status {
+		errs = append(errs, fmt.Errorf("status %q, want %q", c.Status, Status))
+	}
+	if !shaRe.MatchString(c.Head) {
+		errs = append(errs, fmt.Errorf("head %q is not a full lowercase commit id", c.Head))
+	}
+	if c.At.IsZero() {
+		errs = append(errs, errors.New("at is not set"))
+	}
+	if c.Results == nil || c.Ignored == nil {
+		errs = append(errs, errors.New("results and ignored must be lists"))
+	}
+	if c.Agree && (len(c.Results) < 2 || c.Reason != "") {
+		errs = append(errs, errors.New("agreement claimed without two counted results"))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return "", fmt.Errorf("reviewshadow: refusing to write comparison: %w", err)
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return writeStoreFile(root, ComparisonFile(c.Head), b)
+}
+
+// writeStoreFile writes b and a newline to <root>/.cog/reviews-shadow/<name>
+// atomically and durably, refusing a symlink or non-directory on the way
+// and any name that is not a plain file name.
+func writeStoreFile(root, name string, b []byte) (string, error) {
+	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
+		return "", fmt.Errorf("reviewshadow: refusing to write %q: not a plain file name", name)
+	}
 	dir := filepath.Join(root, filepath.FromSlash(ShadowDir))
 	// MkdirAll follows links, so check before it as well as after.
 	if err := refuseLinks(root, ShadowDir); err != nil {
@@ -119,11 +186,7 @@ func WriteShadow(root string, r Record) (string, error) {
 			return "", err
 		}
 	}
-	b, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, r.Head+"."+string(r.Source)+".json")
+	path := filepath.Join(dir, name)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return "", err

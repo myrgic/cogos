@@ -2364,7 +2364,7 @@
     {
       "file": "internal/reviewshadow/store.go",
       "primitive": "os.CreateTemp",
-      "func": "WriteShadow",
+      "func": "writeStoreFile",
       "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e",
       "category": "dynamic",
       "resolved": false,
@@ -2374,7 +2374,7 @@
     {
       "file": "internal/reviewshadow/store.go",
       "primitive": "os.MkdirAll",
-      "func": "WriteShadow",
+      "func": "writeStoreFile",
       "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e",
       "category": "dynamic",
       "resolved": false,
@@ -2384,8 +2384,8 @@
     {
       "file": "internal/reviewshadow/store.go",
       "primitive": "os.Rename",
-      "func": "WriteShadow",
-      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e/{r.Head}.\u003ccall:string\u003e.json",
+      "func": "writeStoreFile",
+      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e/\u003ccall:NormalizeHead\u003e.comparison.json",
       "category": "dynamic",
       "resolved": false,
       "subsystem": "internal:reviewshadow",
@@ -3694,6 +3694,14 @@
       "subsystem": "provider:vaultitem",
       "raw": "exec.CommandContext(ctx, \"python3\", script, \"get\", item)",
       "dir": "{root}",
+      "dir_known": true
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "func": "(CLIReviewer).Review",
+      "subsystem": "internal:reviewshadow",
+      "raw": "exec.CommandContext(ctx, c.Command[0], args...)",
+      "dir": "\u003cTempDir\u003e",
       "dir_known": true
     },
     {
