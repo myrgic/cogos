@@ -198,7 +198,7 @@ func TestFromLocalRefuses(t *testing.T) {
 	base := localRecord()
 	cases := map[string][]byte{
 		"not json":     []byte("{"),
-		"unknown key":  []byte(strings.Replace(string(mustJSON(t, base)), `"schema"`, `"approved_by_chaz":true,"schema"`, 1)),
+		"unknown key":  []byte(strings.Replace(string(mustJSON(t, base)), `"schema"`, `"approved_by_operator":true,"schema"`, 1)),
 		"trailing":     append(mustJSON(t, base), []byte(` {}`)...),
 		"github label": mustJSON(t, func() Record { r := base; r.Source = SourceGitHub; return r }()),
 		"materialized": mustJSON(t, func() Record { r := base; r.Provenance = Materialized; return r }()),

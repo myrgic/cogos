@@ -7,7 +7,7 @@
 // enforces that), it writes only to .cog/reviews-shadow/, and it never posts to
 // GitHub. The live merge gate stays .github/workflows/pr-review.yml.
 //
-// Approved by Chaz on Dec 8, 2026 as a prototype. It carries the design from
+// Approved by the operator on Dec 8, 2026 as a prototype. It carries the design from
 // the stage-python prototype (merged there as #60) into cogos, with the fixes
 // that prototype's last review left open:
 //

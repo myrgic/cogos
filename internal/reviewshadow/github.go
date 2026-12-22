@@ -184,7 +184,7 @@ func str(v any) string {
 }
 
 // family names the model family of a model id: claude-sonnet-5-5 is
-// "claude", ornith is "ornith". An empty id has no family.
+// "claude", a node-local model id like local-7b is "local". An empty id has no family.
 func family(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m == "" {

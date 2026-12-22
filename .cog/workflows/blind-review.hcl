@@ -1,6 +1,6 @@
-# PROTOTYPE, shadow only. Approved by Chaz on Dec 8, 2026 as a prototype.
+# PROTOTYPE, shadow only. Approved by the operator on Dec 8, 2026 as a prototype.
 #
-# One blind review that any runner can execute: the CogOS kernel on Eclipse
+# One blind review that any runner can execute: the CogOS kernel on the operator node
 # first, GitHub Actions second. While status is "prototype" it gates nothing:
 # it delivers only to the local shadow store, posts no check run and no review
 # to GitHub, and is not a required check. internal/reviewshadow reads this file
@@ -20,7 +20,7 @@ workflow "blind-review" {
 
   runs_on {
     prefer  = ["kernel", "github-actions"]
-    require = ["git", "reviewer:sonnet|ornith"]
+    require = ["git", "reviewer:sonnet|local"]
   }
 
   step "mechanical" {
@@ -32,11 +32,11 @@ workflow "blind-review" {
   }
   step "blind_a" {
     uses     = "review/ai"
-    reviewer = "sonnet|ornith"
+    reviewer = "sonnet|local"
   }
   step "blind_b" {
     uses     = "review/ai"
-    reviewer = "sonnet|ornith"
+    reviewer = "sonnet|local"
   }
   step "combine" {
     uses  = "review/combine"
