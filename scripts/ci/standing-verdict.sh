@@ -43,10 +43,15 @@ HEAD_SHA="${2:?usage: standing-verdict.sh <owner/repo> <head_sha>}"
 # strict JSON, whose head_sha is this head and whose verdict is one of the
 # three real ones. Not from any other text in the summary: the summary also
 # carries the reviewer's own prose, and a `"verdict":"approve"` written there
-# must not make an `error` check count as a standing verdict. The model's
-# strings cannot contain `<!--` (the publish step rewrites it to `&lt;!--`),
-# so the last marker is the gate's. output.text is never written by the gate
-# and is not read.
+# must not make an `error` check count as a standing verdict. The last
+# marker is the gate's only because the publish step rewrites `<!--` and
+# `-->` (to `&lt;!--` and `--&gt;`) in every string and every object key of
+# the reviewer's output, AFTER normalising it: the normaliser turns a
+# non-string note or finding into its JSON text, keys included. The model
+# can emit both sequences; if one ever reached the summary raw, a forged
+# marker after the gate's would be the one read here. The check-review-gate-
+# trust.py behavior test `inject` posts such an output and runs this script
+# on the result. output.text is never written by the gate and is not read.
 #
 # Every page of the cog-review check-runs on this head (filtered by name, 100
 # a page), not just the first 30 check-runs of every name.

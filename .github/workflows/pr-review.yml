@@ -360,6 +360,10 @@ jobs:
       # stands must not demote it (ledger L24). In-progress checks are never
       # counted as a verdict (every lookup filters on status completed). If
       # the post fails the review still runs; only the cancel cover is lost.
+      # If the run dies after this post and no completed cog-review check is
+      # on the head yet, a description edit stands back (the stale-edit step
+      # sees no verdict), so only a push, a reopen or ready_for_review starts
+      # another; the summary says so.
       - name: Mark the re-review in progress
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && github.event.action != 'synchronize'
         env:
@@ -369,7 +373,7 @@ jobs:
           gh api "repos/$REPO_FULL/check-runs" \
             -f name='cog-review' -f head_sha="$HEAD_SHA" -f status='in_progress' \
             -f 'output[title]=cog-review: review in progress' \
-            -f 'output[summary]=A cog-review run is reviewing this head. Until it publishes a verdict, this check blocks; if the run never finishes, push a commit or edit the description to start another.' > /dev/null \
+            -f 'output[summary]=A cog-review run is reviewing this head. Until it publishes a verdict, this check blocks; if this run never finishes, push a commit, or close and reopen the PR, to start another (a description edit does not restart a review that never posted a verdict).' > /dev/null \
             || echo "::warning::Could not post the in-progress cog-review check."
 
       # The default branch, never the PR or its base: a PR from any pushed
@@ -464,12 +468,39 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Prepare diff and prompt
+      # Title and body come from the PR as it is NOW, read back from the API
+      # into reviewed-pr.json (its one writer), never from the step env:
+      # Linux caps one environment string at 128 KiB, so a description of
+      # about 44,000 three-byte (CJK) characters in the env would stop the
+      # runner starting a step at all. Not from the event file either: an
+      # agent sets the body seconds after `opened`, and that edit's own run
+      # stands back (#527/#528), so the opened run must review the body as it
+      # stands, not as the event froze it. The publish step reads the PR back
+      # again before it approves and refuses if head, base, title or body
+      # differ from this file. The file must be about this run's head and
+      # base, or nothing is reviewed (a push or retarget since the event: its
+      # own run judges). A step of its own, so the write-capable GH_TOKEN is
+      # not in the environment of the step that runs git and find over the
+      # PR's files. If it fails, every step after it but the publish step
+      # skips, and the publish step posts an error verdict (fail closed).
+      - name: Read the PR back (title, body, head, base)
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true'
-        # No PR_TITLE / PR_BODY env: see where they are read below. GH_TOKEN
-        # only reads the PR (title, body, head, base) back from the API.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cog-review
+          gh api "repos/$REPO_FULL/pulls/$PR_NUMBER" > /tmp/cog-review/reviewed-pr.json
+          if ! jq -e --arg sha "$HEAD_SHA" --arg base "$BASE_REF" '.head.sha == $sha and .base.ref == $base' /tmp/cog-review/reviewed-pr.json > /dev/null; then
+            echo "::error::The PR's head or base is no longer the one this run was started for. Not reviewing."
+            exit 1
+          fi
+
+      - name: Prepare diff and prompt
+        if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true'
+        # No env at all: no token while git and find run over the PR's files,
+        # and no PR_TITLE / PR_BODY (they come from reviewed-pr.json, written
+        # by the step above).
         run: |
           set -euo pipefail
           # /tmp/cog-review holds the prompt and the reviewer's raw output;
@@ -543,23 +574,8 @@ jobs:
           # "----- END ... -----" inside the body cannot close the data block
           # early and smuggle trailing text as instructions.
           NONCE=$(openssl rand -hex 12)
-          # Title and body come from the PR as it is NOW, read back from the
-          # API into reviewed-pr.json (its one writer), never from the step
-          # env: Linux caps one environment string at 128 KiB, so a
-          # description of about 44,000 three-byte (CJK) characters in the env
-          # would stop the runner starting this step at all. Not from the
-          # event file either: an agent sets the body seconds after `opened`,
-          # and that edit's own run stands back (#527/#528), so the opened
-          # run must review the body as it stands, not as the event froze it.
-          # The publish step reads the PR back again before it approves and
-          # refuses if head, base, title or body differ from this file. The
-          # file must be about this run's head and base, or nothing is
-          # reviewed (a push or retarget since the event: its own run judges).
-          gh api "repos/$REPO_FULL/pulls/$PR_NUMBER" > /tmp/cog-review/reviewed-pr.json
-          if ! jq -e --arg sha "$HEAD_SHA" --arg base "$BASE_REF" '.head.sha == $sha and .base.ref == $base' /tmp/cog-review/reviewed-pr.json > /dev/null; then
-            echo "::error::The PR's head or base is no longer the one this run was started for. Not reviewing."
-            exit 1
-          fi
+          # Title and body from reviewed-pr.json, which the step above wrote
+          # and checked against this run's head and base.
           PR_TITLE=$(jq -r '.title // ""' /tmp/cog-review/reviewed-pr.json)
           PR_BODY=$(jq -r '.body // ""' /tmp/cog-review/reviewed-pr.json)
           {
@@ -809,8 +825,8 @@ jobs:
           # The prompt goes in on stdin, not as one argv argument: Linux caps a
           # single argument (and a single env string) at 128 KiB, and the
           # prompt carries the PR body. Stdin alone is not the fix: the body
-          # must also stay out of every step's env, which is why the prepare
-          # step reads it from the event file. 2.1.355's -p reads the prompt
+          # must also stay out of every step's env, which is why it is read
+          # back from the API into a file. 2.1.355's -p reads the prompt
           # from stdin when none is given as an argument ("Input must be
           # provided either through stdin or as a prompt argument").
           CLAUDE_RC=1
@@ -901,14 +917,6 @@ jobs:
             fi
           fi
 
-          # SANITIZE (security review finding #2): the model authors summary,
-          # issue, and scenario strings AND now guards a real APPROVE. Any
-          # `-->` or `<!--` it emits could close the HTML-comment marker early
-          # or forge a second marker the consumer might parse. Neutralize both
-          # sequences in every string of the object before it is rendered
-          # anywhere — display or embedded marker — so exactly one genuine
-          # marker (the one this step appends) can ever exist in the output.
-          REVIEW=$(printf '%s' "$REVIEW" | jq -c 'walk(if type=="string" then (gsub("-->";"--&gt;") | gsub("<!--";"&lt;!--")) else . end)')
           # NORMALIZE (rounds 2+3 self-review findings): the model can return
           # valid JSON with a valid .verdict but findings in ANY shape — a
           # non-array ("none"), an array of strings (["looks fine"]), objects
@@ -924,6 +932,18 @@ jobs:
               else {file: "?", line: "0", issue: tostring, scenario: ""} end))
             | .unverified_notes = ((.unverified_notes // []) | (if type == "array" then . else [] end) | map(tostring))
             | .summary = (if (.summary | type) == "string" then .summary else "(no summary)" end)')
+          # SANITIZE (security review finding #2), AFTER normalising: the model
+          # authors summary, issue, scenario and note strings AND guards a
+          # real APPROVE. Any `-->` or `<!--` it emits could close the
+          # HTML-comment marker early or forge a second marker; the last
+          # marker is the one standing-verdict.sh reads, so a forged one after
+          # the gate's would decide what counts. Both sequences are rewritten
+          # in every string AND every object key, after normalising: the
+          # normaliser turns a non-string note or finding into its JSON text
+          # with tostring, so a key like {"-->": 0} becomes part of a string
+          # only there, and sanitising before it would miss it. So exactly
+          # one genuine marker (the one this step appends) is in the output.
+          REVIEW=$(printf '%s' "$REVIEW" | jq -c 'def clean: gsub("-->"; "--&gt;") | gsub("<!--"; "&lt;!--"); walk(if type == "string" then clean elif type == "object" then with_entries(.key |= clean) else . end)')
           VERDICT=$(printf '%s' "$REVIEW" | jq -r '.verdict // "error"')
           SUMMARY=$(printf '%s' "$REVIEW" | jq -r '.summary')
 
