@@ -195,6 +195,7 @@ func (s *Server) stageFrontTurnerFor() *KernelStageFrontTurner {
 		Here:      stageFrontHere(ws),
 		Workspace: ws,
 		Profile:   stageFrontProfile,
+		OnReply:   s.stageMCPEventsFor().OnReply,
 	})
 	if err != nil {
 		return nil

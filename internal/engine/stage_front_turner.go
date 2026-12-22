@@ -168,6 +168,10 @@ type StageFrontTurnerConfig struct {
 	Here      string           // DEV_NOTE {here}: the Stage code checkout
 	Workspace string           // DEV_NOTE {workspace}; also the session cwd
 	Profile   string           // Hermes profile of the front session ("" = default)
+	// OnReply, when set, is called once per finished reply that was recorded,
+	// with the source of the turn it answered (the MCP Events wake). It must
+	// not block.
+	OnReply func(roomID, reply, source string)
 
 	sessions stageFrontSessions // test seam; defaults to Driver
 }
@@ -391,6 +395,8 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 		if err := t.cfg.Rooms.AppendFrontReply(ctx, roomID, reply, trigger); err != nil {
 			slog.Warn("stage front turner: append reply", "room", roomID, "err", err)
 			_ = t.cfg.Rooms.AppendFrontSys(ctx, roomID, "error: "+stageFrontTrunc(err.Error(), 200))
+		} else if t.cfg.OnReply != nil {
+			t.cfg.OnReply(roomID, reply, item.Source)
 		}
 	}
 }
