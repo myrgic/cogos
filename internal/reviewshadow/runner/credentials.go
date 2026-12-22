@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -33,9 +34,10 @@ func credentialFromEnv(name string) (trimmed, raw string, err error) {
 }
 
 // checkGrantEnv refuses a grant_env that is not a plain variable name, does
-// not contain GRANT, or is one CheckEnvAllow refuses (credential-looking
-// names, the CLI login token, GitHub variables, pointers at the operator's
-// config) or the reviewers' base environment passes (PATH, locale and
+// not contain GRANT, or is on CheckEnvAllow's denylist apart from its
+// GRANT rule (credential-looking names, the CLI login token, GitHub
+// variables, pointers at the operator's config) or the reviewers' base
+// environment passes (PATH, locale and
 // terminal settings): any of those would send something other than a
 // kernel grant to the endpoint.
 func checkGrantEnv(name string) error {
@@ -45,7 +47,7 @@ func checkGrantEnv(name string) error {
 		return fmt.Errorf("grant_env %q is not a variable name", name)
 	case !strings.Contains(u, "GRANT"):
 		return fmt.Errorf("grant_env %q does not contain GRANT; the kernel grant needs its own variable", name)
-	case CheckEnvAllow([]string{name}) != nil:
+	case envDenied(u):
 		return fmt.Errorf("grant_env %q looks like another credential or the operator's config; the kernel grant needs its own variable", name)
 	}
 	for _, b := range baseEnv {
@@ -56,18 +58,29 @@ func checkGrantEnv(name string) error {
 	return nil
 }
 
-// kernelToolAliases are the kernel's model aliases for which its chat route
-// adds the kernel's own MCP tools to a request that names none and runs
-// them server-side. A blind reviewer sent through the kernel with one of
-// them would let a prompt injection in the diff drive those tools, so they
-// are refused whenever a grant is sent.
-var kernelToolAliases = map[string]bool{"kernel-agent": true, "ollama": true}
+// grantModel and grantPath are the only model and endpoint path a reviewer
+// sending a kernel grant may name. The kernel resolves the model "local"
+// to the node's on-device provider; every other name reaches kernel routes
+// that can run a tool-enabled agent CLI (a claude-oauth alias falls back on
+// a persistent 429 to a claude-code CLI provider run with its permission
+// checks skipped; codex, pi and claude-code name such providers directly;
+// the Anthropic-style messages route takes "claude" too). The kernel's own
+// MCP tools are a separate exposure that this allowlist does not close
+// (see the package doc).
+const (
+	grantModel = "local"
+	grantPath  = "/v1/chat/completions"
+)
 
-// checkGrantModel refuses a kernel tool alias as the model of a reviewer
-// that sends a kernel grant (compared without case, trimmed).
-func checkGrantModel(model string) error {
-	if kernelToolAliases[strings.ToLower(strings.TrimSpace(model))] {
-		return fmt.Errorf("model %q makes the kernel add and run its own tools; a reviewer sending a kernel grant must name a plain inference model", model)
+// checkGrantTarget refuses, for a reviewer that sends a kernel grant, any
+// model other than exactly "local" and any endpoint whose path is not
+// exactly /v1/chat/completions (no escaping, query or fragment).
+func checkGrantTarget(model string, u *url.URL) error {
+	if model != grantModel {
+		return fmt.Errorf("model %q: a reviewer sending a kernel grant must name exactly the model %q, which the kernel resolves to the node's on-device provider", model, grantModel)
+	}
+	if u.EscapedPath() != grantPath || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
+		return fmt.Errorf("endpoint path %q: a reviewer sending a kernel grant must use exactly %s, with no query or fragment", u.EscapedPath(), grantPath)
 	}
 	return nil
 }
@@ -134,12 +147,16 @@ type secretGuard struct {
 // newGuard reads the values of own (which must be set; it is the
 // reviewer's own credential, if it has one) and of others (skipped when
 // unset or empty), each once, and returns own's trimmed value for the
-// reviewer to send. Both the trimmed and the raw form are guarded. An
+// reviewer to send. CLAUDE_CODE_OAUTH_TOKEN is always among the others, so
+// its value is guarded whenever the runner's environment holds it, even
+// when no reviewer is configured to pass it. Both the trimmed and the raw
+// form are guarded, each also as Go's %q and JSON would escape it. An
 // error names a variable, never a value.
 func newGuard(own string, others []string) (secretGuard, string, error) {
 	var g secretGuard
 	var ownValue string
 	seen := map[string]bool{}
+	others = append(append([]string{}, others...), ClaudeOAuthEnv)
 	for _, n := range append([]string{own}, others...) {
 		if n != "" {
 			g.vars = append(g.vars, n)
@@ -166,13 +183,63 @@ func newGuard(own string, others []string) (secretGuard, string, error) {
 	return g, ownValue, nil
 }
 
+// add guards trimmed and raw, each as it is and in every escaped form an
+// error or a JSON document could show it in: the inside of strconv.Quote
+// (what %q prints), of strconv.QuoteToASCII (%+q), and of a JSON string
+// with and without HTML escaping. A form is added only when it differs
+// from one already held.
 func (g *secretGuard) add(name, trimmed, raw string) {
-	g.names = append(g.names, name)
-	g.values = append(g.values, trimmed)
-	if raw != trimmed {
-		g.names = append(g.names, name)
-		g.values = append(g.values, raw)
+	for _, v := range []string{trimmed, raw} {
+		for _, f := range escapedForms(v) {
+			if !g.holds(f) {
+				g.names = append(g.names, name)
+				g.values = append(g.values, f)
+			}
+		}
 	}
+}
+
+// escapedForms is v followed by the inner parts (outer quotes removed) of
+// its Go-quoted and JSON-encoded forms.
+func escapedForms(v string) []string {
+	inner := func(q string) string {
+		if len(q) >= 2 {
+			return q[1 : len(q)-1]
+		}
+		return q
+	}
+	out := []string{v, inner(strconv.Quote(v)), inner(strconv.QuoteToASCII(v))}
+	if b, err := json.Marshal(v); err == nil {
+		out = append(out, inner(string(b)))
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err == nil {
+		out = append(out, inner(strings.TrimSuffix(buf.String(), "\n")))
+	}
+	return out
+}
+
+// holds reports whether v is already a guarded value.
+func (g secretGuard) holds(v string) bool {
+	for _, x := range g.values {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// matches returns the name of the credential whose value v is (as it is or
+// trimmed), or "".
+func (g secretGuard) matches(v string) string {
+	for i, x := range g.values {
+		if v == x || strings.TrimSpace(v) == x {
+			return g.names[i]
+		}
+	}
+	return ""
 }
 
 // guards reports whether name is one of the guarded variables (compared

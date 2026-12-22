@@ -36,6 +36,10 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == helperArg {
 		os.Exit(helper(os.Args[2], os.Args[3:]))
 	}
+	// The suite sets only fake credential values; drop whatever the
+	// environment holds under the login token's name, unread, so no test
+	// can touch a real one.
+	os.Unsetenv(ClaudeOAuthEnv)
 	os.Exit(m.Run())
 }
 
@@ -129,6 +133,14 @@ func helper(mode string, args []string) int {
 		}
 		b, _ := json.Marshal(map[string]any{"type": "result", "is_error": false, "session": os.Getenv(args[0]), "result": verdict("ok")})
 		fmt.Print(string(b))
+	case "touch":
+		// Creates the file named in args[0], showing the command started.
+		os.WriteFile(args[0], nil, 0o600)
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		fmt.Print(verdict("touched"))
 	case "tools":
 		// A reviewer with a file tool: it reads canary.txt when there is
 		// one, as a tool-enabled model asked to would.

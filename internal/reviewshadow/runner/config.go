@@ -75,9 +75,11 @@ type ReviewerConfig struct {
 	// EnvAllow (cli) names extra environment variables the command gets,
 	// beyond PATH and locale and terminal settings. Names only. CheckEnvAllow
 	// refuses names on a best-effort denylist (credential-looking names,
-	// pointers at the operator's config, agents and sessions, and the names
-	// the runner sets); it cannot tell what an unremarkable name holds, so
-	// list only what the command needs.
+	// any name containing GRANT, pointers at the operator's config, agents
+	// and sessions, and the names the runner sets); it cannot tell what an
+	// unremarkable name holds, so list only what the command needs. Before
+	// the command starts, a passed variable whose value equals a guarded
+	// credential's value is refused, whatever its name.
 	//
 	// The command must run with its tools disabled (for the Claude Code
 	// CLI, flags that allow no tools); the runner cannot enforce that, and
@@ -88,15 +90,27 @@ type ReviewerConfig struct {
 	// command's, for a Claude Code CLI that logs in with a subscription
 	// token. EnvAllow still refuses that name; this is the only way to
 	// pass it. It is refused together with Home (one login source), and
-	// when the variable is unset or empty. The command must run with its
-	// tools off (see the package doc).
+	// when the variable is unset or empty. The command's argv must visibly
+	// turn the CLI's tools off, or the config is refused: it must contain
+	// --tools immediately followed by an empty argument "", and
+	// --strict-mcp-config, and none of --mcp-config, --allowedTools,
+	// --allowed-tools, --dangerously-skip-permissions, --permission-mode
+	// (any value) or --add-dir (checkToolsOffArgv). That is a check of the
+	// Claude Code CLI's flags as written here, not a sandbox (see the
+	// package doc).
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
 	// GrantEnv (http) names an environment variable of the runner whose
 	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel
-	// grant for the kernel's OpenAI-compatible route. The grant must be
-	// inference-only, never node-root. It is allowed only when Endpoint's
-	// host is 127.0.0.1, ::1 or localhost, and only with a model other than
-	// the kernel's tool aliases kernel-agent and ollama. The name must
+	// grant for the kernel's OpenAI-compatible route. Do not configure it
+	// yet: a grant reviewer is not safe until a separate kernel change is
+	// live (see the package doc). The grant must be inference-only, never
+	// node-root. It is allowed only when Endpoint's host is 127.0.0.1, ::1
+	// or localhost, its path is exactly /v1/chat/completions, and Model is
+	// exactly "local", which the kernel resolves to the node's on-device
+	// provider; that provider must be an inference server, not a CLI-type
+	// provider. Every other model name reaches kernel routes that can run a
+	// tool-enabled agent CLI. A config with grant_env must be owned by this
+	// user and writable by no one else (unix). The name must
 	// contain GRANT and must not be one env_allow refuses or a base
 	// environment name (PATH, locale and terminal settings); no reviewer's
 	// env_allow may name it. It is refused when the variable is unset or
@@ -117,13 +131,47 @@ const (
 )
 
 // LoadConfig reads a Config strictly: unknown keys (an api_key among them)
-// and trailing data are errors.
+// and trailing data are errors. When any reviewer is configured with a
+// credential option (claude_oauth_token_from_env or grant_env), the file
+// must be owned by this user and writable by no one else (unix; see
+// checkConfigFile), since whoever can edit it decides where the credential
+// goes.
 func LoadConfig(path string) (Config, error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return Config{}, err
 	}
-	return ParseConfig(raw)
+	defer f.Close()
+	// The file checked is the file read: Stat on the open descriptor.
+	fi, err := f.Stat()
+	if err != nil {
+		return Config{}, err
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return Config{}, err
+	}
+	c, err := ParseConfig(raw)
+	if err != nil {
+		return Config{}, err
+	}
+	if c.hasCredentialOption() {
+		if err := checkConfigFile(fi); err != nil {
+			return Config{}, fmt.Errorf("runner config %s: %w; a config with a credential option must be owned by this user and writable by no one else", path, err)
+		}
+	}
+	return c, nil
+}
+
+// hasCredentialOption reports whether any reviewer passes or sends a
+// credential.
+func (c Config) hasCredentialOption() bool {
+	for _, rc := range c.Reviewers {
+		if rc.ClaudeOAuthTokenFromEnv || rc.GrantEnv != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseConfig decodes and checks a Config.
@@ -284,6 +332,9 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			if _, _, err := credentialFromEnv(ClaudeOAuthEnv); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
+			if err := checkToolsOffArgv(expandCommand(rc.Command, rc.Model)); err != nil {
+				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
+			}
 		}
 		if rc.Home != "" {
 			if err := CheckHome(rc.Home); err != nil {
@@ -307,7 +358,7 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			if err := checkLoopback(u); err != nil {
 				return nil, fmt.Errorf("grant_env: %w", err)
 			}
-			if err := checkGrantModel(rc.Model); err != nil {
+			if err := checkGrantTarget(rc.Model, u); err != nil {
 				return nil, fmt.Errorf("grant_env: %w", err)
 			}
 			if _, _, err := credentialFromEnv(rc.GrantEnv); err != nil {

@@ -272,7 +272,10 @@ func stripFence(b []byte) []byte {
 //     from the runner's environment, for a Claude Code CLI that logs in
 //     with a subscription token; it is refused with Home (one login
 //     source) and when the variable is unset or empty. EnvAllow cannot
-//     name it.
+//     name it. At config load the command's argv must visibly turn the
+//     CLI's tools off (checkToolsOffArgv), an argv check, not a sandbox.
+//   - Before the command starts, any variable it would inherit (base or
+//     EnvAllow) whose value is a guarded credential's value is refused.
 //   - Before its output, error text or verdict leaves Review, it is checked
 //     for the exact value of every guarded credential (the login token
 //     when passed, and the names in GuardEnv); a match refuses the review
@@ -356,8 +359,10 @@ var refusedEnv = map[string]bool{
 // GOOGLE_APPLICATION_CREDENTIALS, CLAUDE_CONFIG_DIR, KUBECONFIG,
 // DOCKER_CONFIG, NETRC, DBUS_SESSION_BUS_ADDRESS, XAUTHORITY; and the names
 // the runner sets itself (PWD, HOME, TMPDIR, TEMP, TMP and the Windows
-// profile variables). It is best effort over names the operator chose, not
-// a guarantee: a credential under an unremarkable name passes.
+// profile variables); and any name containing GRANT (compared without
+// case), so a kernel grant never reaches a CLI command. It is best effort
+// over names the operator chose, not a guarantee: a credential under an
+// unremarkable name passes.
 func CheckEnvAllow(names []string) error {
 	var errs []error
 	for _, n := range names {
@@ -365,17 +370,94 @@ func CheckEnvAllow(names []string) error {
 		switch {
 		case !envNameRe.MatchString(n):
 			errs = append(errs, fmt.Errorf("env_allow %q is not a variable name", n))
-		case refusedEnv[u],
-			strings.HasSuffix(u, "_TOKEN"), strings.HasSuffix(u, "_TOKENS"), strings.HasSuffix(u, "_KEY"),
-			strings.HasSuffix(u, "_APIKEY"), strings.HasSuffix(u, "_CREDENTIALS"), strings.HasSuffix(u, "_PAT"),
-			strings.Contains(u, "SECRET"), strings.Contains(u, "PASSWORD"), strings.Contains(u, "API_KEY"),
-			strings.Contains(u, "APIKEY"),
-			strings.HasPrefix(u, "AWS_"), strings.HasPrefix(u, "GH_"), strings.HasPrefix(u, "GITHUB_"),
-			strings.HasPrefix(u, "XDG_"), strings.HasPrefix(u, "VAULT_"), strings.HasPrefix(u, "OP_SESSION_"):
+		case strings.Contains(u, "GRANT"):
+			errs = append(errs, fmt.Errorf("env_allow %q names a grant and may not be passed to a reviewer", n))
+		case envDenied(u):
 			errs = append(errs, fmt.Errorf("env_allow %q may not be passed to a reviewer", n))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// envDenied is CheckEnvAllow's denylist, apart from its GRANT rule, for an
+// upper-cased name.
+func envDenied(u string) bool {
+	return refusedEnv[u] ||
+		strings.HasSuffix(u, "_TOKEN") || strings.HasSuffix(u, "_TOKENS") || strings.HasSuffix(u, "_KEY") ||
+		strings.HasSuffix(u, "_APIKEY") || strings.HasSuffix(u, "_CREDENTIALS") || strings.HasSuffix(u, "_PAT") ||
+		strings.Contains(u, "SECRET") || strings.Contains(u, "PASSWORD") || strings.Contains(u, "API_KEY") ||
+		strings.Contains(u, "APIKEY") ||
+		strings.HasPrefix(u, "AWS_") || strings.HasPrefix(u, "GH_") || strings.HasPrefix(u, "GITHUB_") ||
+		strings.HasPrefix(u, "XDG_") || strings.HasPrefix(u, "VAULT_") || strings.HasPrefix(u, "OP_SESSION_")
+}
+
+// expandCommand returns command with each "{model}" argument replaced by
+// model, as the command is run.
+func expandCommand(command []string, model string) []string {
+	out := make([]string, len(command))
+	for i, a := range command {
+		if i > 0 && a == "{model}" {
+			a = model
+		}
+		out[i] = a
+	}
+	return out
+}
+
+// toolFlagsRefused are the Claude Code CLI flags that add tools, MCP
+// servers, directories or permissions, refused in the argv of a command
+// given the login token.
+var toolFlagsRefused = []string{"--mcp-config", "--allowedTools", "--allowed-tools", "--dangerously-skip-permissions", "--permission-mode", "--add-dir"}
+
+// checkToolsOffArgv refuses the argv of a command given the login token
+// (claude_oauth_token_from_env) unless it visibly turns the Claude Code
+// CLI's tools off: exactly one --tools, immediately followed by an empty
+// argument "", and --strict-mcp-config; and none of toolFlagsRefused, in
+// either the "--flag value" or the "--flag=value" form, no "--tools=..."
+// and no "--" (after which flags would be read as arguments). This is a
+// check of the CLI's flags as written in the config, not a sandbox and not
+// a parser: it cannot tell what a differently built or wrapped command
+// does with them, or read settings files the CLI loads on its own.
+func checkToolsOffArgv(argv []string) error {
+	if len(argv) == 0 {
+		return errors.New("no command")
+	}
+	tools, strict := 0, false
+	var errs []error
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		switch {
+		case a == "--":
+			errs = append(errs, errors.New(`the command has "--", after which flags are read as arguments`))
+		case a == "--tools":
+			tools++
+			if i+1 >= len(argv) || argv[i+1] != "" {
+				errs = append(errs, errors.New(`--tools must be followed immediately by an empty argument ""`))
+			} else {
+				i++ // the empty value
+			}
+		case strings.HasPrefix(a, "--tools="):
+			errs = append(errs, errors.New(`--tools must be given as "--tools" followed by an empty argument "", not --tools=...`))
+		case a == "--strict-mcp-config":
+			strict = true
+		default:
+			for _, f := range toolFlagsRefused {
+				if a == f || strings.HasPrefix(a, f+"=") {
+					errs = append(errs, fmt.Errorf("the command has %s, which gives the CLI tools, MCP servers, directories or permissions", f))
+				}
+			}
+		}
+	}
+	if tools != 1 {
+		errs = append(errs, fmt.Errorf(`the command must have --tools followed by an empty argument "" exactly once (found %d)`, tools))
+	}
+	if !strict {
+		errs = append(errs, errors.New("the command must have --strict-mcp-config"))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("a command given %s must visibly disable the Claude Code CLI's tools: %w", ClaudeOAuthEnv, errors.Join(errs...))
+	}
+	return nil
 }
 
 // reviewDirs are one review's private directories.
@@ -386,15 +468,18 @@ type reviewDirs struct{ root, work, home, tmp string }
 // process where set, then PWD, the profile variables and the temp variables
 // pointing into the review's own directories, and, when oauth is not empty,
 // CLAUDE_CODE_OAUTH_TOKEN set to it. Nothing else is inherited. An extra
-// name that g guards (another reviewer's credential) is refused.
+// name that g guards (another reviewer's credential) is refused, and so is
+// any inherited variable (base or extra) whose value is a guarded
+// credential's value, under whatever name; the error names only the
+// variable.
 func reviewerEnv(extra []string, d reviewDirs, oauth string, g secretGuard) ([]string, error) {
-	if err := CheckEnvAllow(extra); err != nil {
-		return nil, err
-	}
 	for _, n := range extra {
 		if g.guards(n) {
 			return nil, fmt.Errorf("env_allow %q is a guarded credential and may not be passed to a reviewer", n)
 		}
+	}
+	if err := CheckEnvAllow(extra); err != nil {
+		return nil, err
 	}
 	set := profileEnv(d)
 	set["PWD"] = d.work
@@ -412,6 +497,9 @@ func reviewerEnv(extra []string, d reviewDirs, oauth string, g secretGuard) ([]s
 		}
 		seen[strings.ToUpper(n)] = true
 		if v, ok := os.LookupEnv(n); ok {
+			if name := g.matches(v); name != "" {
+				return nil, fmt.Errorf("variable %s holds the value of %s, a guarded credential; refusing to pass it to a reviewer", n, name)
+			}
 			out = append(out, n+"="+v)
 		}
 	}
@@ -608,13 +696,7 @@ func (c CLIReviewer) runCanary(ctx context.Context, d reviewDirs, env []string, 
 // group, and returns its stdout. If stdout or stderr holds a guarded
 // credential value, it returns only the guard's refusal.
 func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, prompt string, g secretGuard) ([]byte, error) {
-	args := make([]string, len(c.Command)-1)
-	for i, a := range c.Command[1:] {
-		if a == "{model}" {
-			a = c.ModelID
-		}
-		args[i] = a
-	}
+	args := expandCommand(c.Command, c.ModelID)[1:]
 	if c.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.Timeout)
@@ -801,11 +883,13 @@ func (l *limitedBuffer) String() string { return l.buf.String() }
 // CogOS kernel's grant for its OpenAI-compatible route. Redirects are
 // refused, so the header never goes anywhere else, and with no Client a
 // request carrying a grant bypasses any configured proxy and dials loopback
-// addresses only (after resolution). The model may not be a kernel alias
-// that makes the kernel add and run its own tools (kernel-agent, ollama).
-// The grant must be inference-only. A response,
-// status or error holding a guarded credential value is refused and kept
-// nowhere.
+// addresses only (after resolution). A Client may not be set together with
+// a grant, so a caller cannot replace that transport. With a grant the
+// model must be exactly "local" and the endpoint path exactly
+// /v1/chat/completions (checkGrantTarget). That is not enough to make a
+// grant reviewer safe; see the package doc, and do not configure a grant
+// until the kernel change it names is live. A response, status or error
+// holding a guarded credential value is refused and kept nowhere.
 type HTTPReviewer struct {
 	Endpoint string // the full chat completions URL
 	ModelID  string
@@ -816,7 +900,12 @@ type HTTPReviewer struct {
 	// carry (the other reviewers' credentials).
 	GuardEnv []string
 	Timeout  time.Duration
-	Client   *http.Client // nil means http.DefaultClient's transport
+	// Client, when set, is used for the request. It is refused when a
+	// grant is configured: a request carrying a grant uses only the
+	// built-in no-proxy, loopback-only transport.
+	Client *http.Client // nil means http.DefaultClient's transport
+	// allowClientWithGrant lets tests send a grant through Client.
+	allowClientWithGrant bool
 }
 
 // grantHeader is the header the kernel grant travels in; it matches the
@@ -868,8 +957,11 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 		if err := checkLoopback(u); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
 		}
-		if err := checkGrantModel(h.ModelID); err != nil {
+		if err := checkGrantTarget(h.ModelID, u); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+		}
+		if h.Client != nil && !h.allowClientWithGrant {
+			return ReviewerVerdict{}, errors.New("http reviewer: a Client is set while a grant is configured; a request carrying a grant uses only the built-in loopback, no-proxy transport")
 		}
 	}
 	// The grant is read once, here; the guard holds the value sent.
@@ -957,5 +1049,9 @@ func (h HTTPReviewer) review(ctx context.Context, in BlindInput, u *url.URL, gra
 	if len(cc.Choices) != 1 || cc.Choices[0].Message.Content == nil {
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: want exactly one choice with content, got %d", len(cc.Choices))
 	}
-	return ParseVerdict([]byte(*cc.Choices[0].Message.Content))
+	v, err := ParseVerdict([]byte(*cc.Choices[0].Message.Content))
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+	}
+	return v, nil
 }
