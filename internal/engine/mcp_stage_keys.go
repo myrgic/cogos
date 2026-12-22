@@ -20,6 +20,13 @@
 // caller no door attributed (an operator on the main listener) are refused.
 // Nothing a caller passes is read for this: only what the door recorded.
 //
+// Who may revoke for real. A dry run is open to every owner seat above. A
+// real run (dry_run=false) is narrower: only the Duet seat (cog-duet) and
+// the owner's own Stage Web seat (stage-web) may end keys
+// (stageRevokeKeysRealSeats). Dot and Codex, model seats on other surfaces,
+// may plan a revoke but not carry it out, so a key cut off for good is cut
+// off from one of two known seats. A refused real run writes nothing.
+//
 // What it does. The caller names exactly which links to end, by link id
 // and/or by fingerprint (the first 12 hex digits of sha256 of the raw key,
 // which is a prefix of the stored integrity hash, so no raw value is ever
@@ -62,9 +69,19 @@ const (
 	stageRevokeKeysNotOwner = "revoke_keys is the owner's alone: only Chaz's own registered connector seat may revoke keys; nothing was revoked"
 	stageRevokeKeysNotOwned = "the kernel does not own the key store (" + StageKeysSubject + " is not kernel); " +
 		"revoke through the Stage while it owns the keys; nothing was revoked"
+	stageRevokeKeysNotRealSeat = "a real revoke runs only from the Duet seat or Chaz's own Stage Web seat; " +
+		"this seat may dry-run only; nothing was revoked"
 )
 
-const stageRevokeKeysDescription = "Revoke Stage keys (share links) the kernel owns. Owner only (Chaz's own connector seats).\n" +
+// stageRevokeKeysRealSeats are the owner seats (client ids) that may run
+// revoke_keys with dry_run=false. Every other owner seat may dry-run only.
+var stageRevokeKeysRealSeats = map[string]bool{
+	stageOAuthDuetClient:     true,
+	stageOAuthStageWebClient: true,
+}
+
+const stageRevokeKeysDescription = "Revoke Stage keys (share links) the kernel owns. Owner only (Chaz's own connector seats);\n" +
+	"    a real revoke (dry_run=false) runs only from the Duet seat or Chaz's Stage Web seat.\n" +
 	"    Name exactly which keys: `link_ids` and/or `fingerprints` (12 lowercase hex digits, the start of sha256 of\n" +
 	"    the key value). There is no revoke-all. `holder` (the issued-to actor) and `status` (live or expired) only\n" +
 	"    narrow the named keys. `dry_run` defaults to true and changes nothing; pass dry_run=false to revoke.\n" +
@@ -187,6 +204,10 @@ func (m *MCPServer) stageRevokeKeysText(ctx context.Context, in stageRevokeKeysI
 	if !stageCallerIsKeyOwner(ctx) {
 		return stageErr(stageRevokeKeysNotOwner, false)
 	}
+	a, _ := stageAttributionFromContext(ctx)
+	if !in.DryRun && !stageRevokeKeysRealSeats[a.ClientID] {
+		return stageErr(stageRevokeKeysNotRealSeat, false)
+	}
 	owned := w.b.KernelMayWrite(StageKeysSubject)
 	if !in.DryRun && !owned {
 		return stageErr(stageRevokeKeysNotOwned, false)
@@ -195,7 +216,6 @@ func (m *MCPServer) stageRevokeKeysText(ctx context.Context, in stageRevokeKeysI
 	if err != nil {
 		return stageErr(err.Error()+"; nothing was revoked", false)
 	}
-	a, _ := stageAttributionFromContext(ctx)
 
 	out := pyObj{{"dry_run", in.DryRun}, {"kernel_owns_keys", owned}, {"matched", len(plan.Targets)}}
 	targets := make([]pyObj, 0, len(plan.Targets))

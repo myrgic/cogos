@@ -479,3 +479,38 @@ func TestRevokeKeys_ToolsList(t *testing.T) {
 		t.Errorf("inputSchema = %s", b)
 	}
 }
+
+// A real run is narrower than a dry run: only the Duet seat and the owner's
+// Stage Web seat may revoke for real. Dot and Codex may dry-run, but a real
+// run from either is refused and writes nothing, and the order of checks
+// means that refusal comes before anything else is looked at.
+func TestRevokeKeys_RealRunOnlyFromDuetOrStageWeb(t *testing.T) {
+	f := newKeysFixture(t)
+	a, b := f.seed("a", "chaz"), f.seed("b", "chaz")
+	want := stageErr(stageRevokeKeysNotRealSeat, false)
+	for _, cid := range []string{stageOAuthDotClient, stageOAuthCodexClient} {
+		before, appends := f.liveIDs(), f.appends.Load()
+		if got := f.revokeKeys(keyOwnerSeat(cid), map[string]any{"link_ids": []string{a.LinkID}, "dry_run": false}); got != want {
+			t.Errorf("real run from %s = %s, want %s", cid, got, want)
+		}
+		if f.liveIDs() != before || f.appends.Load() != appends {
+			t.Errorf("a refused real run from %s wrote", cid)
+		}
+		if o := decodeRevokeKeys(t, f.revokeKeys(keyOwnerSeat(cid), map[string]any{"link_ids": []string{a.LinkID}})); !o.DryRun || o.Matched != 1 {
+			t.Errorf("dry run from %s = %+v", cid, o)
+		}
+	}
+	// A refused real run from a dry-run-only seat is refused even while
+	// Python owns the keys: the seat check comes first.
+	f.setKeysOwner(StageOwnerPython)
+	if got := f.revokeKeys(keyOwnerSeat(stageOAuthDotClient), map[string]any{"link_ids": []string{a.LinkID}, "dry_run": false}); got != want {
+		t.Errorf("real run from Dot under python = %s, want %s", got, want)
+	}
+	f.setKeysOwner(StageOwnerKernel)
+	for cid, l := range map[string]*ShareLink{stageOAuthDuetClient: a, stageOAuthStageWebClient: b} {
+		o := decodeRevokeKeys(t, f.revokeKeys(keyOwnerSeat(cid), map[string]any{"link_ids": []string{l.LinkID}, "dry_run": false}))
+		if o.DryRun || o.Revoked == nil || *o.Revoked != 1 {
+			t.Errorf("real run from %s = %+v", cid, o)
+		}
+	}
+}
