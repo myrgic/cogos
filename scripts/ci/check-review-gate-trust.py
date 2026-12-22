@@ -7,40 +7,92 @@ running a script from the PR checkout (or letting a tool load the PR's config)
 hands the PR the token: it could rewrite scripts/ci/standing-verdict.sh to
 post a passing cog-review check, or ship a .claude/settings.json hook that
 runs with the Claude token. This checker is the regression guard for that
-trust boundary. For every job in a workflow triggered by pull_request or
-pull_request_target that holds a secret or any write permission, it requires:
+trust boundary.
 
-  R1  no local actions (`uses: ./...`): their code comes from the checkout.
-  R2  every actions/checkout sets an explicit `path:` and
-      `persist-credentials: false` (no token left in .git/config).
-  R3  a trusted checkout of github.event.pull_request.base.sha whose path is
-      the job's TRUSTED_DIR; any other checkout is the job's PR_DIR; the two
-      are distinct and not nested.
-  R4  every script an interpreter runs (bash/sh/source/./python/node/perl/
-      ruby with a file argument) lives under $TRUSTED_DIR, and nothing
-      executes from, or changes directory into, $PR_DIR.
-  R5  no build or package tools that run repo-defined code (make, go, npx,
-      yarn, pnpm, pip, uv, python -m, git submodule, npm other than a
-      global install).
-  R6  `npm install -g` forces --registry, ignores user config and does not
-      run inside the PR checkout.
-  R7  every `claude` CLI call carries the isolation flags (--restricted,
-      --setting-sources user, --strict-mcp-config, --tools,
-      --disable-slash-commands, --add-dir "$PR_DIR"), runs after a `cd`
-      to a directory outside the PR tree, and never inherits GH_TOKEN.
-  R8  no GITHUB_PATH writes, and no GITHUB_ENV write derived from $PR_DIR.
+It works by ALLOWLIST, not by spotting known-bad strings. For every job in a
+workflow triggered by pull_request or pull_request_target that holds a secret
+or any write permission, every run: script is parsed into simple commands
+(quotes, $(...), backticks, ${...}, arrays and redirections understood) and
+each command must match a form listed here. Anything not listed is a finding,
+so a new command, flag, path or environment variable in a privileged job has
+to be added here on purpose. The rules:
+
+  R0  a reusable-workflow job (job-level `uses:`) that gets secrets or write
+      permissions: its steps cannot be checked from here, so it is refused.
+  R1  no step `uses:` other than actions/checkout@v4 (no local or
+      third-party actions in a job that holds the tokens).
+  R2  every checkout sets a relative `path:`, `persist-credentials: false`,
+      and no `with:` key outside ref/path/fetch-depth/persist-credentials.
+  R3  exactly one trusted checkout, of the repository's DEFAULT BRANCH
+      (github.event.repository.default_branch, never the PR's base, which
+      the PR author picks). TRUSTED_DIR and PR_DIR are exactly
+      ${{ github.workspace }}/<path> of their checkouts, and the paths do
+      not overlap after normalising (./trusted, trusted/, a/../trusted).
+  R4  $PR_DIR and $TRUSTED_DIR appear only in the allowlisted forms:
+        bash "$TRUSTED_DIR/scripts/ci/<name>.sh" ...
+        cat "$TRUSTED_DIR/.github/pr-review-rubric.md"
+        git -C "$TRUSTED_DIR" rev-parse HEAD
+        git -C "$PR_DIR" [-c core.quotePath=false] diff ...      (see R13)
+        claude ... --add-dir "$PR_DIR" ...                         (see R7)
+        SENSITIVE_PATHS+=("/$PR_DIR/$f" "/$PR_DIR/**/$f")          (deny rules)
+        printf '<literal>' "$PR_DIR"                               (prompt text)
+      No $GITHUB_WORKSPACE, ${{ github.workspace }} or ${{ }} in a run
+      body, no `..` path segment, no literal pr/ or trusted/ path, `cd`
+      only to a literal /tmp path, working-directory only runner.temp, no
+      `defaults:`, and no env value that points into either tree.
+  R5  every command word is on the allowlist (no eval, exec, source, sh,
+      python, node, cp, tee, make, go, xargs, ...), is a plain name (not
+      /bin/bash, "$BASH" or a path), and `bash` runs only a trusted script
+      (never stdin, -c or a pipe). No heredocs, no custom `shell:`.
+  R6  npm only as the exact pinned `npm install -g --registry=... pkg@ver`,
+      with NPM_CONFIG_USERCONFIG=/dev/null and working-directory runner.temp.
+  R7  `claude` only as `claude --version` or the exact model-call argv: -p
+      (not --print) with a literal or "$(cat /tmp/cog-review/prompt.md)"
+      prompt, then exactly the isolation flags with exact values
+      (--safe-mode, --restricted, --setting-sources user,
+      --strict-mcp-config, --tools "Read,Grep", --disable-slash-commands,
+      --add-dir "$PR_DIR", --allowedTools "Read" "Grep", --settings "$DENY")
+      plus only --max-turns N, --model "$COG_*_MODEL", --output-format json.
+      Any other flag (--mcp-config, --plugin-dir, --dangerously-skip-
+      permissions, ...) is a finding. It runs after a `cd` to /tmp and under
+      `env -u GH_TOKEN` when its step holds GH_TOKEN.
+  R8  no GITHUB_PATH; GITHUB_ENV written only by echo/printf of an
+      allowlisted name from allowlisted variables, with no $(...) in it.
   R9  repo files the job reads as code or instructions (scripts/..., the
-      rubric, anything under .github/) are only named under $TRUSTED_DIR,
-      never by a bare checkout-relative path.
+      rubric, anything under .github/) are only named under $TRUSTED_DIR.
+  R10 env names and values on the allowlist: secrets only as the exact
+      GH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN step values (never job or workflow
+      env), and CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD nowhere.
+  R11 the default-branch guard exists, runs before any checkout, and every
+      later step requires its output: a PR into any other branch is never
+      reviewed or approved.
+  R12 the approve guard block (gate self-modification, unparseable file
+      list, truncated diff, wrong base) is present verbatim in the step that
+      posts the review, ahead of the post, with no exit before it and no
+      verdict reassigned after it; no other step posts a review or a
+      non-failure check.
+  R13 git only as the allowlisted diff / rev-parse forms: no other
+      subcommand, no -c other than core.quotePath=false, and every diff
+      passes --no-textconv --no-ext-diff --no-renames (plus --text for the
+      reviewer's diff, -z for the name list).
 
-This is a static check of the workflow text, so it is a tripwire rather than
-a proof: it cannot see what a trusted script itself does. `--self-test`
-applies known-bad mutations to pr-review.yml (a PR-path standing-verdict.sh,
-a dropped isolation flag, a persisted token, and so on) and fails unless the
-checker catches every one, so the rules cannot silently rot into no-ops. It
-then RUNS the workflow's real credentials-gate step against a fake workspace
-whose PR copies of standing-verdict.sh drop a marker, and fails if any PR
-copy executed (or the trusted copy did not).
+This is a static check of the workflow text, so it is a TRIPWIRE, not a
+proof. Its shell parser is deliberately small; what it cannot parse it
+reports rather than skips, but a determined edit can still write shell it
+misreads, and it cannot see what a trusted script itself does. It also
+cannot stop a PR that edits this checker together with the workflow: only
+repo settings close that (see the workflow header). `--self-test` applies
+known-bad mutations to pr-review.yml and fails unless every one is caught,
+so the rules cannot silently rot into no-ops. It then RUNS the workflow's
+real credentials-gate step against a fake workspace whose PR copies of
+standing-verdict.sh drop a marker, and fails if any PR copy executed (or the
+trusted copy did not).
+
+Usage:
+  check-review-gate-trust.py              check .github/workflows/*.yml
+  check-review-gate-trust.py FILE...      check the given workflow files
+  check-review-gate-trust.py --self-test
+  check-review-gate-trust.py --behavior FILE   run the behavioral test on FILE
 
 Exit 0 when clean, 1 on findings, 2 on setup errors.
 """
@@ -48,8 +100,8 @@ Exit 0 when clean, 1 on findings, 2 on setup errors.
 from __future__ import annotations
 
 import json
-import os
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -66,71 +118,463 @@ WORKFLOWS = REPO / ".github" / "workflows"
 REVIEW_WORKFLOW = WORKFLOWS / "pr-review.yml"
 
 PR_EVENTS = {"pull_request", "pull_request_target"}
-BASE_REF = "${{ github.event.pull_request.base.sha }}"
-CLAUDE_FLAGS = (
-    "--restricted",
-    "--setting-sources user",
-    "--strict-mcp-config",
-    "--tools ",
-    "--disable-slash-commands",
-    '--add-dir "$PR_DIR"',
-)
+TRUSTED_REF = "${{ github.event.repository.default_branch }}"
+WORKSPACE = "${{ github.workspace }}"
+RUNNER_TEMP = "${{ runner.temp }}"
+CHECKOUT = "actions/checkout@v4"
+CHECKOUT_KEYS = {"ref", "path", "fetch-depth", "persist-credentials"}
+NPM_ARGV = ["install", "-g", "--registry=https://registry.npmjs.org/",
+            "@anthropic-ai/claude-code@2.1.355"]
 
-PR_VAR = r'"?\$(?:PR_DIR\b|\{PR_DIR\})'
-TRUSTED_VAR = r'"?\$(?:TRUSTED_DIR\b|\{TRUSTED_DIR\})'
-# Command position: start of a command, after a separator or a keyword.
-CMD_POS = r"(?:^|[;&|(`]|\$\(|\b(?:then|do|else|exec|time|env(?:\s+-u\s+\S+)*)\s)\s*"
-INTERPRETERS = r"(?:bash|sh|zsh|dash|source|python3?|node|perl|ruby)"
-# `. file` (POSIX source) is matched only at a line start or after ; && ||:
-# after then/else/do it collides with jq's identity filter (`then . else`).
-DOT_SOURCE = re.compile(r"(?:^|;|&&|\|\|)\s*\.\s+(\S+)")
-FORBIDDEN_TOOLS = re.compile(
-    CMD_POS
-    + r"(make|go\s+(?:run|generate|test|build|vet|install|mod)|npx|yarn|pnpm|pip3?\b|uv\b|"
-    r"python3?\s+-m|git\s+submodule|npm\s+(?!install\s+-g\b)\S+)"
-)
+JOB_ENV = {"PR_NUMBER", "HEAD_SHA", "BASE_REF", "DEFAULT_BRANCH", "REPO_FULL", "PR_DIR", "TRUSTED_DIR"}
+JOB_ENV_EXACT = {
+    "BASE_REF": "${{ github.base_ref }}",
+    "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+}
+STEP_ENV = {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "EVENT_ACTION", "PR_TITLE", "PR_BODY",
+            "NPM_CONFIG_USERCONFIG", "COG_CANARY_MODEL", "COG_REVIEW_MODEL"}
+SECRET_ENV = {
+    "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+    "CLAUDE_CODE_OAUTH_TOKEN": "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}",
+}
+FORBIDDEN_ENV = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+
+# Commands a privileged step may run. Anything else is R5. The ones with a
+# validator below are checked argument by argument.
+COMMANDS = {
+    "echo", "printf", "exit", "set", "gh", "git", "cat", "mkdir", "head", "tail",
+    "od", "stat", "openssl", "jq", "cd", "grep", "sort", "wc", "tr", "sed", "sleep",
+    "true", "false", "test", "[", "[[", "read", "break", "continue", ":",
+    "bash", "perl", "env", "npm", "claude",
+}
+KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "fi", "done", "esac"}
+PREFIX_ASSIGN_OK = {"perl": {"TOKEN"}, "read": {"IFS"}}
+GITHUB_ENV_NAMES = {"TRUNCATED", "DENY", "CLAUDE_EXIT", "TRUSTED_SHA"}
+GITHUB_ENV_VARS = {"DENY", "CLAUDE_RC", "TRUSTED_SHA"}
+
+CLAUDE_REQUIRED = {
+    "--safe-mode": [], "--restricted": [], "--setting-sources": ["user"],
+    "--strict-mcp-config": [], "--tools": ['"Read,Grep"'], "--disable-slash-commands": [],
+    "--add-dir": ['"$PR_DIR"'], "--allowedTools": ['"Read"', '"Grep"'], "--settings": ['"$DENY"'],
+}
+CLAUDE_OPTIONAL = {
+    "--max-turns": [r"\d+"], "--model": [r'"\$COG_[A-Z]+_MODEL"'], "--output-format": [r"json"],
+}
+CLAUDE_PROMPTS = (re.compile(r"'[^']*'"), re.compile(re.escape('"$(cat /tmp/cog-review/prompt.md)"')))
+TMP_PATH = re.compile(r"/tmp/cog-review(?:/[\w.-]+)*")
+# "$NAMES" is the guard block's own /tmp/cog-review/changed-files.z.
+REDIR_TARGET = re.compile(r'/dev/null|/tmp/cog-review(?:/[\w.-]+)*|"\$(?:GITHUB_OUTPUT|GITHUB_ENV|NAMES)"')
+
+PR_VAR = re.compile(r"\$\{?PR_DIR\b")
+TRUSTED_VAR = re.compile(r"\$\{?TRUSTED_DIR\b")
+TRUSTED_SCRIPT = re.compile(r'"\$TRUSTED_DIR/scripts/ci/[A-Za-z0-9_-]+\.sh"')
+TRUSTED_RUBRIC = '"$TRUSTED_DIR/.github/pr-review-rubric.md"'
 BARE_REPO_PATH = re.compile(
     r"(?<![/\w$}\\.-])(?:\./)?((?:scripts/[\w./-]+\.(?:sh|py|js|mjs|pl|rb))|(?:\.github/[\w./-]+))"
 )
+ASSIGN = re.compile(r"^([A-Za-z_]\w*)(?:\[[^]]*\])?\+?=")
+REDIR_OP = re.compile(r"^\d*(?:>>|>\||>&|<<<|<<|<&|<>|>|<|&>>|&>)(?:\d+|-)?$")
+VAR_REF = re.compile(r"\$\{?#?([A-Za-z_]\w*)")
 
+# The approve guard, compared line by line with indentation and comments
+# dropped. Keep this identical to the block in pr-review.yml's publish step.
+GUARD_BLOCK = r"""
+if [ "$VERDICT" = "approve" ]; then
+HOLD=()
+GATE_PATHS='^(\.github/workflows/|\.github/actions/|scripts/ci/|\.github/pr-review-rubric\.md$|(\.github/|docs/)?CODEOWNERS$)'
+NAMES=/tmp/cog-review/changed-files.z
+if [ ! -f "$NAMES" ]; then
+HOLD+=("the changed-file list is missing")
+elif [ -s "$NAMES" ] && [ "$(tail -c 1 "$NAMES" | od -An -tx1 | tr -d ' \n')" != "00" ]; then
+HOLD+=("the changed-file list is not NUL-terminated")
+else
+GATE_HIT=0
+BAD_NAME=0
+while IFS= read -r -d '' f; do
+if [ -z "$f" ] || [[ "$f" == \"* ]] || [[ "$f" == *[[:cntrl:]]* ]]; then
+BAD_NAME=1
+elif [[ "$f" =~ $GATE_PATHS ]]; then
+GATE_HIT=1
+fi
+done < "$NAMES"
+[ "$GATE_HIT" = "0" ] || HOLD+=("it changes the review gate itself (workflows, scripts/ci, the rubric or CODEOWNERS)")
+[ "$BAD_NAME" = "0" ] || HOLD+=("a changed path could not be parsed")
+fi
+[ "${TRUNCATED:-unknown}" = "false" ] || HOLD+=("the diff was truncated, so the review covered only part of it")
+[ "$BASE_REF" = "$DEFAULT_BRANCH" ] || HOLD+=("it does not target the default branch")
+if [ "${#HOLD[@]}" -gt 0 ]; then
+VERDICT="comment"; CONCLUSION="failure"; EVENT="COMMENT"
+HOLD_TEXT=$(printf '%s; ' "${HOLD[@]}")
+SUMMARY="cog-review will not approve this PR: ${HOLD_TEXT%; }. It needs review outside this gate. The reviewer's own verdict was approve: ${SUMMARY}"
+echo "::warning::Approve downgraded to comment: ${HOLD_TEXT%; }"
+fi
+fi
+""".strip().splitlines()
+
+BASE_GUARD = [
+    "set -euo pipefail",
+    'if [ "$BASE_REF" = "$DEFAULT_BRANCH" ] && [ -n "$DEFAULT_BRANCH" ]; then',
+    'echo "into_default=true" >> "$GITHUB_OUTPUT"',
+    "exit 0",
+    "fi",
+    'echo "into_default=false" >> "$GITHUB_OUTPUT"',
+]
+BASE_CONJUNCT = "steps.base.outputs.into_default == 'true'"
+
+
+# --------------------------------------------------------------------------
+# A small shell reader: enough of bash to split a run: body into simple
+# commands with their words and redirections. Not a full parser; what it
+# does not understand (heredocs) it reports.
+
+class Seg:
+    def __init__(self, words: list[str], flats: list[str], line: int):
+        self.words, self.flats, self.line = words, flats, line
+        self.redirs: list[tuple[str, str]] = []
+        self.heredoc = False
+        args, flats_args = [], []
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if REDIR_OP.match(w) and not w.startswith(("'", '"')):
+                if "<<" in w and "<<<" not in w:
+                    self.heredoc = True
+                if re.search(r"&(?:\d+|-)$", w) or i + 1 >= len(words):
+                    self.redirs.append((w, ""))
+                    i += 1
+                else:
+                    self.redirs.append((w, flats[i + 1]))
+                    i += 2
+                continue
+            args.append(w)
+            flats_args.append(flats[i])
+            i += 1
+        self.args, self.fargs = args, flats_args
+
+    def text(self) -> str:
+        return " ".join(self.fargs + [o + " " + t for o, t in self.redirs])
+
+
+class ShellReader:
+    def __init__(self, text: str):
+        self.t = text
+        self.segs: list[Seg] = []
+
+    def read(self) -> list[Seg]:
+        self.parse(0, None)
+        return self.segs
+
+    def _quoted_sq(self, i: int) -> int:
+        j = self.t.find("'", i + 1)
+        return len(self.t) if j < 0 else j + 1
+
+    def _ansi(self, i: int) -> int:
+        t, j = self.t, i + 2
+        while j < len(t) and t[j] != "'":
+            j += 2 if t[j] == "\\" else 1
+        return min(j + 1, len(t))
+
+    def _match(self, i: int, open_: str, close: str) -> int:
+        """Index after the bracket that closes the one at i (quote-aware)."""
+        t, depth, j = self.t, 0, i
+        while j < len(t):
+            c = t[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == "'":
+                j = self._quoted_sq(j)
+                continue
+            if c == '"':
+                j = self._dq(j)[0]
+                continue
+            if c == open_:
+                depth += 1
+            elif c == close:
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        return len(t)
+
+    def _dq(self, i: int) -> tuple[int, str, str]:
+        t, j, raw, flat = self.t, i + 1, '"', '"'
+        while j < len(t):
+            c = t[j]
+            if c == "\\":
+                raw += t[j:j + 2]
+                flat += t[j:j + 2]
+                j += 2
+                continue
+            if c == '"':
+                return j + 1, raw + '"', flat + '"'
+            if t.startswith("$((", j):
+                k = self._match(j + 1, "(", ")")
+                raw += t[j:k]
+                flat += t[j:k]
+                j = k
+                continue
+            if t.startswith("$(", j):
+                k = self.parse(j + 2, ")")
+                raw += t[j:k]
+                flat += "$(_)"
+                j = k
+                continue
+            if c == "`":
+                k = self._backtick(j)
+                raw += t[j:k]
+                flat += "$(_)"
+                j = k
+                continue
+            if t.startswith("${", j):
+                k = self._match(j + 1, "{", "}")
+                raw += t[j:k]
+                flat += t[j:k]
+                j = k
+                continue
+            raw += c
+            flat += c
+            j += 1
+        return len(t), raw, flat
+
+    def _backtick(self, i: int) -> int:
+        j = self.t.find("`", i + 1)
+        j = len(self.t) if j < 0 else j
+        sub = ShellReader(self.t[i + 1:j])
+        self.segs += sub.read()
+        return j + 1
+
+    def parse(self, i: int, closer: str | None) -> int:
+        t, n = self.t, len(self.t)
+        words: list[str] = []
+        flats: list[str] = []
+        raw = flat = ""
+        in_word = False
+        depth = 0
+        seg_line = t.count("\n", 0, i)
+
+        def flush() -> None:
+            nonlocal raw, flat, in_word
+            if in_word:
+                words.append(raw)
+                flats.append(flat)
+            raw = flat = ""
+            in_word = False
+
+        def end() -> None:
+            nonlocal words, flats, seg_line
+            flush()
+            if words:
+                self.segs.append(Seg(words, flats, seg_line))
+            words, flats = [], []
+            seg_line = t.count("\n", 0, i)
+
+        while i < n:
+            c = t[i]
+            if not in_word and not words:
+                seg_line = t.count("\n", 0, i)
+            if c == "\\":
+                raw += t[i:i + 2]
+                flat += t[i:i + 2]
+                in_word = True
+                i += 2
+                continue
+            if c == "'":
+                k = self._quoted_sq(i)
+                raw += t[i:k]
+                flat += t[i:k]
+                in_word = True
+                i = k
+                continue
+            if t.startswith("$'", i):
+                k = self._ansi(i)
+                raw += t[i:k]
+                flat += t[i:k]
+                in_word = True
+                i = k
+                continue
+            if c == '"':
+                k, r, f = self._dq(i)
+                raw += r
+                flat += f
+                in_word = True
+                i = k
+                continue
+            if t.startswith("$((", i):
+                k = self._match(i + 1, "(", ")")
+                raw += t[i:k]
+                flat += t[i:k]
+                in_word = True
+                i = k
+                continue
+            if t.startswith("$(", i):
+                k = self.parse(i + 2, ")")
+                raw += t[i:k]
+                flat += "$(_)"
+                in_word = True
+                i = k
+                continue
+            if c == "`":
+                k = self._backtick(i)
+                raw += t[i:k]
+                flat += "$(_)"
+                in_word = True
+                i = k
+                continue
+            if t.startswith("${", i):
+                k = self._match(i + 1, "{", "}")
+                raw += t[i:k]
+                flat += t[i:k]
+                in_word = True
+                i = k
+                continue
+            if c in " \t":
+                flush()
+                i += 1
+                continue
+            if c == "#" and not in_word:
+                k = t.find("\n", i)
+                i = n if k < 0 else k
+                continue
+            if c in "<>" or t.startswith("&>", i):
+                fd = raw if in_word and raw.isdigit() else ""
+                if not fd:
+                    flush()
+                else:
+                    raw = flat = ""
+                    in_word = False
+                m = re.match(r"&?[<>]+\|?(?:&(?:\d+|-)?)?", t[i:])
+                op = fd + m.group(0)
+                words.append(op)
+                flats.append(op)
+                i += len(m.group(0))
+                continue
+            if c in ";&|\n":
+                end()
+                i += 1
+                continue
+            if c == "(":
+                if in_word and raw.endswith("="):
+                    k = self._match(i, "(", ")")
+                    raw += t[i:k]
+                    flat += t[i:k]
+                    i = k
+                    continue
+                end()
+                depth += 1
+                i += 1
+                continue
+            if c == ")":
+                if depth > 0:
+                    end()
+                    depth -= 1
+                    i += 1
+                    continue
+                if closer == ")":
+                    end()
+                    return i + 1
+                raw += c
+                flat += c
+                in_word = True
+                i += 1
+                continue
+            raw += c
+            flat += c
+            in_word = True
+            i += 1
+        end()
+        return n
+
+
+def read_shell(script: str) -> list[Seg]:
+    return ShellReader(re.sub(r"\\\n", " ", script)).read()
+
+
+def logical_lines(script: str) -> list[str]:
+    """Continuations joined, comment and blank lines dropped, stripped."""
+    out = []
+    for line in re.sub(r"\\\n", " ", script).splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            out.append(s)
+    return out
+
+
+def dequote(w: str) -> str:
+    return re.sub(r"""['"]""", "", w)
+
+
+def command_of(seg: Seg) -> tuple[str | None, int, list[str]]:
+    """(command word, its index in seg.args, prefix assignment names)."""
+    args = seg.args
+    k = 0
+    while k < len(args) and args[k] in KEYWORDS:
+        k += 1
+    # case patterns: `approve)` / `*)`
+    while k < len(args) and args[k].endswith(")") and "(" not in args[k] and not ASSIGN.match(args[k]):
+        k += 1
+    if k < len(args) and args[k] in ("for", "case", "in"):
+        return "for", k, []
+    assigns = []
+    while k < len(args) and ASSIGN.match(args[k]):
+        assigns.append(ASSIGN.match(args[k]).group(1))
+        k += 1
+    if k >= len(args):
+        return None, k, assigns
+    return args[k], k, assigns
+
+
+# --------------------------------------------------------------------------
 
 def triggers(doc: dict) -> set[str]:
     on = doc.get("on", doc.get(True))  # PyYAML reads a bare `on:` key as True
     if isinstance(on, str):
         return {on}
-    if isinstance(on, list):
-        return set(on)
-    if isinstance(on, dict):
+    if isinstance(on, (list, dict)):
         return set(on)
     return set()
 
 
-def privileged(doc: dict, job: dict) -> bool:
-    perms = job.get("permissions", doc.get("permissions"))
+def has_write(perms) -> bool:
     if perms == "write-all":
         return True
-    if isinstance(perms, dict) and any(v == "write" for v in perms.values()):
+    return isinstance(perms, dict) and any(v == "write" for v in perms.values())
+
+
+def privileged(doc: dict, job: dict) -> bool:
+    if has_write(job.get("permissions", doc.get("permissions"))):
+        return True
+    if job.get("secrets"):
         return True
     blob = json.dumps(job)
     return "secrets." in blob or "github.token" in blob
 
 
-def script_lines(script: str) -> list[str]:
-    """Logical lines: continuations joined, comment lines dropped."""
-    joined = re.sub(r"\\\n", " ", script)
-    out = []
-    for line in joined.splitlines():
-        if line.strip().startswith("#"):
-            continue
-        out.append(line)
-    return out
+def norm_path(p: str) -> str | None:
+    p = str(p).strip()
+    if not p or p.startswith("/") or "${{" in p:
+        return None
+    n = posixpath.normpath(p)
+    if n == "." or n.startswith(".."):
+        return None
+    return n
 
 
-def is_checkout(step: dict) -> bool:
-    return str(step.get("uses", "")).startswith("actions/checkout@")
+def overlaps(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
-def check_job(wf: str, job_name: str, job: dict) -> list[str]:
+def tree_literal(name: str) -> re.Pattern:
+    e = re.escape(name)
+    return re.compile(rf"(?:(?<![\w.$-]){e}/|/{e}(?=[\"'\s;)}}]|$))")
+
+
+def if_conjuncts(cond) -> tuple[list[str], bool]:
+    s = str(cond or "")
+    return [c.strip() for c in s.split("&&")], "||" in s
+
+
+def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
     findings: list[str] = []
 
     def fail(rule: str, where: str, msg: str) -> None:
@@ -139,122 +583,355 @@ def check_job(wf: str, job_name: str, job: dict) -> list[str]:
     env = job.get("env") or {}
     steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
 
-    # R1-R3: checkouts and local actions.
-    trusted_paths, pr_paths = [], []
+    # R10 / R4: workflow, job and step environments.
+    for scope, mapping in (("workflow env", doc.get("env") or {}), ("job env", env)):
+        for k, v in mapping.items():
+            if k == FORBIDDEN_ENV:
+                fail("R10", scope, f"{k} would load CLAUDE.md files from --add-dir trees")
+            if "secrets." in str(v) or "github.token" in str(v) or k in SECRET_ENV:
+                fail("R10", scope, f"{k}: secrets and tokens belong in the single step that needs them")
+            if scope == "job env" and k not in JOB_ENV:
+                fail("R10", scope, f"{k} is not an allowlisted job env name")
+            if scope == "workflow env" and k not in ("FORCE_COLOR",):
+                fail("R10", scope, f"{k}: no workflow-level env in a workflow with privileged jobs")
+    for k, v in JOB_ENV_EXACT.items():
+        if str(env.get(k, "")) != v:
+            fail("R11", "env", f"{k} must be exactly {v}")
+    for k in ("PR_NUMBER", "HEAD_SHA", "REPO_FULL"):
+        if k in env and ("PR_DIR" in str(env[k]) or "workspace" in str(env[k])):
+            fail("R4", "env", f"{k} points into the workspace")
+    for scope, d in (("workflow", doc.get("defaults")), ("job", job.get("defaults"))):
+        if d:
+            fail("R4", f"{scope} defaults", "defaults: (working-directory or shell) is not allowed")
+
+    # R1-R3: actions and checkouts.
+    trusted, prs = [], []
     for idx, step in enumerate(steps):
         where = f"step {idx} ({step.get('name', step.get('uses', '<unnamed>'))})"
         uses = str(step.get("uses", ""))
-        if uses.startswith("./") or uses.startswith("."):
+        if uses and uses.startswith("."):
             fail("R1", where, f"local action '{uses}' runs code from the checkout")
-        if not is_checkout(step):
+        elif uses and uses != CHECKOUT:
+            fail("R1", where, f"action '{uses}' is not allowlisted in a job that holds the tokens")
+        if uses != CHECKOUT:
             continue
         with_ = step.get("with") or {}
-        path = with_.get("path")
-        if not path:
-            fail("R2", where, "checkout has no explicit path: (it would land at the workspace root)")
+        extra = set(with_) - CHECKOUT_KEYS
+        if extra:
+            fail("R2", where, f"checkout keys not allowlisted: {sorted(extra)}")
+        path = norm_path(with_.get("path", ""))
+        if path is None:
+            fail("R2", where, f"checkout path {with_.get('path')!r} must be a relative path inside the workspace")
         if with_.get("persist-credentials") is not False:
             fail("R2", where, "checkout must set persist-credentials: false")
-        if str(with_.get("ref", "")).strip() == BASE_REF:
-            trusted_paths.append(str(path))
+        ref = str(with_.get("ref", "")).strip()
+        if ref == TRUSTED_REF:
+            trusted.append((idx, path))
         else:
-            pr_paths.append(str(path))
+            if "default_branch" in ref or "base" in ref:
+                fail("R3", where, f"ref {ref!r}: a trusted checkout must be exactly {TRUSTED_REF}")
+            prs.append((idx, path))
 
     trusted_env = str(env.get("TRUSTED_DIR", ""))
     pr_env = str(env.get("PR_DIR", ""))
-    if not trusted_paths:
-        fail("R3", "checkouts", f"no trusted checkout of {BASE_REF}")
-    for p in trusted_paths:
-        if not trusted_env.endswith("/" + p):
-            fail("R3", "env", f"TRUSTED_DIR ({trusted_env!r}) is not the trusted checkout path '{p}'")
-    for p in pr_paths:
-        if not pr_env.endswith("/" + p):
-            fail("R3", "env", f"PR_DIR ({pr_env!r}) is not the PR checkout path '{p}'")
-        for t in trusted_paths:
-            if p == t or p.startswith(t.rstrip("/") + "/") or t.startswith(p.rstrip("/") + "/"):
-                fail("R3", "checkouts", f"PR checkout '{p}' overlaps trusted checkout '{t}'")
 
-    # R4-R9: run steps.
+    def env_path(v: str) -> str | None:
+        if not v.startswith(WORKSPACE + "/"):
+            return None
+        return norm_path(v[len(WORKSPACE) + 1:])
+
+    if len(trusted) != 1:
+        fail("R3", "checkouts", f"need exactly one trusted checkout of {TRUSTED_REF}, found {len(trusted)}")
+    for _, p in trusted:
+        if p is None or env_path(trusted_env) != p:
+            fail("R3", "env", f"TRUSTED_DIR ({trusted_env!r}) is not {WORKSPACE}/<trusted checkout path {p!r}>")
+    for _, p in prs:
+        if p is None or env_path(pr_env) != p:
+            fail("R3", "env", f"PR_DIR ({pr_env!r}) is not {WORKSPACE}/<PR checkout path {p!r}>")
+        for _, t in trusted:
+            if p and t and overlaps(p, t):
+                fail("R3", "checkouts", f"PR checkout '{p}' overlaps trusted checkout '{t}'")
+    tp, pp = env_path(trusted_env), env_path(pr_env)
+    if tp and pp and overlaps(tp, pp):
+        fail("R3", "env", f"PR_DIR and TRUSTED_DIR overlap ({pp!r}, {tp!r})")
+    tree_names = {n for n in (tp, pp) if n} | {p for _, p in trusted + prs if p}
+    tree_res = [tree_literal(n) for n in sorted(tree_names)]
+
+    # R11: the default-branch guard.
+    base_idx = next((i for i, s in enumerate(steps) if s.get("id") == "base"), None)
+    if base_idx is None:
+        fail("R11", "steps", "no default-branch guard step (id: base)")
+    else:
+        bstep = steps[base_idx]
+        if logical_lines(str(bstep.get("run", "")))[: len(BASE_GUARD)] != BASE_GUARD:
+            fail("R11", f"step {base_idx}", "the default-branch guard does not open with the required check")
+        for i, s in enumerate(steps):
+            if i < base_idx and (s.get("uses") or "TRUSTED_DIR" in str(s.get("run", "")) or "PR_DIR" in str(s.get("run", ""))):
+                fail("R11", f"step {i}", "runs before the default-branch guard")
+            if i > base_idx:
+                conj, has_or = if_conjuncts(s.get("if"))
+                if BASE_CONJUNCT not in conj or has_or:
+                    fail("R11", f"step {i} ({s.get('name', '<unnamed>')})",
+                         f"if: must require {BASE_CONJUNCT} (as an && conjunct, no ||)")
+            if i != base_idx and "into_default=true" in str(s.get("run", "")):
+                fail("R11", f"step {i}", "only the guard step may set into_default=true")
+
+    # R4-R10, R12, R13: steps.
+    review_posters = []
     for idx, step in enumerate(steps):
+        where = f"step {idx} ({step.get('name', step.get('uses', '<unnamed>'))})"
+        senv = step.get("env") or {}
+        for k, v in senv.items():
+            if k == FORBIDDEN_ENV:
+                fail("R10", where, f"{k} would load CLAUDE.md files from --add-dir trees")
+            elif k not in STEP_ENV:
+                fail("R10", where, f"step env {k} is not allowlisted")
+            if k in SECRET_ENV and str(v) != SECRET_ENV[k]:
+                fail("R10", where, f"{k} must be exactly {SECRET_ENV[k]}")
+            if k not in SECRET_ENV and ("secrets." in str(v) or "github.token" in str(v)):
+                fail("R10", where, f"{k} carries a secret")
+            if "PR_DIR" in str(v) or "workspace" in str(v) or any(r.search(str(v)) for r in tree_res):
+                fail("R4", where, f"env {k} points into a checkout")
+        if "shell" in step and str(step["shell"]).strip() != "bash":
+            fail("R5", where, f"custom shell {step['shell']!r}")
+        wd = step.get("working-directory")
+        if wd is not None and str(wd) != RUNNER_TEMP:
+            fail("R4", where, f"working-directory {wd!r} (only {RUNNER_TEMP} is allowed)")
         script = step.get("run")
         if not isinstance(script, str):
             continue
+        if FORBIDDEN_ENV in "\n".join(logical_lines(script)):
+            fail("R10", where, f"sets {FORBIDDEN_ENV}")
+        segs = read_shell(script)
+        last_cd = None
+        for seg in segs:
+            check_seg(seg, step, senv, wd, where, fail, tree_res, last_cd)
+            cmd, k, _ = command_of(seg)
+            if cmd == "cd":
+                last_cd = seg.args[k + 1] if k + 1 < len(seg.args) else ""
+            if cmd == "gh" and any("/reviews" in a for a in seg.fargs):
+                review_posters.append(idx)
+            for a in seg.fargs:
+                if a.startswith("conclusion=") and a != "conclusion='failure'":
+                    if a != 'conclusion="$CONCLUSION"':
+                        fail("R12", where, f"check-run posted with {a}: only failure or the guarded verdict")
+                    elif idx not in review_posters and "/reviews" not in script:
+                        fail("R12", where, "a non-literal check conclusion outside the guarded publish step")
+
+    # R12: the approve guard in the step that posts the review.
+    if not review_posters:
+        pass
+    for idx in sorted(set(review_posters)):
+        step = steps[idx]
         where = f"step {idx} ({step.get('name', '<unnamed>')})"
-        wd = str(step.get("working-directory", ""))
-        if "PR_DIR" in wd or any(wd.rstrip("/").endswith(p.rstrip("/")) for p in pr_paths if wd):
-            fail("R4", where, f"working-directory '{wd}' is inside the PR checkout")
-        lines = script_lines(script)
-        text = "\n".join(lines)
-
-        for line in lines:
-            # R4: interpreters with a file argument must run trusted files.
-            for m in re.finditer(CMD_POS + INTERPRETERS + r"((?:\s+-[\w-]+)*)\s+(\S+)", line):
-                opts, target = m.group(1), m.group(2)
-                interp = re.search(INTERPRETERS + r"(?=(?:\s+-[\w-]+)*\s+\S+$)", m.group(0))
-                name = interp.group(0) if interp else ""
-                inline = (
-                    (name in ("bash", "sh", "zsh", "dash") and re.search(r"-\w*c", opts))
-                    or (name in ("perl", "ruby", "node") and re.search(r"-\w*[eE]", opts))
-                    or (name.startswith("python") and re.search(r"-\w*c", opts))
-                )
-                if inline:
-                    continue
-                if name.startswith("python") and re.search(r"-\w*m", opts):
-                    fail("R5", where, f"'{m.group(0).strip()}' runs a module from the working directory")
-                    continue
-                if not re.match(TRUSTED_VAR + "/", target):
-                    fail("R4", where, f"'{m.group(0).strip()}' runs a file outside $TRUSTED_DIR")
-            for dm in DOT_SOURCE.finditer(line):
-                if not re.match(TRUSTED_VAR + "/", dm.group(1)):
-                    fail("R4", where, f"'. {dm.group(1)}' sources a file outside $TRUSTED_DIR")
-            # R4: nothing executes from, or cds into, the PR tree.
-            if re.search(CMD_POS + PR_VAR, line) or re.search(CMD_POS + r"\./", line):
-                fail("R4", where, f"executes a path from the checkout: {line.strip()}")
-            if re.search(r"\b(?:cd|pushd)\s+" + PR_VAR, line):
-                fail("R4", where, f"changes directory into the PR checkout: {line.strip()}")
-            for p in pr_paths:
-                if re.search(r"\b(?:cd|pushd)\s+\"?(?:\./)?" + re.escape(p) + r"\b", line):
-                    fail("R4", where, f"changes directory into the PR checkout: {line.strip()}")
-            # R5: tools that execute repo-defined code.
-            m = FORBIDDEN_TOOLS.search(line)
-            if m:
-                fail("R5", where, f"'{m.group(1)}' runs code the repository defines")
-            # R8: environment and PATH injection.
-            if "GITHUB_PATH" in line:
-                fail("R8", where, "writes GITHUB_PATH")
-            if "GITHUB_ENV" in line and re.search(PR_VAR, line):
-                fail("R8", where, "writes GITHUB_ENV from the PR checkout")
-            # R9: repo files named relative to the checkout.
-            for bm in BARE_REPO_PATH.finditer(line):
-                fail("R9", where, f"'{bm.group(1)}' is named relative to the checkout, not $TRUSTED_DIR")
-
-        # R6: npm.
-        for m in re.finditer(CMD_POS + r"npm\s+install\s+-g\b[^\n]*", text):
-            cmd = m.group(0)
-            if "--registry=https://" not in cmd:
-                fail("R6", where, "npm install -g without an explicit --registry=https://")
-            senv = step.get("env") or {}
-            if str(senv.get("NPM_CONFIG_USERCONFIG", "")) != "/dev/null":
-                fail("R6", where, "npm install -g without NPM_CONFIG_USERCONFIG=/dev/null")
-            if not wd or "runner.temp" not in wd:
-                fail("R6", where, "npm install -g must run with working-directory: ${{ runner.temp }}")
-
-        # R7: the Claude CLI.
-        for m in re.finditer(CMD_POS + r"(?:env(?:\s+-u\s+\S+)*\s+)?claude\s+-p\b[^\n]*", text):
-            cmd = m.group(0)
-            for flag in CLAUDE_FLAGS:
-                if flag not in cmd:
-                    fail("R7", where, f"claude call lacks '{flag.strip()}'")
-            senv = step.get("env") or {}
-            if "GH_TOKEN" in senv and "-u GH_TOKEN" not in cmd:
-                fail("R7", where, "claude runs with GH_TOKEN in its environment (use env -u GH_TOKEN)")
-            before = text[: m.start()]
-            cds = re.findall(r"\bcd\s+(\S+)", before)
-            if not cds:
-                fail("R7", where, "claude runs without a prior cd out of the PR tree")
-            elif re.match(PR_VAR, cds[-1]) or "PR_DIR" in cds[-1]:
-                fail("R7", where, f"claude runs from the PR tree (cd {cds[-1]})")
-
+        lines = logical_lines(step["run"])
+        start = next((i for i in range(len(lines)) if lines[i:i + len(GUARD_BLOCK)] == GUARD_BLOCK), None)
+        if start is None:
+            fail("R12", where, "the approve guard block is missing or altered (it must match GUARD_BLOCK verbatim)")
+            continue
+        end = start + len(GUARD_BLOCK)
+        post = next((i for i, l in enumerate(lines) if "/reviews" in l), len(lines))
+        if post < end:
+            fail("R12", where, "the review is posted before the approve guard runs")
+        for i, line in enumerate(lines):
+            for seg in read_shell(line):
+                cmd, k, assigns = command_of(seg)
+                if i < start and cmd == "exit":
+                    fail("R12", where, f"'{line}' can end the step before the approve guard")
+                if i >= end and {"VERDICT", "EVENT", "CONCLUSION"} & set(assigns):
+                    fail("R12", where, f"'{line}' reassigns the verdict after the approve guard")
     return findings
+
+
+def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, last_cd) -> None:
+    text = seg.text()
+    if seg.heredoc:
+        fail("R5", where, f"heredoc is not readable by this checker: {text}")
+    cmd, k, assigns = command_of(seg)
+    args = seg.args[k + 1:] if cmd else []
+    fargs = seg.fargs[k + 1:] if cmd else []
+    allowed = {"PR": 0, "TR": 0}
+
+    # Assignment-only segments: the deny-rule construction may name PR_DIR.
+    if cmd is None:
+        if " ".join(seg.fargs) == 'SENSITIVE_PATHS+=("/$PR_DIR/$f" "/$PR_DIR/**/$f")':
+            allowed["PR"] = 2
+    elif cmd == "for":
+        pass
+    elif any(ch in cmd for ch in "$/\"'`=\\") or cmd not in COMMANDS:
+        fail("R5", where, f"command '{cmd}' is not allowlisted (a plain allowlisted name is required): {text}")
+    else:
+        bad_prefix = set(assigns) - PREFIX_ASSIGN_OK.get(cmd, set())
+        if bad_prefix:
+            fail("R5", where, f"environment prefix {sorted(bad_prefix)} on '{cmd}'")
+        if cmd == "bash":
+            if not args or not TRUSTED_SCRIPT.fullmatch(args[0]):
+                fail("R4", where, f"bash may only run \"$TRUSTED_DIR/scripts/ci/<name>.sh\": {text}")
+            else:
+                allowed["TR"] = 1
+        elif cmd == "perl":
+            if args[:2] == ["-i", "-pe"]:
+                code, files = args[2:3], args[3:]
+            elif args[:1] == ["-pe"]:
+                code, files = args[1:2], args[2:]
+            else:
+                code, files = [], []
+            if not (code and re.fullmatch(r"'[^']*'", code[0]) and files
+                    and all(TMP_PATH.fullmatch(f) for f in files)):
+                fail("R5", where, f"perl only as -i -pe '<literal>' over /tmp/cog-review files: {text}")
+        elif cmd == "cat":
+            for a in args:
+                if a == TRUSTED_RUBRIC:
+                    allowed["TR"] += 1
+                elif not TMP_PATH.fullmatch(a):
+                    fail("R4", where, f"cat may read only the trusted rubric or /tmp/cog-review files: {text}")
+        elif cmd == "git":
+            check_git(args, where, fail, allowed, text)
+        elif cmd == "claude":
+            check_claude(seg, args, [], senv, wd, where, fail, allowed, last_cd, text)
+        elif cmd == "env":
+            if args[:3] == ["-u", "GH_TOKEN", "claude"]:
+                check_claude(seg, args[3:], ["env", "-u", "GH_TOKEN"], senv, wd, where, fail, allowed, last_cd, text)
+            else:
+                fail("R5", where, f"env only as `env -u GH_TOKEN claude ...`: {text}")
+        elif cmd == "npm":
+            if args != NPM_ARGV:
+                fail("R6", where, f"npm only as `npm {' '.join(NPM_ARGV)}`: {text}")
+            if str(senv.get("NPM_CONFIG_USERCONFIG", "")) != "/dev/null":
+                fail("R6", where, "npm install without NPM_CONFIG_USERCONFIG=/dev/null")
+            if str(wd) != RUNNER_TEMP:
+                fail("R6", where, f"npm install must run with working-directory: {RUNNER_TEMP}")
+        elif cmd == "gh":
+            if not args or args[0] != "api":
+                fail("R5", where, f"gh only as `gh api`: {text}")
+        elif cmd == "openssl":
+            if not re.fullmatch(r"rand -hex \d+", " ".join(args)):
+                fail("R5", where, f"openssl only as `openssl rand -hex N`: {text}")
+        elif cmd == "sed":
+            rest = [a for a in args if a != "-e"]
+            if not rest or not all(re.fullmatch(r"'s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[gip0-9]*'", a) for a in rest):
+                fail("R5", where, f"sed only with single-quoted s/// scripts (no e or w flags): {text}")
+        elif cmd == "cd":
+            if len(args) != 1 or not re.fullmatch(r"/tmp(?:/[\w.-]+)*", args[0]) or ".." in args[0]:
+                fail("R4", where, f"cd only to a literal /tmp path: {text}")
+        elif cmd == "printf":
+            if fargs[-1:] == ['"$PR_DIR"'] and len(fargs) == 2 and re.fullmatch(r"'[^']*'", fargs[0]):
+                allowed["PR"] = 1
+
+    # Redirection targets: /dev/null, /tmp/cog-review, or the Actions files.
+    for op, target in seg.redirs:
+        if target and not REDIR_TARGET.fullmatch(target):
+            fail("R4", where, f"redirection {op} {target} (only /dev/null, /tmp/cog-review or $GITHUB_OUTPUT/$GITHUB_ENV)")
+
+    # Generic scans over the flattened words (nested $(...) are their own
+    # segments and are scanned there).
+    pr_n = len(PR_VAR.findall(text))
+    tr_n = len(TRUSTED_VAR.findall(text))
+    if pr_n > allowed["PR"]:
+        fail("R4", where, f"$PR_DIR used outside the allowlisted forms: {text}")
+    if tr_n > allowed["TR"]:
+        fail("R4", where, f"$TRUSTED_DIR used outside the allowlisted forms: {text}")
+    if re.search(r"GITHUB_WORKSPACE|github\.workspace|\$\{\{", text):
+        fail("R4", where, f"names the workspace or a ${{{{ }}}} expression in a run body: {text}")
+    if re.search(r"(?:^|[/\s\"'])\.\.(?:/|[\s\"']|$)", text):
+        fail("R4", where, f"'..' path segment: {text}")
+    for r in tree_res:
+        if r.search(text):
+            fail("R4", where, f"names a checkout by a literal path: {text}")
+    for bm in BARE_REPO_PATH.finditer(text):
+        fail("R9", where, f"'{bm.group(1)}' is named relative to the checkout, not $TRUSTED_DIR")
+    if "GITHUB_PATH" in text:
+        fail("R8", where, "writes or names GITHUB_PATH")
+    if "GITHUB_ENV" in text:
+        check_github_env(seg, cmd, fargs, where, fail, text)
+
+
+def check_github_env(seg: Seg, cmd, fargs, where, fail, text) -> None:
+    ok = cmd in ("echo", "printf") and seg.redirs == [(">>", '"$GITHUB_ENV"')]
+    if not ok:
+        fail("R8", where, f"GITHUB_ENV may only be appended by echo/printf: {text}")
+        return
+    if any("$(_)" in a or "`" in a for a in fargs):
+        fail("R8", where, f"GITHUB_ENV write contains command output: {text}")
+    used = {m for a in fargs for m in VAR_REF.findall(a)}
+    if used - GITHUB_ENV_VARS:
+        fail("R8", where, f"GITHUB_ENV write uses variables outside the allowlist {sorted(used - GITHUB_ENV_VARS)}: {text}")
+    first = dequote(fargs[0]) if fargs else ""
+    m = re.match(r"([A-Za-z_]\w*)(=|<<)", first)
+    if not m or m.group(1) not in GITHUB_ENV_NAMES:
+        fail("R8", where, f"GITHUB_ENV write of a name outside {sorted(GITHUB_ENV_NAMES)}: {text}")
+
+
+def check_git(args, where, fail, allowed, text) -> None:
+    if args == ["-C", '"$TRUSTED_DIR"', "rev-parse", "HEAD"]:
+        allowed["TR"] = 1
+        return
+    if args[:2] != ["-C", '"$PR_DIR"']:
+        fail("R13", where, f"git only as `git -C \"$PR_DIR\" ... diff` or `git -C \"$TRUSTED_DIR\" rev-parse HEAD`: {text}")
+        return
+    allowed["PR"] = 1
+    rest = args[2:]
+    quote_off = False
+    if rest[:2] == ["-c", "core.quotePath=false"]:
+        quote_off = True
+        rest = rest[2:]
+    if not rest or rest[0] != "diff":
+        fail("R13", where, f"git subcommand or option not allowlisted: {text}")
+        return
+    flags = [a for a in rest[1:] if a.startswith("-")]
+    others = [a for a in rest[1:] if not a.startswith("-")]
+    allowed_flags = {"--text", "--no-textconv", "--no-ext-diff", "--no-renames", "-z", "--name-only"}
+    if set(flags) - allowed_flags:
+        fail("R13", where, f"git diff flags not allowlisted {sorted(set(flags) - allowed_flags)}: {text}")
+    need = {"--no-textconv", "--no-ext-diff", "--no-renames"}
+    need |= {"-z"} if "--name-only" in flags else {"--text"}
+    if need - set(flags):
+        fail("R13", where, f"git diff lacks {sorted(need - set(flags))}: {text}")
+    if "--name-only" in flags and not quote_off:
+        fail("R13", where, "the name list needs -c core.quotePath=false")
+    if others != ['"origin/$BASE_REF...HEAD"']:
+        fail("R13", where, f"git diff range must be \"origin/$BASE_REF...HEAD\": {text}")
+
+
+def check_claude(seg, args, prefix, senv, wd, where, fail, allowed, last_cd, text) -> None:
+    if args == ["--version"]:
+        return
+    if "GH_TOKEN" in senv and prefix != ["env", "-u", "GH_TOKEN"]:
+        fail("R7", where, "claude runs with GH_TOKEN in its environment (use env -u GH_TOKEN)")
+    if wd is not None:
+        fail("R7", where, "claude runs under a step working-directory")
+    if last_cd is None:
+        fail("R7", where, "claude runs without a prior cd out of the workspace")
+    elif not re.fullmatch(r"/tmp(?:/[\w.-]+)*", last_cd) or ".." in last_cd:
+        fail("R7", where, f"claude runs after cd {last_cd} (must be a literal /tmp path)")
+    if len(args) < 2 or args[0] != "-p" or not any(p.fullmatch(args[1]) for p in CLAUDE_PROMPTS):
+        fail("R7", where, f"claude must start `-p <literal or prompt file>`: {text}")
+        return
+    seen: dict[str, list[str]] = {}
+    i = 2
+    while i < len(args):
+        flag = args[i]
+        spec = CLAUDE_REQUIRED.get(flag)
+        opt = CLAUDE_OPTIONAL.get(flag)
+        if spec is None and opt is None:
+            fail("R7", where, f"claude flag {flag!r} is not allowlisted")
+            i += 1
+            continue
+        n = len(spec if spec is not None else opt)
+        vals = args[i + 1:i + 1 + n]
+        if flag in seen:
+            fail("R7", where, f"claude flag {flag} repeated")
+        seen[flag] = vals
+        if spec is not None and vals != spec:
+            fail("R7", where, f"claude {flag} must be exactly {' '.join(spec) or '(no value)'}, got {' '.join(vals)}")
+        if opt is not None and not (len(vals) == n and all(re.fullmatch(p, v) for p, v in zip(opt, vals))):
+            fail("R7", where, f"claude {flag} value {' '.join(vals)!r} not allowlisted")
+        i += 1 + n
+    for flag in CLAUDE_REQUIRED:
+        if flag not in seen:
+            fail("R7", where, f"claude call lacks '{flag}'")
+    if seen.get("--add-dir") == ['"$PR_DIR"']:
+        allowed["PR"] = 1
 
 
 def check_doc(wf: str, doc: dict) -> tuple[list[str], list[str]]:
@@ -262,18 +939,22 @@ def check_doc(wf: str, doc: dict) -> tuple[list[str], list[str]]:
     if not isinstance(doc, dict) or not (triggers(doc) & PR_EVENTS):
         return findings, checked
     for job_name, job in (doc.get("jobs") or {}).items():
-        if not isinstance(job, dict) or "steps" not in job:
+        if not isinstance(job, dict):
             continue
         if not privileged(doc, job):
             continue
         checked.append(f"{wf}:{job_name}")
-        findings += check_job(wf, job_name, job)
+        if "uses" in job:
+            findings.append(f"R0 {wf} :: job '{job_name}': reusable workflow '{job['uses']}' gets secrets or "
+                            "write permissions; its steps cannot be checked here")
+            continue
+        findings += check_job(wf, job_name, job, doc)
     return findings, checked
 
 
-def check_all() -> int:
+def check_files(paths: list[pathlib.Path]) -> int:
     findings, checked = [], []
-    for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml")):
+    for path in paths:
         f, c = check_doc(path.name, yaml.safe_load(path.read_text()))
         findings += f
         checked += c
@@ -290,45 +971,127 @@ def check_all() -> int:
 
 
 # (description, old, new, rule the checker must report)
+_PREP = "          set -euo pipefail\n          # /tmp/cog-review holds"
+_REC = '          TRUSTED_SHA=$(git -C "$TRUSTED_DIR" rev-parse HEAD)\n'
+_SV = 'bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh"'
+_REVIEW_CALL = 'claude -p "$(cat /tmp/cog-review/prompt.md)" \\\n'
+_REVIEW_FLAGS = '              --safe-mode --restricted --setting-sources user --strict-mcp-config \\\n'
+
+
+def _ins(line: str) -> tuple[str, str]:
+    return _PREP, _PREP.replace("set -euo pipefail\n", "set -euo pipefail\n          " + line + "\n", 1)
+
+
 MUTATIONS = [
-    ("standing-verdict.sh from the PR checkout",
-     'bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh"', 'bash "$PR_DIR/scripts/ci/standing-verdict.sh"', "R4"),
-    ("standing-verdict.sh by a checkout-relative path",
-     'bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh"', "bash scripts/ci/standing-verdict.sh", "R4"),
+    # The original sixteen.
+    ("standing-verdict.sh from the PR checkout", _SV, 'bash "$PR_DIR/scripts/ci/standing-verdict.sh"', "R4"),
+    ("standing-verdict.sh by a checkout-relative path", _SV, "bash scripts/ci/standing-verdict.sh", "R4"),
     ("rubric read from the PR checkout",
      'cat "$TRUSTED_DIR/.github/pr-review-rubric.md"', "cat .github/pr-review-rubric.md", "R9"),
     ("reviewer loads project settings",
      "--restricted --setting-sources user --strict-mcp-config", "--restricted --strict-mcp-config", "R7"),
     ("reviewer loads project MCP config",
      "--restricted --setting-sources user --strict-mcp-config", "--restricted --setting-sources user", "R7"),
-    ("reviewer runs inside the PR tree",
-     "cd /tmp/cog-review/ctx", 'cd "$PR_DIR"', "R7"),
+    ("reviewer runs inside the PR tree", "cd /tmp/cog-review/ctx", 'cd "$PR_DIR"', "R7"),
     ("PR checkout persists the write token",
      "          path: pr\n          fetch-depth: 0\n          persist-credentials: false\n",
      "          path: pr\n          fetch-depth: 0\n", "R2"),
-    ("trusted checkout is the PR head",
-     "ref: ${{ github.event.pull_request.base.sha }}", "ref: ${{ github.event.pull_request.head.sha }}", "R3"),
+    ("trusted checkout is the PR head", "ref: " + TRUSTED_REF, "ref: ${{ github.event.pull_request.head.sha }}", "R3"),
     ("npm registry not forced",
      "npm install -g --registry=https://registry.npmjs.org/ ", "npm install -g ", "R6"),
-    ("npm install inside the PR tree",
-     "working-directory: ${{ runner.temp }}", "working-directory: pr", "R4"),
+    ("npm install inside the PR tree", "working-directory: ${{ runner.temp }}", "working-directory: pr", "R4"),
     ("local action from the checkout",
      "      - name: Check out PR (data only)\n",
      "      - uses: ./.github/actions/evil\n      - name: Check out PR (data only)\n", "R1"),
-    ("repo-defined build in a privileged step",
-     "          set -euo pipefail\n          # /tmp/cog-review holds",
-     "          set -euo pipefail\n          make review-prep\n          # /tmp/cog-review holds", "R5"),
-    ("review step drops the isolation flags",
-     'claude -p "$(cat /tmp/cog-review/prompt.md)" \\\n              --restricted --setting-sources user --strict-mcp-config \\\n',
-     'claude -p "$(cat /tmp/cog-review/prompt.md)" \\\n', "R7"),
-    ("canary hands GH_TOKEN to the CLI",
-     'env -u GH_TOKEN claude -p', 'claude -p', "R7"),
-    ("PR file sourced into a privileged step",
-     "          set -euo pipefail\n          # /tmp/cog-review holds",
-     "          set -euo pipefail\n          . \"$PR_DIR/scripts/env.sh\"\n          # /tmp/cog-review holds", "R4"),
-    ("PATH injection",
-     "          set -euo pipefail\n          # /tmp/cog-review holds",
-     "          set -euo pipefail\n          echo \"$PR_DIR/bin\" >> \"$GITHUB_PATH\"\n          # /tmp/cog-review holds", "R8"),
+    ("repo-defined build in a privileged step", *_ins("make review-prep"), "R5"),
+    ("review step drops the isolation flags", _REVIEW_CALL + _REVIEW_FLAGS, _REVIEW_CALL, "R7"),
+    ("canary hands GH_TOKEN to the CLI", "env -u GH_TOKEN claude -p", "claude -p", "R7"),
+    ("PR file sourced into a privileged step", *_ins('. "$PR_DIR/scripts/env.sh"'), "R4"),
+    ("PATH injection", *_ins('echo "$PR_DIR/bin" >> "$GITHUB_PATH"'), "R8"),
+    # B1: the trusted ref and the default-branch guard.
+    ("trusted checkout is the PR's base", "ref: " + TRUSTED_REF, "ref: ${{ github.event.pull_request.base.sha }}", "R3"),
+    ("trusted checkout is the PR's base ref", "ref: " + TRUSTED_REF, "ref: ${{ github.base_ref }}", "R3"),
+    ("default-branch guard deleted", "        id: base\n", "", "R11"),
+    ("default-branch guard check disabled",
+     'if [ "$BASE_REF" = "$DEFAULT_BRANCH" ] && [ -n "$DEFAULT_BRANCH" ]; then', "if true; then", "R11"),
+    ("review runs without the default-branch guard",
+     "        if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true' && steps.canary.outputs.sandbox == 'ok'",
+     "        if: steps.gate.outputs.should_run == 'true' && steps.cred.outputs.skip != 'true' && steps.canary.outputs.sandbox == 'ok'", "R11"),
+    ("default-branch guard bypassed with ||",
+     "steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true' && steps.canary.outputs.sandbox == 'ok'",
+     "steps.base.outputs.into_default == 'true' || true && steps.cred.outputs.skip != 'true' && steps.canary.outputs.sandbox == 'ok'", "R11"),
+    # B2: execution of PR files, however spelled.
+    ("/bin/bash runs a PR script", _SV, '/bin/bash "$PR_DIR/scripts/ci/standing-verdict.sh"', "R5"),
+    ('"$BASH" runs a PR script', _SV, '"$BASH" "$PR_DIR/scripts/ci/standing-verdict.sh"', "R5"),
+    ("trusted path escapes into the PR tree", _SV, 'bash "$TRUSTED_DIR/../pr/scripts/ci/standing-verdict.sh"', "R4"),
+    ("PR scripts copied over the trusted tree", *_ins('cp -r "$PR_DIR/scripts" "$TRUSTED_DIR/"'), "R4"),
+    ("trusted tree switched to the PR head",
+     _REC, _REC + '          git -C "$TRUSTED_DIR" checkout "$HEAD_SHA"\n', "R13"),
+    ("PR checked out at ./trusted", "          path: pr\n", "          path: ./trusted\n", "R3"),
+    ("PR_DIR points into trusted", "PR_DIR: ${{ github.workspace }}/pr", "PR_DIR: ${{ github.workspace }}/trusted/pr", "R3"),
+    ("rubric read from PR_DIR",
+     'cat "$TRUSTED_DIR/.github/pr-review-rubric.md"', 'cat "$PR_DIR/.github/pr-review-rubric.md"', "R4"),
+    ("PR script piped into bash", *_ins('cat "$PR_DIR/x.sh" | bash'), "R4"),
+    ("PR file eval'd", *_ins('eval "$(cat "$PR_DIR/x")"'), "R5"),
+    ("PR npmrc via --userconfig", *_ins('npm --userconfig "$PR_DIR/.npmrc" install -g x'), "R6"),
+    ("git hooks from the PR tree",
+     'git -C "$PR_DIR" diff --text', 'git -c core.hooksPath="$PR_DIR/.githooks" -C "$PR_DIR" diff --text', "R13"),
+    ("cd into the PR tree via the workspace", "cd /tmp/cog-review/ctx", 'cd "$GITHUB_WORKSPACE/pr"', "R7"),
+    # B2: the reviewer CLI argv.
+    ("reviewer gets Bash", '--tools "Read,Grep" --disable-slash-commands --add-dir "$PR_DIR" \\\n              --output-format',
+     '--tools "Read,Grep,Bash" --disable-slash-commands --add-dir "$PR_DIR" \\\n              --output-format', "R7"),
+    ("reviewer loads project settings sources",
+     "--setting-sources user --strict-mcp-config \\\n              --tools",
+     "--setting-sources user,project --strict-mcp-config \\\n              --tools", "R7"),
+    ("reviewer settings from the PR", '--settings "$DENY" \\\n              --model',
+     '--settings "$PR_DIR/.claude/settings.json" \\\n              --model', "R7"),
+    ("reviewer MCP config from the PR", "--output-format json \\\n", '--output-format json --mcp-config "$PR_DIR/.mcp.json" \\\n', "R7"),
+    ("reviewer plugin from the PR", "--output-format json \\\n", '--output-format json --plugin-dir "$PR_DIR" \\\n', "R7"),
+    ("reviewer skips permissions", "--output-format json \\\n", "--output-format json --dangerously-skip-permissions \\\n", "R7"),
+    ("reviewer called with --print", 'claude -p "$(cat', 'claude --print "$(cat', "R7"),
+    ("reviewer drops --safe-mode", _REVIEW_FLAGS, _REVIEW_FLAGS.replace("--safe-mode ", ""), "R7"),
+    # B2: environment and Actions files.
+    ("GH_TOKEN at job level", "      REPO_FULL: ${{ github.repository }}\n",
+     "      REPO_FULL: ${{ github.repository }}\n      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n", "R10"),
+    ("CLAUDE.md loading from --add-dir in a step env",
+     "          COG_REVIEW_MODEL: ${{ vars.COG_REVIEW_MODEL || 'claude-sonnet-5-5' }}\n",
+     "          COG_REVIEW_MODEL: ${{ vars.COG_REVIEW_MODEL || 'claude-sonnet-5-5' }}\n"
+     "          " + FORBIDDEN_ENV + ": '1'\n", "R10"),
+    ("CLAUDE.md loading from --add-dir in workflow env", "\npermissions:\n  contents: read\n",
+     "\nenv:\n  " + FORBIDDEN_ENV + ": '1'\npermissions:\n  contents: read\n", "R10"),
+    ("CLAUDE.md loading set through GITHUB_ENV", *_ins('echo "' + FORBIDDEN_ENV + '=1" >> "$GITHUB_ENV"'), "R10"),
+    ("PR file copied into GITHUB_ENV", *_ins('cat "$PR_DIR/ci.env" >> "$GITHUB_ENV"'), "R8"),
+    ("PR file content echoed into GITHUB_ENV",
+     *_ins('echo "X=$(head -c 64 /tmp/cog-review/ctx/pr.diff)" >> "$GITHUB_ENV"'), "R8"),
+    ("PR path written to GITHUB_PATH", *_ins('echo "/tmp/cog-review/ctx" >> "$GITHUB_PATH"'), "R8"),
+    ("defaults move run steps into the PR tree", "\npermissions:\n  contents: read\n",
+     "\ndefaults:\n  run:\n    working-directory: pr\npermissions:\n  contents: read\n", "R4"),
+    ("custom shell loads a PR rcfile", "      - name: Prepare diff and prompt\n",
+     "      - name: Prepare diff and prompt\n        shell: bash --rcfile pr/.bashrc {0}\n", "R5"),
+    ("third-party action in the privileged job",
+     "      - name: Check out PR (data only)\n",
+     "      - uses: some-org/some-action@v1\n      - name: Check out PR (data only)\n", "R1"),
+    ("reusable workflow with secrets", "\n  # Job is named review-agent, NOT cog-review",
+     "\n  borrowed:\n    uses: ./.github/workflows/other.yml\n    secrets: inherit\n\n  # Job is named review-agent, NOT cog-review", "R0"),
+    # B2 / M3 / M4: the approve guard.
+    ("approve guard deleted",
+     "            GATE_PATHS='^(\\.github/workflows/|\\.github/actions/|scripts/ci/|\\.github/pr-review-rubric\\.md$|(\\.github/|docs/)?CODEOWNERS$)'\n",
+     "", "R12"),
+    ("approve guard disabled", 'if [ "$VERDICT" = "approve" ]; then\n            HOLD=()',
+     'if false; then\n            HOLD=()', "R12"),
+    ("approve restored after the guard", "          # An infra `error` must not DEMOTE",
+     '          EVENT="APPROVE"; CONCLUSION="success"\n          # An infra `error` must not DEMOTE', "R12"),
+    ("step exits before the approve guard", '          MARKER=\'<!-- cog-review:v1\'\n',
+     '          MARKER=\'<!-- cog-review:v1\'\n          [ "$VERDICT" = "approve" ] && exit 0\n', "R12"),
+    ("truncation no longer blocks approve",
+     '[ "${TRUNCATED:-unknown}" = "false" ] || HOLD+=', '[ "${TRUNCATED:-false}" = "false" ] || HOLD+=', "R12"),
+    ("success check posted outside the publish step",
+     "-f status='completed' -f conclusion='failure' \\\n                -f 'output[title]=Reviewer not configured'",
+     "-f status='completed' -f conclusion='success' \\\n                -f 'output[title]=Reviewer not configured'", "R12"),
+    # M1 / M3: the diff and the file list.
+    ("reviewer diff honours PR textconv", "diff --text --no-textconv --no-ext-diff", "diff --text --no-ext-diff", "R13"),
+    ("reviewer diff can be blinded by -diff", "diff --text --no-textconv", "diff --no-textconv", "R13"),
+    ("file list read quoted", "diff -z --name-only", "diff --name-only", "R13"),
 ]
 
 
@@ -347,7 +1110,12 @@ def self_test() -> int:
             failures += 1
             continue
         mutated = original.replace(old, new, 1)
-        findings, _ = check_doc("pr-review.yml", yaml.safe_load(mutated))
+        try:
+            findings, _ = check_doc("pr-review.yml", yaml.safe_load(mutated))
+        except yaml.YAMLError as e:
+            print(f"FAIL self-test '{desc}': mutation is not valid YAML ({e.__class__.__name__})")
+            failures += 1
+            continue
         if not any(f.startswith(rule + " ") for f in findings):
             print(f"FAIL self-test '{desc}': expected {rule}, got {findings or 'no findings'}")
             failures += 1
@@ -414,9 +1182,16 @@ def behavior_test(workflow_text: str) -> tuple[bool, bool]:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--self-test"]:
+    argv = sys.argv[1:]
+    if argv == ["--self-test"]:
         sys.exit(self_test())
-    if sys.argv[1:]:
+    if len(argv) == 2 and argv[0] == "--behavior":
+        pr_ran, trusted_ran = behavior_test(pathlib.Path(argv[1]).read_text())
+        print(f"behavior: PR copy ran={pr_ran}, trusted copy ran={trusted_ran}")
+        sys.exit(1 if pr_ran or not trusted_ran else 0)
+    if argv and not any(a.startswith("-") for a in argv):
+        sys.exit(check_files([pathlib.Path(a) for a in argv]))
+    if argv:
         print(__doc__)
         sys.exit(2)
-    sys.exit(check_all())
+    sys.exit(check_files(sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml"))))
