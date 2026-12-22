@@ -22,7 +22,16 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 )
+
+// raceTestLockTimeout is the lock wait the 50-writer tests give each writer.
+// They test that no write is lost, not how fast the lock is: all 50 queue on
+// one flock that filelock polls every 50 ms, so the last writer waits for
+// nearly every other one (about 2 s on an idle machine). On a loaded CI
+// runner that passed the 5 s production budget with no write lost (main at
+// a389782). A real deadlock still fails here, after two minutes.
+const raceTestLockTimeout = 2 * time.Minute
 
 // TestDispatchTriggers_ConcurrentWritesAllSurvive drives N goroutines each
 // calling writeDispatchTrigger for a distinct experimentID against the same
@@ -42,7 +51,7 @@ func TestDispatchTriggers_ConcurrentWritesAllSurvive(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			expID := "exp-" + strconv.Itoa(i)
-			if err := writeDispatchTrigger(dir, expID, i%2 == 0); err != nil {
+			if err := writeDispatchTriggerWithin(dir, expID, i%2 == 0, raceTestLockTimeout); err != nil {
 				errs <- err
 			}
 		}()
@@ -150,7 +159,7 @@ func TestWritePinBaseline_ConcurrentWritesAllSurvive(t *testing.T) {
 			defer wg.Done()
 			expID := "exp-" + strconv.Itoa(i)
 			runID := "run-" + strconv.Itoa(i)
-			if err := writePinBaseline(dir, expID, runID); err != nil {
+			if err := writePinBaselineWithin(dir, expID, runID, raceTestLockTimeout); err != nil {
 				errs <- err
 			}
 		}()

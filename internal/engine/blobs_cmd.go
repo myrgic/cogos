@@ -189,40 +189,10 @@ func runBlobsCmd(args []string, workspace string) {
 		}
 
 	case "gc":
-		dryRun := len(args) > 1 && args[1] == "--dry-run"
-
-		refs, err := CollectReferencedHashes(workspace)
-		if err != nil {
+		if err := runBlobsGC(bs, workspace, len(args) > 1 && args[1] == "--dry-run"); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
-
-		if dryRun {
-			entries, err := bs.List()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "error: %v\n", err)
-				os.Exit(1)
-			}
-			wouldRemove := 0
-			var wouldFree int64
-			for _, e := range entries {
-				if !refs[e.Hash] {
-					wouldRemove++
-					wouldFree += e.Size
-					fmt.Printf("  would remove: %s (%s)\n", e.Hash[:12], humanSize(e.Size))
-				}
-			}
-			fmt.Printf("\nDry run: %d blob(s) would be removed, %s would be freed\n",
-				wouldRemove, humanSize(wouldFree))
-			return
-		}
-
-		removed, freed, err := bs.GC(refs)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Garbage collected: %d blob(s) removed, %s freed\n", removed, humanSize(freed))
 
 	case "hydrate":
 		// Restore blob content to original paths for all pointers.
@@ -487,6 +457,41 @@ func runBlobsCmd(args []string, workspace string) {
 		printBlobsUsage()
 		os.Exit(1)
 	}
+}
+
+// runBlobsGC is `cogos blobs gc`. It removes nothing when the references
+// cannot all be read.
+func runBlobsGC(bs *BlobStore, workspace string, dryRun bool) error {
+	refs, err := CollectReferencedHashes(workspace)
+	if err != nil {
+		return fmt.Errorf("nothing collected: %w", err)
+	}
+
+	if dryRun {
+		entries, err := bs.List()
+		if err != nil {
+			return err
+		}
+		wouldRemove := 0
+		var wouldFree int64
+		for _, e := range entries {
+			if !refs[e.Hash] {
+				wouldRemove++
+				wouldFree += e.Size
+				fmt.Printf("  would remove: %s (%s)\n", e.Hash[:12], humanSize(e.Size))
+			}
+		}
+		fmt.Printf("\nDry run: %d blob(s) would be removed, %s would be freed\n",
+			wouldRemove, humanSize(wouldFree))
+		return nil
+	}
+
+	removed, freed, err := bs.GC(refs)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Garbage collected: %d blob(s) removed, %s freed\n", removed, humanSize(freed))
+	return nil
 }
 
 func printBlobsUsage() {

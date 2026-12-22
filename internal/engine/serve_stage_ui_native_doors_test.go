@@ -264,12 +264,24 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 		if got := f.call(sess, "room_events", map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
 			t.Errorf("room_events(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
 		}
+		// read_presence is native (mcp_stage_presence.go): refused at the binding too.
+		if got := f.call(sess, "read_presence", map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Errorf("read_presence(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
+		}
 		if got := f.call(sess, "write_board", map[string]any{"binding_id": id, "op": "add", "board_rev": "x", "text": "t"}); got != stageErr(StageUnknownBinding(id), false) {
 			t.Errorf("write_board(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
 		}
 		// list_files is native (mcp_stage_files.go): refused at the binding too.
 		if got := f.call(sess, "list_files", map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
 			t.Errorf("list_files(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
+		}
+		// fetch_attachment and upload_file are native
+		// (mcp_stage_file_transfer.go): refused at the binding too.
+		if got := f.call(sess, "fetch_attachment", map[string]any{"binding_id": id, "digest": "sha256:" + sha256Hex("x")}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Errorf("fetch_attachment(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
+		}
+		if got := f.call(sess, "upload_file", map[string]any{"binding_id": id, "name": "a.txt", "content": "x"}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Errorf("upload_file(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
 		}
 	}
 

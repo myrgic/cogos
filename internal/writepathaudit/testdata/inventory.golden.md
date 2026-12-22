@@ -97,13 +97,13 @@ Total sites: 303  (cog: 126, home: 2, elsewhere: 12, unanchored: 114, dynamic: 4
 | `<WorkspaceRoot>/.cog/ledger/identity-oauth/events.jsonl` | (*OAuthStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_oauth_store.go:858 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/identity-pairing/events.jsonl` | (*pairingStore).append (`engine.AppendEvent(bucket)`) | internal/engine/serve_pairing.go:155 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/responses/events.jsonl` | (*responseLog).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_responses_store.go:390 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:569 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:576 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/ledger/stage-room-map/events.jsonl)` | lockStageRoomMapBucket (`os.MkdirAll`) | internal/engine/stage_room_map.go:412 | internal:engine |
 | `<TempDir>/.cog/config` | verifyStageUICandidate (`os.MkdirAll`) | internal/engine/stage_ui_render.go:713 | internal:engine |
 | `<TempDir>/.cog/config/kernel.yaml` | verifyStageUICandidate (`os.WriteFile`) | internal/engine/stage_ui_render.go:716 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/worktree-reconciler/events.jsonl` | (*FilesystemLedgerWriter).EmitWorktreeEvent (`engine.AppendEvent(bucket)`) | internal/engine/worktree_spawn.go:273 | internal:engine |
-| `{p.root}/.cog/state` | writeDispatchTrigger (`os.MkdirAll`) | internal/eval/mcp_tools.go:375 | internal:eval |
-| `{p.root}/.cog/state` | writePinBaseline (`os.MkdirAll`) | internal/eval/mcp_tools.go:482 | internal:eval |
+| `{p.root}/.cog/state` | writeDispatchTriggerWithin (`os.MkdirAll`) | internal/eval/mcp_tools.go:384 | internal:eval |
+| `{p.root}/.cog/state` | writePinBaselineWithin (`os.MkdirAll`) | internal/eval/mcp_tools.go:497 | internal:eval |
 | `{root}/.cog/mem/semantic/inbox/links` | pullDiscordLinkFeed (`os.MkdirAll`) | internal/linkfeed/linkfeed.go:334 | internal:linkfeed |
 | `{root}/.cog/mem/semantic/inbox/links/<call:fmt.Sprintf>` | pullDiscordLinkFeed (`os.WriteFile`) | internal/linkfeed/linkfeed.go:395 | internal:linkfeed |
 | `{root}/.cog/mem/semantic/inbox/links/basename({p.Filename})` | enrichLink (`os.WriteFile`) | internal/linkfeed/linkfeed.go:538 | internal:linkfeed |
@@ -248,8 +248,8 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:267 | internal:engine |
 | `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:356 | internal:engine |
 | `<call:turnSidecarPath>` | appendTurnSidecar (`os.OpenFile`) | internal/engine/turn_storage.go:365 | internal:engine |
-| `{path}.tmp` | writeFileAtomic (`os.WriteFile`) | internal/eval/mcp_tools.go:450 | internal:eval |
-| `{path}` | writeFileAtomic (`os.Rename`) | internal/eval/mcp_tools.go:453 | internal:eval |
+| `{path}.tmp` | writeFileAtomic (`os.WriteFile`) | internal/eval/mcp_tools.go:459 | internal:eval |
+| `{path}` | writeFileAtomic (`os.Rename`) | internal/eval/mcp_tools.go:462 | internal:eval |
 | `{path}` | (LocalJournal).create (`os.OpenFile`) | internal/providers/ircrelay/journal.go:48 | provider:ircrelay |
 | `{path}` | bumpPinFile (`os.WriteFile`) | internal/providers/pin/pin.go:717 | provider:pin |
 | `{logPath}` | spawnDetachedUpdater (`os.OpenFile`) | internal/providers/selfupdate/spawn_unix.go:43 | provider:selfupdate |

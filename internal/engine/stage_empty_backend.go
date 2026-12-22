@@ -112,6 +112,9 @@ type stageMappedBindings struct {
 	// owns nothing: every slide and digest update is served as a resolve,
 	// and attach_room mints nothing.
 	mayWrite func(subject string) bool
+	// liveSeats is the seats whose sign-in is still live, for
+	// AttachedStageSeats (Server.stageLiveSeats). nil means not checked.
+	liveSeats func() map[string]bool
 	// refusals slows a seat that keeps presenting unknown bindings (a CW- id
 	// is 16 bits). now is its window clock; nil is the wall clock.
 	refusals stageRefusalThrottle
@@ -476,10 +479,11 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	b := &StageBackend{
 		Rooms: s.roomBoard,
 		Bindings: &stageMappedBindings{
-			bindings: s.ConnectorBindings,
-			roomMap:  s.StageRoomMap(),
-			rooms:    s.roomBoard,
-			mayWrite: s.stageOwnership.KernelMayWrite,
+			bindings:  s.ConnectorBindings,
+			roomMap:   s.StageRoomMap(),
+			rooms:     s.roomBoard,
+			mayWrite:  s.stageOwnership.KernelMayWrite,
+			liveSeats: s.stageLiveSeats,
 		},
 		Attribute:      stageAttributionFromContext,
 		KernelMayWrite: s.stageOwnership.KernelMayWrite,
@@ -516,6 +520,10 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	if b.Files == nil {
 		b.Files = stageFilesUnavailable{}
 	}
+	// fetch_attachment and upload_file: the process's blob store, and the one
+	// write into that same metadata store a seat has. Both nil when absent.
+	b.Blobs = s.BlobStore()
+	b.FilesWriter = serverRoomFilesWriter(s)
 	return b
 }
 

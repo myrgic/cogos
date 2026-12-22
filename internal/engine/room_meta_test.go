@@ -497,7 +497,7 @@ func TestRoomMeta_LegacyBagHasNoReaders_Static(t *testing.T) {
 		"RoomMetaEventType": true, "roomMetaLogPath": true,
 		// The views hold the store in an unexported field: naming one outside
 		// this file could type-assert an interface back to it.
-		"stageImportMetaView": true, "roomFilesView": true,
+		"stageImportMetaView": true, "roomFilesView": true, "roomFilesWriterView": true,
 	}
 	for _, dir := range []string{"internal", "pkg", "cmd"} {
 		_ = filepath.Walk(filepath.Join(repo, dir), func(p string, info os.FileInfo, err error) error {
