@@ -1092,6 +1092,16 @@
       "raw": "fullPath"
     },
     {
+      "file": "internal/engine/mcp_stage_cogdoc.go",
+      "primitive": "sql.Open(sqlite3)",
+      "func": "stageCogdocSearchable",
+      "pattern": "{workspace}/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
+    },
+    {
       "file": "internal/engine/mcp_stubs.go",
       "primitive": "engine.AppendEvent(bucket)",
       "func": "EmitLedgerEvent",
@@ -2973,8 +2983,8 @@
     }
   ],
   "summary": {
-    "total": 297,
-    "cog": 125,
+    "total": 298,
+    "cog": 126,
     "home": 2,
     "elsewhere": 12,
     "unanchored": 112,
@@ -2990,7 +3000,7 @@
       "os.Rename": 45,
       "os.Symlink": 1,
       "os.WriteFile": 70,
-      "sql.Open(sqlite3)": 8
+      "sql.Open(sqlite3)": 9
     }
   },
   "subprocess_sites": [
