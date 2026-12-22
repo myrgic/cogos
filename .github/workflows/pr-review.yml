@@ -37,8 +37,9 @@ name: PR Review Gate
 # author picks the base, so a pushed, unprotected branch with an edited
 # standing-verdict.sh could be made the base and have that script run with
 # the tokens. trusted/ is only as trusted as the default branch's protection.
-# The job reviews only PRs INTO the default branch; any other base gets a
-# blocking failure check and no review (fail closed, never approve).
+# The job reviews only PRs INTO the default branch. Any other base (stacked
+# PRs) gets a comment and no review and no cog-review check: never approve,
+# never success, and nothing that would read as a pass after a retarget.
 #
 # The reviewer CLI (pinned to 2.1.355; the isolation depends on what these
 # flags mean in that version) runs from a directory outside the PR tree with
@@ -240,9 +241,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_ACTION: ${{ github.event.action }}
+          # Set only on an `edited` event that changed the base branch.
+          BASE_CHANGED_FROM: ${{ github.event.changes.base.ref.from }}
         run: |
           set -euo pipefail
           if [ "$EVENT_ACTION" != "edited" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A retarget changes what the gate must say even with no verdict
+          # yet: a stacked PR moved onto the default branch has no cog-review
+          # check (the non-default-base path posts none), so without this it
+          # would sit unreviewed until the next push.
+          if [ -n "$BASE_CHANGED_FROM" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -251,16 +262,27 @@ jobs:
           echo "should_run=$HAS_VERDICT" >> "$GITHUB_OUTPUT"
 
       # The gate reviews only PRs into the default branch. A PR into any
-      # other branch is not reviewed and never approved: it gets a blocking
-      # failure check (neutral would pass a required check) and every later
-      # step is skipped. Nothing is checked out yet, so nothing from the PR
-      # or its base can run here. If this step itself fails, into_default is
-      # never "true" and every later step skips: fail closed by omission.
+      # other branch (a stacked PR into another PR's branch, say) is not
+      # reviewed and never approved, but it is not blocked either: no
+      # cog-review check-run is posted at all, only a one-time comment saying
+      # why. Not `failure`: stacked PRs are routine here and are not the
+      # gate's to block. Not `neutral`: neutral passes a required check, and
+      # a check-run stays on the head SHA, so after a retarget to the
+      # default branch it would read as a pass until the re-review landed.
+      # No check means nothing passes: if the PR is retargeted, the absent
+      # check blocks a merge into the default branch until the review runs
+      # (the "Skip stale edits" step lets a base change through).
+      # The comment is posted on open/reopen/ready/retarget, not on every
+      # push, so a stacked PR gets it once per state change, not per commit.
+      # Nothing is checked out yet, so nothing from the PR or its base can
+      # run here. If this step itself fails, into_default is never "true"
+      # and every later step skips: fail closed by omission.
       - name: Refuse PRs not into the default branch
         id: base
         if: steps.gate.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_ACTION: ${{ github.event.action }}
         run: |
           set -euo pipefail
           if [ "$BASE_REF" = "$DEFAULT_BRANCH" ] && [ -n "$DEFAULT_BRANCH" ]; then
@@ -268,12 +290,11 @@ jobs:
             exit 0
           fi
           echo "into_default=false" >> "$GITHUB_OUTPUT"
-          echo "::error::cog-review only reviews PRs into the default branch; this PR targets another branch. Not reviewed, not approved."
-          gh api "repos/$REPO_FULL/check-runs" \
-            -f name='cog-review' -f head_sha="$HEAD_SHA" \
-            -f status='completed' -f conclusion='failure' \
-            -f 'output[title]=Not reviewed: base is not the default branch' \
-            -f 'output[summary]=cog-review only reviews pull requests into the repository default branch, because its trusted scripts and rubric come from that branch. Retarget the PR to the default branch for a review.'
+          echo "::notice::cog-review only reviews PRs into the default branch; this PR targets another branch. Not reviewed, not approved, no check posted."
+          if [ "$EVENT_ACTION" != "synchronize" ]; then
+            gh api "repos/$REPO_FULL/issues/$PR_NUMBER/comments" \
+              -f 'body=cog-review did not review this PR: it only reviews pull requests into the default branch, because its trusted scripts and rubric come from that branch. Nothing was approved and no cog-review check was posted. Retarget the PR to the default branch for a review.' > /dev/null || true
+          fi
 
       # The default branch, never the PR or its base: a PR from any pushed
       # branch could otherwise rewrite standing-verdict.sh (run below with a

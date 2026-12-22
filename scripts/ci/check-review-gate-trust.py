@@ -131,7 +131,7 @@ JOB_ENV_EXACT = {
     "BASE_REF": "${{ github.base_ref }}",
     "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
 }
-STEP_ENV = {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "EVENT_ACTION", "PR_TITLE", "PR_BODY",
+STEP_ENV = {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "EVENT_ACTION", "BASE_CHANGED_FROM", "PR_TITLE", "PR_BODY",
             "NPM_CONFIG_USERCONFIG", "COG_CANARY_MODEL", "COG_REVIEW_MODEL"}
 SECRET_ENV = {
     "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
@@ -1085,6 +1085,10 @@ MUTATIONS = [
      '          MARKER=\'<!-- cog-review:v1\'\n          [ "$VERDICT" = "approve" ] && exit 0\n', "R12"),
     ("truncation no longer blocks approve",
      '[ "${TRUNCATED:-unknown}" = "false" ] || HOLD+=', '[ "${TRUNCATED:-false}" = "false" ] || HOLD+=', "R12"),
+    ("non-default base gets a neutral check (passes a required check)",
+     "          if [ \"$EVENT_ACTION\" != \"synchronize\" ]; then\n",
+     "          gh api \"repos/$REPO_FULL/check-runs\" -f name='cog-review' -f conclusion='neutral'\n"
+     "          if [ \"$EVENT_ACTION\" != \"synchronize\" ]; then\n", "R12"),
     ("success check posted outside the publish step",
      "-f status='completed' -f conclusion='failure' \\\n                -f 'output[title]=Reviewer not configured'",
      "-f status='completed' -f conclusion='success' \\\n                -f 'output[title]=Reviewer not configured'", "R12"),
