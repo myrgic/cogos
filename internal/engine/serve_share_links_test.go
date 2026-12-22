@@ -313,6 +313,8 @@ func TestShareLink_NeverActsAsGrant(t *testing.T) {
 
 	routes := []struct{ method, path string }{
 		{"POST", "/v1/managed-sessions"},
+		{"GET", "/v1/managed-sessions"},
+		{"GET", "/v1/managed-sessions/x/events"},
 		{"POST", "/mcp"},
 		{"POST", "/v1/identity/grants"},
 		{"POST", "/v1/identity/grants/current"},

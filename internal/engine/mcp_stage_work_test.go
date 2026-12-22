@@ -1132,7 +1132,7 @@ func TestStageWork_HTTPShowsRoomRunsToMembersOnly(t *testing.T) {
 
 // A worker's session holds its room's text, so it goes by the room's rule too:
 // a caller outside the room, or with no credential, neither sees it nor acts on
-// it on any route. Every other session is open as before.
+// it on any route. Every other session is open to a caller with the scope.
 func TestStageWork_ManagedSessionsShowWorkersToMembersOnly(t *testing.T) {
 	h := startRunAPI(t)
 	t.Cleanup(h.ts.Close) // no request may write once the workspace is removed
@@ -1188,20 +1188,25 @@ func TestStageWork_ManagedSessionsShowWorkersToMembersOnly(t *testing.T) {
 			t.Errorf("%s's read = %d %s", name, code, s)
 		}
 	}
-	for name, token := range map[string]string{"another caller": other, "no credential": "", "a bad credential": "nope"} {
-		if _, s := call(token, "GET", "", ""); strings.Contains(s, worker) || strings.Contains(s, r.ID) || !strings.Contains(s, plain.ID()) {
-			t.Errorf("%s: list = %s, want the plain session alone", name, s)
+	if _, s := call(other, "GET", "", ""); strings.Contains(s, worker) || strings.Contains(s, r.ID) || !strings.Contains(s, plain.ID()) {
+		t.Errorf("another caller: list = %s, want the plain session alone", s)
+	}
+	if code, s := call(other, "GET", "/"+plain.ID(), ""); code != http.StatusOK {
+		t.Errorf("another caller: the plain session = %d %s", code, s)
+	}
+	for _, path := range []string{"/" + worker, "/" + worker + "/events"} {
+		if code, s := call(other, "GET", path, ""); code != http.StatusNotFound || strings.Contains(s, "private") {
+			t.Errorf("another caller: GET %s = %d %s, want 404", path, code, s)
 		}
-		if code, s := call(token, "GET", "/"+plain.ID(), ""); code != http.StatusOK {
-			t.Errorf("%s: the plain session = %d %s", name, code, s)
-		}
-		for _, path := range []string{"/" + worker, "/" + worker + "/events"} {
-			if code, s := call(token, "GET", path, ""); code != http.StatusNotFound || strings.Contains(s, "private") {
-				t.Errorf("%s: GET %s = %d %s, want 404", name, path, code, s)
+	}
+	for name, token := range map[string]string{"no credential": "", "a bad credential": "nope"} {
+		for _, path := range []string{"", "/summary", "/" + plain.ID(), "/" + worker, "/" + worker + "/events"} {
+			if code, s := call(token, "GET", path, ""); code != http.StatusUnauthorized || strings.Contains(s, "private") || strings.Contains(s, worker) || strings.Contains(s, plain.ID()) {
+				t.Errorf("%s: GET %q = %d %s, want 401 and nothing of a session", name, path, code, s)
 			}
 		}
 	}
-	if _, s := call("", "GET", "/summary", ""); strings.Contains(s, r.ID) || !strings.Contains(s, `"stage:work":1`) {
+	if _, s := call(other, "GET", "/summary", ""); strings.Contains(s, r.ID) || !strings.Contains(s, `"stage:work":1`) {
 		t.Errorf("summary = %s, want the worker counted and its run not named", s)
 	}
 	load, _ := json.Marshal(map[string]string{"load": worker})
@@ -1234,7 +1239,7 @@ func TestStageWork_ManagedSessionsShowWorkersToMembersOnly(t *testing.T) {
 		t.Errorf("a session made a moment ago = %d %s, want 404", code, s)
 	}
 	h.driver.reaps.add([]ReapRecord{{SessionID: early.ID(), Owner: stageWorkOwnerPrefix + r.ID}, {SessionID: "plain-reaped", Owner: "someone"}})
-	if _, s := call("", "GET", "/summary", ""); strings.Contains(s, early.ID()) || !strings.Contains(s, "plain-reaped") {
+	if _, s := call(other, "GET", "/summary", ""); strings.Contains(s, early.ID()) || !strings.Contains(s, "plain-reaped") {
 		t.Errorf("summary = %s, want the plain reap alone", s)
 	}
 	if _, s := call(member, "GET", "/summary", ""); !strings.Contains(s, early.ID()) {

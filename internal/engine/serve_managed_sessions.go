@@ -20,11 +20,15 @@
 //	       every retained event with seq > N, then the live tail. A plain
 //	       GET returns the same replay as JSON (no live tail).
 //
-// Writes go through the same grant-auth gate as every other POST/DELETE and
-// additionally require scope managed-sessions (requiredScopeForRequest); a
-// session records the creating grant's actor and an optional room. GETs
-// (including the WS upgrade) are reads and exempt, matching the rest of the
-// kernel.
+// Every route, reads and the WS upgrade included, goes through the grant-auth
+// gate and requires scope managed-sessions (requiredScopeForRequest): a
+// session's events are its prompts and its agent's text. A grant holding only
+// managed-sessions:class:<name> reads and drives sessions of that class; the
+// summary spans classes and refuses it. GET .../classes needs any live grant
+// and shows a grant the classes it may use. A session records the creating
+// grant's actor and an optional room.
+//
+//	curl -H "X-Cogos-Grant: <grant with managed-sessions>" http://localhost:6931/v1/managed-sessions
 package engine
 
 import (
@@ -85,22 +89,15 @@ func writeManagedSessionError(w http.ResponseWriter, err error) {
 
 // managedSessionVisible returns the test for which sessions the caller may see
 // or act on. A worker started from a Stage room holds that room's text, so its
-// session goes by the room's rule, as its run does (runVisible). Reads here
-// need no credential: one that is presented is looked at, and a caller without
-// one sees no worker. Every other session is open as before.
+// session goes by the room's rule, as its run does (runVisible). Every other
+// session is open to any caller the grant gate let through.
 func (s *Server) managedSessionVisible(r *http.Request) func(id, owner string) bool {
 	workerOf := s.managedSessionWorkers()
-	caller, known := r, s.grantAuthDisabled()
-	if _, ok := grantFromContext(r.Context()); ok {
-		known = true
-	} else if token := grantTokenFromRequest(r); !known && token != "" && s.identityGrants != nil {
-		if g, ok := s.identityGrants.VerifyAny(token); ok {
-			caller, known = r.WithContext(contextWithGrant(r.Context(), g)), true
-		}
-	}
+	_, known := grantFromContext(r.Context())
+	known = known || s.grantAuthDisabled()
 	return func(id, owner string) bool {
 		run := workerOf(id, owner)
-		return run == nil || (known && s.runVisible(caller, run))
+		return run == nil || (known && s.runVisible(r, run))
 	}
 }
 
@@ -290,9 +287,9 @@ func (s *Server) handleManagedSessionGet(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-// handleManagedSessionSummary reports what the driver holds and costs. A
-// grant restricted to some runtime classes sees only the counts it could
-// list; everything else is the same read GET /v1/managed-sessions is.
+// handleManagedSessionSummary reports what the driver holds and costs. The
+// counts cover every runtime class, so a grant restricted to some of them is
+// refused and may list its sessions instead.
 func (s *Server) handleManagedSessionSummary(w http.ResponseWriter, r *http.Request) {
 	if s.managedSessions == nil {
 		writeJSONResp(w, http.StatusOK, ManagedSessionSummary{ByState: map[string]int{}, ByOwner: map[string]int{}, ByClass: map[string]int{}, RecentReaps: []ReapRecord{}})

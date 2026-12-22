@@ -53,9 +53,9 @@ func TestManagedSessionScope_InferenceOnlyGrantRefused(t *testing.T) {
 	if code := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{}, nil); code != http.StatusForbidden {
 		t.Fatalf("inference-only create = %d, want 403", code)
 	}
-	// Reads stay grant-exempt.
-	if code := g0Do(t, ts, "", "GET", "/v1/managed-sessions", nil, nil); code != http.StatusOK {
-		t.Fatalf("list = %d, want 200", code)
+	// A read needs the scope too.
+	if code := g0Do(t, ts, tok, "GET", "/v1/managed-sessions", nil, nil); code != http.StatusForbidden {
+		t.Fatalf("inference-only list = %d, want 403", code)
 	}
 }
 
@@ -71,8 +71,17 @@ func TestManagedSessionScope_MappingTable(t *testing.T) {
 		{"POST", "/v1/managed-sessions/x/model", ScopeManagedSessions},
 		{"POST", "/v1/managed-sessions/x/resume", ScopeManagedSessions},
 		{"DELETE", "/v1/managed-sessions/x", ScopeManagedSessions},
-		{"GET", "/v1/managed-sessions", ""},
-		{"GET", "/v1/managed-sessions/x/events", ""},
+		{"GET", "/v1/managed-sessions", ScopeManagedSessions},
+		{"GET", "/v1/managed-sessions/x", ScopeManagedSessions},
+		{"HEAD", "/v1/managed-sessions/x", ScopeManagedSessions},
+		{"GET", "/v1/managed-sessions/x/events", ScopeManagedSessions},
+		{"GET", "/v1/managed-sessions/summary", ScopeManagedSessions},
+		{"GET", "/v1/managed-sessions/classes/", ScopeManagedSessions},
+		{"POST", "/v1/managed-sessions/classes", ScopeManagedSessions},
+		// The class list alone needs only a live grant.
+		{"GET", "/v1/managed-sessions/classes", ""},
+		{"HEAD", "/v1/managed-sessions/classes", ""},
+		{"GET", "/v1/managed-sessionsx", ""},
 		// Documents the reserved mapping: no room-apply route exists yet.
 		{"POST", "/v1/rooms/apply", ScopeRoomsWrite},
 		{"PUT", "/v1/rooms/demo", ScopeRoomsWrite},
@@ -154,15 +163,15 @@ func TestManagedSessionRoom_ActorFromGrantAndFork(t *testing.T) {
 	var list struct {
 		Sessions []ManagedSessionInfo `json:"sessions"`
 	}
-	g0Do(t, ts, "", "GET", "/v1/managed-sessions?room=lab", nil, &list)
+	g0Do(t, ts, chaz, "GET", "/v1/managed-sessions?room=lab", nil, &list)
 	if len(list.Sessions) != 1 || list.Sessions[0].SessionID != other.SessionID || list.Sessions[0].Actor != "vroku" {
 		t.Fatalf("room=lab list = %+v", list.Sessions)
 	}
-	g0Do(t, ts, "", "GET", "/v1/managed-sessions?room=den", nil, &list)
+	g0Do(t, ts, chaz, "GET", "/v1/managed-sessions?room=den", nil, &list)
 	if len(list.Sessions) != 3 {
 		t.Fatalf("room=den count = %d, want 3: %+v (a=%s f1=%s f2=%s)", len(list.Sessions), list.Sessions, a.SessionID, f1.SessionID, f2.SessionID)
 	}
-	g0Do(t, ts, "", "GET", "/v1/managed-sessions", nil, &list)
+	g0Do(t, ts, chaz, "GET", "/v1/managed-sessions", nil, &list)
 	if len(list.Sessions) != 4 {
 		t.Fatalf("unfiltered count = %d, want 4", len(list.Sessions))
 	}
