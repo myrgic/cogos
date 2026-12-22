@@ -24,12 +24,12 @@
 // names the kernel as the owner of group:stage-writes (amendment §5.1 step
 // 0), which stays python until the cutover's step 6.
 //
-// Run completion is inferred, as in Python: a front run is done once the
-// room's front has been seen busy after the run began and then seen idle
-// (_front_run_state). There is no turn-complete event in Python, and none is
-// added here. It inherits Python's blind spot: a turn that starts and ends
-// between two polls is never seen busy, so its run reads "running" until the
-// record ages out.
+// Run completion is the one deliberate difference from Python, which infers
+// it from the room's front going busy and then idle (_front_run_state). That
+// misses a turn that starts and ends between two polls, and credits a queued
+// run with the turn ahead of it. Here the turner is asked about the run's own
+// message: the run is done once that message's turn is no longer queued or
+// running (FrontTurnPending).
 package engine
 
 import (
@@ -163,10 +163,13 @@ type StageTurnItem struct {
 // not cog_dispatch_to_harness: that dispatches a task into the generic
 // harness with a named tool scope and returns the answer to the caller; a
 // front turn answers in the room. QueueFrontTurn must not block on the
-// reply. FrontBusy is the front_busy read the run state is inferred from.
+// reply. FrontBusy is Python's front_busy. FrontTurnPending is what a run's
+// state is read from: true from QueueFrontTurn's return until the turn queued
+// for messageID has finished and its reply, or its error line, is in the room.
 type StageFrontTurner interface {
 	QueueFrontTurn(ctx context.Context, item StageTurnItem) error
 	FrontBusy(roomID string) bool
+	FrontTurnPending(roomID, messageID string) bool
 }
 
 // StageBackend is what the native connector tools run on. Rooms, Bindings,
@@ -339,10 +342,9 @@ func stageApprovalShaped(text string) bool {
 // ─── front runs ──────────────────────────────────────────────────────────
 
 type stageFrontRun struct {
-	mid      string
-	t0       time.Time
-	seenBusy bool
-	ended    bool
+	mid   string
+	t0    time.Time
+	ended bool
 }
 
 // stageFrontRuns is _FRONT_RUNS: in memory, so a restart forgets every run
@@ -412,18 +414,17 @@ func (r *stageFrontRuns) has(roomID, rid string) bool {
 	return ok
 }
 
-// state is _front_run_state's state field: "running" or "done", ok false
-// for an unknown run.
-func (r *stageFrontRuns) state(roomID, rid string, busy bool) (string, bool) {
+// state is _front_run_state's state field: "running" while pending says the
+// run's own message still has a turn to finish, then "done" for good. ok is
+// false for an unknown run.
+func (r *stageFrontRuns) state(roomID, rid string, pending func(roomID, mid string) bool) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	run := r.runs[roomID][rid]
 	if run == nil {
 		return "", false
 	}
-	if busy {
-		run.seenBusy = true
-	} else if run.seenBusy && !run.ended {
+	if !run.ended && !pending(roomID, run.mid) {
 		run.ended = true
 	}
 	if run.ended {
@@ -878,8 +879,8 @@ func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) stri
 		return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
 	}
 	for {
-		busy := w.b.Turner != nil && w.b.Turner.FrontBusy(binding.RoomID)
-		st, ok := w.runs.state(binding.RoomID, in.RunID, busy)
+		// A run exists only because a turner took its turn, so Turner is set.
+		st, ok := w.runs.state(binding.RoomID, in.RunID, w.b.Turner.FrontTurnPending)
 		if !ok {
 			return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
 		}
