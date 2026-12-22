@@ -36,10 +36,12 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == helperArg {
 		os.Exit(helper(os.Args[2], os.Args[3:]))
 	}
-	// The suite sets only fake credential values; drop whatever the
-	// environment holds under the login token's name, unread, so no test
-	// can touch a real one.
-	os.Unsetenv(ClaudeOAuthEnv)
+	// The suite sets only fake credential values. os.Unsetenv would leave
+	// a real login token in /proc/self/environ, where the fake reviewers
+	// this suite starts could read it, so a binary started with the
+	// variable set runs itself again without it (dropLoginToken); the go
+	// command that started it still holds it.
+	dropLoginToken()
 	// A config given the login token resolves a bare "claude" in PATH and
 	// checks who can write it; put a harmless fake first in PATH so those
 	// configs load without any real CLI installed.

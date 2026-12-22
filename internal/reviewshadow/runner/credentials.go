@@ -35,6 +35,45 @@ func credentialFromEnv(name string) (trimmed, raw string, err error) {
 	return trimmed, raw, nil
 }
 
+// tokenInRunnerEnv reports whether the runner's own environment holds the
+// login token (set and not blank). While it does, every program any CLI
+// reviewer runs, as this user, can read it from the runner's process (on
+// Linux from /proc/<runner pid>/environ, which os.Unsetenv does not
+// clear), whether or not that reviewer is given the token.
+func tokenInRunnerEnv() bool {
+	_, _, err := credentialFromEnv(ClaudeOAuthEnv)
+	return err == nil
+}
+
+// checkTokenEnvCLI is what a CLI reviewer not given the login token must
+// pass while tokenInRunnerEnv holds, at config load and again in Review:
+// the same checks as one given it, apart from its rules on a login source
+// (home and env_allow stay allowed, since the token is not passed). The
+// review base must pass checkTokenBase, the argv must pass checkCLIArgv
+// (tools off, --restricted; skipped when argv is false, for tests), and
+// the program must pass planCLIExec, so that what runs, and what it runs
+// by name, cannot be another user's program. The error names the reason.
+func checkTokenEnvCLI(command []string, model, workdir string, argv bool) error {
+	wrap := func(err error) error {
+		return fmt.Errorf("%s is in the runner's environment, where any program a cli reviewer runs could read it (from /proc/<runner pid>/environ on Linux), so this reviewer must pass a token reviewer's checks though not given it: %w", ClaudeOAuthEnv, err)
+	}
+	if len(command) == 0 {
+		return wrap(errors.New("no command"))
+	}
+	if err := checkTokenBase(workdir); err != nil {
+		return wrap(err)
+	}
+	if argv {
+		if err := checkCLIArgv(expandCommand(command, model)); err != nil {
+			return wrap(err)
+		}
+	}
+	if _, err := planCLIExec(command[0]); err != nil {
+		return wrap(err)
+	}
+	return nil
+}
+
 // checkGrantEnv refuses a grant_env that is not a plain variable name, does
 // not contain GRANT, or is on CheckEnvAllow's denylist apart from its
 // GRANT rule (credential-looking names, the CLI login token, GitHub
@@ -490,6 +529,26 @@ func checkTokenBase(workdir string) error {
 	return nil
 }
 
+// sharedAncestor reports whether some directory above workdir (links
+// resolved) is writable by its group or by others: checkTokenBase accepts
+// one only when sticky (as /tmp is), which stops others replacing what is
+// below it but not adding names beside it, such as an instruction file or
+// a .git above the review folder.
+func sharedAncestor(workdir string) bool {
+	real, err := filepath.EvalSymlinks(workdir)
+	if err != nil {
+		return true
+	}
+	for d := filepath.Dir(real); ; d = filepath.Dir(d) {
+		if st, err := os.Lstat(d); err != nil || st.Mode().Perm()&0o022 != 0 {
+			return true
+		}
+		if next := filepath.Dir(d); next == d {
+			return false
+		}
+	}
+}
+
 // instructionFiles are the names the Claude Code CLI looks for in each
 // directory above its working directory and loads into its context: memory
 // files (CLAUDE.md, CLAUDE.local.md, and AGENTS.md, which this CLI loads as
@@ -506,16 +565,30 @@ var instructionFiles = []string{"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AG
 // creating one there; a configured private workdir avoids both. It is
 // checked just before each run of the command (the tool canary and the
 // review); a file planted after the check is not caught.
-func checkNoInstructionFiles(root string) error {
+//
+// With git set it also refuses a .git (file or directory) there: the
+// Claude Code CLI runs git, by name, when its working directory is inside
+// a repository, and a repository planted in a shared directory above the
+// folder (the system temp directory, with no workdir) chooses that git's
+// configuration.
+func checkNoInstructionFiles(root string, git bool) error {
 	real, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return err
 	}
 	for d := filepath.Dir(real); ; d = filepath.Dir(d) {
+		if git {
+			p := filepath.Join(d, ".git")
+			if _, err := os.Lstat(p); err == nil {
+				return fmt.Errorf("%s exists above the review's working directory, in a directory others can write, and the Claude Code CLI would run git in that repository; refusing to run a cli reviewer while %s is in the runner's environment (set a private workdir outside shared directories)", p, ClaudeOAuthEnv)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("checking %s: %w", p, err)
+			}
+		}
 		for _, n := range instructionFiles {
 			p := filepath.Join(d, n)
 			if _, err := os.Lstat(p); err == nil {
-				return fmt.Errorf("%s exists above the review's working directory and the Claude Code CLI would load it; refusing to run a reviewer given %s", p, ClaudeOAuthEnv)
+				return fmt.Errorf("%s exists above the review's working directory and the Claude Code CLI would load it; refusing to run a cli reviewer while %s is in the runner's environment", p, ClaudeOAuthEnv)
 			} else if !errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf("checking %s: %w", p, err)
 			}

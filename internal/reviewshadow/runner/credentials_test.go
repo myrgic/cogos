@@ -43,6 +43,20 @@ func noValue(t *testing.T, what string, err error, values ...string) {
 	}
 }
 
+// withoutToken runs fn with the login token's variable unset, then sets it
+// back to what it was (a test's own fake value).
+func withoutToken(t *testing.T, fn func()) {
+	t.Helper()
+	v, ok := os.LookupEnv(ClaudeOAuthEnv)
+	os.Unsetenv(ClaudeOAuthEnv)
+	defer func() {
+		if ok {
+			os.Setenv(ClaudeOAuthEnv, v)
+		}
+	}()
+	fn()
+}
+
 // toolsOff is the argv a command given the login token must carry.
 const toolsOff = `"-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted"`
 
@@ -710,9 +724,18 @@ func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		noValue(t, name, err, "FAKE-TOKEN-123")
-		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, c.model, c.argv, ""))); err != nil {
-			t.Errorf("%s without the option: %v", name, err)
+		// Without the option, but with the token in the runner's
+		// environment, the same argv is refused: the command could read
+		// the token from the runner's process.
+		_, err = ParseConfig([]byte(fmt.Sprintf(raw, c.model, c.argv, "")))
+		if err == nil || !strings.Contains(err.Error(), "visibly disable") || !strings.Contains(err.Error(), "runner's environment") {
+			t.Errorf("%s without the option, token in the environment: %v", name, err)
 		}
+		withoutToken(t, func() {
+			if _, err := ParseConfig([]byte(fmt.Sprintf(raw, c.model, c.argv, ""))); err != nil {
+				t.Errorf("%s without the option or the token: %v", name, err)
+			}
+		})
 	}
 	// The variadic case is refused for the reason that matters.
 	err = checkCLIArgv([]string{"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", "", "--restricted"})
@@ -1070,9 +1093,16 @@ func TestOAuthWorkdirIsPrivate(t *testing.T) {
 			t.Errorf("config: %s workdir: %v", name, err)
 		}
 		if name != "relative" {
-			if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "workdir": "`+dir+`"`))); err != nil && name != "missing" {
-				t.Errorf("config: %s workdir without the token: %v", name, err)
+			// Not given the token but with it in the runner's
+			// environment, the same checks apply.
+			if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "workdir": "`+dir+`"`))); err == nil || !strings.Contains(err.Error(), "workdir") {
+				t.Errorf("config: %s workdir, token in the environment only: %v", name, err)
 			}
+			withoutToken(t, func() {
+				if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "workdir": "`+dir+`"`))); err != nil && name != "missing" {
+					t.Errorf("config: %s workdir without the token: %v", name, err)
+				}
+			})
 		}
 	}
 	marker := filepath.Join(t.TempDir(), "started")
@@ -1113,15 +1143,25 @@ func TestOAuthWorkdirIsPrivate(t *testing.T) {
 		}
 		os.Remove(p)
 	}
-	// Without the token the same is not checked.
+	// With the token only in the runner's environment it is checked too;
+	// without the token anywhere it is not.
 	if err := os.WriteFile(filepath.Join(base, "CLAUDE.md"), []byte("planted"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	r := cli(t, "approve")
-	r.Workdir = open
-	if _, err := r.Review(context.Background(), blindIn); err != nil {
-		t.Errorf("without the token: %v", err)
+	r.Workdir = private
+	if _, err := r.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "would load it") {
+		t.Errorf("token in the environment only: %v", err)
 	}
+	r.Workdir = open
+	if _, err := r.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "want 0700") {
+		t.Errorf("token in the environment only, 0755 workdir: %v", err)
+	}
+	withoutToken(t, func() {
+		if _, err := r.Review(context.Background(), blindIn); err != nil {
+			t.Errorf("without the token: %v", err)
+		}
+	})
 }
 
 // grant_env needs unsafe_grant_before_kernel_fix, at config load and at
@@ -1387,10 +1427,12 @@ func TestOAuthAncestorsAreChecked(t *testing.T) {
 			}
 			noValue(t, name, err, "FAKE-TOKEN-123")
 		}
-		// Without the token it is the operator's choice.
-		if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "workdir": "`+wd+`"`))); err != nil {
-			t.Errorf("%s parent without the token: %v", name, err)
-		}
+		// Without the token anywhere it is the operator's choice.
+		withoutToken(t, func() {
+			if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "workdir": "`+wd+`"`))); err != nil {
+				t.Errorf("%s parent without the token: %v", name, err)
+			}
+		})
 	}
 	sticky := under("sticky", 0o777|os.ModeSticky)
 	if err := config(sticky); err != nil {
@@ -1455,12 +1497,19 @@ func TestOAuthRechecksTheReviewFolderBeforeEachRun(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %q %v", mode, v.Summary, err)
 		}
-		// Without the token the folder is not checked again.
+		// Not given the token, but with it in the runner's environment,
+		// the folder is checked again too; without it anywhere, not.
 		c.PassClaudeOAuth = false
 		os.Remove(filepath.Join(wd, "AGENTS.md"))
-		if v, err := c.Review(context.Background(), blindIn); err != nil || v.Summary != "the review ran" {
-			t.Errorf("%s without the token: %q %v", mode, v.Summary, err)
+		if v, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s, token in the environment only: %q %v", mode, v.Summary, err)
 		}
+		os.Remove(filepath.Join(wd, "AGENTS.md"))
+		withoutToken(t, func() {
+			if v, err := c.Review(context.Background(), blindIn); err != nil || v.Summary != "the review ran" {
+				t.Errorf("%s without the token: %q %v", mode, v.Summary, err)
+			}
+		})
 	}
 }
 
@@ -1523,7 +1572,11 @@ func TestOAuthChildProfileIsFresh(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := cli(t, "profile")
-		c.Home, c.Workdir = home, t.TempDir()
+		wd := t.TempDir()
+		if err := os.Chmod(wd, 0o700); err != nil { // the token is in the environment
+			t.Fatal(err)
+		}
+		c.Home, c.Workdir = home, wd
 		v, err := c.Review(context.Background(), blindIn)
 		if err != nil {
 			t.Fatal(err)

@@ -231,6 +231,26 @@
 // output guard catch a leak only after the fact and only in what the
 // command prints, not in what it sends over the network.
 //
+// Because the login token sits in the runner's own environment, which any
+// program a CLI reviewer starts as the operator can read (os.Unsetenv does
+// not clear /proc/<pid>/environ), every CLI reviewer is held to the token
+// reviewer's checks while the runner's environment holds the token,
+// whether or not that reviewer is given it, at config load and at review
+// time: the argv allowlist (tools off, --restricted), the checked program
+// and the filtered child PATH, the private review folder and its checks
+// before each run. A reviewer that fails them is refused, naming it. Its
+// home and env_allow stay allowed, since it is not given the token. The
+// child's PATH keeps only directories that no other user can write and
+// that hold no file another user owns or can write (links resolved), and
+// with no workdir, or a workdir below a shared directory (one its group or
+// others can write, sticky like /tmp), a .git above the review folder stops
+// the review, since the CLI runs git there by name. Only a workdir below
+// directories no one else can write keeps others from planting files above
+// the review folder; one below /tmp is accepted but gets no more protection
+// than no workdir. The command given the token gets no proxy or CA
+// variables (env_allow is refused with it), so behind a proxy it cannot
+// reach the API.
+//
 // The CLI reviewer is not a sandbox. It gets an allowlisted environment
 // (PATH, locale and terminal settings and the config's env_allow names,
 // which a best-effort denylist screens for credential-looking names and

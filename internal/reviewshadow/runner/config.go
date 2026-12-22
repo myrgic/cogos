@@ -101,9 +101,12 @@ type ReviewerConfig struct {
 	// sticky and owned by this user or root; left empty, each review's
 	// folder is a fresh private one under the system temp directory, which
 	// with every directory above it must pass the same check
-	// (checkTokenBase). Prefer a private Workdir: anyone who can write a
-	// shared directory above the folder can stop token reviews by putting
-	// an instruction file there (see the package doc). The command's argv
+	// (checkTokenBase). Prefer a private Workdir below directories no one
+	// else can write: anyone who can write a shared directory above the
+	// folder (sticky or not, the system temp directory among them) can
+	// stop token reviews by putting an instruction file or a .git there
+	// (see the package doc); a workdir below /tmp is accepted but does not
+	// avoid that. The command's argv
 	// must be an allowlist, or the config is refused (checkCLIArgv): the
 	// program "claude", with -p (or --print), --tools followed by exactly
 	// one empty argument "", --strict-mcp-config, --setting-sources "" and
@@ -117,8 +120,15 @@ type ReviewerConfig struct {
 	// to a file writable by no one but this user or root in directories
 	// the same holds for, and so must any #! interpreter it names; the
 	// child gets only the PATH entries that pass the same check
-	// (planCLIExec). Off unix it is always refused, since those owners and
+	// (planCLIExec), and only those that hold no file another user owns or
+	// can write. Off unix it is always refused, since those owners and
 	// modes cannot be checked there.
+	//
+	// While CLAUDE_CODE_OAUTH_TOKEN is set in the runner's environment,
+	// every cli reviewer, with this option or not, must pass the same
+	// workdir, argv and program checks (home and env_allow stay allowed
+	// without it), since any program it runs could read the token from the
+	// runner's process; a reviewer that does not is refused.
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
 	// GrantEnv (http) names an environment variable of the runner whose
 	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel
@@ -375,6 +385,12 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			}
 			if _, err := planCLIExec(rc.Command[0]); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
+			}
+		} else if tokenInRunnerEnv() {
+			// The token is in the runner's own environment, which any
+			// program this reviewer runs can read; see checkTokenEnvCLI.
+			if err := checkTokenEnvCLI(rc.Command, rc.Model, rc.Workdir, true); err != nil {
+				return nil, err
 			}
 		}
 		if rc.Home != "" {

@@ -312,9 +312,17 @@ func stripFence(b []byte) []byte {
 //     the way, must be writable by no one but this user or root, so is any
 //     #! interpreter it names, and the command is run by that resolved
 //     absolute path, never looked up again; its PATH is the runner's PATH
-//     less every entry another user could write. Off unix every review
-//     given the token is refused, since none of those owners and modes can
-//     be checked there.
+//     less every entry another user could write or that holds a file
+//     another user owns or can write. Off unix every review given the
+//     token is refused, since none of those owners and modes can be
+//     checked there.
+//   - While the runner's environment holds CLAUDE_CODE_OAUTH_TOKEN, a
+//     reviewer not given it gets the same checks (checkTokenEnvCLI, the
+//     private review folder, the recheck and planCLIExec before each run),
+//     apart from the Home and EnvAllow rules, since any program it runs
+//     could read the token from the runner's process. With no Workdir, or
+//     one below a shared directory, the recheck also refuses a .git above
+//     the review folder, since the CLI would run git there.
 //   - Before the command starts, any variable it would inherit (base or
 //     EnvAllow) whose value contains a guarded credential's value (in any
 //     form the guard decodes) is refused.
@@ -627,6 +635,7 @@ type reviewDirs struct {
 	xdg                   map[string]string
 	made                  fs.FileInfo
 	private               bool
+	git                   bool // recheck also refuses a .git above the folder
 }
 
 // xdgDirs are the XDG base directory variables a review with its own fresh
@@ -669,7 +678,7 @@ func (d reviewDirs) recheck() error {
 	if d.made == nil || !os.SameFile(fi, d.made) {
 		return fmt.Errorf("review folder %s was replaced after it was made", d.root)
 	}
-	return checkNoInstructionFiles(d.root)
+	return checkNoInstructionFiles(d.root, d.git)
 }
 
 // reviewerEnv builds a CLI reviewer's whole environment from an allowlist:
@@ -703,7 +712,7 @@ func reviewerEnv(extra []string, d reviewDirs, oauth string, g secretGuard) ([]s
 	for k := range set {
 		seen[strings.ToUpper(k)] = true
 	}
-	if oauth != "" {
+	if d.private {
 		// runOnce sets PATH, checked, before each run (planCLIExec).
 		seen["PATH"] = true
 	}
@@ -1040,6 +1049,9 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 	if c.PassClaudeOAuth && len(c.EnvAllow) != 0 {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", errEnvAllowWithToken)
 	}
+	// strict: the token is passed, or is in the runner's environment where
+	// the command could read it anyway; either way the same checks apply.
+	strict := c.PassClaudeOAuth || tokenInRunnerEnv()
 	if c.PassClaudeOAuth {
 		if err := checkTokenBase(c.Workdir); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
@@ -1048,6 +1060,14 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 			if err := checkCLIArgv(expandCommand(c.Command, c.ModelID)); err != nil {
 				return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 			}
+		}
+	} else if strict {
+		// planCLIExec runs again before each run (runOnce).
+		if len(c.Command) == 0 {
+			return ReviewerVerdict{}, errors.New("cli reviewer: no command configured")
+		}
+		if err := checkTokenEnvCLI(c.Command, c.ModelID, c.Workdir, !c.allowAnyArgv); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 		}
 	}
 	own := ""
@@ -1059,11 +1079,11 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 	}
-	v, err := c.review(ctx, in, oauth, g)
+	v, err := c.review(ctx, in, oauth, strict, g)
 	return g.check("cli reviewer", v, err)
 }
 
-func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, g secretGuard) (v ReviewerVerdict, err error) {
+func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, strict bool, g secretGuard) (v ReviewerVerdict, err error) {
 	if len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
 		return ReviewerVerdict{}, errors.New("cli reviewer: no command configured")
 	}
@@ -1093,11 +1113,12 @@ func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, g 
 			v, err = ReviewerVerdict{}, errors.Join(err, fmt.Errorf("cli reviewer: work directory %s not removed: %w", d.root, rmErr))
 		}
 	}()
-	if oauth != "" {
+	if strict {
 		// The review's own folder must be private too (MkdirTemp makes it
 		// 0700); runOnce checks before each run that it is still the
 		// folder made here and that nothing above it holds instructions
-		// the CLI loads.
+		// the CLI loads (nor, with no workdir or one under a shared
+		// directory, a repository whose git the CLI would run).
 		if err := checkPrivateDir(d.root); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 		}
@@ -1105,6 +1126,7 @@ func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, g 
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: the review folder %q holds white space or a quote, so the tool canary's @ mention of a file in it would not name the file", d.root)
 		}
 		d.private = true
+		d.git = c.Workdir == "" || sharedAncestor(c.Workdir)
 	}
 	env, err := reviewerEnv(c.EnvAllow, d, oauth, g)
 	if err != nil {

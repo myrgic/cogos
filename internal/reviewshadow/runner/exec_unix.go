@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // cliExec is how a command given the login token is run: path is the
@@ -45,15 +46,22 @@ const maxInterpreterDepth = 4
 //     every link the path passes through, each link itself owned by this
 //     user or root.
 //   - The child's PATH is the runner's PATH less every entry that is not
-//     absolute or whose directory fails the same directory checks (each
-//     entry links resolved, without repeats), so a program the CLI starts by
-//     name (git, a shell, an interpreter) cannot come from a directory
-//     another user can write. None left is refused.
+//     absolute, whose directory fails the same directory checks (each
+//     entry links resolved, without repeats), or that holds an entry
+//     another user could change or point elsewhere (checkDirEntries: every
+//     file in it, links resolved, must be owned by this user or root and
+//     writable by neither its group nor others), so a program the CLI
+//     starts by name (git, a shell, an interpreter) cannot come from, or
+//     lead to, a file another user can write. None left is refused, and so
+//     is a bare argv[0] found in an entry dropped that way.
 //   - A program that starts with #! must name an absolute interpreter that
 //     passes the same checks; with /usr/bin/env, the program env would run
 //     must be found in the child's PATH and pass them too. One that is found
-//     only in a PATH entry that was dropped is refused, saying so. Chains of
-//     interpreters are followed up to maxInterpreterDepth.
+//     only in a PATH entry that was dropped is refused, saying why. An env
+//     line may give the program directly or after -S, nothing else: any
+//     other env option (-u, -C, -P, --unset and the rest, several of which
+//     take a value) or an assignment is refused, rather than parsed. Chains
+//     of interpreters are followed up to maxInterpreterDepth.
 //
 // The caller runs path, never argv[0] looked up again.
 func planCLIExec(argv0 string) (cliExec, error) {
@@ -68,6 +76,15 @@ func planCLIExec(argv0 string) (cliExec, error) {
 	real, err := checkExecutable(p)
 	if err != nil {
 		return cliExec{}, fmt.Errorf("the program %s: %w", p, err)
+	}
+	if !strings.ContainsRune(argv0, '/') {
+		// exec.LookPath returned filepath.Join(entry, argv0).
+		dir := filepath.Dir(p)
+		for _, d := range dropped {
+			if filepath.IsAbs(d.entry) && filepath.Clean(d.entry) == dir {
+				return cliExec{}, fmt.Errorf("the program %q was found in the PATH entry %s, which the child does not get (%v), so it would not resolve there either; fix that directory or give an absolute path", argv0, d.entry, d.why)
+			}
+		}
 	}
 	if err := checkInterpreter(real, safe, dropped, 0); err != nil {
 		return cliExec{}, fmt.Errorf("the program %s: %w", real, err)
@@ -94,11 +111,60 @@ func lookCLI(argv0 string) (string, error) {
 	return p, nil
 }
 
+// checkCache memoizes checkAncestors and checkSafeDir by directory within
+// one planCLIExec, so that checking every file of a large PATH directory
+// (thousands in /usr/bin) costs about one lstat per file. A nil cache
+// checks every time.
+type checkCache struct {
+	anc, safe map[string]error
+}
+
+func newCheckCache() *checkCache {
+	return &checkCache{anc: map[string]error{}, safe: map[string]error{}}
+}
+
+func (cc *checkCache) ancestors(dir string) error {
+	if cc == nil {
+		return checkAncestors(dir)
+	}
+	if err, ok := cc.anc[dir]; ok {
+		return err
+	}
+	err := checkAncestors(dir)
+	cc.anc[dir] = err
+	return err
+}
+
+func (cc *checkCache) safeDir(dir string) error {
+	if cc == nil {
+		return checkSafeDirUncached(dir, nil)
+	}
+	if err, ok := cc.safe[dir]; ok {
+		return err
+	}
+	err := checkSafeDirUncached(dir, cc)
+	cc.safe[dir] = err
+	return err
+}
+
+// missingError is resolveChecked's error for a component that does not
+// exist (or is not a directory where one is needed): dir, links resolved,
+// is the directory it would be in.
+type missingError struct {
+	dir string
+	err error
+}
+
+func (e *missingError) Error() string { return e.err.Error() }
+func (e *missingError) Unwrap() error { return e.err }
+
 // resolveChecked resolves every link in the absolute path p, component by
 // component, and refuses a link that is not owned by this user or root or
 // whose directory (or any directory above it) fails checkAncestors. It
 // returns p with no link left in it.
-func resolveChecked(p string) (string, error) {
+func resolveChecked(p string) (string, error) { return resolveCheckedC(p, nil) }
+
+func resolveCheckedC(p string, cc *checkCache) (string, error) {
 	if !filepath.IsAbs(p) {
 		return "", fmt.Errorf("%q is not an absolute path", p)
 	}
@@ -118,6 +184,9 @@ func resolveChecked(p string) (string, error) {
 		next := filepath.Join(cur, c)
 		fi, err := os.Lstat(next)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				return "", &missingError{dir: cur, err: err}
+			}
 			return "", err
 		}
 		if fi.Mode()&fs.ModeSymlink == 0 {
@@ -127,7 +196,7 @@ func resolveChecked(p string) (string, error) {
 		if hops++; hops > maxLinkHops {
 			return "", fmt.Errorf("%s: too many links", p)
 		}
-		if err := checkAncestors(cur); err != nil {
+		if err := cc.ancestors(cur); err != nil {
 			return "", fmt.Errorf("the link %s: %w", next, err)
 		}
 		if err := ownedByUserOrRoot(fi); err != nil {
@@ -149,7 +218,9 @@ func resolveChecked(p string) (string, error) {
 // directory writable by neither its group nor others (sticky or not: they
 // could add a file beside what is checked), owned by this user or root,
 // with checkAncestors passing on it.
-func checkSafeDir(dir string) error {
+func checkSafeDir(dir string) error { return checkSafeDirUncached(dir, nil) }
+
+func checkSafeDirUncached(dir string, cc *checkCache) error {
 	st, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -163,7 +234,7 @@ func checkSafeDir(dir string) error {
 	if err := ownedByUserOrRoot(st); err != nil {
 		return fmt.Errorf("directory %s: %w", dir, err)
 	}
-	return checkAncestors(dir)
+	return cc.ancestors(dir)
 }
 
 // checkExecutable resolves p with resolveChecked and refuses the file it
@@ -197,22 +268,33 @@ func checkExecutable(p string) (string, error) {
 	return real, nil
 }
 
+// droppedEntry is a PATH entry the child does not get, as written, and why.
+type droppedEntry struct {
+	entry string
+	why   error
+}
+
 // safePATH splits path into the entries the child may keep (absolute,
-// links resolved by resolveChecked, passing checkSafeDir, without repeats)
-// and the rest, as written.
-func safePATH(path string) (safe, dropped []string) {
+// links resolved by resolveChecked, passing checkSafeDir and
+// checkDirEntries, without repeats) and the rest, as written, with why
+// each was dropped.
+func safePATH(path string) (safe []string, dropped []droppedEntry) {
 	seen := map[string]bool{}
+	cc := newCheckCache()
 	for _, e := range filepath.SplitList(path) {
 		if e == "" || !filepath.IsAbs(e) {
-			dropped = append(dropped, e)
+			dropped = append(dropped, droppedEntry{e, errors.New("not an absolute path")})
 			continue
 		}
-		real, err := resolveChecked(e)
+		real, err := resolveCheckedC(e, cc)
 		if err == nil {
-			err = checkSafeDir(real)
+			err = cc.safeDir(real)
+		}
+		if err == nil && !seen[real] {
+			err = checkDirEntries(real, cc)
 		}
 		if err != nil {
-			dropped = append(dropped, e)
+			dropped = append(dropped, droppedEntry{e, err})
 			continue
 		}
 		if !seen[real] {
@@ -223,10 +305,86 @@ func safePATH(path string) (safe, dropped []string) {
 	return safe, dropped
 }
 
+// checkDirEntries refuses the directory dir (links resolved, already
+// passing checkSafeDir) as a PATH entry of the child when any entry in it
+// could run, or be made to run, a file another user controls. Each entry
+// is checked as checkExecutable checks a program, except that it need not
+// be executable (its owner could make it so) and need not be a regular
+// file (a directory or device cannot be run, and only this user or root,
+// who can write dir, could replace it):
+//
+//   - a link must be owned by this user or root and resolve, link by link,
+//     through directories checkAncestors passes (resolveChecked); a link
+//     that leads nowhere is accepted only when the directory the missing
+//     name would be made in passes checkSafeDir, so only this user or root
+//     could create it;
+//   - a regular file (a link's target included) must be owned by this user
+//     or root and writable by neither its group nor others, in a directory
+//     checkSafeDir passes.
+//
+// It costs one lstat per entry, plus the links' components.
+func checkDirEntries(dir string, cc *checkCache) error {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, ent := range ents {
+		p := filepath.Join(dir, ent.Name())
+		if err := checkPathEntry(p, cc); err != nil {
+			return fmt.Errorf("it holds %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// checkPathEntry is checkDirEntries' check of one entry, p.
+func checkPathEntry(p string, cc *checkCache) error {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // removed since the directory was read
+		}
+		return err
+	}
+	real := p
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		r, err := resolveCheckedC(p, cc)
+		var miss *missingError
+		if errors.As(err, &miss) {
+			if err := cc.safeDir(miss.dir); err != nil {
+				return fmt.Errorf("a link to a missing name in %s: %w", miss.dir, err)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		real = r
+		if fi, err = os.Lstat(real); err != nil {
+			return err
+		}
+	}
+	if !fi.Mode().IsRegular() {
+		return nil
+	}
+	if err := ownedByUserOrRoot(fi); err != nil {
+		return fmt.Errorf("%s: %w", real, err)
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s is writable by its group or by others", real)
+	}
+	if real != p {
+		if err := cc.safeDir(filepath.Dir(real)); err != nil {
+			return fmt.Errorf("%s: %w", real, err)
+		}
+	}
+	return nil
+}
+
 // checkInterpreter refuses the program at real (already checked) when it
 // starts with #! and its interpreter, or the program /usr/bin/env would run
 // for it, fails checkExecutable or cannot be found in safe.
-func checkInterpreter(real string, safe, dropped []string, depth int) error {
+func checkInterpreter(real string, safe []string, dropped []droppedEntry, depth int) error {
 	if depth > maxInterpreterDepth {
 		return errors.New("too many #! interpreters in a row")
 	}
@@ -260,16 +418,9 @@ func checkInterpreter(real string, safe, dropped []string, depth int) error {
 	if filepath.Base(interp) != "env" {
 		return checkInterpreter(ireal, safe, dropped, depth+1)
 	}
-	name := ""
-	for _, a := range fields[1:] {
-		if strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
-			continue
-		}
-		name = a
-		break
-	}
-	if name == "" {
-		return fmt.Errorf("its #! line runs %s with no program this check can find", interp)
+	name, err := envProgram(fields[1:])
+	if err != nil {
+		return fmt.Errorf("its #! line runs %s %s: %w", interp, strings.Join(fields[1:], " "), err)
 	}
 	if strings.ContainsRune(name, '/') {
 		if !filepath.IsAbs(name) {
@@ -293,11 +444,37 @@ func checkInterpreter(real string, safe, dropped []string, depth int) error {
 		return checkInterpreter(r, safe, dropped, depth+1)
 	}
 	for _, d := range dropped {
-		if filepath.IsAbs(d) && isExecutableFile(filepath.Join(d, name)) {
-			return fmt.Errorf("its #! line runs %s, found only in the PATH entry %s, which the child does not get because another user could write it (or a directory above it)", name, d)
+		if filepath.IsAbs(d.entry) && isExecutableFile(filepath.Join(d.entry, name)) {
+			return fmt.Errorf("its #! line runs %s, found only in the PATH entry %s, which the child does not get (%v), so the interpreter would not resolve", name, d.entry, d.why)
 		}
 	}
 	return fmt.Errorf("its #! line runs %s, which is not in the child's PATH", name)
+}
+
+// envProgram returns the program an env #! line runs, from the fields after
+// env: the first field, or the one after a leading -S (the kernel may hand
+// env the rest of the line as one argument, which -S splits). Any other
+// option, an option after -S, an assignment, and anything env -S would
+// expand or unquote ($, backslash, quotes) are refused, not parsed: several env
+// options take a value (-u, -C, -S, -P and their long forms), and BSD
+// env's -P changes where the program is looked up.
+func envProgram(args []string) (string, error) {
+	if len(args) > 0 && args[0] == "-S" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return "", errors.New("no program this check can find")
+	}
+	name := args[0]
+	switch {
+	case strings.HasPrefix(name, "-"):
+		return "", fmt.Errorf("the env option %q is refused (only a program, or -S and a program, is accepted)", name)
+	case strings.Contains(name, "="):
+		return "", fmt.Errorf("the env assignment %q is refused", name)
+	case strings.ContainsAny(name, "$\\\"'`"):
+		return "", fmt.Errorf("the program %q holds a character env -S could expand or unquote", name)
+	}
+	return name, nil
 }
 
 // isExecutableFile reports whether p (links followed) is a regular file
