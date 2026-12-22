@@ -572,6 +572,14 @@ func (st *RoomMetaStore) checkBlobsLocked(files []RoomFile) error {
 // SetArchived is the explicit archive/unarchive. It is the ONLY path that can
 // clear the archived flag. Setting the state a room already has writes
 // nothing.
+//
+// Archiving is a flag and nothing else: it never removes or rewrites the
+// room's legacy bag or files index here, and it never touches the room board
+// (a separate, append-only store). That is why the kernel takes no export
+// before archiving, where the Python Stage did (its archive bundled the room
+// first because the archive could drop data). Any future verb that removes
+// room data must take and verify an export before it writes.
+// TestRoomMeta_ArchiveKeepsRoomContent pins this.
 func (st *RoomMetaStore) SetArchived(roomID string, archived bool, changedBy, reason string) (RoomMeta, error) {
 	changedBy, reason, err := st.begin(roomID, changedBy, reason)
 	if err != nil {

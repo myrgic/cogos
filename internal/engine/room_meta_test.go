@@ -737,3 +737,69 @@ func TestRoomMeta_ImportDuplicateWithinSnapshot(t *testing.T) {
 		t.Errorf("a refused import recorded something: %+v", m)
 	}
 }
+
+// Archiving is non-destructive: a room's legacy bag and files index read back
+// unchanged while archived, after a reopen, and after an explicit unarchive.
+// This is the kernel's answer to the Python Stage's bundle-before-archive
+// rule: archive here only sets a flag, so there is nothing to bundle first.
+func TestRoomMeta_ArchiveKeepsRoomContent(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	st := openTestRoomMeta(t, root)
+	const room = "9a78c1"
+	files := []RoomFile{
+		{BlobHash: testHashA, Name: "a.png", Kind: "upload", Size: 3, Meta: []byte(`{"w":1}`)},
+		{BlobHash: testHashB, Name: "b.txt", Kind: "artifact"},
+	}
+	if err := st.SetLegacy(room, "work_queue", []byte(`[{"task":"keep"}]`), "importer", "seed"); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if _, err := st.AddFile(room, f, "importer", "seed"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func(s *RoomMetaStore) ([]byte, []RoomFile) {
+		t.Helper()
+		v, ok, err := s.Legacy(room, "work_queue")
+		if err != nil || !ok {
+			t.Fatalf("Legacy = %q, %v, %v", v, ok, err)
+		}
+		fs, err := s.Files(room)
+		if err != nil {
+			t.Fatalf("Files: %v", err)
+		}
+		return v, fs
+	}
+	wantLegacy, wantFiles := snapshot(st)
+	check := func(label string, s *RoomMetaStore) {
+		t.Helper()
+		gotLegacy, gotFiles := snapshot(s)
+		if !bytes.Equal(gotLegacy, wantLegacy) {
+			t.Errorf("%s: legacy = %q, want %q", label, gotLegacy, wantLegacy)
+		}
+		if len(gotFiles) != len(wantFiles) {
+			t.Fatalf("%s: %d files, want %d", label, len(gotFiles), len(wantFiles))
+		}
+		for i := range wantFiles {
+			if !gotFiles[i].equal(wantFiles[i]) {
+				t.Errorf("%s: file %d = %+v, want %+v", label, i, gotFiles[i], wantFiles[i])
+			}
+		}
+	}
+
+	if _, err := st.SetArchived(room, true, "chaz", "archive"); err != nil {
+		t.Fatal(err)
+	}
+	check("archived", st)
+	st2 := openTestRoomMeta(t, root)
+	if !mustArchived(t, st2, room) {
+		t.Fatal("archive lost across reopen")
+	}
+	check("archived, reopened", st2)
+	if _, err := st2.SetArchived(room, false, "chaz", "restore"); err != nil {
+		t.Fatal(err)
+	}
+	check("unarchived", st2)
+	check("unarchived, reopened", openTestRoomMeta(t, root))
+}
