@@ -419,7 +419,7 @@ func TestStageUIApp_Config(t *testing.T) {
 		t.Errorf("v3 app = %+v", app)
 	}
 	// A malformed block is kept as an error: the rest of the file still counts.
-	for _, bad := range []string{"app: /srv/page.html", "app: {path: /a, aliases: d1}", "app: [x]"} {
+	for _, bad := range []string{"app: /srv/page.html", "app: {path: /a, aliases: d1}", "app: [x]", "app: {path: /a, alias: [d1]}"} {
 		cfg := load("stage_ui:\n  keys: enforce\n  " + bad + "\n")
 		if cfg.StageUI.Keys != "enforce" || !cfg.StageUI.App.Present || cfg.StageUI.App.Err == nil {
 			t.Errorf("%s: keys %q, app %+v", bad, cfg.StageUI.Keys, cfg.StageUI.App)

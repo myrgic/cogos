@@ -51,8 +51,11 @@
 // native doors of every listener, and is refused on a stage_ui_listeners
 // entry. The file is read once at start, so a new page needs a new sha256 and
 // a restart; list the old digest under aliases and conversations that hold its
-// address get the current page. Any fault in the block is logged as an error
-// and nothing is served; the kernel still starts. See mcp_stage_app.go.
+// address get the current page. Any fault in the block, an unknown key
+// included, is logged as an error and nothing is served; the kernel still
+// starts. An empty app: is the same as none. "cogos node render stage-ui" does
+// not know this key yet and refuses a file that has it, as it does
+// native_doors. See mcp_stage_app.go.
 //
 // keys (P3b S4): "off" does nothing. "shadow" resolves the key segment of each
 // /r/ /k/ /h/ request against the share-link store and compares the kernel's
@@ -394,7 +397,19 @@ type stageUIAppSection struct {
 // a page is not worth that.
 func (a *stageUIAppSection) UnmarshalYAML(n *yaml.Node) error {
 	type plain stageUIAppSection
-	a.err = n.Decode((*plain)(a))
+	if a.err = n.Decode((*plain)(a)); a.err != nil {
+		return nil
+	}
+	// A misspelled key would otherwise be dropped in silence.
+	var keys map[string]yaml.Node
+	if a.err = n.Decode(&keys); a.err != nil {
+		return nil
+	}
+	for k := range keys {
+		if k != "path" && k != "sha256" && k != "aliases" {
+			a.err = fmt.Errorf("unknown key %q (want path, sha256, aliases)", k)
+		}
+	}
 	return nil
 }
 
