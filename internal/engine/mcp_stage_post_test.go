@@ -54,6 +54,13 @@ func TestStagePostToolsListMatchPython(t *testing.T) {
 		if ann, _ := want["annotations"].(map[string]any); ann["readOnlyHint"] == false {
 			delete(ann, "readOnlyHint")
 		}
+		// The kernel's one addition to Python's contract: post_message takes
+		// `to` and says so at the end of its description (stage_relay_wake.go).
+		if name == "post_message" {
+			want["description"] = want["description"].(string) + stagePostToDescription
+			want["inputSchema"].(map[string]any)["properties"].(map[string]any)["to"] = map[string]any{
+				"type": "array", "title": "To", "items": map[string]any{"type": "string"}, "default": []any{}}
+		}
 		wantJSON, _ := json.Marshal(want)
 		if g := stageCanonJSON(t, asJSONValue(t, tool)); string(g) != string(wantJSON) {
 			t.Errorf("%s tools/list entry differs from Python's\n got: %s\nwant: %s", name, g, wantJSON)
@@ -802,13 +809,15 @@ func TestPyReprMatchesPython(t *testing.T) {
 }
 
 // AppendLine: a line lands through admission, signed by the node, and a line
-// with addressed agents or no text is refused without writing.
+// with no text, or with a `to` that is not a list of names, is refused
+// without writing.
 func TestRoomBoardAppendLine(t *testing.T) {
 	f := newStagePostFixture(t, false)
 	if _, err := f.rooms.AppendLine(f.roomID, map[string]any{"text": "hi", "by": "claude-web"}, RoomCaller{Admin: true}); err != nil {
 		t.Fatal(err)
 	}
-	for _, body := range []map[string]any{{"by": "x"}, {"text": 5}, {"text": "x", "to": []any{"cog"}}} {
+	for _, body := range []map[string]any{{"by": "x"}, {"text": 5}, {"text": "x", "to": "cog"},
+		{"text": "x", "to": nil}, {"text": "x", "to": []any{}}, {"text": "x", "to": []any{"cog", 5}}, {"text": "x", "to": []any{""}}} {
 		if _, err := f.rooms.AppendLine(f.roomID, body, RoomCaller{Admin: true}); err == nil {
 			t.Errorf("AppendLine(%v) accepted", body)
 		}
