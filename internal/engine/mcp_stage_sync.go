@@ -18,9 +18,8 @@
 // does in Python.
 //
 // What differs from Python, on purpose or because the kernel has no source:
-//   - work is {busy: false, queued: 0, threads: 0}: the kernel runs no Stage
-//     work threads (delegate_task is not native), which is what Python
-//     answers for a room with none.
+//   - work counts the room's running worker runs (delegate_task) as threads;
+//     queued is always 0, a run starts at once or is refused.
 //   - attach_room lists, and every binding resolves to, only the rooms
 //     Python's _attachable admits for the caller: not archived, and not a
 //     private room this connector was not handed (prefs created_by). The
@@ -870,8 +869,8 @@ func (m *MCPServer) stageSyncText(ctx context.Context, in stageSyncIn) string {
 			t.SetStageBindingBoardHash(ctx, in.BindingID, binding, bh)
 		}
 	}
-	// The kernel runs no Stage work threads (see the file header).
-	work := pyObj{{"busy", false}, {"queued", 0}, {"threads", 0}}
+	running := w.b.Work.running(binding.RoomID)
+	work := pyObj{{"busy", running > 0}, {"queued", 0}, {"threads", running}}
 
 	frontBusy, age := false, any(nil)
 	var ageS float64

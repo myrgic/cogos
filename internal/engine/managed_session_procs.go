@@ -259,6 +259,8 @@ func (d *HermesACPDriver) Summary(ctx context.Context) ManagedSessionSummary {
 		owner := info.Owner
 		if owner == "" {
 			owner = "(none)"
+		} else if strings.HasPrefix(owner, stageWorkOwnerPrefix) {
+			owner = strings.TrimSuffix(stageWorkOwnerPrefix, ":") // counted, without the run it hosts
 		}
 		sum.ByOwner[owner]++
 		class := info.Class

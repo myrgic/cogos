@@ -55,6 +55,10 @@ var stageToolNames = []string{
 	"research_search",
 	"post_message",
 	"await_run",
+	"delegate_task",
+	"list_runs",
+	"read_work_brief",
+	"stop_work",
 	"attach_room",
 	"stage_sync",
 	"fetch_message",
@@ -125,6 +129,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStageCogdocTools()
 	m.registerStageResearchSearch()
 	m.registerStagePostTools()
+	m.registerStageWorkTools()
 	m.registerStageSyncTools()
 	m.registerStageMessageTools()
 	m.registerStageEventsTools()

@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -82,11 +83,81 @@ func writeManagedSessionError(w http.ResponseWriter, err error) {
 	writeJSONError(w, status, kind, err.Error())
 }
 
+// managedSessionVisible returns the test for which sessions the caller may see
+// or act on. A worker started from a Stage room holds that room's text, so its
+// session goes by the room's rule, as its run does (runVisible). Reads here
+// need no credential: one that is presented is looked at, and a caller without
+// one sees no worker. Every other session is open as before.
+func (s *Server) managedSessionVisible(r *http.Request) func(id, owner string) bool {
+	workerOf := s.managedSessionWorkers()
+	caller, known := r, s.grantAuthDisabled()
+	if _, ok := grantFromContext(r.Context()); ok {
+		known = true
+	} else if token := grantTokenFromRequest(r); !known && token != "" && s.identityGrants != nil {
+		if g, ok := s.identityGrants.VerifyAny(token); ok {
+			caller, known = r.WithContext(contextWithGrant(r.Context(), g)), true
+		}
+	}
+	return func(id, owner string) bool {
+		run := workerOf(id, owner)
+		return run == nil || (known && s.runVisible(caller, run))
+	}
+}
+
+// managedSessionWorkers returns the lookup from a session to the run started
+// from a Stage room that it belongs to, nil for every other session.
+func (s *Server) managedSessionWorkers() func(id, owner string) *Run {
+	runs := map[string]*Run{} // by session id
+	if s.runBoard != nil {
+		for _, run := range s.runBoard.StageRuns(func(run *Run) bool { return run.Executor.Ref != nil }) {
+			runs[*run.Executor.Ref] = run
+		}
+	}
+	return func(id, owner string) *Run {
+		run := runs[id]
+		if runID, ok := strings.CutPrefix(owner, stageWorkOwnerPrefix); ok && run == nil && s.runBoard != nil {
+			run, _ = s.runBoard.Get(runID) // its session was made a moment ago
+		}
+		if run == nil || run.Stage == nil {
+			return nil
+		}
+		return run
+	}
+}
+
+// managedSessionOwner is the live session's owner, "" for a cold or unknown id.
+func (s *Server) managedSessionOwner(id string) string {
+	if s.managedSessions != nil {
+		if sess := s.managedSessions.Get(id); sess != nil {
+			return sess.Info().Owner
+		}
+	}
+	return ""
+}
+
+// managedSessionWorker reports whether the session is a Stage room's worker.
+func (s *Server) managedSessionWorker(id string) bool {
+	return id != "" && s.managedSessionWorkers()(id, s.managedSessionOwner(id)) != nil
+}
+
+// managedSessionHidden answers 404 and reports true for a session the caller
+// may not see.
+func (s *Server) managedSessionHidden(w http.ResponseWriter, r *http.Request, id string) bool {
+	if id == "" || s.managedSessionVisible(r)(id, s.managedSessionOwner(id)) {
+		return false
+	}
+	writeJSONError(w, http.StatusNotFound, "not_found", "no managed session "+id)
+	return true
+}
+
 func (s *Server) managedSession(w http.ResponseWriter, r *http.Request) *HermesACPSession {
 	id := r.PathValue("id")
 	sess := s.managedSessions.Get(id)
 	if sess == nil {
 		writeJSONError(w, http.StatusNotFound, "not_found", "no managed session "+id)
+		return nil
+	}
+	if s.managedSessionHidden(w, r, id) {
 		return nil
 	}
 	if allow := managedSessionClassAuthority(r); allow != nil && !allow(sess.class) {
@@ -106,6 +177,8 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 
 func (s *Server) handleManagedSessionList(w http.ResponseWriter, r *http.Request) {
 	sessions := s.managedSessions.ListDetailed(r.Context())
+	visible := s.managedSessionVisible(r)
+	sessions = slices.DeleteFunc(sessions, func(info ManagedSessionInfo) bool { return !visible(info.SessionID, info.Owner) })
 	if allow := managedSessionClassAuthority(r); allow != nil {
 		kept := sessions[:0:0]
 		for _, info := range sessions {
@@ -163,6 +236,14 @@ func (s *Server) handleManagedSessionCreate(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "fork_of and load are mutually exclusive")
 		return
 	}
+	if s.managedSessionHidden(w, r, req.ForkOf) || s.managedSessionHidden(w, r, req.Load) {
+		return
+	}
+	if s.managedSessionWorker(req.ForkOf) {
+		// The fork would hold the room's text and answer to no room.
+		writeJSONError(w, http.StatusConflict, "conflict", "a session started from a Stage room cannot be forked")
+		return
+	}
 	req.Actor = actorFromRequest(r)
 	req.AllowClass = managedSessionClassAuthority(r)
 	// The session outlives this request: only the handshake is bounded by it.
@@ -190,6 +271,9 @@ func (s *Server) handleManagedSessionResume(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	req.Load, req.ForkOf = r.PathValue("id"), ""
+	if s.managedSessionHidden(w, r, req.Load) {
+		return
+	}
 	req.Actor = actorFromRequest(r)
 	req.AllowClass = managedSessionClassAuthority(r)
 	sess, err := s.managedSessions.Create(r.Context(), req)
@@ -218,7 +302,10 @@ func (s *Server) handleManagedSessionSummary(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusForbidden, "forbidden", "the summary covers every runtime class; a class-scoped grant may list its sessions instead")
 		return
 	}
-	writeJSONResp(w, http.StatusOK, s.managedSessions.Summary(r.Context()))
+	sum := s.managedSessions.Summary(r.Context())
+	visible := s.managedSessionVisible(r)
+	sum.RecentReaps = slices.DeleteFunc(sum.RecentReaps, func(rec ReapRecord) bool { return !visible(rec.SessionID, rec.Owner) })
+	writeJSONResp(w, http.StatusOK, sum)
 }
 
 // handleManagedSessionLease renews the session's lease (no body or {}), sets
@@ -248,6 +335,9 @@ func (s *Server) handleManagedSessionLease(w http.ResponseWriter, r *http.Reques
 // handleManagedSessionDetach is ADR-093 Detach for a client: the process goes,
 // the session stays resumable (its record is kept, unlike DELETE).
 func (s *Server) handleManagedSessionDetach(w http.ResponseWriter, r *http.Request) {
+	if s.managedSessionHidden(w, r, r.PathValue("id")) {
+		return
+	}
 	if err := s.managedSessions.DetachAuthorized(r.PathValue("id"), managedSessionClassAuthority(r)); err != nil {
 		writeManagedSessionError(w, err)
 		return
@@ -256,6 +346,9 @@ func (s *Server) handleManagedSessionDetach(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleManagedSessionDelete(w http.ResponseWriter, r *http.Request) {
+	if s.managedSessionHidden(w, r, r.PathValue("id")) {
+		return
+	}
 	// Resident or cold, the caller needs authority over the session's class.
 	if err := s.managedSessions.DeleteAuthorized(r.PathValue("id"), managedSessionClassAuthority(r)); err != nil {
 		writeJSONError(w, http.StatusForbidden, "forbidden", "grant does not permit sessions of this runtime class")

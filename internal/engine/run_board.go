@@ -157,6 +157,31 @@ type RunOpen struct {
 	Worktree    string      `json:"worktree,omitempty"` // auto|none
 	Origin      RunOrigin   `json:"origin"`
 	ObserveOnly bool        `json:"observe_only,omitempty"`
+	Stage       *RunStage   `json:"stage,omitempty"`
+}
+
+// RunStage ties a run to the Stage seat that started it from a room
+// (delegate_task, mcp_stage_work.go). Only that tool writes it: POST /v1/runs
+// drops it from a body. It is part of the run's item.create entry, so the
+// tie is as durable as the run; a binary that does not know the field folds
+// the run without it.
+type RunStage struct {
+	// Seat owns the run: stageSeatOf's name, not the By a line displays.
+	Seat string `json:"seat"`
+	// Request is a digest of the caller's request_id in its seat and room,
+	// "" when it gave none. The id itself is not kept.
+	Request string `json:"request,omitempty"`
+	// At is when the run was started (RFC 3339, UTC).
+	At string `json:"at"`
+	// Who is the seat's principal, as a posted turn carries it (StageTurnItem):
+	// the worker's prompt names its sender from it and Origin.
+	Who string `json:"who,omitempty"`
+	// By, Source, Origin and Session attribute the run's card and result line
+	// as a post from the same seat would be (StageAttribution).
+	By      string         `json:"by"`
+	Source  string         `json:"source,omitempty"`
+	Origin  map[string]any `json:"origin,omitempty"`
+	Session string         `json:"session,omitempty"`
 }
 
 // Run is the folded view of one run item.
@@ -173,6 +198,7 @@ type Run struct {
 	Worktree    string        `json:"worktree,omitempty"`
 	Origin      RunOrigin     `json:"origin"`
 	ObserveOnly bool          `json:"observe_only,omitempty"`
+	Stage       *RunStage     `json:"stage,omitempty"`
 	Live        *RunLive      `json:"live,omitempty"`
 	End         *RunEnd       `json:"end,omitempty"`
 	Delivered   *RunDelivered `json:"delivered,omitempty"`
@@ -298,6 +324,10 @@ func cloneRun(r *Run) *Run {
 		d := *r.Delivered
 		cp.Delivered = &d
 	}
+	if r.Stage != nil {
+		s := *r.Stage // Origin is never changed after the fold
+		cp.Stage = &s
+	}
 	cp.Steers = cloneRunSteers(r.Steers)
 	return &cp
 }
@@ -416,7 +446,7 @@ func (st *RunBoardStore) applyLocked(e *runEntry) {
 		st.runs[id] = &Run{
 			ID: id, Room: e.Room, Title: in.Title, Brief: in.Brief, Owner: in.Owner,
 			State: RunStateOpen, Executor: in.Executor, Workflow: in.Workflow, Model: in.Model,
-			Worktree: in.Worktree, Origin: in.Origin, ObserveOnly: in.ObserveOnly, Seq: e.Seq,
+			Worktree: in.Worktree, Origin: in.Origin, ObserveOnly: in.ObserveOnly, Stage: in.Stage, Seq: e.Seq,
 		}
 		st.order = append(st.order, id)
 		return
@@ -565,6 +595,21 @@ func (st *RunBoardStore) List(f RunFilter) []*Run {
 			continue
 		}
 		out = append(out, st.view(r))
+	}
+	return out
+}
+
+// StageRuns returns the runs started from Stage rooms (Run.Stage) that keep
+// accepts, in creation order. keep sees the stored run under the store's
+// lock: it must not change it, keep it or call the store.
+func (st *RunBoardStore) StageRuns(keep func(*Run) bool) []*Run {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	var out []*Run
+	for _, id := range st.order {
+		if r := st.runs[id]; r.Stage != nil && keep(r) {
+			out = append(out, st.view(r))
+		}
 	}
 	return out
 }
