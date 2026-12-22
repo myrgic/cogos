@@ -17,13 +17,16 @@
 //	    owned_prefixes: [/mcp, /mcp-connector]
 //	    connector_auth: enforce
 //
-// An entry takes every stage_ui key except supervise, plus name. Its rules:
+// An entry takes every stage_ui key except supervise and app, plus name. Its
+// rules:
 //
 //   - upstream must be written. An empty upstream means the Python Stage
 //     (DefaultStageUIUpstream) on the primary block, which is the trap review
 //     7 of the amendment found; an added listener must say which it means.
 //   - supervise is refused. The supervisor keeps the ONE Python process
 //     alive and belongs to the primary block; two would fight over it.
+//   - app is refused. The page is the kernel's, not a listener's; the primary
+//     block's app serves the native doors of every entry.
 //   - A bad entry is logged and skipped. The other entries and the primary
 //     still start: like the primary, a listener never stops the kernel.
 //   - owned_prefixes is fixed at start. POST /v1/stage-ui/reload reloads the
@@ -194,6 +197,9 @@ func validateStageUIListener(e StageUIListenerConfig) error {
 	}
 	if e.StageUI.Supervise.enabled() {
 		return fmt.Errorf("stage_ui_listeners[%s]: supervise is not allowed on an added listener (the primary stage_ui block owns the one supervisor)", e.Name)
+	}
+	if e.StageUI.App.Present {
+		return fmt.Errorf("stage_ui_listeners[%s]: app is not allowed on an added listener (the primary stage_ui block names the kernel's one page)", e.Name)
 	}
 	return nil
 }

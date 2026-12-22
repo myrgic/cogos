@@ -68,6 +68,8 @@ package engine
 import (
 	"net/http"
 	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // stageMCPSessionHeader is the streamable-HTTP session header.
@@ -245,30 +247,37 @@ func (b *stageSessionBinder) Flush() {
 
 func (b *stageSessionBinder) Unwrap() http.ResponseWriter { return b.ResponseWriter }
 
-// closeStageSession ends the SDK session sid on the stage tool set's server
+// stageSession is the live SDK session sid of either stage server, or nil: the
+// doors open sessions on both the stage and the stage-app set.
+func stageSession(m *MCPServer, sid string) *mcp.ServerSession {
+	for _, set := range []MCPToolSet{MCPToolSetStage, MCPToolSetStageApp} {
+		for ss := range m.serverForToolSet(set).Sessions() {
+			if ss.ID() == sid {
+				return ss
+			}
+		}
+	}
+	return nil
+}
+
+// closeStageSession ends the SDK session sid on whichever stage server has it
 // (a no-op when it is already gone).
 func closeStageSession(m *MCPServer, sid string) {
 	if m == nil || sid == "" {
 		return
 	}
-	for ss := range m.serverForToolSet(MCPToolSetStage).Sessions() {
-		if ss.ID() == sid {
-			_ = ss.Close()
-			return
-		}
+	if ss := stageSession(m, sid); ss != nil {
+		_ = ss.Close()
 	}
 }
 
 // watchStageSession drops sid's record when the SDK session ends, whatever
 // ended it.
 func (d *stageNativeDoors) watchStageSession(m *MCPServer, sid string) {
-	for ss := range m.serverForToolSet(MCPToolSetStage).Sessions() {
-		if ss.ID() == sid {
-			go func() {
-				_ = ss.Wait()
-				d.sessions.drop(sid)
-			}()
-			return
-		}
+	if ss := stageSession(m, sid); ss != nil {
+		go func() {
+			_ = ss.Wait()
+			d.sessions.drop(sid)
+		}()
 	}
 }

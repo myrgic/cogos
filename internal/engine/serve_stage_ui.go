@@ -35,6 +35,30 @@
 //	connector_auth: shadow        # off (default) | shadow | enforce: the kernel checks
 //	                              # /mcp tokens and /mcp-connector/<key> keys at the edge
 //	connector_actor: claude-web   # the principal the key door admits (default claude-web)
+//	app:                          # optional: one page served as an MCP App (off when absent)
+//	  path: /srv/stage/app.html   # absolute; one self-contained HTML file, at most 8 MiB
+//	  sha256: <64 hex digits>     # its digest; any other content is not served
+//	  clients: [<client_id>]      # the OAuth connector clients that may read it (required)
+//	  aliases: [<64 hex digits>]  # digests of earlier pages, at most 8 (optional)
+//
+// app: with this block present, the kernel's MCP server offers the listed
+// clients the tool open_desktop and the page it opens, as the resource
+// ui://cogos/desktop/<first 16 digits of sha256>. The page's WHOLE SOURCE is
+// sent to the AI host of each client (its vendor's servers included), so list
+// only clients of hosts the page may be shared with. A client is named by the
+// client_id it signs in with at the OAuth door on /mcp, and must be one the
+// kernel registers (stageOAuthRegistered). Nobody else gets the page or the
+// tool: not another seat, not a connector key (a key does not say which host
+// holds it), not an operator on the main /mcp. The page is the kernel's one
+// page, not a listener's: it is read from this block even when addr is empty,
+// serves the native doors of every listener, and is refused on a
+// stage_ui_listeners entry. The file is read once at start, so a new page
+// needs a new sha256 and a restart; list the old digest under aliases and
+// conversations that hold its address get the current page. Any fault in the
+// block, an unknown key included, is logged as an error and nothing is served;
+// the kernel still starts. An empty app: is the same as none. "cogos node
+// render stage-ui" does not know this key yet and refuses a file that has it,
+// as it does native_doors. See mcp_stage_app.go.
 //
 // keys (P3b S4): "off" does nothing. "shadow" resolves the key segment of each
 // /r/ /k/ /h/ request against the share-link store and compares the kernel's
@@ -153,6 +177,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Defaults for the Stage UI listener. The address default is empty on purpose:
@@ -228,6 +254,9 @@ type StageUIConfig struct {
 	AppLanding   bool
 	IRCBrowser   bool // temporary owner-only browser admission; off unless explicitly enabled
 	appFrontDoor http.Handler
+
+	// App is the page the kernel serves as an MCP App (mcp_stage_app.go).
+	App StageUIAppConfig
 
 	// Supervise, when enabled, makes the kernel start and keep the Python
 	// Stage upstream alive (stage_ui_supervisor.go). An absent block leaves the
@@ -307,6 +336,17 @@ type StageUIConfig struct {
 	supervisorStatusSelfOnly bool
 }
 
+// StageUIAppConfig is the resolved stage_ui.app block. The zero value (no
+// block) serves nothing.
+type StageUIAppConfig struct {
+	Present bool     // an app block appeared in kernel.yaml (even a broken one)
+	Path    string   // absolute path of the HTML file
+	SHA256  string   // its full sha256, hex
+	Clients []string // client_ids of the OAuth clients that may read it
+	Aliases []string // sha256 of earlier pages, whose URIs answer with this one
+	Err     error    // the block could not be decoded
+}
+
 // StageUISupervisorConfig is the resolved stage_ui.supervise block: the command
 // that IS the Stage upstream, and where its pid, log and environment live. An
 // empty Cmd means the block was absent and the supervisor is off.
@@ -343,7 +383,39 @@ type stageUISection struct {
 	NativeDoors    bool                      `yaml:"native_doors"`
 	AppLanding     *bool                     `yaml:"app_landing"`
 	IRCBrowser     *bool                     `yaml:"irc_browser"`
+	App            *stageUIAppSection        `yaml:"app"`
 	Supervise      *stageUISupervisorSection `yaml:"supervise"`
+}
+
+// stageUIAppSection is the `stage_ui.app:` sub-block. A pointer for the same
+// reason as stageUISupervisorSection.
+type stageUIAppSection struct {
+	Path    string   `yaml:"path"`
+	SHA256  string   `yaml:"sha256"`
+	Clients []string `yaml:"clients"`
+	Aliases []string `yaml:"aliases"`
+	err     error
+}
+
+// UnmarshalYAML keeps a decode error for registerStageApp to log instead of
+// returning it: LoadConfig drops the whole kernel.yaml on any decode error, and
+// a page is not worth that.
+func (a *stageUIAppSection) UnmarshalYAML(n *yaml.Node) error {
+	type plain stageUIAppSection
+	if a.err = n.Decode((*plain)(a)); a.err != nil {
+		return nil
+	}
+	// A misspelled key would otherwise be dropped in silence.
+	var keys map[string]yaml.Node
+	if a.err = n.Decode(&keys); a.err != nil {
+		return nil
+	}
+	for k := range keys {
+		if k != "path" && k != "sha256" && k != "clients" && k != "aliases" {
+			a.err = fmt.Errorf("unknown key %q (want path, sha256, clients, aliases)", k)
+		}
+	}
+	return nil
 }
 
 // stageUISupervisorSection is the `stage_ui.supervise:` sub-block. It is a
@@ -404,6 +476,10 @@ func applyStageUISection(cfg *Config, s *stageUISection) {
 	}
 	if len(s.OwnedPrefixes) > 0 {
 		cfg.StageUI.OwnedPrefixes = s.OwnedPrefixes
+	}
+	if a := s.App; a != nil {
+		// Replaced whole, never merged: path and sha256 belong together.
+		cfg.StageUI.App = StageUIAppConfig{Present: true, Path: a.Path, SHA256: a.SHA256, Clients: a.Clients, Aliases: a.Aliases, Err: a.err}
 	}
 	if sp := s.Supervise; sp != nil {
 		// Overlay rather than replace: a sub-block that names only some fields

@@ -11,6 +11,9 @@
 //   - MCPToolSetStage: a named allow-list for external seats (the Stage
 //     connector). It lists the Stage tools the kernel implements natively
 //     (mcp_stage_tools.go); the rest are still only on the Python Stage.
+//   - MCPToolSetStageApp: the stage set plus the one configured page and the
+//     tool that opens it (mcp_stage_app.go). Only the OAuth door gives it, and
+//     only to the clients stage_ui.app lists.
 //   - MCPToolSetIRC: only the private-channel read and send tools. No
 //     listener selects this set yet. A tool set never grants a channel.
 //   - Any other name, "operator" included: no tools and no resources (fail
@@ -22,7 +25,10 @@
 // allow-list; a tool registered the ordinary way (mcp.AddTool on m.server,
 // trackToolDeferred, or an extension via Server()) exists only on the
 // operator server, so naming an operator tool in an allow-list cannot leak
-// it. Because each set has its own handler, it also has its own session
+// it. Resources follow the same rule: a scoped server holds only those
+// recorded for its set by recordResource, and one registered on
+// m.server directly (registerResources) stays with the operator. Because each
+// set has its own handler, it also has its own session
 // table: a session opened as an operator cannot be reused by a caller whose
 // context names another set (the handler answers 404 for the unknown ID).
 //
@@ -34,6 +40,7 @@ package engine
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"net/http"
 	"sync"
 
@@ -51,6 +58,10 @@ type MCPToolSet string
 // supply or influence ever reaches the full catalog.
 const MCPToolSetStage MCPToolSet = "stage"
 
+// MCPToolSetStageApp is MCPToolSetStage with the page of stage_ui.app. Without
+// a served page it is the same catalog as the stage set.
+const MCPToolSetStageApp MCPToolSet = "stage-app"
+
 // MCPToolSetIRC limits discovery and dispatch to IRC, independent of the
 // authenticated client, channel grant, and delivery checks inside the handlers.
 const MCPToolSetIRC MCPToolSet = "irc"
@@ -67,9 +78,12 @@ func defaultMCPToolSetAllow() map[MCPToolSet]map[string]bool {
 	for _, name := range stageToolNames {
 		stage[name] = true
 	}
+	app := maps.Clone(stage)
+	app[stageAppTool] = true // registered only when a page is served
 	return map[MCPToolSet]map[string]bool{
-		MCPToolSetStage: stage,
-		MCPToolSetIRC:   {"irc_sync": true, "irc_send": true},
+		MCPToolSetStage:    stage,
+		MCPToolSetStageApp: app,
+		MCPToolSetIRC:      {"irc_sync": true, "irc_send": true},
 	}
 }
 
@@ -106,14 +120,20 @@ type mcpToolScopes struct {
 	handlers map[MCPToolSet]http.Handler
 	none     http.Handler // shared empty handler for unrecognised sets
 	noneSrv  *mcp.Server
+
+	// resources holds each set's resource registrations: being listed under a
+	// set is the allow-list. A set that is not a key of allow is never served
+	// any, whatever is recorded for it here.
+	resources map[MCPToolSet][]func(*mcp.Server)
 }
 
 func newMCPToolScopes() *mcpToolScopes {
 	return &mcpToolScopes{
-		allow:    defaultMCPToolSetAllow(),
-		scoped:   make(map[string]func(*mcp.Server)),
-		servers:  make(map[MCPToolSet]*mcp.Server),
-		handlers: make(map[MCPToolSet]http.Handler),
+		allow:     defaultMCPToolSetAllow(),
+		scoped:    make(map[string]func(*mcp.Server)),
+		resources: make(map[MCPToolSet][]func(*mcp.Server)),
+		servers:   make(map[MCPToolSet]*mcp.Server),
+		handlers:  make(map[MCPToolSet]http.Handler),
 	}
 }
 
@@ -141,6 +161,22 @@ func addScopedTool[In, Out any](m *MCPServer, t *mcp.Tool, h mcp.ToolHandlerFor[
 func addScopedRawTool(m *MCPServer, t *mcp.Tool, h mcp.ToolHandler) {
 	m.server.AddTool(m.trackTool(t), h)
 	m.scopes.record(t.Name, func(s *mcp.Server) { s.AddTool(t, h) })
+}
+
+// recordResource serves r to each named set and to nobody else, the operator
+// included, and applies it to the servers already built. The sets are named
+// here, not in an allow-list of URIs, because a URI may be known only at
+// start. The same wiring-time rule as addScopedTool applies.
+func (sc *mcpToolScopes) recordResource(sets []MCPToolSet, r *mcp.Resource, h mcp.ResourceHandler) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	reg := func(s *mcp.Server) { s.AddResource(r, h) }
+	for _, set := range sets {
+		sc.resources[set] = append(sc.resources[set], reg)
+		if srv, ok := sc.servers[set]; ok {
+			reg(srv)
+		}
+	}
 }
 
 // record keeps a scoped tool's registration and applies it to every
@@ -247,6 +283,9 @@ func (m *MCPServer) scopedLocked(set MCPToolSet) (*mcp.Server, http.Handler) {
 		// A listed name with no scoped registration is either not yet
 		// registered (addScopedTool adds it later) or an operator-only tool;
 		// either way it is not served here.
+	}
+	for _, reg := range sc.resources[set] {
+		reg(srv)
 	}
 	h := m.newScopedHandler(srv)
 	sc.servers[set] = srv
