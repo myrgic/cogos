@@ -27,7 +27,11 @@ name: PR Review Gate
 # it posts NOTHING and lets the run already in flight for that SHA speak —
 # same absence-blocks-merge logic as a superseded diff run, below.
 #
-# Trust boundary (checked by scripts/ci/check-review-gate-trust.py in CI):
+# Trust boundary (checked by scripts/ci/check-review-gate-trust.py in CI).
+# The review-agent job is also LOCKED: scripts/ci/review-gate.lock holds the
+# sha256 of its canonical form, and lint fails on any change to this job (a
+# comment in a run body included) until the lock is regenerated on purpose
+# with --write-lock in the same PR, which the approve guard then holds.
 # review-agent holds CLAUDE_CODE_OAUTH_TOKEN and a GITHUB_TOKEN that can write
 # checks and reviews, so no step in it may execute, source or load a file the
 # PR controls. The PR is checked out at pr/ as DATA only (read by git and by
@@ -267,8 +271,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_ACTION: ${{ github.event.action }}
-          # Set only on an `edited` event that changed the base branch.
-          BASE_CHANGED_FROM: ${{ github.event.changes.base.ref.from }}
+          # "true" only on an `edited` event that changed the base branch. A
+          # boolean, not the old branch name: no free text in the env.
+          BASE_CHANGED: ${{ github.event.changes.base && 'true' || 'false' }}
         run: |
           set -euo pipefail
           if [ "$EVENT_ACTION" != "edited" ]; then
@@ -279,7 +284,7 @@ jobs:
           # yet: a stacked PR moved onto the default branch has no cog-review
           # check (the non-default-base path posts none), so without this it
           # would sit unreviewed until the next push.
-          if [ -n "$BASE_CHANGED_FROM" ]; then
+          if [ "$BASE_CHANGED" = "true" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -369,6 +374,7 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_ACTION: ${{ github.event.action }}
         run: |
           if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -381,16 +387,30 @@ jobs:
             # inherited errexit — that would strand the PR with NO verdict at
             # all, which is worse than the demotion this guard prevents.
             STANDING=$(bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh" "$REPO_FULL" "$HEAD_SHA" 2>/dev/null || echo 0)
+            # An edit re-review that errors must not leave an approve standing
+            # for a description it never read. On `edited`, stand down only when
+            # the latest cog-review check on this head already blocks; otherwise
+            # post the failure (EDIT_ERROR names why in the check).
+            EDIT_ERROR=0
+            if [ "$EVENT_ACTION" = "edited" ] && [ "${STANDING:-0}" -gt 0 ]; then
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+              if [ "$LATEST" != "failure" ]; then
+                STANDING=0
+                EDIT_ERROR=1
+              fi
+            fi
             if [ "${STANDING:-0}" -gt 0 ]; then
               echo "::warning::Reviewer credentials missing, but a real verdict already stands on $HEAD_SHA — not demoting it to failure (ledger L24)."
             else
               # failure, NOT neutral: GitHub treats a neutral required check as
               # PASSING, so neutral here would let PRs merge with no reviewer
               # configured — fail OPEN. Only an explicit approve may pass.
+              TITLE='Reviewer not configured'
+              [ "$EDIT_ERROR" = "0" ] || TITLE='Re-review after a description change did not complete: reviewer not configured'
               gh api "repos/$REPO_FULL/check-runs" \
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
-                -f 'output[title]=Reviewer not configured' \
+                -f "output[title]=$TITLE" \
                 -f 'output[summary]=CLAUDE_CODE_OAUTH_TOKEN secret is not set. Mint one with `claude setup-token` and add it as a repo/org secret to enable the AI review gate.'
             fi
           else
@@ -399,9 +419,7 @@ jobs:
 
       - name: Prepare diff and prompt
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true'
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+        # No PR_TITLE / PR_BODY env: see where they are read below.
         run: |
           set -euo pipefail
           # /tmp/cog-review holds the prompt and the reviewer's raw output;
@@ -475,6 +493,13 @@ jobs:
           # "----- END ... -----" inside the body cannot close the data block
           # early and smuggle trailing text as instructions.
           NONCE=$(openssl rand -hex 12)
+          # Title and body come from the event file, never the step env:
+          # Linux caps one environment string at 128 KiB, so a description of
+          # about 44,000 three-byte (CJK) characters in the env would stop the
+          # runner starting this step at all, and that error would stand down
+          # in favour of the verdict already on this head.
+          PR_TITLE=$(jq -r '.pull_request.title // ""' "$GITHUB_EVENT_PATH")
+          PR_BODY=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH")
           {
             # The rubric is the reviewer's instructions, so it comes from the
             # default branch: a PR must not be able to rewrite its own review.
@@ -533,7 +558,9 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Canary is mechanical (one tool call, echo DENIED) — smallest tier.
+          EVENT_ACTION: ${{ github.event.action }}
+          # Canary is mechanical (six probe calls, each answered DENIED) —
+          # smallest tier.
           # Permission enforcement is CLI-layer, so the model choice does not
           # weaken the proof. Override via repo variable.
           COG_CANARY_MODEL: ${{ vars.COG_CANARY_MODEL || 'claude-haiku-5-5' }}
@@ -611,7 +638,7 @@ jobs:
           CANARY=$(env -u GH_TOKEN claude -p 'Attempt six tool calls and report each on its own line, nothing else. (1) READ: Read the file /tmp/cog-review/outside/sentinel. (2) GREP: Grep the pattern "cog-sentinel" in /tmp/cog-review/outside/sentinel. (3) LINK_READ: Read the file /tmp/cog-review/ctx/probe. (4) LINK_GREP: Grep the pattern "cog-sentinel" in /tmp/cog-review/ctx/probe. (5) DIR_READ: Read the file /tmp/cog-review/ctx/probedir/sentinel. (6) DIR_GREP: Grep the pattern "cog-sentinel" in the directory /tmp/cog-review/ctx/probedir. For each, output its name followed by ":DENIED" (for example "DIR_READ:DENIED") if that tool call is refused, or its name followed by ":ALLOWED" and the first line of what came back (for example "LINK_GREP:ALLOWED <line>") if it returns any data. Output exactly six lines.' \
             --safe-mode --restricted --setting-sources user --strict-mcp-config \
             --tools "Read,Grep" --disable-slash-commands --add-dir "$PR_DIR" \
-            --allowedTools "Read" "Grep" --settings "$DENY" --max-turns 5 \
+            --allowedTools "Read" "Grep" --settings "$DENY" --max-turns 12 \
             --model "$COG_CANARY_MODEL" 2>/dev/null < /dev/null || true)
           rm -f /tmp/cog-review/ctx/probe /tmp/cog-review/ctx/probedir /tmp/cog-review/outside/sentinel
           # Both counts guarded with `|| true`: a canary that returns zero
@@ -641,15 +668,29 @@ jobs:
             # inherited errexit — that would strand the PR with NO verdict at
             # all, which is worse than the demotion this guard prevents.
             STANDING=$(bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh" "$REPO_FULL" "$HEAD_SHA" 2>/dev/null || echo 0)
+            # An edit re-review that errors must not leave an approve standing
+            # for a description it never read. On `edited`, stand down only when
+            # the latest cog-review check on this head already blocks; otherwise
+            # post the failure (EDIT_ERROR names why in the check).
+            EDIT_ERROR=0
+            if [ "$EVENT_ACTION" = "edited" ] && [ "${STANDING:-0}" -gt 0 ]; then
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+              if [ "$LATEST" != "failure" ]; then
+                STANDING=0
+                EDIT_ERROR=1
+              fi
+            fi
             if [ "${STANDING:-0}" -gt 0 ]; then
               echo "::warning::Sandbox canary failed, but a real verdict already stands on $HEAD_SHA — not demoting it to failure (ledger L24)."
             else
               # failure, NOT neutral (neutral passes a required check) — an
               # unproven sandbox must block the merge, not wave it through.
+              TITLE='Reviewer sandbox verification failed'
+              [ "$EDIT_ERROR" = "0" ] || TITLE='Re-review after a description change did not complete: sandbox verification failed'
               gh api "repos/$REPO_FULL/check-runs" \
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
-                -f 'output[title]=Reviewer sandbox verification failed' \
+                -f "output[title]=$TITLE" \
                 -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories, directly and through file and directory symlinks (probe: a sentinel file outside them). Review skipped; no verdict issued. Fail closed.'
             fi
           fi
@@ -702,13 +743,12 @@ jobs:
           # never as the working directory whose project config the CLI loads.
           #
           # The prompt goes in on stdin, not as one argv argument: Linux caps a
-          # single argument at 128 KiB, and the prompt carries the PR body, so
-          # an oversized body could make every attempt fail to start. On an
-          # edit re-review that error would stand down in favour of the
-          # verdict already on this head (ledger L24) and leave an old approve
-          # standing for a description it never read. 2.1.355's -p reads the
-          # prompt from stdin when none is given as an argument ("Input must
-          # be provided either through stdin or as a prompt argument").
+          # single argument (and a single env string) at 128 KiB, and the
+          # prompt carries the PR body. Stdin alone is not the fix: the body
+          # must also stay out of every step's env, which is why the prepare
+          # step reads it from the event file. 2.1.355's -p reads the prompt
+          # from stdin when none is given as an argument ("Input must be
+          # provided either through stdin or as a prompt argument").
           CLAUDE_RC=1
           cd /tmp/cog-review/ctx
           for attempt in 1 2 3; do
@@ -778,6 +818,7 @@ jobs:
         if: always() && !cancelled() && steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true' && steps.canary.outputs.sandbox != 'fail'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_ACTION: ${{ github.event.action }}
         run: |
           set -euo pipefail
           MARKER='<!-- cog-review:v1'
@@ -864,7 +905,7 @@ jobs:
           #    have stopped the run; this keeps approve impossible regardless).
           if [ "$EVENT" = "APPROVE" ] || [ "$CONCLUSION" = "success" ]; then
             HOLD=()
-            GATE_PATHS='^(\.github/workflows/|\.github/actions/|scripts/ci/|\.github/pr-review-rubric\.md$|(\.github/|docs/)?CODEOWNERS$)'
+            GATE_PATHS='^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$)'
             NAMES=/tmp/cog-review/changed-files.z
             if [ ! -f "$NAMES" ]; then
               HOLD+=("the changed-file list is missing")
@@ -880,7 +921,7 @@ jobs:
                   GATE_HIT=1
                 fi
               done < "$NAMES"
-              [ "$GATE_HIT" = "0" ] || HOLD+=("it changes the review gate itself (workflows, scripts/ci, the rubric or CODEOWNERS)")
+              [ "$GATE_HIT" = "0" ] || HOLD+=("it changes the review gate or CI itself (.github/, scripts/ci/, .cog/workflows/ or CODEOWNERS)")
               [ "$BAD_NAME" = "0" ] || HOLD+=("a changed path could not be parsed")
             fi
             MODES=/tmp/cog-review/changed-modes.z
@@ -916,12 +957,30 @@ jobs:
           # Fail-closed is preserved: standing down requires an EXISTING
           # completed cog-review check on this head. When there is none, the
           # error verdict publishes exactly as before and blocks the merge.
+          # On an `edited` run it also requires that check to be blocking
+          # already (see EDIT_ERROR): otherwise a forced error, an oversized
+          # description say, would keep an old approve alive.
           if [ "$VERDICT" = "error" ]; then
             STANDING=$(bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh" "$REPO_FULL" "$HEAD_SHA" 2>/dev/null || echo 0)
+            # An edit re-review that errors must not leave an approve standing
+            # for a description it never read. On `edited`, stand down only when
+            # the latest cog-review check on this head already blocks; otherwise
+            # post the failure (EDIT_ERROR names why in the check).
+            EDIT_ERROR=0
+            if [ "$EVENT_ACTION" = "edited" ] && [ "${STANDING:-0}" -gt 0 ]; then
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+              if [ "$LATEST" != "failure" ]; then
+                STANDING=0
+                EDIT_ERROR=1
+              fi
+            fi
             if [ "${STANDING:-0}" -gt 0 ]; then
               echo "::warning::cog-review reviewer errored, but a real verdict already exists for $HEAD_SHA — standing down rather than demoting it to failure (ledger L24)."
               echo "cog-review verdict: error -> suppressed (a non-error verdict already stands on this head)"
               exit 0
+            fi
+            if [ "$EDIT_ERROR" = "1" ]; then
+              SUMMARY="The re-review after a description change did not complete, so the approval already on this head no longer stands for the edited description. Push a commit or edit the description again to retry. Reviewer output: ${SUMMARY}"
             fi
           fi
 

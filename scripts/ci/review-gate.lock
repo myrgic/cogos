@@ -1,0 +1,10 @@
+# review-gate.lock: sha256 of the canonical form of every privileged
+# pull_request job (the whole job: every step's name, if, env, with, run and
+# continue-on-error, plus the job's permissions, env, if and concurrency)
+# together with the workflow-level on, name, permissions, env, defaults and
+# concurrency. Lint fails on any mismatch. A change to the review gate must
+# regenerate this file ON PURPOSE, in the same PR, with
+#   python3 -I scripts/ci/check-review-gate-trust.py --write-lock
+# and this file lives under scripts/ci/, so such a PR is never approved by
+# the gate itself (the approve guard holds any change there).
+pr-review.yml:review-agent 5680e9005b0a5ed7434716067474129afa37b1afdda0df4ba0a995c434855ac1
