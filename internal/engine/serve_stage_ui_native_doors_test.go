@@ -259,6 +259,10 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 		if got := f.call(sess, "room_events", map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
 			t.Errorf("room_events(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
 		}
+		// read_presence is native (mcp_stage_presence.go): refused at the binding too.
+		if got := f.call(sess, "read_presence", map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Errorf("read_presence(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
+		}
 		if got := f.call(sess, "write_board", map[string]any{"binding_id": id, "op": "add", "board_rev": "x", "text": "t"}); got != stageErr(StageUnknownBinding(id), false) {
 			t.Errorf("write_board(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
 		}

@@ -20,6 +20,12 @@
 // visibility, never instead of it. A caller with no binding learns of no
 // archived room, and none is ever a private, unrecorded or guest-hidden one.
 //
+// Pages. offset skips that many rooms of the sorted list. The order is newest
+// activity first, ties by id, so it is the same on every call until a room's
+// activity changes: a room that gets a line between two pages moves to the
+// front, and the room before it on the page boundary is listed again. No other
+// room is skipped by that.
+//
 // It is a read: no binding is minted, slid or digested, no line or ledger
 // event is written.
 package engine
@@ -43,11 +49,14 @@ const stageListRoomsDescription = "List the stage rooms this connector may attac
 	"    only for the connector it was handed to). Archived rooms are left out. `include_archived` (default false)\n" +
 	"    adds an archived room only when this connector already holds a live binding the kernel minted for it on that\n" +
 	"    room (stage_sync on it answers archived) and the same rule admits the room; it cannot be attached until\n" +
-	"    unarchived. `limit` (default 50) is capped at 50.\n" +
-	"    Output JSON: {count, total, truncated, rooms: [{id, title, archived, bound, last_activity_ts}, ...]}.\n" +
+	"    unarchived. `limit` (default 50) is capped at 50; `offset` (default 0) skips that many\n" +
+	"    rooms: while `more` is true, call again with offset + count for the next page. A room that gets a line between\n" +
+	"    two calls moves to the front, so a later page can repeat a room, and the one that moved is at offset 0.\n" +
+	"    Output JSON: {count, total, truncated, offset, more, rooms: [{id, title, archived, bound, last_activity_ts}, ...]}.\n" +
 	"    `id` is what attach_room(room=...) takes; `bound` is true when this connector already holds a live binding\n" +
 	"    the kernel minted for it on the room (reuse it rather than attaching again); `last_activity_ts` is the newest\n" +
-	"    line's time in Unix seconds, null when the room has none. `total` counts every room listed before `limit`."
+	"    line's time in Unix seconds, null when the room has none. `total` counts every room listed before `limit`\n" +
+	"    and `offset`; `truncated` is true when this page is not all of them."
 
 // StageRoomListing is one room list_rooms reports.
 type StageRoomListing struct {
@@ -129,6 +138,7 @@ func (m *MCPServer) registerStageRoomTools() {
 			Properties: map[string]*jsonschema.Schema{
 				"include_archived": {Type: "boolean", Title: "Include Archived", Default: json.RawMessage("false")},
 				"limit":            {Type: "integer", Title: "Limit", Default: json.RawMessage(fmt.Sprint(stageListRoomsMax))},
+				"offset":           {Type: "integer", Title: "Offset", Default: json.RawMessage("0")},
 			},
 		},
 		OutputSchema: stageTextOutputSchema("list_rooms"),
@@ -137,12 +147,13 @@ func (m *MCPServer) registerStageRoomTools() {
 
 type stageListRoomsIn struct {
 	IncludeArchived bool
-	Limit           int
+	Limit, Offset   int
 }
 
 // stageListRoomsArgs is FastMCP's handling of list_rooms(include_archived:
-// bool = False, limit: int = 50), then `max(1, min(int(limit or 50), 50))`,
-// the way stage_sync reads its limit.
+// bool = False, limit: int = 50, offset: int = 0), then `max(1, min(int(limit
+// or 50), 50))`, the way stage_sync reads its limit, and offset as list_files
+// reads it (stageLaxOffset).
 func stageListRoomsArgs(raw json.RawMessage) (stageListRoomsIn, error) {
 	in := stageListRoomsIn{Limit: stageListRoomsMax}
 	args, err := stageArgObject(raw)
@@ -164,6 +175,11 @@ func stageListRoomsArgs(raw json.RawMessage) (stageListRoomsIn, error) {
 		}
 	}
 	in.Limit = max(1, min(in.Limit, stageListRoomsMax))
+	if o, ok := args["offset"]; ok {
+		if in.Offset, err = stageLaxOffset(o); err != nil {
+			return in, fmt.Errorf("offset: %v", err)
+		}
+	}
 	return in, nil
 }
 
@@ -190,9 +206,9 @@ func (m *MCPServer) stageListRoomsText(ctx context.Context, in stageListRoomsIn)
 		return a.PythonID < b.PythonID
 	})
 	total := len(rooms)
-	if len(rooms) > in.Limit {
-		rooms = rooms[:in.Limit]
-	}
+	start := min(in.Offset, total)
+	end := min(start+in.Limit, total)
+	rooms = rooms[start:end]
 	list := make([]pyObj, 0, len(rooms))
 	for _, r := range rooms {
 		var last any
@@ -204,7 +220,8 @@ func (m *MCPServer) stageListRoomsText(ctx context.Context, in stageListRoomsIn)
 			{"bound", r.Bound}, {"last_activity_ts", last},
 		})
 	}
-	out := pyObj{{"count", len(list)}, {"total", total}, {"truncated", total > len(list)}, {"rooms", list}}
+	out := pyObj{{"count", len(list)}, {"total", total}, {"truncated", total > len(list)},
+		{"offset", start}, {"more", end < total}, {"rooms", list}}
 	if receipt, ok := stageIRCPairingReceipt(ctx); ok {
 		out = append(out, pyKV{"irc_pairing_receipt", receipt})
 	}

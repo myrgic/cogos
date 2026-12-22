@@ -539,6 +539,30 @@ func (st *ConnectorBindingStore) LiveMintedRooms(caller ConnectorBindingCaller) 
 	return out
 }
 
+// LiveMintedSeats is every seat holding a live KB- binding on room, with the
+// newest last use among that seat's bindings there. A last use is a mint or a
+// Touch; after a restart it is the one the ledger last recorded, up to
+// connectorBindingTouchPersistEvery early. It is a read, and leaves
+// out imported CW- rows, as LiveMintedRooms.
+func (st *ConnectorBindingStore) LiveMintedSeats(room string) map[string]time.Time {
+	out := map[string]time.Time{}
+	if st == nil {
+		return out
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := st.now()
+	for _, b := range st.byHash {
+		if !b.Minted || b.Room != room || b.expired(now) {
+			continue
+		}
+		if at, ok := out[b.Seat]; !ok || b.LastUsedAt.After(at) {
+			out[b.Seat] = b.LastUsedAt
+		}
+	}
+	return out
+}
+
 // Len returns the number of rows held, expired ones included.
 func (st *ConnectorBindingStore) Len() int {
 	st.mu.RLock()
