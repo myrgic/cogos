@@ -63,8 +63,10 @@ type GitHubInput struct {
 	CheckRunsComplete bool
 	// ReviewsComplete says Reviews holds every review on the pull request.
 	ReviewsComplete bool
-	// Model is the reviewer model the gate is configured with
-	// (vars.COG_REVIEW_MODEL). The gate's own output does not name it.
+	// Model is the effective reviewer model of the gate run: the value of
+	// vars.COG_REVIEW_MODEL, or the gate's default claude-sonnet-5-5 when
+	// that variable is unset (pr-review.yml's COG_REVIEW_MODEL line). The
+	// gate's own output does not name it, so the caller supplies it.
 	Model string
 	// AuthorFamily is the model family that wrote the change, if known.
 	AuthorFamily string
@@ -182,18 +184,16 @@ func latestCheck(runs []CheckRun, head string) (CheckRun, bool) {
 	return best, found
 }
 
-// latestReview picks the newest github-actions[bot] review pinned to head.
-// On equal submission times the later item in input order wins.
+// latestReview picks the newest github-actions[bot] review pinned to head,
+// whatever its state. A DISMISSED (or any other) state is kept, not skipped:
+// dismissing the newest approval must not let an older one stand in for it,
+// and sameRun pairs no such state with a check. On equal submission times
+// the later item in input order wins.
 func latestReview(reviews []Review, head string) (Review, bool) {
 	var best Review
 	found := false
 	for _, r := range reviews {
 		if r.User.Login != CogReviewAuthor || NormalizeHead(r.CommitID) != head {
-			continue
-		}
-		switch r.State {
-		case "APPROVED", "CHANGES_REQUESTED", "COMMENTED":
-		default:
 			continue
 		}
 		if !found || !r.SubmittedAt.Before(best.SubmittedAt) {

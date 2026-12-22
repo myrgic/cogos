@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -73,6 +74,9 @@ func TestValidateRefusesMalformed(t *testing.T) {
 		"provenance":       func(r *Record) { r.Provenance = "trust-me" },
 		"source":           func(r *Record) { r.Source = "slack" },
 		"no harness":       func(r *Record) { r.Harness = "" },
+		"blank harness":    func(r *Record) { r.Harness = " \t" },
+		"no runner":        func(r *Record) { r.Runner = "" },
+		"blank runner":     func(r *Record) { r.Runner = "  " },
 		"no scope":         func(r *Record) { r.Scope = "" },
 		"no time":          func(r *Record) { r.At = time.Time{} },
 		"unnamed reviewer": func(r *Record) { r.Model = " " },
@@ -213,6 +217,7 @@ func TestFromLocalRefuses(t *testing.T) {
 		"no evidence":  []byte(strings.Replace(string(mustJSON(t, base)), `"evidence":[],`, ``, 1)),
 		"unrated":      mustJSON(t, func() Record { r := base; r.Evidence = []Finding{{Issue: "x"}}; return r }()),
 		"bad head":     mustJSON(t, func() Record { r := base; r.Head = "deadbeef"; return r }()),
+		"upper head":   mustJSON(t, func() Record { r := base; r.Head = strings.ToUpper(headA); return r }()),
 		"trailing }":   append(mustJSON(t, base), '}'),
 		"trailing ]]":  append(mustJSON(t, base), []byte("]]")...),
 		"duplicate key": []byte(strings.Replace(string(mustJSON(t, base)), `"verdict":"APPROVE"`,
@@ -427,6 +432,39 @@ func TestFromGitHubFreshnessUsesOlderTime(t *testing.T) {
 	}
 }
 
+// The live gate run for one head set the review's submitted_at and the
+// check's completed_at to the same second; that pair must approve.
+func TestFromGitHubEqualReviewAndCheckTimes(t *testing.T) {
+	at := time.Date(2026, 12, 22, 4, 30, 47, 0, time.UTC)
+	r := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("success", headA, at)},
+		Reviews: []Review{review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))}, Model: model}))
+	if r.Verdict != Approve || r.Provenance != FromReviewer || !r.At.Equal(at) {
+		t.Fatalf("got %s/%s at %v", r.Verdict, r.Provenance, r.At)
+	}
+}
+
+// Run 0 approved; a re-run approved again two minutes later and that newer
+// approval was dismissed. The older approval must not pair with the newer
+// check.
+func TestFromGitHubDismissedNewestReviewDenies(t *testing.T) {
+	t0 := now.Add(-20 * time.Minute)
+	t1 := t0.Add(2 * time.Minute)
+	in := complete(GitHubInput{Head: headA,
+		CheckRuns: []CheckRun{check("success", headA, t0.Add(time.Second)), check("success", headA, t1.Add(time.Second))},
+		Reviews: []Review{
+			review("APPROVED", headA, CogReviewAuthor, t0, marker("approve", headA)),
+			review("DISMISSED", headA, CogReviewAuthor, t1, marker("approve", headA)),
+		}, Model: model})
+	r := FromGitHub(in)
+	if r.Verdict != Comment || r.Provenance != Unreviewed || Passes(r, headA, time.Hour, now) {
+		t.Fatalf("a dismissed newest approval let an older one pass: %s/%s", r.Verdict, r.Provenance)
+	}
+	in.Reviews[1].State = "APPROVED"
+	if FromGitHub(in).Verdict != Approve {
+		t.Fatal("control: the re-run's approval did not approve")
+	}
+}
+
 func TestFromGitHubTiesPreferLaterItem(t *testing.T) {
 	at := now.Add(-10 * time.Minute)
 	r := FromGitHub(complete(GitHubInput{Head: headA,
@@ -487,6 +525,26 @@ func TestCompare(t *testing.T) {
 	if c := Compare(headA, []Record{other, ghB}, time.Hour, now); c.Agree {
 		t.Fatal("records on another head agreed")
 	}
+	denial := localRecord()
+	denial.Verdict = RequestChanges
+	bogus := localRecord()
+	bogus.Source = "slack"
+	bogus.Verdict = RequestChanges
+	if c := Compare(headA, []Record{denial, bogus}, time.Hour, now); c.Agree || c.Reason == "" {
+		t.Fatalf("a bogus source counted: %+v", c)
+	}
+	unreviewed := FromGitHub(complete(GitHubInput{Head: headA, Model: model}))
+	if unreviewed.Provenance != Unreviewed || unreviewed.Validate() != nil {
+		t.Fatalf("fixture: %+v", unreviewed)
+	}
+	if c := Compare(headA, []Record{denial, unreviewed}, time.Hour, now); c.Agree || c.Reason == "" {
+		t.Fatalf("an unreviewed record agreed with a denial: %+v", c)
+	}
+	ghDenial := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("failure", headA, at)},
+		Reviews: []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))}, Model: model}))
+	if c := Compare(headA, []Record{denial, ghDenial}, time.Hour, now); !c.Agree {
+		t.Fatalf("control: two reviewed denials did not agree: %+v", c)
+	}
 }
 
 func TestWriteShadow(t *testing.T) {
@@ -522,6 +580,22 @@ func TestWriteShadow(t *testing.T) {
 	entries, _ := os.ReadDir(filepath.Join(root, ".cog", "reviews-shadow"))
 	if len(entries) != 1 {
 		t.Fatalf("store holds %d entries, want 1 (no temp files left)", len(entries))
+	}
+}
+
+func TestMissingDirs(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b", "c")
+	got := missingDirs(dir)
+	want := []string{dir, filepath.Join(root, "a", "b"), filepath.Join(root, "a")}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("missingDirs = %q, want %q", got, want)
+	}
+	if got := missingDirs(root); len(got) != 0 {
+		t.Fatalf("existing dir: %q", got)
+	}
+	if _, err := WriteShadow(root, localRecord()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -573,6 +647,15 @@ func TestWorkflowRefusesLiveDelivery(t *testing.T) {
 		"when malformed":     strings.Replace(string(src), `when     = "combine.flagged"`, `when     = "combine"`, 1),
 		"unknown reviewer":   strings.Replace(string(src), `reviewer = "opus"`, `reviewer = "gpt"`, 1),
 		"empty reviewer tok": strings.Replace(string(src), `reviewer = "sonnet|local"`, `reviewer = "sonnet||local"`, 1),
+		"second workflow":    string(src) + "\nworkflow \"other\" {\n}\n",
+		"two labels":         strings.Replace(string(src), `workflow "blind-review" {`, `workflow "blind-review" "extra" {`, 1),
+		"no label":           strings.Replace(string(src), `workflow "blind-review" {`, `workflow {`, 1),
+		"unknown when field": strings.Replace(string(src), `when     = "combine.flagged"`, `when     = "combine.passed"`, 1),
+		"unknown require":    strings.Replace(string(src), `require = ["git",`, `require = ["docker",`, 1),
+		"unknown require rv": strings.Replace(string(src), `"reviewer:sonnet|local"`, `"reviewer:sonnet|gpt"`, 1),
+		"unknown event":      strings.Replace(string(src), `"pr.opened"`, `"pr.merged"`, 1),
+		"version 2":          strings.Replace(string(src), `version = 1`, `version = 2`, 1),
+		"no reviewer step":   regexp.MustCompile(`(?m)^\s*reviewer\s*=.*\n`).ReplaceAllString(string(src), ""),
 	}
 	dir := t.TempDir()
 	for name, s := range mutants {

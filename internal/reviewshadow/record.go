@@ -143,8 +143,11 @@ func (r Record) Validate() error {
 	if !provenances[r.Provenance] {
 		errs = append(errs, fmt.Errorf("unknown provenance %q", r.Provenance))
 	}
-	if r.Harness == "" {
+	if strings.TrimSpace(r.Harness) == "" {
 		errs = append(errs, errors.New("harness is empty"))
+	}
+	if strings.TrimSpace(r.Runner) == "" {
+		errs = append(errs, errors.New("runner is empty"))
 	}
 	if r.Scope == "" {
 		errs = append(errs, errors.New("scope is empty"))
@@ -220,6 +223,11 @@ func FromLocal(raw []byte) (Record, error) {
 	}
 	if r.Evidence == nil {
 		return Record{}, errors.New("reviewshadow: local record: evidence is missing")
+	}
+	// Validate the record as written, before Normalize can tidy it (an
+	// uppercase head, say), and again after.
+	if err := r.Validate(); err != nil {
+		return Record{}, fmt.Errorf("reviewshadow: local record: %w", err)
 	}
 	r = r.Normalize()
 	if err := r.Validate(); err != nil {
