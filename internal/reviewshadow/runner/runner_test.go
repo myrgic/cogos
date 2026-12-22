@@ -230,7 +230,12 @@ func jobsJSON(jobs ...map[string]any) string {
 }
 
 func workflowRunJSON(id int, path, event string, suite int) map[string]any {
-	return map[string]any{"id": id, "path": path, "event": event, "head_sha": headSHA, "check_suite_id": suite}
+	return map[string]any{"id": id, "path": path, "event": event, "head_sha": headSHA, "check_suite_id": suite,
+		"pull_requests": []any{map[string]any{"number": prNum, "base": map[string]any{"ref": "main", "sha": baseSHA}}}}
+}
+
+func comparePath(branch string) string {
+	return fmt.Sprintf("/repos/%s/compare/%s...%s?per_page=1", repo, branch, baseSHA)
 }
 
 func repoFile(name string) []byte {
@@ -261,6 +266,7 @@ func approvedAPI() *fakeAPI {
 			jobsPath(ciRunID, 1):                  {body: jobsJSON(jobJSON(11, 1, "build", "completed", "success"))},
 			filesPath(1):                          {body: filesJSON("x.go", "x_test.go")},
 			"/repos/" + repo:                      {body: `{"default_branch":"main"}`},
+			comparePath("main"):                   {body: `{"status":"behind"}`},
 			contentsPath(WorkflowFile, baseSHA):   {body: contentsJSON(WorkflowFile, repoFile(WorkflowFile))},
 			contentsPath(CIWorkflowFile, baseSHA): {body: contentsJSON(CIWorkflowFile, []byte(testCI))},
 		},
@@ -716,10 +722,17 @@ func TestGates(t *testing.T) {
 	run := func(id int64, name, status, conclusion string) CheckRun {
 		return runIn(id, 1, ciApp, name, status, conclusion)
 	}
+	ours := RunPR{Number: prNum}
+	ours.Base.Ref = "main"
 	wfRun := func(id, suite int64, path, event string) WorkflowRun {
-		return WorkflowRun{ID: id, Path: path, Event: event, HeadSHA: headSHA, CheckSuiteID: suite}
+		return WorkflowRun{ID: id, Path: path, Event: event, HeadSHA: headSHA, CheckSuiteID: suite, PullRequests: []RunPR{ours}}
 	}
-	ciRun := []WorkflowRun{wfRun(50, 2, CIWorkflowFile, "push"), wfRun(51, 1, CIWorkflowFile, "pull_request")}
+	// Suite 1 is the ci.yml pull_request run's, 2 its push run's, 4 the
+	// live gate's pr-review.yml run's.
+	ciRun := []WorkflowRun{wfRun(50, 2, CIWorkflowFile, "push"), wfRun(51, 1, CIWorkflowFile, "pull_request"), wfRun(60, 4, LiveGateWorkflowFile, "pull_request")}
+	gate := func(id int64, name, conclusion string) CheckRun {
+		return runIn(id, 4, ciApp, name, "completed", conclusion)
+	}
 	sev := func(fs []reviewshadow.Finding) string {
 		var s []string
 		for _, f := range fs {
@@ -756,13 +769,52 @@ func TestGates(t *testing.T) {
 		want     string
 	}{
 		"green":         {head(run(1, "build", "completed", "success"), run(2, "x", "completed", "skipped")), true, build, ""},
-		"only the gate": {head(run(1, reviewshadow.CogReviewCheck, "completed", "success"), run(2, "review-agent", "completed", "success")), true, build, "blocking"},
+		"only the gate": {head(gate(1, reviewshadow.CogReviewCheck, "success"), gate(2, "review-agent", "success")), true, build, "blocking"},
 		"only the live gate's three checks": {head(
-			runIn(1, 1, reviewshadow.CogReviewApp, reviewshadow.CogReviewCheck, "completed", "success"),
-			run(2, "review-agent", "completed", "success"), run(3, "mechanical", "completed", "success")), true, build, "blocking"},
+			gate(1, reviewshadow.CogReviewCheck, "success"), gate(2, "review-agent", "success"), gate(3, "mechanical", "success")), true, build, "blocking"},
 		"the live gate's failures are not CI": {head(run(1, "build", "completed", "success"),
-			runIn(2, 1, reviewshadow.CogReviewApp, reviewshadow.CogReviewCheck, "completed", "failure"),
-			run(3, "review-agent", "completed", "failure"), run(4, "mechanical", "completed", "failure")), true, build, ""},
+			gate(2, reviewshadow.CogReviewCheck, "failure"), gate(3, "review-agent", "failure"), gate(4, "mechanical", "failure"),
+			// The API-written verdict check may sit in a suite no run names.
+			runIn(5, 99, ciApp, reviewshadow.CogReviewCheck, "completed", "failure")), true, build, ""},
+		// A check that only shares a live-gate name is judged (the reviewer's
+		// probe: a failing third-party "mechanical").
+		"third-party mechanical fails":                     {head(run(1, "build", "completed", "success"), runIn(2, 8, "some-app", "mechanical", "completed", "failure")), true, build, "major"},
+		"third-party mechanical in the gate's suite fails": {head(run(1, "build", "completed", "success"), runIn(2, 4, "some-app", "mechanical", "completed", "failure")), true, build, "major"},
+		"third-party cog-review fails":                     {head(run(1, "build", "completed", "success"), runIn(2, 99, "some-app", reviewshadow.CogReviewCheck, "completed", "failure")), true, build, "major"},
+		"another workflow's mechanical fails":              {head(run(1, "build", "completed", "success"), runIn(2, 2, ciApp, "mechanical", "completed", "failure")), true, build, "major"},
+		"another workflow's cog-review fails":              {head(run(1, "build", "completed", "success"), runIn(2, 2, ciApp, reviewshadow.CogReviewCheck, "completed", "failure")), true, build, "major"},
+		// The ci.yml run must be tied to this pull request against the
+		// default branch (the reviewer's probe).
+		"ci run of another pull request and base": {func() PR {
+			p := head(run(1, "build", "completed", "success"))
+			r := wfRun(51, 1, CIWorkflowFile, "pull_request")
+			evil := RunPR{Number: 999}
+			evil.Base.Ref = "evil"
+			r.PullRequests = []RunPR{evil}
+			p.HeadWorkflowRuns = []WorkflowRun{r}
+			return p
+		}(), true, build, "blocking"},
+		"ci run tied to no pull request": {func() PR {
+			p := head(run(1, "build", "completed", "success"))
+			r := wfRun(51, 1, CIWorkflowFile, "pull_request")
+			r.PullRequests = []RunPR{}
+			p.HeadWorkflowRuns = []WorkflowRun{r}
+			return p
+		}(), true, build, "blocking"},
+		"ci run of another pull request against the default branch": {func() PR {
+			p := head(run(1, "build", "completed", "success"))
+			r := wfRun(51, 1, CIWorkflowFile, "pull_request")
+			r.PullRequests[0].Number = prNum + 1
+			p.HeadWorkflowRuns = []WorkflowRun{r}
+			return p
+		}(), true, build, "blocking"},
+		"ci run for this pull request against another base": {func() PR {
+			p := head(run(1, "build", "completed", "success"))
+			r := wfRun(51, 1, CIWorkflowFile, "pull_request")
+			r.PullRequests[0].Base.Ref = "release"
+			p.HeadWorkflowRuns = []WorkflowRun{r}
+			return p
+		}(), true, build, "blocking"},
 		"a required check is missing": {head(run(1, "build", "completed", "success")), true, []RequiredCheck{{Name: "build"}, {Name: "test"}}, "blocking"},
 		"no required list":            {head(run(1, "build", "completed", "success")), true, nil, "blocking"},
 		"another app's build":         {head(runIn(1, 1, "some-app", "build", "completed", "success")), true, build, "blocking"},
@@ -827,6 +879,9 @@ func TestGates(t *testing.T) {
 		"base list unreadable":                             {withBase(head(run(1, "build", "completed", "failure")), false, run(1, "build", "completed", "failure")), true, build, "major"},
 	}
 	for name, c := range cases {
+		if c.pr.Number == 0 {
+			c.pr.Number, c.pr.DefaultBranch = prNum, "main"
+		}
 		if got := sev(gates(c.pr, c.baseline, c.required)); got != c.want {
 			t.Errorf("%s: severities %q, want %q (%v)", name, got, c.want, gates(c.pr, c.baseline, c.required))
 		}
@@ -864,8 +919,9 @@ func TestCIChecksReadsTheRepoWorkflow(t *testing.T) {
 	for _, c := range runs {
 		jobs = append(jobs, Job{ID: c.ID, RunID: 1, RunAttempt: 1, Name: c.Name, Status: c.Status, Conclusion: c.Conclusion})
 	}
-	ci := WorkflowRun{ID: 1, Path: CIWorkflowFile, Event: "pull_request", HeadSHA: headSHA, CheckSuiteID: 1}
-	pr := PR{HeadSHA: headSHA, HeadCheckRunsComplete: true, HeadCheckRuns: runs, HeadWorkflowRunsComplete: true,
+	ci := WorkflowRun{ID: 1, Path: CIWorkflowFile, Event: "pull_request", HeadSHA: headSHA, CheckSuiteID: 1, PullRequests: []RunPR{{Number: prNum}}}
+	ci.PullRequests[0].Base.Ref = "main"
+	pr := PR{Number: prNum, DefaultBranch: "main", HeadSHA: headSHA, HeadCheckRunsComplete: true, HeadCheckRuns: runs, HeadWorkflowRunsComplete: true,
 		HeadWorkflowRuns: []WorkflowRun{ci}, CIRun: &ci, CIJobs: jobs, CIJobsComplete: true}
 	if fs := gates(pr, true, got); len(fs) != 0 {
 		t.Fatalf("the names GitHub reports for ci.yml do not satisfy it: %+v", fs)
@@ -885,7 +941,7 @@ func TestCIChecksReadsTheRepoWorkflow(t *testing.T) {
 			t.Errorf("%s: accepted, checks %v", name, got)
 		}
 	}
-	got, err = ParseCIChecks([]byte("jobs:\n  a:\n    name: Alpha\n  b:\n    runs-on: x\n  c:\n    uses: o/r/.github/workflows/x.yml@main\n"), "named.yml")
+	got, err = ParseCIChecks([]byte("on: pull_request\njobs:\n  a:\n    name: Alpha\n  b:\n    runs-on: x\n  c:\n    uses: o/r/.github/workflows/x.yml@main\n"), "named.yml")
 	if err != nil || fmt.Sprint(got) != "[Alpha b c / *]" {
 		t.Fatalf("named jobs: %v %v", got, err)
 	}
@@ -900,16 +956,24 @@ func TestMechanical(t *testing.T) {
 		files       []PRFile
 		want        string
 	}{
-		"clean":         {goalTitle, theDiff, []file{f("x.go"), f("x_test.go")}, ""},
-		"bad title":     {"Add stuff", theDiff, []file{f("x.go"), f("x_test.go")}, "major"},
-		"empty diff":    {goalTitle, "", nil, "major"},
-		"no tests":      {goalTitle, goOnly, []file{f("x.go")}, "minor"},
-		"docs only":     {"docs: words", "diff --git a/README.md b/README.md\n", []file{f("README.md")}, ""},
-		"scope, bang":   {"feat(review/x)!: y", theDiff, []file{f("x.go"), f("x_test.go")}, ""},
-		"ci changed":    {"ci: x", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n", []file{f(".github/workflows/ci.yml")}, "blocking"},
-		"ci renamed":    {"ci: x", "diff --git a/.github/workflows/ci.yml b/ci-old.yml\n", []file{{Filename: "ci-old.yml", PreviousFilename: ".github/workflows/ci.yml", Status: "renamed"}}, "blocking"},
-		"new workflow":  {"ci: x", "diff --git a/.github/workflows/mine.yml b/.github/workflows/mine.yml\n", []file{f(".github/workflows/mine.yml")}, "blocking"},
-		"other .github": {"docs: x", "diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS\n", []file{f(".github/CODEOWNERS")}, ""},
+		"clean":                         {goalTitle, theDiff, []file{f("x.go"), f("x_test.go")}, ""},
+		"bad title":                     {"Add stuff", theDiff, []file{f("x.go"), f("x_test.go")}, "major"},
+		"empty diff":                    {goalTitle, "", nil, "major"},
+		"no tests":                      {goalTitle, goOnly, []file{f("x.go")}, "minor"},
+		"docs only":                     {"docs: words", "diff --git a/README.md b/README.md\n", []file{f("README.md")}, ""},
+		"scope, bang":                   {"feat(review/x)!: y", theDiff, []file{f("x.go"), f("x_test.go")}, ""},
+		"ci changed":                    {"ci: x", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n", []file{f(".github/workflows/ci.yml")}, "blocking"},
+		"ci renamed":                    {"ci: x", "diff --git a/.github/workflows/ci.yml b/ci-old.yml\n", []file{{Filename: "ci-old.yml", PreviousFilename: ".github/workflows/ci.yml", Status: "renamed"}}, "blocking"},
+		"new workflow":                  {"ci: x", "diff --git a/.github/workflows/mine.yml b/.github/workflows/mine.yml\n", []file{f(".github/workflows/mine.yml")}, "blocking"},
+		"other .github":                 {"docs: x", "diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS\n", []file{f(".github/CODEOWNERS")}, "blocking"},
+		"ci script":                     {"ci: x", "diff --git a/scripts/ci/check.sh b/scripts/ci/check.sh\n", []file{f("scripts/ci/check.sh")}, "blocking"},
+		"other script":                  {"chore: x", "diff --git a/scripts/other.sh b/scripts/other.sh\n", []file{f("scripts/other.sh")}, ""},
+		"scripts/cix is not scripts/ci": {"chore: x", "diff --git a/scripts/cix/a b/scripts/cix/a\n", []file{f("scripts/cix/a")}, ""},
+		// A plain diff header names a workflow the files list lacks (the
+		// reviewer's probe).
+		"workflow only in a plain header": {"ci: x", "diff --git a/.github/workflows/x.yml b/.github/workflows/x.yml\n", []file{f("x.md")}, "blocking"},
+		"workflow only in the a/ side":    {"ci: x", "diff --git a/.github/workflows/x.yml b/x.yml\n", []file{f("x.yml")}, "blocking"},
+		"workflow only in the b/ side":    {"ci: x", "diff --git a/x.yml b/.github/workflows/x.yml\n", []file{f("x.yml")}, "blocking"},
 		// The files API names the path even when the diff header hides it.
 		"workflow only in the files list": {"ci: x", "diff --git a/x b/x\n", []file{f(".github/workflows/é.yml")}, "blocking"},
 		// A quoted header counts as a workflow change even when the files
@@ -1223,6 +1287,7 @@ func TestRunRecordsTheBase(t *testing.T) {
 	a, b := approving(), approving()
 	api := approvedAPI()
 	api.pages["/repos/"+repo] = page{body: `{"default_branch":"trunk"}`}
+	api.pages[comparePath("trunk")] = page{body: `{"status":"identical"}`}
 	res, err = Run(context.Background(), api, options(t, t.TempDir(), a, b))
 	if err != nil {
 		t.Fatal(err)
@@ -1289,5 +1354,60 @@ func TestFetchJobs(t *testing.T) {
 	}
 	if res.Local.Verdict == reviewshadow.Approve {
 		t.Fatal("a required job that was skipped approved")
+	}
+}
+
+// A base commit off the default branch means the rules read at it were never
+// merged there, so nothing is reviewed; a compare status the runner does not
+// know is an error.
+func TestRunNeedsTheBaseOnTheDefaultBranch(t *testing.T) {
+	for status, wantErr := range map[string]bool{"diverged": false, "ahead": false, "weird": true} {
+		a, b := approving(), approving()
+		api := approvedAPI()
+		api.pages[comparePath("main")] = page{body: fmt.Sprintf(`{"status":%q}`, status)}
+		res, err := Run(context.Background(), api, options(t, t.TempDir(), a, b))
+		if wantErr {
+			if err == nil {
+				t.Fatalf("%s: a compare status the runner does not know passed", status)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", status, err)
+		}
+		if len(a.got)+len(b.got) != 0 || res.Local.Provenance != reviewshadow.Unreviewed || !hasFinding(res.Local, "not on the default branch") {
+			t.Fatalf("%s: a base off the default branch was reviewed: %s/%s %+v", status, res.Local.Verdict, res.Local.Provenance, res.Local.Evidence)
+		}
+	}
+}
+
+// A required job whose condition plainly skips pull requests is refused when
+// ci.yml is read, and so is a workflow that never runs on pull requests.
+func TestParseCIChecksRefusesJobsThatNeverRunOnPullRequests(t *testing.T) {
+	job := func(on, cond string) []byte {
+		return []byte("on: " + on + "\njobs:\n  a:\n    runs-on: x\n    if: " + cond + "\n")
+	}
+	for name, src := range map[string][]byte{
+		"push only":             job("push", "true"),
+		"event is push":         job("[push, pull_request]", "github.event_name == 'push'"),
+		"event is push, braces": job("[push, pull_request]", "${{ github.event_name == \"push\" }}"),
+		"not a pull request":    job("[push, pull_request]", "github.event_name != 'pull_request'"),
+		"false":                 job("pull_request", "false"),
+		"false string":          job("pull_request", "'false'"),
+		"event map without pr":  []byte("on:\n  push:\n    branches: [main]\njobs:\n  a:\n    runs-on: x\n"),
+	} {
+		if got, err := ParseCIChecks(src, "ci.yml"); err == nil {
+			t.Errorf("%s: parsed as %v", name, got)
+		}
+	}
+	for name, src := range map[string][]byte{
+		"event is pull request": job("[push, pull_request]", "github.event_name == 'pull_request'"),
+		"push or pull request":  job("[push, pull_request]", "github.event_name == 'push' || github.event_name == 'pull_request'"),
+		"other condition":       job("pull_request", "github.actor != 'bot'"),
+		"event map":             []byte("on:\n  pull_request:\n    branches: [main]\njobs:\n  a:\n    runs-on: x\n"),
+	} {
+		if _, err := ParseCIChecks(src, "ci.yml"); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

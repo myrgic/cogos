@@ -16,10 +16,25 @@ import (
 // .github/workflows/pr-review.yml's mechanical job states it.
 var conventionalTitle = regexp.MustCompile(`^(feat|fix|docs|ci|chore|refactor|perf|test|build|style|revert)(\([a-z0-9._/-]+\))?!?: .+`)
 
-// oddDiffHeaders reports whether any "diff --git" header is not the plain
-// form "diff --git a/<x> b/<x>": git quotes a path holding a quote, a tab,
-// a backslash or non-ASCII, and such a header cannot be read safely here.
-func oddDiffHeaders(diff string) bool {
+// ciControlled are the path prefixes that hold CI behaviour gates relies
+// on: the GitHub workflows and their configuration, and the CI scripts.
+var ciControlled = []string{".github/", "scripts/ci/"}
+
+// touchesCI reports whether path lies under ciControlled.
+func touchesCI(path string) bool {
+	for _, p := range ciControlled {
+		if strings.HasPrefix(path, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// diffHeadersTouchCI reports whether any "diff --git" header names a path
+// under ciControlled, or is not the plain form "diff --git a/<x> b/<y>":
+// git quotes a path holding a quote, a tab, a backslash or non-ASCII, and
+// such a header cannot be read safely here, so it counts as touching CI.
+func diffHeadersTouchCI(diff string) bool {
 	for _, line := range strings.Split(diff, "\n") {
 		rest, ok := strings.CutPrefix(line, "diff --git ")
 		if !ok {
@@ -33,12 +48,18 @@ func oddDiffHeaders(diff string) bool {
 				return true
 			}
 		}
+		// Either side, read both ways a path holding " b/" could split.
+		if touchesCI(rest[2:]) {
+			return true
+		}
+		for _, p := range ciControlled {
+			if strings.Contains(rest, " b/"+p) {
+				return true
+			}
+		}
 	}
 	return false
 }
-
-// workflowsDir holds the repository's GitHub Actions workflows.
-const workflowsDir = ".github/workflows/"
 
 // CompareFileLimit is the file count at which GitHub's compare API may
 // leave files out of a diff. A pull request at or above it is not reviewed.
@@ -64,6 +85,8 @@ func unreviewable(pr PR, in BlindInput, maxDiff int) string {
 	switch {
 	case pr.BaseRef == "" || pr.BaseRef != pr.DefaultBranch:
 		return fmt.Sprintf("the pull request targets %q, not the default branch %q, so the workflow and CI rules read at its base were chosen by its author", pr.BaseRef, pr.DefaultBranch)
+	case !pr.BaseOnDefault:
+		return fmt.Sprintf("the base commit %s is not on the default branch %q, so the rules read at it were not merged there", pr.BaseSHA, pr.DefaultBranch)
 	case len(pr.Diff) > maxDiff:
 		return fmt.Sprintf("diff is %d bytes, over the %d byte cap; a blind review of part of it would claim coverage it did not have", len(pr.Diff), maxDiff)
 	case pr.ChangedFiles < 0:
@@ -90,11 +113,15 @@ func unreviewable(pr PR, in BlindInput, maxDiff int) string {
 //     a minor finding, which does not block.
 //   - An empty diff gives a blind reviewer nothing to judge: a major
 //     finding.
-//   - A change under .github/workflows/ changes the CI that gates judges
-//     (pull_request runs use the head's workflow files), so the shadow
+//   - A change under .github/ or scripts/ci/ changes the CI that gates
+//     judges (pull_request runs use the workflow files and scripts of the
+//     merge commit, so the pull request's own versions), so the shadow
 //     verdict cannot stand on it: a blocking finding. The paths come from
-//     the pull request files API (old and new path of a rename); a diff
-//     header that is quoted or cannot be parsed counts as such a change.
+//     the pull request files API (old and new path of a rename) and from
+//     the diff headers; a header that is quoted or cannot be parsed counts
+//     as such a change. Other files CI runs that the pull request controls
+//     (the Makefile, other scripts, the linter config) are left to the
+//     blind reviewers.
 //   - A files list that is incomplete is a blocking finding.
 func mechanical(pr PR) []reviewshadow.Finding {
 	out := []reviewshadow.Finding{}
@@ -107,12 +134,12 @@ func mechanical(pr PR) []reviewshadow.Finding {
 	if strings.TrimSpace(pr.Diff) == "" || len(pr.Files) == 0 {
 		out = append(out, reviewshadow.Finding{Issue: "mechanical: the diff is empty", Severity: "major"})
 	}
-	touches := oddDiffHeaders(pr.Diff)
+	touches := diffHeadersTouchCI(pr.Diff)
 	for _, f := range pr.Files {
-		touches = touches || strings.HasPrefix(f.Filename, workflowsDir) || strings.HasPrefix(f.PreviousFilename, workflowsDir)
+		touches = touches || touchesCI(f.Filename) || touchesCI(f.PreviousFilename)
 	}
 	if touches {
-		out = append(out, reviewshadow.Finding{Issue: "mechanical: the change touches " + workflowsDir + " (or a diff header could not be read), so its own CI cannot vouch for it", Severity: "blocking"})
+		out = append(out, reviewshadow.Finding{Issue: "mechanical: the change touches " + strings.Join(ciControlled, " or ") + " (or a diff header could not be read), so its own CI cannot vouch for it", Severity: "blocking"})
 	}
 	goSrc, goTest := false, false
 	for _, f := range pr.Files {
@@ -129,11 +156,36 @@ func mechanical(pr PR) []reviewshadow.Finding {
 	return out
 }
 
-// excludedChecks are the live gate's own check runs (pr-review.yml's
-// cog-review verdict check and its review-agent and mechanical jobs). gates
-// never reads them: the local verdict must not lean on the verdict it is
-// compared with, and they must not count as CI having run.
+// excludedChecks are the names of the live gate's own check runs
+// (pr-review.yml's cog-review verdict check and its review-agent and
+// mechanical jobs). gates does not read them, so the local verdict does not
+// lean on the verdict it is compared with and they do not count as CI; see
+// liveGateCheck for which runs under these names are the live gate's.
 var excludedChecks = map[string]bool{reviewshadow.CogReviewCheck: true, "review-agent": true, "mechanical": true}
+
+// liveGateCheck reports whether a check run is the live gate's own: a
+// github-actions check under one of excludedChecks' names in the check
+// suite of a pr-review.yml run on the head. The cog-review verdict check is
+// written through the API, so it may sit in a suite no workflow run names;
+// a github-actions cog-review check outside any other workflow run's suite
+// counts as the live gate's too. Any other same-named check (another app,
+// another workflow's suite) is judged like any other check.
+func liveGateCheck(pr PR, c CheckRun) bool {
+	if !excludedChecks[c.Name] || c.App.Slug != ciApp {
+		return false
+	}
+	other := false
+	for _, r := range pr.HeadWorkflowRuns {
+		if r.CheckSuiteID != c.CheckSuite.ID {
+			continue
+		}
+		if r.Path == LiveGateWorkflowFile {
+			return true
+		}
+		other = true
+	}
+	return c.Name == reviewshadow.CogReviewCheck && !other
+}
 
 // ciApp is the app whose check runs count as CI.
 const ciApp = "github-actions"
@@ -153,13 +205,13 @@ type checkKey struct {
 	name  string
 }
 
-// latestByKey keeps, for each (app, check suite, name) outside
-// excludedChecks, the run with the highest id (GitHub ids grow, so that is
-// the newest rerun).
-func latestByKey(runs []CheckRun) map[checkKey]CheckRun {
+// latestByKey keeps, for each (app, check suite, name), the run with the
+// highest id (GitHub ids grow, so that is the newest rerun), leaving out the
+// live gate's own checks.
+func latestByKey(pr PR) map[checkKey]CheckRun {
 	out := map[checkKey]CheckRun{}
-	for _, c := range runs {
-		if excludedChecks[c.Name] {
+	for _, c := range pr.HeadCheckRuns {
+		if liveGateCheck(pr, c) {
 			continue
 		}
 		k := checkKey{app: c.App.Slug, suite: c.CheckSuite.ID, name: c.Name}
@@ -192,22 +244,40 @@ func (r RequiredCheck) String() string {
 	return r.Name
 }
 
-// ciRun finds the CI workflow's pull_request run on the head (the newest,
-// if it ran more than once), or says why it cannot.
+// ciRun finds the CI workflow's pull_request run on the head made for this
+// pull request against the default branch (the newest, if more than one),
+// or says why it cannot. A run GitHub ties to no pull request (as it does
+// for a fork's) or only to another pull request or base never counts: its
+// jobs could come from another branch's ci.yml.
 func ciRun(pr PR) (WorkflowRun, string) {
 	if !pr.HeadWorkflowRunsComplete {
 		return WorkflowRun{}, "gates: not every workflow run on the head was read"
 	}
 	var best WorkflowRun
+	unmatched := false
 	for _, r := range pr.HeadWorkflowRuns {
-		if r.Path == CIWorkflowFile && r.Event == "pull_request" && reviewshadow.NormalizeHead(r.HeadSHA) == pr.HeadSHA && r.ID > best.ID {
+		if r.Path != CIWorkflowFile || r.Event != "pull_request" || reviewshadow.NormalizeHead(r.HeadSHA) != pr.HeadSHA {
+			continue
+		}
+		ours := false
+		for _, p := range r.PullRequests {
+			ours = ours || (p.Number == pr.Number && pr.DefaultBranch != "" && p.Base.Ref == pr.DefaultBranch)
+		}
+		if !ours {
+			unmatched = true
+			continue
+		}
+		if r.ID > best.ID {
 			best = r
 		}
 	}
-	if best.ID == 0 || best.CheckSuiteID == 0 {
-		return WorkflowRun{}, "gates: no " + CIWorkflowFile + " pull_request run on the head"
+	switch {
+	case best.ID != 0 && best.CheckSuiteID != 0:
+		return best, ""
+	case unmatched:
+		return WorkflowRun{}, fmt.Sprintf("gates: no %s pull_request run on the head is tied to pull request #%d against %q (a fork's run names no pull request)", CIWorkflowFile, pr.Number, pr.DefaultBranch)
 	}
-	return best, ""
+	return WorkflowRun{}, "gates: no " + CIWorkflowFile + " pull_request run on the head"
 }
 
 // latestJobs keeps, per job name, the job of the highest attempt (then the
@@ -248,7 +318,7 @@ func gates(pr PR, baseline bool, required []RequiredCheck) []reviewshadow.Findin
 	if !pr.HeadCheckRunsComplete {
 		return append(out, reviewshadow.Finding{Issue: "gates: not every check run on the head was read", Severity: "blocking"})
 	}
-	head := latestByKey(pr.HeadCheckRuns)
+	head := latestByKey(pr)
 	if len(head) == 0 {
 		return append(out, reviewshadow.Finding{Issue: "gates: no CI check ran on the head", Severity: "blocking"})
 	}
@@ -385,22 +455,31 @@ func CIChecks(path string) ([]RequiredCheck, error) {
 	return ParseCIChecks(raw, path)
 }
 
-// ParseCIChecks reads the checks a GitHub Actions workflow produces: each
-// job's name, or its id when it has none, and for a job that calls a
-// reusable workflow (uses:), a prefix match on "<name> / ". PROTOTYPE. It
-// refuses a job whose check name it cannot predict (a matrix, or a name
-// built from an expression), and a workflow with no jobs. filename is used
-// only in messages.
+// ParseCIChecks reads the checks a GitHub Actions workflow produces on a
+// pull request: each job's name, or its id when it has none, and for a job
+// that calls a reusable workflow (uses:), a prefix match on "<name> / ".
+// PROTOTYPE. It refuses, so the operator hears of it at once rather than as
+// a gates finding on every pull request: a workflow that does not run on
+// pull_request, a job whose check name it cannot predict (a matrix, or a
+// name built from an expression), a job whose if: plainly excludes
+// pull_request (if: false, an event_name other than pull_request, or
+// event_name != 'pull_request'), a job named like the live gate's checks,
+// and a workflow with no jobs. filename is used only in messages.
 func ParseCIChecks(src []byte, filename string) ([]RequiredCheck, error) {
 	var wf struct {
+		On   any `yaml:"on"`
 		Jobs map[string]struct {
 			Name     string `yaml:"name"`
 			Uses     string `yaml:"uses"`
+			If       any    `yaml:"if"`
 			Strategy any    `yaml:"strategy"`
 		} `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal(src, &wf); err != nil {
 		return nil, fmt.Errorf("runner: %s: %w", filename, err)
+	}
+	if !onPullRequest(wf.On) {
+		return nil, fmt.Errorf("runner: %s does not run on pull_request, so no job of it can pass gates", filename)
 	}
 	if len(wf.Jobs) == 0 {
 		return nil, fmt.Errorf("runner: %s declares no jobs", filename)
@@ -409,6 +488,9 @@ func ParseCIChecks(src []byte, filename string) ([]RequiredCheck, error) {
 	for id, j := range wf.Jobs {
 		if j.Strategy != nil || strings.Contains(j.Name, "${{") {
 			return nil, fmt.Errorf("runner: %s: job %q has a check name that cannot be predicted", filename, id)
+		}
+		if excludesPullRequest(j.If) {
+			return nil, fmt.Errorf("runner: %s: job %q has if: %v, which never runs on pull_request, so it could never pass gates", filename, id, j.If)
 		}
 		name := id
 		if j.Name != "" {
@@ -421,4 +503,59 @@ func ParseCIChecks(src []byte, filename string) ([]RequiredCheck, error) {
 	}
 	sort.Slice(out, func(i, k int) bool { return out[i].Name < out[k].Name })
 	return out, nil
+}
+
+// onPullRequest reports whether a workflow's on: (a string, a list or a
+// map) names pull_request.
+func onPullRequest(on any) bool {
+	switch v := on.(type) {
+	case string:
+		return v == "pull_request"
+	case []any:
+		for _, e := range v {
+			if e == "pull_request" {
+				return true
+			}
+		}
+	case map[string]any:
+		_, ok := v["pull_request"]
+		return ok
+	}
+	return false
+}
+
+var eventNameRe = regexp.MustCompile(`github\.event_name(==|!=)['"]([a-z_]+)['"]`)
+
+// excludesPullRequest reports whether a job's if: plainly never holds on a
+// pull_request event: false, or a condition on github.event_name that
+// names only other events (or says != 'pull_request') and does not
+// mention pull_request otherwise. Anything subtler is left to gates.
+func excludesPullRequest(cond any) bool {
+	switch v := cond.(type) {
+	case nil:
+		return false
+	case bool:
+		return !v
+	case string:
+		c := strings.NewReplacer(" ", "", "\t", "", "\n", "", "${{", "", "}}", "").Replace(v)
+		if c == "false" {
+			return true
+		}
+		ms := eventNameRe.FindAllStringSubmatch(c, -1)
+		if len(ms) == 0 {
+			return false
+		}
+		for _, m := range ms {
+			if m[1] == "!=" && m[2] == "pull_request" {
+				return !strings.Contains(c, "||")
+			}
+			if m[1] == "==" && m[2] == "pull_request" {
+				return false
+			}
+		}
+		// Only == other events: excludes pull_request unless joined by an
+		// or with something else.
+		return !strings.Contains(c, "||") || len(ms) == strings.Count(c, "||")+1
+	}
+	return false
 }

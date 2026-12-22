@@ -53,11 +53,12 @@ run --pr N [flags]
     --head SHA           fail unless the pull request is at this head
     --root DIR           where the shadow store is written (default: current directory)
     --config FILE        node-local config (default ~/.cog/etc/review-shadow.json)
-  The workflow (.cog/workflows/blind-review.hcl) and the CI workflow
-  (.github/workflows/ci.yml) are read at the pull request's base commit.
     --gate-model ID      the live gate's reviewer model (default: config gate_model)
     --author-family NAME model family that wrote the change (default: config)
     --dry-run            fetch and review, write nothing
+
+  The workflow (.cog/workflows/blind-review.hcl) and the CI workflow
+  (.github/workflows/ci.yml) are read at the pull request's base commit.
 `
 
 func main() {

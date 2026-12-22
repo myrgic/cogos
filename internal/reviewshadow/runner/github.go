@@ -166,7 +166,24 @@ type WorkflowRun struct {
 	Event        string `json:"event"`
 	HeadSHA      string `json:"head_sha"`
 	CheckSuiteID int64  `json:"check_suite_id"`
+	// PullRequests are the pull requests GitHub ties the run to, with the
+	// base each targeted when the run was made. GitHub leaves it empty for
+	// a run from a fork.
+	PullRequests []RunPR `json:"pull_requests"`
 }
+
+// RunPR is one entry of a workflow run's pull_requests.
+type RunPR struct {
+	Number int `json:"number"`
+	Base   struct {
+		Ref string `json:"ref"`
+		SHA string `json:"sha"`
+	} `json:"base"`
+}
+
+// LiveGateWorkflowFile is the live gate's workflow; its own check runs are
+// kept out of gates.
+const LiveGateWorkflowFile = ".github/workflows/pr-review.yml"
 
 // PRFile is one file a pull request changes, as GET
 // /repos/{owner}/{repo}/pulls/{n}/files lists it: its path, and for a
@@ -210,6 +227,9 @@ type PR struct {
 	// repository's default branch.
 	BaseRef       string
 	DefaultBranch string
+	// BaseOnDefault says the base commit is on the default branch (the
+	// default branch's tip or an ancestor of it).
+	BaseOnDefault bool
 	Diff          string
 	// ChangedFiles is GitHub's count of files the pull request changes, or
 	// -1 when the response gave none.
@@ -308,14 +328,17 @@ func Fetch(ctx context.Context, api API, repo string, number int, expectHead str
 	if pr.HeadWorkflowRuns, pr.HeadWorkflowRunsComplete, err = fetchWorkflowRuns(ctx, api, repo, pr.HeadSHA, maxPages); err != nil {
 		return PR{}, fmt.Errorf("runner: workflow runs on head: %w", err)
 	}
+	if pr.DefaultBranch, err = fetchDefaultBranch(ctx, api, repo); err != nil {
+		return PR{}, fmt.Errorf("runner: repository: %w", err)
+	}
+	if pr.BaseOnDefault, err = fetchBaseOnDefault(ctx, api, repo, pr.DefaultBranch, pr.BaseSHA); err != nil {
+		return PR{}, fmt.Errorf("runner: base on %s: %w", pr.DefaultBranch, err)
+	}
 	if run, why := ciRun(pr); why == "" {
 		pr.CIRun = &run
 		if pr.CIJobs, pr.CIJobsComplete, err = fetchJobs(ctx, api, repo, run.ID, maxPages); err != nil {
 			return PR{}, fmt.Errorf("runner: jobs of the CI run: %w", err)
 		}
-	}
-	if pr.DefaultBranch, err = fetchDefaultBranch(ctx, api, repo); err != nil {
-		return PR{}, fmt.Errorf("runner: repository: %w", err)
 	}
 	if pr.BaseWorkflow, err = fetchContents(ctx, api, repo, WorkflowFile, pr.BaseSHA); err != nil {
 		return PR{}, fmt.Errorf("runner: %s at base: %w", WorkflowFile, err)
@@ -533,6 +556,28 @@ func fetchDefaultBranch(ctx context.Context, api API, repo string) (string, erro
 		return "", errors.New("the repository names no default branch")
 	}
 	return r.DefaultBranch, nil
+}
+
+// fetchBaseOnDefault reports whether base is the default branch's tip or
+// an ancestor of it, from the compare API (status identical or behind).
+func fetchBaseOnDefault(ctx context.Context, api API, repo, branch, base string) (bool, error) {
+	raw, _, err := api.Get(ctx, fmt.Sprintf("/repos/%s/compare/%s...%s?per_page=1", repo, url.PathEscape(branch), base), acceptJSON)
+	if err != nil {
+		return false, err
+	}
+	var c struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return false, err
+	}
+	switch c.Status {
+	case "identical", "behind":
+		return true, nil
+	case "ahead", "diverged":
+		return false, nil
+	}
+	return false, fmt.Errorf("compare status %q", c.Status)
 }
 
 // fetchContents reads one file at one commit through the contents API.

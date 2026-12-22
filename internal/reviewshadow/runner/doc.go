@@ -23,16 +23,26 @@
 //   - It reads the workflow declaration and .github/workflows/ci.yml at the
 //     pull request's base commit through the contents API, never from a
 //     local checkout, and reviews only a pull request that targets the
-//     repository's default branch (otherwise the author chose those
-//     rules). Every ci.yml job must have succeeded as a job of the ci.yml
-//     pull_request run on the head, judged from that run's job list (each
-//     job at its latest attempt) and matched to its own check run by id; a
-//     required failure is never excused by a red base. It never counts the
-//     live gate's own checks (cog-review, review-agent, mechanical).
-//   - A change under .github/workflows/ is a blocking mechanical finding.
-//     Changed paths come from the pull request files API (old and new path
-//     of a rename), whose count must match the pull request's; a quoted or
-//     unreadable diff header counts as such a change.
+//     repository's default branch from a base commit on that branch
+//     (otherwise the author chose those rules). Every ci.yml job must have
+//     succeeded as a job of the ci.yml pull_request run on the head that
+//     GitHub ties to this pull request against the default branch, judged
+//     from that run's job list (each job at its latest attempt) and matched
+//     to its own check run by id; a required failure is never excused by a
+//     red base. GitHub ties a fork's runs to no pull request, so a pull
+//     request from a fork never passes gates. A ci.yml job that plainly
+//     never runs on pull_request is refused when ci.yml is read.
+//   - The live gate's own checks (cog-review, review-agent, mechanical) are
+//     left out only when they come from a pr-review.yml run's check suite
+//     (or, for the API-written cog-review check, from no other workflow
+//     run's suite); a same-named check from anything else is judged.
+//   - A change under .github/ or scripts/ci/ is a blocking mechanical
+//     finding. Changed paths come from the pull request files API (old and
+//     new path of a rename), whose count must match the pull request's,
+//     and from the diff headers; a quoted or unreadable header counts as
+//     such a change. Other files CI runs that the pull request controls
+//     (the Makefile, other scripts, the linter config) are the blind
+//     reviewers' to judge.
 //   - The prompt frames the goal and the diff with markers carrying a fresh
 //     random nonce per run; input containing the nonce, a diff or file
 //     list GitHub may have cut (count mismatch, or at the compare file
