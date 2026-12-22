@@ -1420,12 +1420,15 @@ func TestParseCIChecksRefusesJobsThatNeverRunOnPullRequests(t *testing.T) {
 // reusable job's prefix: a failing twin would be hidden.
 func TestParseCIChecksRefusesSharedJobNames(t *testing.T) {
 	for name, jobs := range map[string]string{
-		"two names":              "  a:\n    name: Build\n  b:\n    name: Build\n",
-		"id against name":        "  build:\n    runs-on: x\n  b:\n    name: build\n",
-		"name against id":        "  b:\n    name: lint\n  lint:\n    runs-on: x\n",
-		"case only":              "  build:\n    runs-on: x\n  b:\n    name: Build\n",
-		"under a reusable job":   "  e2e:\n    uses: o/r/.github/workflows/x.yml@main\n  b:\n    name: e2e / test\n",
-		"two reusable, one name": "  e2e:\n    uses: o/r/.github/workflows/x.yml@main\n  b:\n    name: e2e\n    uses: o/r/.github/workflows/y.yml@main\n",
+		"two names":            "  a:\n    name: Build\n  b:\n    name: Build\n",
+		"id against name":      "  build:\n    runs-on: x\n  b:\n    name: build\n",
+		"name against id":      "  b:\n    name: lint\n  lint:\n    runs-on: x\n",
+		"case only":            "  build:\n    runs-on: x\n  b:\n    name: Build\n",
+		"under a reusable job": "  e2e:\n    uses: o/r/.github/workflows/x.yml@main\n  b:\n    name: e2e / test\n",
+		// The bare "<name> / " prefix is itself a name a reusable job's
+		// check runs match, so it hides them just as "e2e / test" does.
+		"the reusable prefix itself": "  e2e:\n    uses: o/r/.github/workflows/x.yml@main\n  b:\n    name: \"e2e / \"\n",
+		"two reusable, one name":     "  e2e:\n    uses: o/r/.github/workflows/x.yml@main\n  b:\n    name: e2e\n    uses: o/r/.github/workflows/y.yml@main\n",
 	} {
 		if got, err := ParseCIChecks([]byte("on: pull_request\njobs:\n"+jobs), "ci.yml"); err == nil {
 			t.Errorf("%s: parsed as %v", name, got)
