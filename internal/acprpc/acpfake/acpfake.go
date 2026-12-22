@@ -76,6 +76,11 @@ func MaybeRunMain() {
 type agent struct {
 	conn       *acprpc.Conn
 	subprocess bool
+	// ready is closed once conn is set. NewConn starts the read loop, which
+	// dispatches the peer's traffic to the handlers below, before Serve can
+	// assign conn; a handler that replies through a.conn (update, the
+	// permission request) waits on ready, or it can read conn as nil.
+	ready chan struct{}
 
 	mu        sync.Mutex
 	next      int
@@ -90,8 +95,10 @@ type agent struct {
 // ends. subprocess enables the "crash" behaviour (os.Exit).
 func Serve(r io.Reader, w io.Writer, subprocess bool) <-chan struct{} {
 	a := &agent{subprocess: subprocess, modes: map[string]string{}, models: map[string]string{},
-		modelSets: map[string]int{}, cancels: map[string]chan struct{}{}, redirects: map[string]chan string{}}
+		modelSets: map[string]int{}, cancels: map[string]chan struct{}{}, redirects: map[string]chan string{},
+		ready: make(chan struct{})}
 	a.conn = acprpc.NewConn(r, w, a)
+	close(a.ready)
 	return a.conn.Done()
 }
 
@@ -136,6 +143,7 @@ func chunk(text string) map[string]any {
 }
 
 func (a *agent) HandleNotification(method string, params json.RawMessage) {
+	<-a.ready
 	if method != "session/cancel" {
 		return
 	}
@@ -150,6 +158,7 @@ func (a *agent) HandleNotification(method string, params json.RawMessage) {
 }
 
 func (a *agent) HandleRequest(method string, params json.RawMessage) (any, error) {
+	<-a.ready
 	var p sessionParams
 	_ = json.Unmarshal(params, &p)
 	switch method {
