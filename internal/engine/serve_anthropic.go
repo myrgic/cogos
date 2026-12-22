@@ -573,7 +573,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 
 	provider, _, err := s.router.Route(r.Context(), creq)
-	if errors.Is(err, ErrPureInferenceProviderRefused) || (err == nil && pureInferenceProviderRefused(creq, provider)) {
+	if errors.Is(err, ErrPureInferenceModelRefused) {
+		writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceModelMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceProviderRefused) || (err == nil && pureInferenceProviderRefused(r.Context(), creq, provider)) {
 		writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceProviderMessage)
 		return
 	}

@@ -721,15 +721,24 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// requirement, no exempt GET and no handler-authenticated route can
 		// be reached with it; a route added later is refused until it is
 		// listed in inferenceOnlyGrantRoute.
-		if tok := grantTokenFromRequest(r); tok != "" && s.identityGrants != nil && !inferenceOnlyGrantRoute(r) {
+		var pureGrant *IdentityGrant
+		if tok := grantTokenFromRequest(r); tok != "" && s.identityGrants != nil {
 			if g, ok := s.identityGrants.VerifyAny(tok); ok && inferenceOnlyGrant(g) {
-				writeJSONError(w, http.StatusForbidden, "inference_only_grant",
-					"an inference-only grant may call only the model routes (POST /v1/chat/completions, /v1/messages, /v1/responses; GET /v1/models)")
-				return
+				if !inferenceOnlyGrantRoute(r) {
+					writeJSONError(w, http.StatusForbidden, "inference_only_grant",
+						"an inference-only grant may call only the model routes (POST /v1/chat/completions, /v1/messages, /v1/responses; GET /v1/models)")
+					return
+				}
+				pureGrant = g
 			}
 		}
 
 		if isGrantExemptRequest(r) {
+			// GET /v1/models is exempt, but answers an inference-only grant
+			// with only the models it may use, so hand the grant down.
+			if pureGrant != nil {
+				r = r.WithContext(contextWithGrant(r.Context(), pureGrant))
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -836,7 +845,14 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 // inferenceOnlyGrantRoute is the whole allowlist for an inference-only grant
 // (inferenceOnlyGrant): the model routes and the model list. Every other
 // method and path is refused for such a grant in grantAuthMiddleware.
+//
+// The mux matches the escaped path, so a request whose path carries escapes
+// (RawPath set, e.g. "/v1%2Fmodels", which decodes onto the list but routes
+// elsewhere) is never on the list.
 func inferenceOnlyGrantRoute(r *http.Request) bool {
+	if r.URL.RawPath != "" {
+		return false
+	}
 	switch r.URL.Path {
 	case "/v1/chat/completions", "/v1/messages", "/v1/responses":
 		return r.Method == http.MethodPost

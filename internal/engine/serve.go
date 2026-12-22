@@ -1657,6 +1657,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			writePureInferenceRefusal(w, http.StatusForbidden, false, fmt.Sprintf(pureInferenceKernelToolsMessage, req.Model))
 			return
 		}
+		// "local" names the node's local provider. For an inference-only
+		// grant the router picks it without the first-by-name guess
+		// (SimpleRouter.pureLocalProvider), unless a provider is literally
+		// registered as "local".
+		if pure && req.Model == "local" {
+			if _, named := s.router.ProviderForName("local"); !named {
+				creq.Metadata.PreferProvider = ""
+			}
+		}
 		// kernel-agent / ollama: auto-inject the kernel's MCP tool registry when
 		// the client did not supply tools of its own. Closes myrgic/cogos#89.
 		// "kernel-agent" is the canonical alias for "the same harness the dispatch
@@ -1857,7 +1866,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	provider, _, err := s.router.Route(r.Context(), creq)
-	if errors.Is(err, ErrPureInferenceProviderRefused) || (err == nil && pureInferenceProviderRefused(creq, provider)) {
+	if errors.Is(err, ErrPureInferenceModelRefused) {
+		writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceModelMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceProviderRefused) || (err == nil && pureInferenceProviderRefused(r.Context(), creq, provider)) {
 		writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceProviderMessage)
 		return
 	}

@@ -1019,8 +1019,20 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 	for _, rc := range routes {
 		for _, sc := range scopes {
 			if sc == rc.want {
-				if denialType(t, rc, tokenForScope[sc]) == "insufficient_scope" {
+				typ := denialType(t, rc, tokenForScope[sc])
+				if typ == "insufficient_scope" {
 					t.Errorf("%s with the matching %q scope was denied insufficient_scope; the gate must not reject a correctly-scoped grant", rc.name, sc)
+				}
+				// The model routes themselves must not refuse a
+				// correctly-scoped inference grant at the gate; the stored
+				// Responses reads (GET/DELETE /v1/responses/{id}) are
+				// deliberately off the inference-only allowlist.
+				storedResponse := strings.HasPrefix(rc.path, "/v1/responses/")
+				if storedResponse && typ != "inference_only_grant" {
+					t.Errorf("%s with an inference-only grant: denial = %q; want inference_only_grant (off the allowlist)", rc.name, typ)
+				}
+				if !storedResponse && typ == "inference_only_grant" {
+					t.Errorf("%s with the matching %q scope was denied inference_only_grant; the model routes must admit it", rc.name, sc)
 				}
 			} else if !deniedForScope(t, rc, tokenForScope[sc]) {
 				t.Errorf("%s with a %q-scoped grant was NOT denied; want 403 insufficient_scope (route requires %q)",

@@ -270,7 +270,12 @@ func modelsCacheFor(router Router) *modelsCacheEntry {
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	s.logCompatDeprecated(r)
 
-	data := composeModelsList(r.Context(), s.router)
+	var data []compatModel
+	if isPureInferenceRequest(r) {
+		data = pureInferenceModelsList(r.Context(), s.router)
+	} else {
+		data = composeModelsList(r.Context(), s.router)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(compatModelsResponse{
