@@ -493,6 +493,9 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	// path (serve_oauth_consent_elicit.go). Inert unless
 	// oauth.elicitation_consent is on.
 	b.SignIns = stageServerSignIns{s: s}
+	// post_message's `to`: one waker per server, so its caps hold across
+	// native listeners. Off until .cog/config/relay-wake.hcl declares a seat.
+	b.Wake = s.stageSeatWaker()
 	// list_files' index: the server's read-only view of the room metadata
 	// store, or, when its log failed to replay, a reader that answers
 	// unavailable (an unreadable index is never listed as empty).

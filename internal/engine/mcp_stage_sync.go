@@ -538,6 +538,20 @@ func stageAttachmentMeta(h stageHistLine) []pyObj {
 	return out
 }
 
+// stageOriginMeta is a line's origin as the tools show it, nil when it has
+// none.
+func stageOriginMeta(h stageHistLine) pyObj {
+	o, ok := h.get("origin").(map[string]any)
+	if !ok {
+		return nil
+	}
+	origin := pyObj{{"kind", pyValue(o["kind"])}, {"label", pyValue(o["label"])}}
+	if pyTruthy(o["actor"]) {
+		origin = append(origin, pyKV{"actor", pyValue(o["actor"])}, pyKV{"principal", pyValue(o["principal"])})
+	}
+	return origin
+}
+
 type stageDigest struct {
 	cursor   string
 	inbox    []pyObj
@@ -605,11 +619,7 @@ func stageDigestHistory(owner string, raw []stageHistLine, cursor string, limit 
 		}
 		item := pyObj{{"id", h.id()}, {"rev", rev}, {"from", stageSender(owner, h)},
 			{"text", clipRunes(full, stageInboxTextCap)}, {"ts", pyValue(h.get("ts"))}, {"thread", pyValue(h.get("thread"))}}
-		if o, ok := h.get("origin").(map[string]any); ok {
-			origin := pyObj{{"kind", pyValue(o["kind"])}, {"label", pyValue(o["label"])}}
-			if pyTruthy(o["actor"]) {
-				origin = append(origin, pyKV{"actor", pyValue(o["actor"])}, pyKV{"principal", pyValue(o["principal"])})
-			}
+		if origin := stageOriginMeta(h); origin != nil {
 			item = append(item, pyKV{"origin", origin})
 		}
 		if len([]rune(full)) > stageInboxTextCap {

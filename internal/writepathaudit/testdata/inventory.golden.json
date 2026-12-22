@@ -2372,6 +2372,36 @@
       "raw": "path"
     },
     {
+      "file": "internal/reviewshadow/store.go",
+      "primitive": "os.CreateTemp",
+      "func": "WriteShadow",
+      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:reviewshadow",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/reviewshadow/store.go",
+      "primitive": "os.MkdirAll",
+      "func": "WriteShadow",
+      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:reviewshadow",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/reviewshadow/store.go",
+      "primitive": "os.Rename",
+      "func": "WriteShadow",
+      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e/{r.Head}.\u003ccall:string\u003e.json",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:reviewshadow",
+      "raw": "path"
+    },
+    {
       "file": "internal/testkernel/experiment/injectors.go",
       "primitive": "os.MkdirAll",
       "func": "(ConfigDriftInjector).Inject",
@@ -2983,21 +3013,21 @@
     }
   ],
   "summary": {
-    "total": 298,
+    "total": 301,
     "cog": 126,
     "home": 2,
     "elsewhere": 12,
     "unanchored": 112,
-    "dynamic": 46,
+    "dynamic": 49,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 14,
       "io.Copy": 7,
       "os.Create": 6,
-      "os.CreateTemp": 13,
-      "os.MkdirAll": 93,
+      "os.CreateTemp": 14,
+      "os.MkdirAll": 94,
       "os.MkdirTemp": 3,
       "os.OpenFile": 37,
-      "os.Rename": 45,
+      "os.Rename": 46,
       "os.Symlink": 1,
       "os.WriteFile": 70,
       "sql.Open(sqlite3)": 9

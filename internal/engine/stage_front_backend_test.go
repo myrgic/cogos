@@ -110,11 +110,11 @@ func TestStageFrontLive_PostReplyAnsweredInRoom(t *testing.T) {
 	if n := countKind(lf.f.lines(), "sys"); n != 0 {
 		t.Fatalf("sys lines = %d: %v", n, lf.f.lines())
 	}
-	// await_run on this run is not asserted here: acpfake answers faster
-	// than await_run's 1 s poll, so the run is never seen busy (#784's
-	// documented blind spot). TestStageFrontLive_AwaitRunSeesTheTurn holds a
-	// turn busy across polls and requires "done".
-	_ = rid
+	// acpfake answers faster than await_run's 1 s poll, so the front is never
+	// seen busy; the run must still read done.
+	if r := lf.f.call(t, "await_run", map[string]any{"binding_id": "CW-0001", "run_id": rid, "timeout_s": 5}); r["state"] != "done" {
+		t.Errorf("await_run after a quick reply = %v", r)
+	}
 	waitFrontIdle(t, lf.turner, lf.f.roomID)
 	if lf.turner.FrontBusy(lf.f.roomID) {
 		t.Error("front still busy after its reply landed")
