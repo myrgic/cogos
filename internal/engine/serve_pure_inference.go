@@ -30,6 +30,11 @@
 //     messages, its own system prompt included, go to the provider as sent;
 //  5. all of the above on /v1/messages too (which never injects tools).
 //
+// Outside the model routes, such a grant is refused with 403 by the grant
+// gate itself (inferenceOnlyGrantRoute in serve_grant_auth.go): an allowlist
+// of POST /v1/chat/completions, /v1/messages, /v1/responses and GET
+// /v1/models, deny by default.
+//
 // The node-root credential, any grant carrying a scope beyond inference, and
 // a request with no verified grant (the grant gate disabled) are unchanged.
 package engine

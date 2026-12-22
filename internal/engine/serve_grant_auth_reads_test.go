@@ -125,7 +125,9 @@ func TestGrantAuth_BlockPut_StillAnyLiveGrant(t *testing.T) {
 	srv := newGrantAuthTestServer(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	tok := mintScopedTestGrant(t, srv, "reads-put", ScopeInference)
+	// A live grant with no relevant scope. Not an inference-only grant: that
+	// one is refused outside the model routes (inferenceOnlyGrantRoute).
+	tok := mintScopedTestGrant(t, srv, "reads-put", "test")
 	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/blocks/0000000000000000000000000000000000000000000000000000000000000000", bytes.NewBufferString("x"))
 	req.Header.Set(GrantHeaderName, tok)
 	resp, err := http.DefaultClient.Do(req)

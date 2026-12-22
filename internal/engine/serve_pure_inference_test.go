@@ -543,3 +543,118 @@ func TestPureInference_ThroughGrantMiddleware(t *testing.T) {
 		t.Fatalf("broader grant: status = %d; want 200 via CLI (unchanged); body=%s", w.Code, w.Body.String())
 	}
 }
+
+// concreteRoutePath turns a mux pattern path into a request path: each
+// "{name}" or "{name...}" segment becomes "x".
+func concreteRoutePath(pattern string) string {
+	segs := strings.Split(pattern, "/")
+	for i, seg := range segs {
+		if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") {
+			segs[i] = "x"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+func sendWithGrant(srv *Server, method, path, tok, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	return w
+}
+
+func isInferenceOnlyRefusal(w *httptest.ResponseRecorder) bool {
+	return w.Code == http.StatusForbidden && strings.Contains(w.Body.String(), "inference_only_grant")
+}
+
+// The grant gate is an allowlist for an inference-only grant: every
+// registered route and method outside the model routes is refused with 403,
+// so a route added later is refused until it is listed. No handler runs.
+func TestInferenceOnlyGrant_RefusedOutsideModelRoutes(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	tok := mintScopedTestGrant(t, srv, "pure-review-bot", ScopeInference)
+
+	if len(srv.httpRoutes) < 50 {
+		t.Fatalf("only %d registered routes; route enumeration is broken", len(srv.httpRoutes))
+	}
+	allowed := map[string]bool{
+		"POST /v1/chat/completions": true, "POST /v1/messages": true,
+		"POST /v1/responses": true, "GET /v1/models": true,
+	}
+	checked := 0
+	for _, rt := range srv.httpRoutes {
+		methods := []string{rt.Method}
+		if rt.Method == "" {
+			methods = []string{http.MethodGet, http.MethodPost, http.MethodDelete}
+		}
+		for _, m := range methods {
+			if allowed[m+" "+rt.Path] {
+				continue
+			}
+			path := concreteRoutePath(rt.Path)
+			if w := sendWithGrant(srv, m, path, tok, `{}`); !isInferenceOnlyRefusal(w) {
+				t.Errorf("%s %s: status = %d body=%s; want 403 inference_only_grant", m, path, w.Code, w.Body.String())
+			}
+			checked++
+		}
+	}
+	// Named cases, including wrong methods on the model paths and paths
+	// that are not registered at all.
+	for _, c := range [][2]string{
+		{http.MethodPost, "/v1/claude-code/spawn"},
+		{http.MethodGet, "/health"},
+		{http.MethodGet, "/v1/chat/completions"},
+		{http.MethodDelete, "/v1/messages"},
+		{http.MethodPost, "/v1/models"},
+		{http.MethodGet, "/v1/responses/x"},
+		{http.MethodPost, "/v1/not-a-route-yet"},
+	} {
+		if w := sendWithGrant(srv, c[0], c[1], tok, `{}`); !isInferenceOnlyRefusal(w) {
+			t.Errorf("%s %s: status = %d body=%s; want 403 inference_only_grant", c[0], c[1], w.Code, w.Body.String())
+		}
+	}
+	t.Logf("refused %d registered route/method pairs", checked)
+}
+
+// The model routes still answer an inference-only grant; a root grant is
+// unchanged on a sample of other routes.
+func TestInferenceOnlyGrant_ModelRoutesAllowedRootUnchanged(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	stub := NewStubProvider("lmstudio", "local answer")
+	router := NewSimpleRouter(RoutingConfig{Default: "lmstudio"})
+	router.RegisterProvider(stub)
+	srv.SetRouter(router)
+	pureTok := mintScopedTestGrant(t, srv, "pure-review-bot", ScopeInference)
+	rootTok := mintScopedTestGrant(t, srv, nodeRootSurface, nodeRootScope)
+
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodPost, "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"stream":false}`},
+		{http.MethodPost, "/v1/messages", `{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+		{http.MethodPost, "/v1/responses", `{"input":"hi"}`},
+		{http.MethodGet, "/v1/models", ``},
+	} {
+		if w := sendWithGrant(srv, c.method, c.path, pureTok, c.body); w.Code != http.StatusOK {
+			t.Errorf("pure %s %s: status = %d; want 200; body=%s", c.method, c.path, w.Code, w.Body.String())
+		}
+	}
+
+	for _, c := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/health", http.StatusOK},
+		{http.MethodGet, "/v1/models", http.StatusOK},
+		{http.MethodGet, "/v1/identity/grants", http.StatusOK},
+		{http.MethodGet, "/v1/claude-code/projects", 0},
+		{http.MethodPost, "/v1/attention", 0},
+	} {
+		w := sendWithGrant(srv, c.method, c.path, rootTok, `{}`)
+		if isInferenceOnlyRefusal(w) || (c.want != 0 && w.Code != c.want) {
+			t.Errorf("root %s %s: status = %d body=%s; want unchanged (%d)", c.method, c.path, w.Code, w.Body.String(), c.want)
+		}
+	}
+}

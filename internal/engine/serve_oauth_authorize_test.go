@@ -709,8 +709,14 @@ func TestOAuthApprove_ConnectorStyleCallerRefused(t *testing.T) {
 	//    connector could hold).
 	for _, scopes := range [][]string{{ScopeInference}, {ScopeWrite}, {ScopeOAuthIntrospect}, {ScopeManagedSessions}} {
 		tok := mintScopedTestGrant(t, env.srv, "connector-"+strings.Join(scopes, ","), scopes...)
-		if code, b := env.post(t, path, tok, body); code != http.StatusForbidden || !strings.Contains(b, "insufficient_scope") {
-			t.Errorf("grant %v approve = %d %s, want 403 insufficient_scope", scopes, code, b)
+		// An inference-only grant is refused by the gate's allowlist before
+		// the scope check, so its 403 names that instead.
+		want := "insufficient_scope"
+		if len(scopes) == 1 && scopes[0] == ScopeInference {
+			want = "inference_only_grant"
+		}
+		if code, b := env.post(t, path, tok, body); code != http.StatusForbidden || !strings.Contains(b, want) {
+			t.Errorf("grant %v approve = %d %s, want 403 %s", scopes, code, b, want)
 		}
 		if code, _ := env.post(t, "/v1/oauth/requests/"+res.RequestID+"/deny", tok, nil); code != http.StatusForbidden {
 			t.Errorf("grant %v deny = %d, want 403", scopes, code)

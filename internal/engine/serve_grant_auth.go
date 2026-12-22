@@ -714,6 +714,21 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// Inference-only allowlist (serve_pure_inference.go): a live grant
+		// whose every scope is "inference" is accepted on the model routes
+		// and refused with 403 everywhere else, deny by default. Checked
+		// before every exemption below, so no route without a scope
+		// requirement, no exempt GET and no handler-authenticated route can
+		// be reached with it; a route added later is refused until it is
+		// listed in inferenceOnlyGrantRoute.
+		if tok := grantTokenFromRequest(r); tok != "" && s.identityGrants != nil && !inferenceOnlyGrantRoute(r) {
+			if g, ok := s.identityGrants.VerifyAny(tok); ok && inferenceOnlyGrant(g) {
+				writeJSONError(w, http.StatusForbidden, "inference_only_grant",
+					"an inference-only grant may call only the model routes (POST /v1/chat/completions, /v1/messages, /v1/responses; GET /v1/models)")
+				return
+			}
+		}
+
 		if isGrantExemptRequest(r) {
 			next.ServeHTTP(w, r)
 			return
@@ -816,6 +831,19 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// handleIdentityGrantRevoke) — see grantFromContext's doc comment.
 		next.ServeHTTP(w, r.WithContext(contextWithGrant(r.Context(), grant)))
 	})
+}
+
+// inferenceOnlyGrantRoute is the whole allowlist for an inference-only grant
+// (inferenceOnlyGrant): the model routes and the model list. Every other
+// method and path is refused for such a grant in grantAuthMiddleware.
+func inferenceOnlyGrantRoute(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/v1/chat/completions", "/v1/messages", "/v1/responses":
+		return r.Method == http.MethodPost
+	case "/v1/models":
+		return r.Method == http.MethodGet || r.Method == http.MethodHead
+	}
+	return false
 }
 
 // isGrantExemptRequest reports whether r may bypass the grant gate
