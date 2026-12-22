@@ -50,10 +50,10 @@ type oauthDoorEnv struct {
 	hosts map[string]*fakeCIMDHost
 }
 
-// newOAuthDoorEnv builds the kernel. tune edits the config before NewServer.
-func newOAuthDoorEnv(t *testing.T, tune func(*Config)) *oauthDoorEnv {
+// oauthDoorConfig is the config of a kernel on root whose one Stage listener,
+// "stage-next", has no upstream and serves both doors natively.
+func oauthDoorConfig(t *testing.T, root string) *Config {
 	t.Helper()
-	root := makeWorkspace(t)
 	cfg := makeConfig(t, root)
 	cfg.OAuth = OAuthConfig{
 		Enabled:            true,
@@ -75,6 +75,13 @@ func newOAuthDoorEnv(t *testing.T, tune func(*Config)) *oauthDoorEnv {
 			NativeDoors: true,
 		},
 	}}
+	return cfg
+}
+
+// newOAuthDoorEnv builds the kernel. tune edits the config before NewServer.
+func newOAuthDoorEnv(t *testing.T, tune func(*Config)) *oauthDoorEnv {
+	t.Helper()
+	cfg := oauthDoorConfig(t, makeWorkspace(t))
 	if tune != nil {
 		tune(cfg)
 	}
