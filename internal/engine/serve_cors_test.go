@@ -252,6 +252,8 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/v1/skills/foo/exec", true},
 		{"/mcp", true},
 		{"/v1/chat/completions", true},
+		{"/v1/managed-sessions", true},
+		{"/v1/managed-sessions/s1/events", true},
 		{"/v1/messages", true},
 		{"/v1/responses", true},
 		{"/v1/responses/resp_x", true},

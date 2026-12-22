@@ -38,7 +38,10 @@
 //     exemption has a growing list of carve-outs, all in isGrantExemptRequest;
 //     the content reads among them are the ledger query (scope ledger:read)
 //     and the content-addressed store (scope blocks:read), which is where
-//     stored chats and stored Responses API items can be read back.
+//     stored chats and stored Responses API items can be read back, and the
+//     managed-session reads (scope managed-sessions, as for the writes; the
+//     event WebSocket's handshake is a GET and is refused before the
+//     upgrade), which return prompts, agent text and pending permissions.
 //   - /v1/identity/* is gated on EVERY method, not just writes (ledger L03,
 //     audit F1 HIGH). The blanket "GET is exempt" rule above used to cover
 //     the identity read routes too, and one of them — the zero-paste
@@ -264,7 +267,9 @@ const (
 	// (ADR-093): create, fork, resume, prompt, cancel, mode, model,
 	// permission answers, and detach. Separate from ScopeWrite because a
 	// managed session is a live agent with tools: an inference-only or
-	// cogdoc-writing grant must not be able to start or steer one.
+	// cogdoc-writing grant must not be able to start or steer one. Reading a
+	// session (list, one session, events, summary) needs it too: the events
+	// are the session's prompts, agent text and tool calls.
 	ScopeManagedSessions = "managed-sessions"
 
 	// ScopeRoomsWrite authorizes applying a declared room (the future
@@ -329,14 +334,25 @@ const (
 
 // ScopeStageKeys is declared in serve_share_links.go.
 
-// managedSessionsRoutePrefix and roomsRoutePrefix are the route families the
-// two scopes above guard. Only non-GET methods are scoped: reads stay
-// grant-exempt (isGrantExemptRequest), projection of who-may-read is a later
-// concern.
+// managedSessionsRoutePrefix and roomsRoutePrefix are the route families
+// ScopeManagedSessions and ScopeRoomsWrite guard. Both are gated on every
+// method. A managed-session read needs the same scope as a write; a room read
+// needs a live grant and is member-checked in its handler.
 const (
 	managedSessionsRoutePrefix = "/v1/managed-sessions"
 	roomsRoutePrefix           = "/v1/rooms"
 )
+
+// managedSessionClassesPath lists the runtime classes and their readiness, no
+// session content. Any live grant may read it; the handler shows a grant only
+// the classes it may use.
+const managedSessionClassesPath = managedSessionsRoutePrefix + "/classes"
+
+// isManagedSessionsRoutePath reports whether path is in the
+// /v1/managed-sessions route family, matched on a segment boundary.
+func isManagedSessionsRoutePath(path string) bool {
+	return path == managedSessionsRoutePrefix || strings.HasPrefix(path, managedSessionsRoutePrefix+"/")
+}
 
 // isRoomsRoutePath reports whether path is in the /v1/rooms route family.
 // Matched exactly or as a path-segment boundary so a hypothetical
@@ -441,12 +457,16 @@ func requiredScopeForRequest(r *http.Request) string {
 		return ScopeAdmin
 	}
 
-	// Managed-session writes (create/fork/resume/prompt/cancel/mode/model/
-	// permission/detach). Before this mapping the function returned "" for
-	// the whole family, and grantHasScope(g, "") passes, so any live grant
-	// of any scope could drive any session.
-	if r.Method != http.MethodGet && r.Method != http.MethodHead &&
-		(path == managedSessionsRoutePrefix || strings.HasPrefix(path, managedSessionsRoutePrefix+"/")) {
+	// Managed sessions, every method: the writes (create/fork/resume/prompt/
+	// cancel/mode/model/permission/detach) and the reads (list, one session,
+	// events, summary). Before this mapping the function returned "" for the
+	// whole family, and grantHasScope(g, "") passes, so any live grant of any
+	// scope could drive any session. The class list alone keeps to a live
+	// grant (managedSessionClassesPath).
+	if isManagedSessionsRoutePath(path) {
+		if path == managedSessionClassesPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			return ""
+		}
 		return ScopeManagedSessions
 	}
 
@@ -558,8 +578,8 @@ func classScopedManagedSessions(g *IdentityGrant, want string) bool {
 
 // managedSessionClassAuthority returns the predicate "may this caller use
 // runtime class c" ("" is the default class). No grant in the context means
-// the request did not pass the grant gate (gate disabled, or an exempt read),
-// which is unrestricted exactly as before runtime classes existed.
+// the grant gate is disabled (no route that asks is exempt from it), which is
+// unrestricted exactly as before runtime classes existed.
 func managedSessionClassAuthority(r *http.Request) func(class string) bool {
 	g, ok := grantFromContext(r.Context())
 	if !ok {
@@ -849,10 +869,10 @@ func isGrantExemptRequest(r *http.Request) bool {
 	if r.URL.Path == runsRoutePrefix || strings.HasPrefix(r.URL.Path, runsRoutePrefix+"/") {
 		return false
 	}
-	// The managed-session class readiness list is gated on every method too:
-	// a GET must not bypass the grant gate (narrow carve-out; broader
-	// managed-session read changes live elsewhere).
-	if r.URL.Path == "/v1/managed-sessions/classes" {
+	// Managed sessions are gated on every method too: a session read returns
+	// its prompts, agent text and pending permissions. The events WebSocket
+	// is a GET, so its handshake is refused here, before the upgrade.
+	if isManagedSessionsRoutePath(r.URL.Path) {
 		return false
 	}
 	// The room board is gated on every method too, and a missing credential

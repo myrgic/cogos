@@ -324,25 +324,12 @@ func TestRuntimeClass_HTTPListFilteredByClassAuthority(t *testing.T) {
 			t.Fatalf("owner create class %q = %d", c, code)
 		}
 	}
-	// GET reads bypass grantAuthMiddleware today (isGrantExemptRequest), so no
-	// grant reaches the handler over HTTP. Call the handler with the verified
-	// grant in context, as the middleware does for gated routes.
 	classes := func(tok string) string {
-		grant, ok := srv.identityGrants.VerifyAny(tok)
-		if !ok {
-			t.Fatal("grant did not verify")
-		}
-		req := httptest.NewRequest("GET", "/v1/managed-sessions", nil).WithContext(contextWithGrant(context.Background(), grant))
-		rec := httptest.NewRecorder()
-		srv.handleManagedSessionList(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("list = %d", rec.Code)
-		}
 		var out struct {
 			Sessions []ManagedSessionInfo `json:"sessions"`
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
+		if code := g0Do(t, ts, tok, "GET", "/v1/managed-sessions", nil, &out); code != http.StatusOK {
+			t.Fatalf("list = %d", code)
 		}
 		var got []string
 		for _, s := range out.Sessions {

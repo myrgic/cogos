@@ -218,6 +218,9 @@
 //	                              (local_agent_harness.go), full build output
 //	                              (providers/site); err strings are unvetted
 //	LOOP  /v1/ledger              hash-chained cross-session history (round 4)
+//	LOOP  /v1/managed-sessions/*  agent sessions: prompts, agent text and
+//	                              pending permission content. Grant-gated too;
+//	                              this holds when the gate is off
 //	LOOP  /v1/messages            Anthropic-compat twin of /v1/chat
 //	LOOP  /v1/peer-awareness      packet rendered from channel activity
 //	LOOP  /v1/proprioceptive      raw JSONL rows: logRejectedToolCall
@@ -471,6 +474,7 @@ var loopbackOnlyPrefixes = []string{
 	"/v1/identity",
 	"/v1/kernel-log",
 	"/v1/ledger",
+	"/v1/managed-sessions",
 	"/v1/messages",
 	"/v1/oauth",
 	"/v1/peer-awareness",
