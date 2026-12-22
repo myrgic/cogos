@@ -28,7 +28,7 @@
 // The state is served through StageRoomMap, only while a map is current:
 // "no map" stays the empty Stage. Replay fails closed for the native rooms
 // alone, with the map's rules on a torn final fragment, and writes take the
-// map's locks.
+// map's locks and re-read the map under them.
 package engine
 
 import (
@@ -42,6 +42,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/myrgic/cogos/internal/providers/room"
 )
 
 // StageNativeRoomsLedgerBucket is the reserved ledger bucket of the native
@@ -56,6 +58,15 @@ const (
 var (
 	errStageNativeRoomNoMap = errors.New("stage native rooms: no room map is current")
 	errStageNativeRoomCap   = errors.New("stage native rooms: the seat is at its creation cap")
+	// errStageNativeRoomsFull: maxStageRoomMapRooms rooms are finished.
+	errStageNativeRoomsFull = errors.New("stage native rooms: the most rooms there may be are made")
+	// errStageNativeRoomGone: the request's room was finished, but the board
+	// does not hold it, as after a boot that read the rooms ledger in part.
+	errStageNativeRoomGone  = errors.New("stage native rooms: the request's kernel room is not on the board")
+	errStageNativeRoomTitle = errors.New("stage native rooms: the request made a room with another title")
+	// errStageNativeRoomsDamaged: a bucket cannot be replayed; only a repair
+	// by hand changes that.
+	errStageNativeRoomsDamaged = errors.New("stage native rooms: a ledger bucket cannot be replayed")
 )
 
 var stageNativeRoomIDRe = regexp.MustCompile(`^[0-9a-f]{6}$`)
@@ -86,6 +97,17 @@ func (s *stageNativeRooms) made(id string) (stageNativeRoom, bool) {
 		return stageNativeRoom{}, false
 	}
 	return n, true
+}
+
+// finished counts the rooms whose creation finished.
+func (s *stageNativeRooms) finished() int {
+	n := 0
+	for id := range s.rooms {
+		if _, ok := s.made(id); ok {
+			n++
+		}
+	}
+	return n
 }
 
 // apply folds one event, or says why it cannot follow the ones before it.
@@ -159,27 +181,32 @@ func replayStageNativeRooms(workspaceRoot string) (*stageNativeRooms, stageRoomM
 	return s, torn, nil
 }
 
-// openNative returns a private copy of the native rooms to work on and an
-// append that records an event and folds it in. With a workspace root the
-// copy is a fresh replay, taken under the map bucket's locks, which release
-// gives back. The caller holds m.writeMu.
-func (m *StageRoomMap) openNative() (cur *stageNativeRooms, record func(string, map[string]interface{}) error, release func(), err error) {
+// openNative returns the map, a private copy of the native rooms to work on
+// and an append that records an event and folds it in. With a workspace root
+// both are fresh replays, taken under the map bucket's locks, which release
+// gives back, so what another instance wrote is seen. The caller holds
+// m.writeMu.
+func (m *StageRoomMap) openNative() (st stageRoomMapState, cur *stageNativeRooms, record func(string, map[string]interface{}) error, release func(), err error) {
 	if m.workspaceRoot == "" {
 		cur = &stageNativeRooms{rooms: maps.Clone(m.native.rooms), byRequest: maps.Clone(m.native.byRequest)}
-		return cur, cur.apply, func() {}, nil
+		return m.st, cur, cur.apply, func() {}, nil
 	}
 	bucket := stageRoomMapBucketLock(stageRoomMapBucketPath(m.workspaceRoot))
 	bucket.Lock()
 	fl, err := lockStageRoomMapBucket(m.workspaceRoot)
 	if err != nil {
 		bucket.Unlock()
-		return nil, nil, nil, fmt.Errorf("bucket lock: %w", err)
+		return st, nil, nil, nil, fmt.Errorf("bucket lock: %w", err)
 	}
 	release = func() { fl.Release(); bucket.Unlock() }
-	cur, torn, err := replayStageNativeRooms(m.workspaceRoot)
+	st, err = replayStageRoomMap(m.workspaceRoot)
+	var torn stageRoomMapTornTail
+	if err == nil {
+		cur, torn, err = replayStageNativeRooms(m.workspaceRoot)
+	}
 	if err != nil {
 		release()
-		return nil, nil, nil, err
+		return st, nil, nil, nil, fmt.Errorf("%w: %v", errStageNativeRoomsDamaged, err)
 	}
 	record = func(eventType string, data map[string]interface{}) error {
 		if torn.bytes > 0 {
@@ -198,15 +225,17 @@ func (m *StageRoomMap) openNative() (cur *stageNativeRooms, record func(string, 
 		}
 		return cur.apply(eventType, data)
 	}
-	return cur, record, release, nil
+	return st, cur, record, release, nil
 }
 
 // CreateNative makes a room titled title on board, owned as an imported room
 // is and private to the creator mark, and serves it. request (a hash, ""
 // for none) makes it idempotent: the room an earlier call finished under it
-// is returned with created false. admit is asked just before a room is made;
-// false is errStageNativeRoomCap. The whole call holds the writer mutex, so
-// two calls with one request make one room.
+// is returned with created false, and errStageNativeRoomTitle refuses it to a
+// repeat with another title. admit is asked just before a room is made; false
+// is errStageNativeRoomCap. created is true once the kernel room exists, also
+// beside an error. The whole call holds the writer mutex, so two calls with
+// one request make one room.
 func (m *StageRoomMap) CreateNative(board *RoomBoardStore, title, request, mark string, admit func() bool) (ref StageRoomRef, created bool, err error) {
 	if m == nil || board == nil {
 		return ref, false, errStageNativeRoomNoMap
@@ -218,38 +247,51 @@ func (m *StageRoomMap) CreateNative(board *RoomBoardStore, title, request, mark 
 	if m.st.attempt == "" {
 		return ref, false, errStageNativeRoomNoMap
 	}
-	cur, record, release, err := m.openNative()
+	st, cur, record, release, err := m.openNative()
 	if err != nil {
 		return ref, false, err
 	}
 	defer release()
+	if st.attempt == "" { // retired since, through another instance
+		return ref, false, errStageNativeRoomNoMap
+	}
 	defer func() { // whatever was recorded is the state, a reservation included
 		m.mu.Lock()
-		m.native = cur
+		m.st, m.native = st, cur
 		m.mu.Unlock()
 	}()
 
 	id := cur.byRequest[request]
-	if _, mapped := m.st.entries[id]; mapped {
+	if _, mapped := st.entries[id]; mapped {
 		id = "" // a later import took the id; the request gets a new room
 	}
 	if n, ok := cur.made(id); ok {
-		if spec, live := board.Spec(n.kernelRoom); live {
-			return StageRoomRef{PythonID: id, KernelID: n.kernelRoom, Title: spec.Name}, false, nil
+		switch name, live := board.genesisTitle(n.kernelRoom); {
+		case !live:
+			return ref, false, errStageNativeRoomGone
+		case name != title:
+			return ref, false, errStageNativeRoomTitle
 		}
-		id = "" // its kernel room is gone
+		return StageRoomRef{PythonID: id, KernelID: n.kernelRoom, Title: title}, false, nil
+	}
+	// What would fail after the reservation is refused before it.
+	if !board.canAuthor() {
+		return ref, false, ErrRoomUnavailable
+	}
+	if cur.finished() >= maxStageRoomMapRooms {
+		return ref, false, errStageNativeRoomsFull
 	}
 	if !admit() {
 		return ref, false, errStageNativeRoomCap
 	}
 	// A reservation to take up: its alias is free, or on the room the first
 	// try made. Any other holder of the alias is not this seat's to be given.
-	if owner, entries, held := board.aliasHolder(id); held && (owner != stageRelayPerson || entries != 1) {
-		id = ""
+	owner, entries, held := board.aliasHolder(id)
+	if held && (owner != stageRelayPerson || entries != 1) {
+		id, held = "", false
 	}
-	fresh := id == ""
-	if fresh {
-		if id, err = m.freeRoomID(cur, board); err != nil {
+	if id == "" {
+		if id, err = freeStageRoomID(st, cur, board); err != nil {
 			return ref, false, err
 		}
 		if err := record(stageNativeRoomReservedEventType, map[string]interface{}{
@@ -261,33 +303,57 @@ func (m *StageRoomMap) CreateNative(board *RoomBoardStore, title, request, mark 
 	if err != nil {
 		return ref, false, err
 	}
-	if fresh && !made {
-		return ref, false, errors.New("the alias was claimed by another caller")
+	if !made {
+		if !held {
+			return ref, false, errors.New("the alias was claimed by another caller")
+		}
+		if name, _ := board.genesisTitle(kernelRoom); name != title {
+			return ref, false, errStageNativeRoomTitle // the first try's title
+		}
 	}
 	if err := record(stageNativeRoomCreatedEventType, map[string]interface{}{"room": id, "kernel_room": kernelRoom}); err != nil {
-		return ref, false, fmt.Errorf("record: %w", err)
-	}
-	if spec, ok := board.Spec(kernelRoom); ok {
-		title = spec.Name // a taken-up room keeps the title it was made with
+		return ref, true, fmt.Errorf("record: %w", err)
 	}
 	return StageRoomRef{PythonID: id, KernelID: kernelRoom, Title: title}, true, nil
 }
 
-// freeRoomID draws an id no room has or had: not in any map ever written, the
-// native rooms, or the board's aliases, and not Home's.
-func (m *StageRoomMap) freeRoomID(cur *stageNativeRooms, board *RoomBoardStore) (string, error) {
-	if len(cur.rooms) >= maxStageRoomMapRooms {
-		return "", fmt.Errorf("more than %d native rooms", maxStageRoomMapRooms)
-	}
+// freeStageRoomID draws an id no room has or had: not in any map ever
+// written, the native rooms, or the board's aliases, and not Home's.
+func freeStageRoomID(st stageRoomMapState, cur *stageNativeRooms, board *RoomBoardStore) (string, error) {
 	for range 100 {
 		id := newStageRoomID()
 		_, native := cur.rooms[id]
 		_, _, aliased := board.aliasHolder(id)
-		if !native && !aliased && !m.st.named[id] && id != stageEventsHomeRoom {
+		if !native && !aliased && !st.named[id] && id != stageEventsHomeRoom {
 			return id, nil
 		}
 	}
 	return "", errors.New("no free room id")
+}
+
+// canAuthor reports whether this node has the key a new room is signed with.
+func (st *RoomBoardStore) canAuthor() bool {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.key != nil && st.key.priv != nil
+}
+
+// genesisTitle returns the title a live room was made with: a later spec
+// carries none.
+func (st *RoomBoardStore) genesisTitle(roomID string) (title string, live bool) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	rec := st.rooms[roomID]
+	if rec == nil || rec.spec == nil {
+		return "", false
+	}
+	for _, e := range rec.entries {
+		if e.Kind == room.KindGenesis {
+			title, _ = e.Body["name"].(string)
+			break
+		}
+	}
+	return title, true
 }
 
 // aliasHolder returns the owner and entry count of the live room that carries

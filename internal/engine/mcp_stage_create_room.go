@@ -16,8 +16,8 @@
 // Refusals are post_message's, in its order: a guest, the write fence
 // (group:stage-writes must be kernel), approval-shaped text, then the rate cap
 // post_message draws on. A room made also takes a slot of the seat's hourly
-// cap, given back when none was made; repeating a request that already made
-// its room takes none.
+// cap, given back when the call ends with no kernel room; repeating a request
+// that already made its room takes none.
 package engine
 
 import (
@@ -43,16 +43,19 @@ const (
 	stageCreateRoomWindow = time.Hour
 )
 
-const stageCreateRoomDescription = "Create a stage room. It is private to this connector's client, as any private room this client created is;\n" +
-	"    other clients do not see it. Nothing is attached: call attach_room(room=<room_id>) next, then post_message\n" +
-	"    and write_board with the binding_id it returns. `title` is 1 to 120 characters, no control characters.\n" +
-	"    `request_id` (optional, any string you choose, up to 200 characters) makes a retry safe: repeating it from\n" +
-	"    this connector returns the room it already made, with created=false. Without it every call makes a room.\n" +
+const stageCreateRoomDescription = "Create a stage room, private to the client that makes it. claude.ai and every connector key link count as one\n" +
+	"    client, so each of them sees a room any of them makes; every other signed-in client sees only its own.\n" +
+	"    Nothing is attached: call attach_room(room=<room_id>) next, then post_message and write_board with the\n" +
+	"    binding_id it returns. `title` is 1 to 120 characters, no control characters.\n" +
+	"    `request_id` (optional, up to 200 characters) makes a retry safe: use a fresh random one for each room, and\n" +
+	"    repeat it, with the same title, only to retry. A repeat from this connector returns the room it already made,\n" +
+	"    with created=false; with another title it is refused. Without it every call makes a room.\n" +
 	"    Rate: a call counts as a post (20 per 60 s per client), and a connector may create 10 rooms an hour.\n" +
 	"    Output JSON: {room_id, title, created}."
 
 // StageRoomCreator is the optional half of a StageBindingResolver that makes
-// rooms for create_room (stageMappedBindings).
+// rooms for create_room (stageMappedBindings). created is true once the room
+// exists in the kernel, also beside an error.
 type StageRoomCreator interface {
 	CreateStageRoom(ctx context.Context, title, requestID string, admit func() bool) (ref StageRoomRef, created bool, err error)
 }
@@ -60,16 +63,16 @@ type StageRoomCreator interface {
 var _ StageRoomCreator = (*stageMappedBindings)(nil)
 
 // CreateStageRoom implements StageRoomCreator for the caller's seat. A caller
-// with no seat or no creator mark could never see its room, so none is made.
+// with no creator mark (one with no seat has none) could never see its room,
+// so none is made.
 func (r *stageMappedBindings) CreateStageRoom(ctx context.Context, title, requestID string, admit func() bool) (StageRoomRef, bool, error) {
-	seat := stageSeatOf(ctx)
 	a, ok := stageAttributionFromContext(ctx)
-	if !ok || a.Guest != "" || seat == "" || a.stageCreatorMark() == "" {
+	if !ok || a.Guest != "" || a.stageCreatorMark() == "" {
 		return StageRoomRef{}, false, errStageNativeRoomNoMap
 	}
 	request := ""
 	if requestID != "" {
-		request = sha256Hex(seat + "\x00" + requestID)
+		request = sha256Hex(stageSeatOf(ctx) + "\x00" + requestID)
 	}
 	return r.roomMap.CreateNative(r.rooms, title, request, a.stageCreatorMark(), admit)
 }
@@ -173,6 +176,17 @@ func (m *MCPServer) stageCreateRoomText(ctx context.Context, in stageCreateRoomI
 		return stageErr(stageNotReady, true)
 	case errors.Is(err, errStageNativeRoomCap):
 		return stageErr(fmt.Sprintf("rate limit: at most %d rooms an hour from this connector; nothing was created", stageCreateRoomMax), true)
+	case errors.Is(err, errStageNativeRoomTitle):
+		return stageErr("this request_id was already used with a different title; use a fresh random request_id for each room. Nothing was created", false)
+	case errors.Is(err, errStageNativeRoomGone):
+		return stageErr("the room this request_id made is not available right now; nothing was created. Try again later with the same request_id", true)
+	case errors.Is(err, errStageNativeRoomsFull):
+		return stageErr("this Stage holds as many created rooms as it can; nothing was created", false)
+	case errors.Is(err, ErrRoomUnavailable):
+		return stageErr("this server has no key to sign a new room with, so it cannot create one; nothing was created", false)
+	case errors.Is(err, errStageNativeRoomsDamaged):
+		slog.Error("stage: create_room refused until the room records are repaired", "err", err)
+		return stageErr("the server's room records are damaged and must be repaired there first; nothing was created", false)
 	case err != nil:
 		slog.Warn("stage: create_room could not make a room", "seat", seat, "err", err)
 		return stageErr("create failed: the room could not be recorded; try again (with the same request_id, if you gave one)", true)

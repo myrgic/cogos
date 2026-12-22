@@ -116,6 +116,24 @@ func (f *createFixture) wantRefusal(what, got, want string) {
 	}
 }
 
+// wantFinal is wantRefusal for one a retry cannot change.
+func (f *createFixture) wantFinal(what, got, want string) {
+	f.t.Helper()
+	f.wantRefusal(what, got, want)
+	if !strings.Contains(got, `"retryable": false`) {
+		f.t.Errorf("%s = %s, want it not retryable", what, got)
+	}
+}
+
+// wantRetryable is wantRefusal for one that may pass later.
+func (f *createFixture) wantRetryable(what, got, want string) {
+	f.t.Helper()
+	f.wantRefusal(what, got, want)
+	if !strings.Contains(got, `"retryable": true`) {
+		f.t.Errorf("%s = %s, want it retryable", what, got)
+	}
+}
+
 func (f *createFixture) wantRooms(what string, native, kernel int) {
 	f.t.Helper()
 	if n := len(f.rm.PythonRoomIDs()) - len(f.entries); n != native {
@@ -154,7 +172,7 @@ func TestStageCreateRoom_EndToEndAndRestart(t *testing.T) {
 			t.Errorf("%s: after a restart list_rooms = %s, want %s", name, ids, id)
 		}
 		f.useRoom(ctx, id, "again")
-		if got := f.made(ctx, map[string]any{"title": "Another title", "request_id": "r1"}, "Room of "+name, false); got != id {
+		if got := f.made(ctx, map[string]any{"title": "Room of " + name, "request_id": "r1"}, "Room of "+name, false); got != id {
 			t.Errorf("%s: the request repeated after a restart gave %s, want %s", name, got, id)
 		}
 		f.wantRooms(name, 1, 1)
@@ -495,7 +513,7 @@ func TestStageCreateRoom_DamagedNativeBucket(t *testing.T) {
 		if ids := f.ids(web); ids != "aaaa01" {
 			t.Errorf("%s: list_rooms = %s, want the imported room alone", name, ids)
 		}
-		f.wantRefusal(name+": create_room", f.create(web, map[string]any{"title": "No"}), "could not be recorded")
+		f.wantFinal(name+": create_room", f.create(web, map[string]any{"title": "No"}), "room records are damaged")
 		if now, _ := os.ReadFile(path); string(now) != bad {
 			t.Errorf("%s: the refused create changed the bucket", name)
 		}
@@ -690,5 +708,263 @@ func TestStageCreateRoom_ThroughTheOAuthDoor(t *testing.T) {
 	okObj(t, "write_board", call("write_board", map[string]any{"binding_id": b, "op": "add", "board_rev": rev, "text": "door card"}))
 	if got := call("read_board", map[string]any{"binding_id": b}); !strings.Contains(got, "door card") {
 		t.Errorf("read_board = %s, want the card", got)
+	}
+}
+
+// A board with no node key can sign no room: nothing is reserved, no hourly
+// slot is taken, and a finished request still answers.
+func TestStageCreateRoom_BoardWithoutAKeyReservesNothing(t *testing.T) {
+	f := newCreateFixture(t)
+	web := seat("link-web")
+	done := map[string]any{"title": "Done", "request_id": "r"}
+	id := f.made(web, done, "Done", true)
+	before, _ := os.ReadFile(stageNativeRoomsBucketPath(f.root))
+	key := f.rooms.key
+	f.rooms.key = nil
+	for range stageCreateRoomMax {
+		f.wantFinal("a create with no key", f.create(web, map[string]any{"title": "R"}), "no key to sign")
+	}
+	if after, _ := os.ReadFile(stageNativeRoomsBucketPath(f.root)); string(after) != string(before) {
+		t.Errorf("creates that could not succeed wrote to the native bucket: %s", after)
+	}
+	if got := f.made(web, done, "Done", false); got != id {
+		t.Errorf("the finished request gave %s, want %s", got, id)
+	}
+	f.rooms.key = key
+	f.advance(stagePostRateWindow)
+	f.made(web, map[string]any{"title": "R"}, "R", true)
+}
+
+// A kernel room whose creation could not be recorded keeps its hourly slot,
+// so a failing record cannot fill the board.
+func TestStageCreateRoom_KernelRoomKeepsItsHourlySlot(t *testing.T) {
+	f := newCreateFixture(t)
+	web := seat("link-web")
+	f.rm.appendEvent = func(root, bucket string, env *EventEnvelope) error {
+		if env.HashedPayload.Type == stageNativeRoomCreatedEventType {
+			return errors.New("disk full")
+		}
+		return appendReservedLedgerEvent(root, bucket, env)
+	}
+	for range stageCreateRoomMax {
+		f.wantRefusal("an unrecorded create", f.create(web, map[string]any{"title": "R"}), "could not be recorded")
+	}
+	f.wantRefusal("the eleventh", f.create(web, map[string]any{"title": "R"}), "10 rooms an hour")
+	f.wantRooms("at the cap", 0, stageCreateRoomMax)
+}
+
+// Finished rooms count toward the most there may be, reservations do not, and
+// taking up a reservation does not pass it.
+func TestStageCreateRoom_MostRooms(t *testing.T) {
+	f := newCreateFixture(t)
+	f.rm = NewStageRoomMap("")
+	if err := f.rm.WriteWithAccess(testAttemptA, f.entries, map[string]StageRoomAccess{"aaaa01": {}}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	f.wire()
+	for i := range maxStageRoomMapRooms - 1 {
+		f.rm.native.rooms[fmt.Sprintf("%06x", 0xc00000+i)] = stageNativeRoom{kernelRoom: fmt.Sprint("k", i)}
+	}
+	for i := range 5 {
+		f.rm.native.rooms[fmt.Sprintf("%06x", 0xd00000+i)] = stageNativeRoom{}
+	}
+	web := seat("link-web")
+	half := map[string]any{"title": "Half", "request_id": "half"}
+	boardAppend := f.rooms.appendEvent
+	f.rooms.appendEvent = func(string, string, *EventEnvelope) error { return errors.New("disk full") }
+	f.wantRefusal("the reserving call", f.create(web, half), "could not be recorded")
+	f.rooms.appendEvent = boardAppend
+	f.made(web, map[string]any{"title": "Last", "request_id": "last"}, "Last", true)
+	kernel := f.kernelRooms()
+	f.wantFinal("one more", f.create(web, map[string]any{"title": "Over"}), "as many created rooms as it can")
+	f.wantFinal("a reservation taken up", f.create(web, half), "as many created rooms as it can")
+	if n := f.kernelRooms(); n != kernel {
+		t.Errorf("past the most rooms the board went from %d to %d", kernel, n)
+	}
+	f.made(web, map[string]any{"title": "Last", "request_id": "last"}, "Last", false)
+}
+
+// On a boot whose board holds only part of the ledger, a repeated request is
+// refused for now; it makes no second room and still names its own later.
+func TestStageCreateRoom_PartialBoardDoesNotRebindARequest(t *testing.T) {
+	f := newCreateFixture(t)
+	web := seat("link-web")
+	args := map[string]any{"title": "Kept", "request_id": "r"}
+	id := f.made(web, args, "Kept", true)
+	f.rooms = NewRoomBoardStore(f.root)
+	if err := f.rooms.ConfigureNodeKey(f.certDir); err != nil {
+		t.Fatal(err)
+	}
+	f.wire()
+	f.wantRetryable("the repeat on a partial board", f.create(web, args), "not available right now")
+	if n := f.kernelRooms(); n != 0 {
+		t.Errorf("the repeat made %d rooms", n)
+	}
+	f.restart()
+	if got := f.made(web, args, "Kept", false); got != id {
+		t.Errorf("on the whole board the request gave %s, want %s", got, id)
+	}
+	f.wantRooms("on the whole board", 1, 1)
+}
+
+// A request_id names one title, whether its room is finished or only half
+// made; the refusal tells nothing of the room. Titles compare as stored.
+func TestStageCreateRoom_RequestIDWithAnotherTitle(t *testing.T) {
+	f := newCreateFixture(t)
+	web := seat("link-web")
+	refused := func(what, id string) {
+		t.Helper()
+		got := f.create(web, map[string]any{"title": "Other", "request_id": "r"})
+		f.wantFinal(what, got, "different title")
+		if strings.Contains(got, "Secret") || strings.Contains(got, id) {
+			t.Errorf("%s names the room: %s", what, got)
+		}
+	}
+	args := map[string]any{"title": " Secret plan\u3000", "request_id": "r"}
+	f.rm.appendEvent = func(root, bucket string, env *EventEnvelope) error {
+		if env.HashedPayload.Type == stageNativeRoomCreatedEventType {
+			return errors.New("disk full")
+		}
+		return appendReservedLedgerEvent(root, bucket, env)
+	}
+	f.wantRefusal("the first try", f.create(web, args), "could not be recorded")
+	f.rm.appendEvent = appendReservedLedgerEvent
+	var id string
+	for id = range f.rm.native.rooms {
+	}
+	refused("a half-made room's request", id)
+	f.wantRooms("half made", 0, 1)
+	if got := f.made(web, args, "Secret plan", true); got != id {
+		t.Errorf("the retry gave %s, want %s", got, id)
+	}
+	refused("a finished room's request", id)
+	if got := f.made(web, map[string]any{"title": "\tSecret plan ", "request_id": "r"}, "Secret plan", false); got != id {
+		t.Errorf("the padded title gave %s, want %s", got, id)
+	}
+	f.wantRooms("in all", 1, 1)
+}
+
+// The resolver refuses a guest itself, whatever its caller checked, and a
+// caller with neither seat nor mark.
+func TestStageCreateRoom_ResolverRefusesGuests(t *testing.T) {
+	f := newCreateFixture(t)
+	r := f.m.stageReady().b.Bindings.(StageRoomCreator)
+	for what, a := range map[string]StageAttribution{
+		"a guest":             {Guest: "visitor", By: "visitor", ClientID: "https://client.example/guest"},
+		"no seat and no mark": {By: "connector", Source: "connector"},
+	} {
+		_, made, err := r.CreateStageRoom(withStageAttribution(context.Background(), a), "T", "", func() bool { return true })
+		if made || !errors.Is(err, errStageNativeRoomNoMap) {
+			t.Errorf("%s: created %v, err %v", what, made, err)
+		}
+	}
+	f.wantRooms("after the refusals", 0, 0)
+}
+
+// A later import that names a native room's id owns it everywhere: lookups,
+// the access record and the list, and a repeat of the request that had the id
+// gets a new room. With no map current a native room has no access record.
+func TestStageCreateRoom_LaterImportOwnsTheID(t *testing.T) {
+	f := newCreateFixture(t)
+	web := seat("link-web")
+	args := map[string]any{"title": "Mine", "request_id": "r"}
+	id := f.made(web, args, "Mine", true)
+	bare := f.made(web, map[string]any{"title": "Bare"}, "Bare", true)
+	if err := f.rm.Retire(testAttemptA); err != nil {
+		t.Fatal(err)
+	}
+	if acc, ok := f.rm.Access(id); ok {
+		t.Errorf("with no map current the room has access record %+v", acc)
+	}
+	entries := map[string]string{id: f.entries["aaaa01"], bare: f.entries["bbbb02"]}
+	want := StageRoomAccess{Archived: true, CreatedBy: "importer"}
+	if err := f.rm.WriteWithAccess(testAttemptB, entries, map[string]StageRoomAccess{id: want}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if k, ok := f.rm.Lookup(id); !ok || k != entries[id] {
+		t.Errorf("Lookup = %q %v, want the imported room", k, ok)
+	}
+	if acc, ok := f.rm.Access(id); !ok || acc != want {
+		t.Errorf("Access = %+v %v, want the imported record", acc, ok)
+	}
+	if acc, ok := f.rm.Access(bare); ok {
+		t.Errorf("an imported room with no record took the native one's: %+v", acc)
+	}
+	if ids := f.rm.PythonRoomIDs(); len(ids) != 2 {
+		t.Errorf("PythonRoomIDs = %v, want each id once", ids)
+	}
+	if got := f.made(web, args, "Mine", true); got == id {
+		t.Error("the repeated request was handed the imported room's id")
+	}
+}
+
+// A room another caller puts behind the id, as its alias, is not adopted:
+// neither one there before the retry, even with the genesis alone, nor one
+// that slips in between the draw and the create.
+func TestStageCreateRoom_ClaimedAliasIsNotAdopted(t *testing.T) {
+	f := newCreateFixture(t)
+	web := seat("link-web")
+	args := map[string]any{"title": "Mine", "request_id": "r"}
+	var theirs string
+	f.rm.appendEvent = func(root, bucket string, env *EventEnvelope) error {
+		if theirs == "" {
+			theirs, _ = env.HashedPayload.Data["room"].(string)
+			if _, _, err := f.rooms.CreateRoom(theirs, "Mine", RoomCaller{Actor: "someone"}); err != nil {
+				t.Error(err)
+			}
+		}
+		return appendReservedLedgerEvent(root, bucket, env)
+	}
+	f.wantRefusal("a create whose alias is claimed", f.create(web, args), "could not be recorded")
+	f.wantRooms("after the claim", 0, 1)
+	if id := f.made(web, args, "Mine", true); id == theirs {
+		t.Errorf("the retry was handed the room behind %s", id)
+	}
+	f.wantRooms("after the retry", 1, 2)
+}
+
+// CreateNative goes by the map in the bucket, not the one this instance last
+// saw: one retired elsewhere takes no room, and one written elsewhere keeps
+// its ids. A map bucket that no longer replays is a final refusal.
+func TestStageCreateRoom_RereadsTheMapUnderTheLock(t *testing.T) {
+	f := newCreateFixture(t)
+	web := seat("link-web")
+	other := reopenMap(t, f.root)
+	if err := other.Retire(testAttemptA); err != nil {
+		t.Fatal(err)
+	}
+	f.wantRetryable("a create after a retire elsewhere", f.create(web, map[string]any{"title": "R"}), stageNotReady)
+	if _, err := os.Stat(stageNativeRoomsBucketPath(f.root)); !os.IsNotExist(err) {
+		t.Errorf("the refused create wrote the native bucket (%v)", err)
+	}
+	entries := map[string]string{"cccc03": f.entries["aaaa01"]}
+	if err := other.WriteWithAccess(testAttemptB, entries, map[string]StageRoomAccess{"cccc03": {}}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	draw := []string{"cccc03", "ab0001"}
+	real := newStageRoomID
+	t.Cleanup(func() { newStageRoomID = real })
+	newStageRoomID = func() string { id := draw[0]; draw = draw[1:]; return id }
+	if id := f.made(web, map[string]any{"title": "R"}, "R", true); id != "ab0001" {
+		t.Errorf("create_room gave %s, an id the current map names", id)
+	}
+	if got := f.rm.CurrentAttempt(); got != testAttemptB {
+		t.Errorf("after the create the map is of attempt %q, want the bucket's", got)
+	}
+
+	path := stageRoomMapBucketPath(f.root)
+	raw, _ := os.ReadFile(path)
+	if err := os.WriteFile(path, append(raw, "{\n"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.wantFinal("a create over a damaged map", f.create(web, map[string]any{"title": "R"}), "room records are damaged")
+}
+
+// The description says who sees the room and how request_id is used.
+func TestStageCreateRoom_Description(t *testing.T) {
+	for _, want := range []string{"claude.ai and every connector key link count as one", "fresh random one for each room"} {
+		if !strings.Contains(stageCreateRoomDescription, want) {
+			t.Errorf("the description does not say %q", want)
+		}
 	}
 }
