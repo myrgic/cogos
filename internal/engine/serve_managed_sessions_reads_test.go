@@ -181,15 +181,14 @@ func TestManagedSessionReads_GrantTable(t *testing.T) {
 			}
 			// The list holds the sessions the caller could read one by one, and
 			// nothing of another class.
-			if _, _, body := sessionReadDo(t, ts, c.token, "GET", base); true {
-				for cl, want := range map[string]int{"chat": c.chat, "collab": c.collab, "": c.plain} {
-					if got := strings.Contains(body, ids[cl]); got != (want == http.StatusOK) {
-						t.Errorf("list names the %q session: %v; list = %s", cl, got, body)
-					}
+			_, _, body := sessionReadDo(t, ts, c.token, "GET", base)
+			for cl, want := range map[string]int{"chat": c.chat, "collab": c.collab, "": c.plain} {
+				if got := strings.Contains(body, ids[cl]); got != (want == http.StatusOK) {
+					t.Errorf("list names the %q session: %v; list = %s", cl, got, body)
 				}
 			}
 			// The class list names only the classes the caller may use.
-			_, _, body := sessionReadDo(t, ts, c.token, "GET", base+"/classes")
+			_, _, body = sessionReadDo(t, ts, c.token, "GET", base+"/classes")
 			for cl, want := range map[string]int{"chat": c.chat, "collab": c.collab} {
 				if got := strings.Contains(body, `"class":"`+cl+`"`); got != (want == http.StatusOK) {
 					t.Errorf("class list names %q: %v; list = %s", cl, got, body)

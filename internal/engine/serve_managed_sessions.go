@@ -287,9 +287,9 @@ func (s *Server) handleManagedSessionGet(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-// handleManagedSessionSummary reports what the driver holds and costs. A
-// grant restricted to some runtime classes sees only the counts it could
-// list; everything else is the same read GET /v1/managed-sessions is.
+// handleManagedSessionSummary reports what the driver holds and costs. The
+// counts cover every runtime class, so a grant restricted to some of them is
+// refused and may list its sessions instead.
 func (s *Server) handleManagedSessionSummary(w http.ResponseWriter, r *http.Request) {
 	if s.managedSessions == nil {
 		writeJSONResp(w, http.StatusOK, ManagedSessionSummary{ByState: map[string]int{}, ByOwner: map[string]int{}, ByClass: map[string]int{}, RecentReaps: []ReapRecord{}})
