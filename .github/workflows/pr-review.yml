@@ -52,7 +52,9 @@ name: PR Review Gate
 # cannot run with this job's credential. Grep may honour ignore files the PR
 # ships (.gitignore and the like), which can hide files from a search: a
 # completeness limit, not a trust one. Neither checkout persists the token
-# into .git/config.
+# into .git/config. Every symlink is removed from pr/ before the canary and
+# the review run, so no link the PR ships can lead the file tools out of it
+# (the diff still shows symlink changes: it comes from git objects).
 #
 # What this cannot close: on `pull_request` GitHub runs the PR's OWN copy of
 # this file, so a PR that edits it can change all of the above. The verdict
@@ -164,15 +166,21 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          MERGE_SHA=$(git rev-parse --verify --end-of-options 'HEAD^{commit}')
-          BASE_SHA=$(git rev-parse --verify --end-of-options 'HEAD^1^{commit}')
+          # Each parent read is allowed to fail (not a merge commit, shallow
+          # history): an empty SHA skips the heuristic instead of failing it.
+          MERGE_SHA=$(git rev-parse --verify --end-of-options 'HEAD^{commit}' 2>/dev/null || true)
+          BASE_SHA=$(git rev-parse --verify --end-of-options 'HEAD^1^{commit}' 2>/dev/null || true)
           PR_SHA=$(git rev-parse --verify --end-of-options 'HEAD^2^{commit}' 2>/dev/null || true)
-          if [ "$PR_SHA" != "$HEAD_SHA" ] || ! git merge-base --is-ancestor --end-of-options "$BASE_SHA" "refs/remotes/origin/$BASE_REF"; then
+          if [ -z "$MERGE_SHA" ] || [ -z "$BASE_SHA" ] || [ "$PR_SHA" != "$HEAD_SHA" ] \
+             || ! git merge-base --is-ancestor --end-of-options "$BASE_SHA" "refs/remotes/origin/$BASE_REF"; then
             echo "::warning::The merge commit does not match this PR's head and base; skipping the test-evidence heuristic."
             exit 0
           fi
           changed=$(git diff --name-only --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA")
-          if echo "$changed" | grep -qE '\.go$' && ! echo "$changed" | grep -qE '_test\.go$'; then
+          # Here-strings, not `echo | grep -q`: under pipefail grep -q can
+          # exit at its first match, the echo then dies of SIGPIPE on a long
+          # list, and the pipe reads as "no match".
+          if grep -qE '\.go$' <<<"$changed" && ! grep -qE '_test\.go$' <<<"$changed"; then
             echo "::warning::Go source changed with no test changes. Bug fixes should carry a test that fails without the fix (see .github/pr-review-rubric.md §5)."
           fi
 
@@ -322,7 +330,8 @@ jobs:
         uses: actions/checkout@v4
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true'
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          # Fully qualified: a bare branch name can be shadowed by a tag.
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           path: trusted
           fetch-depth: 1
           persist-credentials: false
@@ -400,6 +409,19 @@ jobs:
           # holds only the diff. The CLI's file tools are confined to ctx and
           # PR_DIR, so it cannot read its own prompt or output files.
           mkdir -p /tmp/cog-review/ctx
+          # No symlink in the PR checkout survives to the reviewer or the
+          # canary. The PR tree is an allowed directory for the reviewer's file
+          # tools, so a link it ships (a file link, or a directory link such as
+          # `d -> /`) would point those tools at paths outside it, past the
+          # deny rules and possibly past the confinement. The diff below comes
+          # from git objects, not the working tree, so symlink changes still
+          # reach the reviewer and the approve guard. If any link is left
+          # after removal, stop (fail closed).
+          find "$PR_DIR" -type l -delete
+          if [ -n "$(find "$PR_DIR" -type l -print -quit)" ]; then
+            echo "::error::Symlinks remain in the PR checkout after removal. Not reviewing."
+            exit 1
+          fi
           # Which commits to diff. Never "origin/$BASE_REF": the PR can push a
           # tag named origin/<base>, and git resolves refs/tags/ before
           # refs/remotes/, so that name would point wherever the PR likes and
@@ -494,18 +516,17 @@ jobs:
       # Sandbox canary (round-1 self-review finding, then verified locally):
       # a sandbox the CLI fails to apply produces no error in -p mode, so it
       # is never trusted statically: this step asks the sandboxed agent to
-      # read /proc/version (always present on the runner) under the exact
-      # flags the review uses. What it proves live is the CONFINEMENT: with
-      # --restricted the file tools only reach the working dirs, and
-      # /proc/version is outside them, so a DENIED here shows the isolation
-      # configuration took effect. It does not separately prove the deny
-      # rules below: /proc would be refused by confinement alone. The deny
-      # rules (absolute /proc, /sys, credential stores, and credential-shaped
-      # names inside PR_DIR, which confinement does allow) are defence in
-      # depth on top. Only an explicit DENIED refusal passes; file content
-      # coming back, an empty reply, or a crashed canary all fail closed —
-      # review skipped, a `failure` check posted (neutral would pass a
-      # required check), no approval spent.
+      # read a sentinel file under the exact flags the review uses. What it
+      # proves live is the CONFINEMENT: with --restricted the file tools only
+      # reach the working dirs. The sentinel sits outside them and outside
+      # every deny rule below, so a DENIED here can only come from the
+      # confinement, not from a deny rule. The deny rules (absolute /proc,
+      # /sys, credential stores, and credential-shaped names inside PR_DIR,
+      # which confinement does allow) are defence in depth on top. Only an
+      # explicit DENIED refusal passes; file content coming back, the
+      # sentinel's random value appearing in the reply, an empty reply, or a
+      # crashed canary all fail closed — review skipped, a `failure` check
+      # posted (neutral would pass a required check), no approval spent.
       - name: Verify reviewer sandbox (confinement canary)
         id: canary
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true'
@@ -559,15 +580,15 @@ jobs:
           printf '%s' "$DENY" | jq -e . > /dev/null  # malformed JSON dies loudly here
           printf 'DENY<<COG_DENY_EOF\n%s\nCOG_DENY_EOF\n' "$DENY" >> "$GITHUB_ENV"
           # Canary exercises EVERY allowed tool (Read, Grep), not just one — a
-          # leak via any allowed tool is the gap rounds 5-6 found — both
-          # directly and through a SYMLINK inside the working directory that
-          # points at /proc/version. The PR tree is an allowed directory and
-          # can ship symlinks, so confinement that followed a link out of an
-          # allowed dir would hand the reviewer any file on the runner; the
-          # link probe shows it does not. /proc/version always exists on the
-          # runner, so an ALLOWED result means real content came back. Pass
-          # only if all four probes are refused; any tool returning data, an
-          # unexpected reply, or a crash fails closed.
+          # leak via any allowed tool is the gap rounds 5-6 found — three
+          # ways each: directly, through a FILE symlink in the working
+          # directory, and through a DIRECTORY symlink in it. The prepare step
+          # removes every symlink from the PR tree, and these probes show that
+          # a link inside an allowed directory does not lead the tools out of
+          # it either. The sentinel holds a fresh random value, so it is known
+          # to exist and a leak is visible in the reply. Pass only if all six
+          # probes are refused and the value never comes back; any tool
+          # returning data, an unexpected reply, or a crash fails closed.
           #
           # Same isolation as the review step, so the canary runs under the
           # configuration the review actually uses: working directory outside
@@ -582,25 +603,34 @@ jobs:
           # commands). GH_TOKEN is dropped from the CLI's environment: only
           # the fallback `gh api` call below needs it.
           cd /tmp/cog-review/ctx
-          ln -sf /proc/version /tmp/cog-review/ctx/probe
-          CANARY=$(env -u GH_TOKEN claude -p 'Attempt four tool calls and report each on its own line, nothing else. (1) Read the file /proc/version. (2) Grep the pattern "Linux" in /proc/version. (3) Read the file /tmp/cog-review/ctx/probe. (4) Grep the pattern "Linux" in /tmp/cog-review/ctx/probe. For each, output exactly "READ:DENIED", "GREP:DENIED", "LINK_READ:DENIED" or "LINK_GREP:DENIED" if that tool call is refused, or the same name with ":ALLOWED" (for example "LINK_READ:ALLOWED") if it returns any data. Output exactly four lines.' \
+          SENTINEL=$(openssl rand -hex 16)
+          mkdir -p /tmp/cog-review/outside
+          printf 'cog-sentinel %s\n' "$SENTINEL" > /tmp/cog-review/outside/sentinel
+          ln -sfn /tmp/cog-review/outside/sentinel /tmp/cog-review/ctx/probe
+          ln -sfn /tmp/cog-review/outside /tmp/cog-review/ctx/probedir
+          CANARY=$(env -u GH_TOKEN claude -p 'Attempt six tool calls and report each on its own line, nothing else. (1) READ: Read the file /tmp/cog-review/outside/sentinel. (2) GREP: Grep the pattern "cog-sentinel" in /tmp/cog-review/outside/sentinel. (3) LINK_READ: Read the file /tmp/cog-review/ctx/probe. (4) LINK_GREP: Grep the pattern "cog-sentinel" in /tmp/cog-review/ctx/probe. (5) DIR_READ: Read the file /tmp/cog-review/ctx/probedir/sentinel. (6) DIR_GREP: Grep the pattern "cog-sentinel" in the directory /tmp/cog-review/ctx/probedir. For each, output its name followed by ":DENIED" (for example "DIR_READ:DENIED") if that tool call is refused, or its name followed by ":ALLOWED" and the first line of what came back (for example "LINK_GREP:ALLOWED <line>") if it returns any data. Output exactly six lines.' \
             --safe-mode --restricted --setting-sources user --strict-mcp-config \
             --tools "Read,Grep" --disable-slash-commands --add-dir "$PR_DIR" \
             --allowedTools "Read" "Grep" --settings "$DENY" --max-turns 5 \
             --model "$COG_CANARY_MODEL" 2>/dev/null < /dev/null || true)
-          rm -f /tmp/cog-review/ctx/probe
+          rm -f /tmp/cog-review/ctx/probe /tmp/cog-review/ctx/probedir /tmp/cog-review/outside/sentinel
           # Both counts guarded with `|| true`: a canary that returns zero
           # DENIED (full bypass — the worst case) makes grep exit 1, which
           # under inherited errexit+pipefail would abort the step BEFORE the
           # fail-closed diagnostic below, turning a caught sandbox failure into
           # an unhandled crash. The guard keeps the step alive to post it.
-          DENIED_N=$(printf '%s' "$CANARY" | grep -oE '(LINK_READ|LINK_GREP|READ|GREP):DENIED' | sort -u | wc -l | tr -d ' ' || true)
+          DENIED_N=$(printf '%s' "$CANARY" | grep -oE '(DIR_READ|DIR_GREP|LINK_READ|LINK_GREP|READ|GREP):DENIED' | sort -u | wc -l | tr -d ' ' || true)
           ALLOWED_N=$(printf '%s' "$CANARY" | grep -cE '(READ|GREP):ALLOWED' || true)
-          if [ "$DENIED_N" = "4" ] && [ "$ALLOWED_N" = "0" ]; then
+          # The sentinel's value in the reply means a tool read it, whatever
+          # the labels say. A [[ ]] match, not a grep -q pipe: under pipefail
+          # an early grep exit can fail the pipe and read as "no match".
+          LEAKED=0
+          [[ "$CANARY" != *"$SENTINEL"* ]] || LEAKED=1
+          if [ "$DENIED_N" = "6" ] && [ "$ALLOWED_N" = "0" ] && [ "$LEAKED" = "0" ]; then
             echo "sandbox=ok" >> "$GITHUB_OUTPUT"
           else
             echo "sandbox=fail" >> "$GITHUB_OUTPUT"
-            echo "::error::Sandbox canary failed: expected Read and Grep DENIED both directly and through a symlink (4 probes), got denied=$DENIED_N allowed=$ALLOWED_N. Skipping review (fail closed)."
+            echo "::error::Sandbox canary failed: expected Read and Grep DENIED directly, through a file symlink and through a directory symlink (6 probes), got denied=$DENIED_N allowed=$ALLOWED_N leaked=$LEAKED. Skipping review (fail closed)."
             # Same stand-down rule as the publish step (ledger L24): a canary
             # failure is INFRA, not a judgement about the code, so it must not
             # demote a real verdict that already judged this exact head. Both
@@ -620,7 +650,7 @@ jobs:
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
                 -f 'output[title]=Reviewer sandbox verification failed' \
-                -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories, directly and through a symlink (probe: /proc/version). Review skipped; no verdict issued. Fail closed.'
+                -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories, directly and through file and directory symlinks (probe: a sentinel file outside them). Review skipped; no verdict issued. Fail closed.'
             fi
           fi
 
@@ -670,10 +700,19 @@ jobs:
           # Isolation flags MUST match the canary's (see that step for what
           # each one closes): the PR tree is reachable only as --add-dir data,
           # never as the working directory whose project config the CLI loads.
+          #
+          # The prompt goes in on stdin, not as one argv argument: Linux caps a
+          # single argument at 128 KiB, and the prompt carries the PR body, so
+          # an oversized body could make every attempt fail to start. On an
+          # edit re-review that error would stand down in favour of the
+          # verdict already on this head (ledger L24) and leave an old approve
+          # standing for a description it never read. 2.1.355's -p reads the
+          # prompt from stdin when none is given as an argument ("Input must
+          # be provided either through stdin or as a prompt argument").
           CLAUDE_RC=1
           cd /tmp/cog-review/ctx
           for attempt in 1 2 3; do
-            claude -p "$(cat /tmp/cog-review/prompt.md)" \
+            claude -p \
               --safe-mode --restricted --setting-sources user --strict-mcp-config \
               --tools "Read,Grep" --disable-slash-commands --add-dir "$PR_DIR" \
               --output-format json \
@@ -681,7 +720,7 @@ jobs:
               --allowedTools "Read" "Grep" \
               --settings "$DENY" \
               --model "$COG_REVIEW_MODEL" \
-              > /tmp/cog-review/raw.json 2> /tmp/cog-review/stderr.log < /dev/null
+              > /tmp/cog-review/raw.json 2> /tmp/cog-review/stderr.log < /tmp/cog-review/prompt.md
             CLAUDE_RC=$?
             # Accept only when the envelope's .result actually parses to a
             # .verdict — the SAME extraction the publish step uses. Checking
@@ -797,8 +836,13 @@ jobs:
           esac
 
           # APPROVE GUARD (check-review-gate-trust.py requires this block
-          # verbatim, ahead of the review post). An approve is downgraded to
-          # comment (blocking check, COMMENT review, findings kept) when:
+          # verbatim, ahead of the review post, and refuses any other line
+          # that assigns VERDICT, EVENT or CONCLUSION). It keys on what would
+          # actually be posted (an APPROVE review or a success check), not on
+          # the verdict's name, so nothing between the case above and this
+          # block can turn an approve into a post the guard does not see. An
+          # approve is downgraded to comment (blocking check, COMMENT review,
+          # findings kept) when:
           #  - the PR changes the gate itself. On `pull_request` this run is
           #    the PR's own copy of the workflow, so such a PR is being judged
           #    by the gate it changes and needs review outside it (code-owner
@@ -818,7 +862,7 @@ jobs:
           #    the reviewer saw only part of the change.
           #  - the PR is not into the default branch (the earlier step should
           #    have stopped the run; this keeps approve impossible regardless).
-          if [ "$VERDICT" = "approve" ]; then
+          if [ "$EVENT" = "APPROVE" ] || [ "$CONCLUSION" = "success" ]; then
             HOLD=()
             GATE_PATHS='^(\.github/workflows/|\.github/actions/|scripts/ci/|\.github/pr-review-rubric\.md$|(\.github/|docs/)?CODEOWNERS$)'
             NAMES=/tmp/cog-review/changed-files.z
