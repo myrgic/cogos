@@ -270,23 +270,11 @@ func stageEventsPage(rooms *RoomBoardStore, binding StageBinding, page []*room.E
 	events := make([]pyObj, 0, len(page))
 	for _, e := range page {
 		next[e.Log] = e.Seq
-		at := pyObj{{"log", e.Log}, {"seq", int64(e.Seq)}}
-		var content pyKV
-		switch {
-		case e.Kind == room.KindLine:
-			content = pyKV{"message", stageInboxItem(owner, stageHistLineOf(e.Body))}
-		case stageIsItemEntry(e):
-			id, _ := e.ID()
-			if item := stageEventItem(board, e, id); item != nil {
-				content = pyKV{"item", item}
-			}
+		shown, ok := stageEventShown(owner, board, e)
+		if !ok {
+			shown = pyObj{{"log", e.Log}, {"seq", int64(e.Seq)}, {"withheld", true}}
 		}
-		if content.K == "" {
-			events = append(events, append(at, pyKV{"withheld", true}))
-			continue
-		}
-		events = append(events, append(at, pyKV{"kind", string(e.Kind)}, pyKV{"actor", e.Actor.String()},
-			pyKV{"hlc", e.HLC}, content))
+		events = append(events, shown)
 	}
 	out := pyObj{{"room_id", binding.PythonRoom}, {"cursor", stageEventsCursorText(binding.RoomID, next)},
 		{"events", events}, {"more", more}}
@@ -298,6 +286,28 @@ func stageEventsPage(rooms *RoomBoardStore, binding StageBinding, page []*room.E
 		out = append(out, pyKV{"gaps", at})
 	}
 	return pyJSON(out)
+}
+
+// stageEventShown is an entry as a caller who may see its room sees it, or
+// false when it is withheld (see the file header). board is needed for an
+// item entry only, and must have been read after the entry was.
+func stageEventShown(owner string, board *room.Board, e *room.Entry) (pyObj, bool) {
+	var content pyKV
+	switch {
+	case e.Kind == room.KindLine:
+		content = pyKV{"message", stageInboxItem(owner, stageHistLineOf(e.Body))}
+	case stageIsItemEntry(e):
+		id, _ := e.ID()
+		item := stageEventItem(board, e, id)
+		if item == nil {
+			return nil, false
+		}
+		content = pyKV{"item", item}
+	default:
+		return nil, false
+	}
+	return pyObj{{"log", e.Log}, {"seq", int64(e.Seq)}, {"kind", string(e.Kind)}, {"actor", e.Actor.String()},
+		{"hlc", e.HLC}, content}, true
 }
 
 func stageIsItemEntry(e *room.Entry) bool {
