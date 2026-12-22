@@ -48,7 +48,8 @@ import (
 
 // stageToolNames is every tool registerStageTools adds. The stage set's
 // allow-list is built from it, so a tool is offered to external seats
-// exactly when it has a native implementation here.
+// exactly when it has a native implementation here. open_desktop is not in it:
+// it exists only when stage_ui.app is configured (mcp_stage_app.go).
 var stageToolNames = []string{
 	"memory_search",
 	"read_cogdoc",

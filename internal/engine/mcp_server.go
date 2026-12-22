@@ -229,6 +229,7 @@ func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Pro
 
 	m.registerTools()
 	m.registerResources()
+	m.registerStageApp()
 
 	// Backfill InputSchema onto eager toolMeta entries (see trackTool's doc
 	// comment: mcp.AddTool's schema inference never writes back onto the

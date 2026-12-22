@@ -10,7 +10,9 @@
 //     name: only the absence of a name makes a caller an operator.
 //   - MCPToolSetStage: a named allow-list for external seats (the Stage
 //     connector). It lists the Stage tools the kernel implements natively
-//     (mcp_stage_tools.go); the rest are still only on the Python Stage.
+//     (mcp_stage_tools.go); the rest are still only on the Python Stage. When
+//     stage_ui.app is configured it also gets one page and the tool that
+//     opens it (mcp_stage_app.go).
 //   - MCPToolSetIRC: only the private-channel read and send tools. No
 //     listener selects this set yet. A tool set never grants a channel.
 //   - Any other name, "operator" included: no tools and no resources (fail
@@ -22,7 +24,10 @@
 // allow-list; a tool registered the ordinary way (mcp.AddTool on m.server,
 // trackToolDeferred, or an extension via Server()) exists only on the
 // operator server, so naming an operator tool in an allow-list cannot leak
-// it. Because each set has its own handler, it also has its own session
+// it. Resources follow the same rule: a scoped server holds only those
+// registered through addScopedResource for its set, and one registered on
+// m.server directly (registerResources) stays with the operator. Because each
+// set has its own handler, it also has its own session
 // table: a session opened as an operator cannot be reused by a caller whose
 // context names another set (the handler answers 404 for the unknown ID).
 //
@@ -106,14 +111,20 @@ type mcpToolScopes struct {
 	handlers map[MCPToolSet]http.Handler
 	none     http.Handler // shared empty handler for unrecognised sets
 	noneSrv  *mcp.Server
+
+	// resources holds each set's resource registrations: being listed under a
+	// set is the allow-list. A set that is not a key of allow is never served
+	// any, whatever is recorded for it here.
+	resources map[MCPToolSet][]func(*mcp.Server)
 }
 
 func newMCPToolScopes() *mcpToolScopes {
 	return &mcpToolScopes{
-		allow:    defaultMCPToolSetAllow(),
-		scoped:   make(map[string]func(*mcp.Server)),
-		servers:  make(map[MCPToolSet]*mcp.Server),
-		handlers: make(map[MCPToolSet]http.Handler),
+		allow:     defaultMCPToolSetAllow(),
+		scoped:    make(map[string]func(*mcp.Server)),
+		resources: make(map[MCPToolSet][]func(*mcp.Server)),
+		servers:   make(map[MCPToolSet]*mcp.Server),
+		handlers:  make(map[MCPToolSet]http.Handler),
 	}
 }
 
@@ -141,6 +152,38 @@ func addScopedTool[In, Out any](m *MCPServer, t *mcp.Tool, h mcp.ToolHandlerFor[
 func addScopedRawTool(m *MCPServer, t *mcp.Tool, h mcp.ToolHandler) {
 	m.server.AddTool(m.trackTool(t), h)
 	m.scopes.record(t.Name, func(s *mcp.Server) { s.AddTool(t, h) })
+}
+
+// addScopedResource is addScopedRawTool for a resource: it registers r on the
+// operator server and on each set named in sets, and nowhere else. The sets
+// are named here, not in an allow-list of URIs, because a URI may be known
+// only at start. The same wiring-time rule as addScopedTool applies.
+func addScopedResource(m *MCPServer, sets []MCPToolSet, r *mcp.Resource, h mcp.ResourceHandler) {
+	m.server.AddResource(r, h)
+	m.scopes.recordResource(sets, func(s *mcp.Server) { s.AddResource(r, h) })
+}
+
+// recordResource keeps a resource's registration for each named set and
+// applies it to those already built.
+func (sc *mcpToolScopes) recordResource(sets []MCPToolSet, reg func(*mcp.Server)) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	for _, set := range sets {
+		sc.resources[set] = append(sc.resources[set], reg)
+		if srv, ok := sc.servers[set]; ok {
+			reg(srv)
+		}
+	}
+}
+
+// allowTool adds name to a known set's allow-list, for a tool that exists
+// only when it is configured. Call it before registering the tool.
+func (sc *mcpToolScopes) allowTool(set MCPToolSet, name string) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if allow, known := sc.allow[set]; known {
+		allow[name] = true
+	}
 }
 
 // record keeps a scoped tool's registration and applies it to every
@@ -247,6 +290,9 @@ func (m *MCPServer) scopedLocked(set MCPToolSet) (*mcp.Server, http.Handler) {
 		// A listed name with no scoped registration is either not yet
 		// registered (addScopedTool adds it later) or an operator-only tool;
 		// either way it is not served here.
+	}
+	for _, reg := range sc.resources[set] {
+		reg(srv)
 	}
 	h := m.newScopedHandler(srv)
 	sc.servers[set] = srv
