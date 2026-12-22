@@ -228,7 +228,11 @@ type ShareLinkStore struct {
 	byHash    map[string]*ShareLink
 	// revoked holds every integrity hash a revoke event has ended, live
 	// and on replay, so an import can refuse to bring one back.
-	revoked       map[string]bool
+	revoked map[string]bool
+	// revokedIDs holds every link id a revoke event has ended, live and on
+	// replay, so the native revoke can report an id as already revoked
+	// rather than unknown (serve_share_links_native_revoke.go).
+	revokedIDs    map[string]bool
 	workspaceRoot string
 	appendEvent   identityGrantAppendFunc
 }
@@ -241,6 +245,7 @@ func NewShareLinkStoreWithLedger(workspaceRoot string) *ShareLinkStore {
 		bySurface:     make(map[string]*ShareLink),
 		byHash:        make(map[string]*ShareLink),
 		revoked:       make(map[string]bool),
+		revokedIDs:    make(map[string]bool),
 		workspaceRoot: workspaceRoot,
 		appendEvent:   AppendEvent,
 	}
@@ -402,6 +407,7 @@ func (st *ShareLinkStore) Revoke(linkID string) (*ShareLink, error) {
 	}
 	st.dropLocked(l)
 	st.revoked[l.IntegrityHash] = true
+	st.revokedIDs[l.LinkID] = true
 	return l, nil
 }
 
@@ -468,6 +474,7 @@ func (st *ShareLinkStore) RetireAttempt(attempt string) (int, error) {
 		}
 		st.dropLocked(l)
 		st.revoked[l.IntegrityHash] = true
+		st.revokedIDs[l.LinkID] = true
 		n++
 	}
 	return n, nil
@@ -661,6 +668,7 @@ func (st *ShareLinkStore) applyLedgerEvent(env *EventEnvelope) {
 		if h, _ := d["integrity_hash"].(string); h != "" {
 			st.revoked[h] = true
 		}
+		st.revokedIDs[id] = true
 	}
 }
 
