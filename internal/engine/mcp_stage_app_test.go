@@ -1,5 +1,5 @@
 // mcp_stage_app_test.go — stage_ui.app: one page served as an MCP App to the
-// stage tool set, off by default. The page here is a made-up placeholder.
+// OAuth clients the block lists, off by default. The page here is a made-up placeholder.
 package engine
 
 import (
@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -31,7 +32,7 @@ func testAppConfig(t *testing.T, body string, aliases ...string) StageUIAppConfi
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return StageUIAppConfig{Present: true, Path: p, SHA256: sha256Hex(body), Aliases: aliases}
+	return StageUIAppConfig{Present: true, Path: p, SHA256: sha256Hex(body), Clients: []string{stageOAuthClaudeAIClient}, Aliases: aliases}
 }
 
 func testAppURI(digest string) string { return "ui://cogos/desktop/" + digest[:16] }
@@ -91,7 +92,7 @@ func wantPage(t *testing.T, who string, sess *mcp.ClientSession, uri string) {
 // operatorResourceURIs are the kernel's own resources (registerResources).
 var operatorResourceURIs = []string{"cog://kernel/status", "cogos://config", "cogos://field", "cogos://nucleus", "cogos://state"}
 
-func TestStageApp_ServedToTheStageSet(t *testing.T) {
+func TestStageApp_ServedToTheStageAppSet(t *testing.T) {
 	alias := sha256Hex("an earlier page")
 	// An alias in capitals, one listed twice and one equal to the current
 	// digest are all accepted, and listed once.
@@ -106,7 +107,7 @@ func TestStageApp_ServedToTheStageSet(t *testing.T) {
 	uri := testAppURI(sha256Hex(testAppPage))
 	aliasURI := testAppURI(alias)
 
-	stage := connectAs(t, srv.URL, strp(string(MCPToolSetStage)))
+	stage := connectAs(t, srv.URL, strp(string(MCPToolSetStageApp)))
 	list, err := stage.ListTools(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +115,7 @@ func TestStageApp_ServedToTheStageSet(t *testing.T) {
 	want := append(slices.Clone(stageToolNames), "open_desktop")
 	slices.Sort(want)
 	if got := sortedToolNames(list.Tools); !slices.Equal(got, want) {
-		t.Fatalf("stage catalog = %v, want %v", got, want)
+		t.Fatalf("stage-app catalog = %v, want %v", got, want)
 	}
 	i := slices.IndexFunc(list.Tools, func(tl *mcp.Tool) bool { return tl.Name == "open_desktop" })
 	tool := list.Tools[i]
@@ -151,8 +152,8 @@ func TestStageApp_ServedToTheStageSet(t *testing.T) {
 	for _, u := range operatorResourceURIs {
 		wantNoResource(t, "stage", stage, u)
 	}
-	// Every other named set, known or not, gets neither.
-	for _, set := range []string{string(MCPToolSetIRC), "bogus", "", "operator"} {
+	// Every other named set, the plain stage set first, gets neither.
+	for _, set := range []string{string(MCPToolSetStage), string(MCPToolSetIRC), "bogus", "", "operator"} {
 		sess := connectAs(t, srv.URL, strp(set))
 		if sess.InitializeResult().Capabilities.Resources != nil {
 			t.Errorf("set %q advertises resources", set)
@@ -171,22 +172,25 @@ func TestStageApp_ServedToTheStageSet(t *testing.T) {
 		}
 	}
 
-	// The operator gets both, beside its own, as with every scoped tool.
+	// Nor does the operator, on whose catalog the kernel's own chat draws.
 	op := connectAs(t, srv.URL, nil)
-	wantURIs = append(wantURIs, operatorResourceURIs...)
-	slices.Sort(wantURIs)
-	if got := appResources(t, op); !slices.Equal(got, wantURIs) {
-		t.Errorf("operator resources = %v, want %v", got, wantURIs)
+	if got := appResources(t, op); !slices.Equal(got, operatorResourceURIs) {
+		t.Errorf("operator resources = %v, want only %v", got, operatorResourceURIs)
 	}
-	wantPage(t, "operator", op, uri)
+	for _, u := range []string{uri, aliasURI} {
+		wantNoResource(t, "operator", op, u)
+	}
+	if hasTool(listToolsAs(t, srv.URL, nil), "open_desktop") {
+		t.Error("operator catalog has open_desktop")
+	}
+	if slices.ContainsFunc(m.ToolDefinitions(), func(d ToolDefinition) bool { return d.Name == "open_desktop" }) {
+		t.Error("the kernel's own tool definitions have open_desktop")
+	}
 	if _, err := op.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "cogos://config"}); err != nil {
 		var we *jsonrpc.Error
 		if errors.As(err, &we) && we.Code == mcp.CodeResourceNotFound {
 			t.Errorf("operator cannot reach cogos://config: the refusals above prove nothing")
 		}
-	}
-	if !hasTool(listToolsAs(t, srv.URL, nil), "open_desktop") {
-		t.Error("operator catalog lacks open_desktop")
 	}
 }
 
@@ -221,7 +225,7 @@ func TestStageApp_AbsentOrBrokenChangesNothing(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	sets := map[string]*string{"operator": nil, "stage": strp(string(MCPToolSetStage)), "irc": strp(string(MCPToolSetIRC)), "unknown": strp("bogus")}
+	sets := map[string]*string{"operator": nil, "stage": strp(string(MCPToolSetStage)), "stage-app": strp(string(MCPToolSetStageApp)), "irc": strp(string(MCPToolSetIRC)), "unknown": strp("bogus")}
 	catalogs := func(m *MCPServer) map[string]string {
 		srv := serveWithToolSets(t, m)
 		out := map[string]string{}
@@ -238,6 +242,10 @@ func TestStageApp_AbsentOrBrokenChangesNothing(t *testing.T) {
 		t.Errorf("no app block, but the log says: %s", logs.String())
 	}
 
+	if base["stage-app"] != base["stage"] {
+		t.Errorf("no page, but stage-app differs from stage:\n%s\n%s", base["stage-app"], base["stage"])
+	}
+
 	good := testAppConfig(t, testAppPage)
 	with := func(f func(*StageUIAppConfig)) StageUIAppConfig { c := good; f(&c); return c }
 	big := testAppConfig(t, strings.Repeat("a", stageAppMaxBytes+1))
@@ -250,7 +258,7 @@ func TestStageApp_AbsentOrBrokenChangesNothing(t *testing.T) {
 		app  StageUIAppConfig
 		log  string // part of the logged error
 	}{
-		{"empty block", StageUIAppConfig{Present: true}, "absolute path"},
+		{"empty block", StageUIAppConfig{Present: true}, "clients: none listed"},
 		{"undecodable block", with(func(c *StageUIAppConfig) { c.Err = errors.New("bad block") }), "bad block"},
 		{"relative path", with(func(c *StageUIAppConfig) { c.Path = "page.html" }), "absolute path"},
 		{"missing file", with(func(c *StageUIAppConfig) { c.Path += ".gone" }), "no such file"},
@@ -262,12 +270,19 @@ func TestStageApp_AbsentOrBrokenChangesNothing(t *testing.T) {
 		{"no digest", with(func(c *StageUIAppConfig) { c.SHA256 = "" }), "64 hex digits"},
 		{"short digest", with(func(c *StageUIAppConfig) { c.SHA256 = c.SHA256[:16] }), "64 hex digits"},
 		{"digest not hex", with(func(c *StageUIAppConfig) { c.SHA256 = strings.Repeat("z", 64) }), "64 hex digits"},
+		{"no clients", with(func(c *StageUIAppConfig) { c.Clients = nil }), "clients: none listed"},
+		{"unregistered client", with(func(c *StageUIAppConfig) { c.Clients = append(slices.Clone(c.Clients), "https://example.com/c") }), "clients[1]"},
+		{"client by seat name", with(func(c *StageUIAppConfig) { c.Clients = []string{"cog-duet"} }), "clients[0]"},
 		{"bad alias", with(func(c *StageUIAppConfig) { c.Aliases = []string{sha256Hex("x"), "../config"} }), "aliases[1]"},
 		{"too many aliases", with(func(c *StageUIAppConfig) { c.Aliases = many }), "at most 8"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs.Reset()
-			got := catalogs(newStageAppServer(t, tc.app))
+			m := newStageAppServer(t, tc.app)
+			if set := m.stageSetForClient(stageOAuthClaudeAIClient); set != MCPToolSetStage {
+				t.Errorf("set = %q, want stage", set)
+			}
+			got := catalogs(m)
 			for name := range sets {
 				if got[name] != base[name] {
 					t.Errorf("%s catalog changed\n got: %s\nwant: %s", name, got[name], base[name])
@@ -298,25 +313,36 @@ func TestMCPToolSetScopedResource(t *testing.T) {
 	h := func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{Text: "x"}}}, nil
 	}
-	addScopedResource(m, []MCPToolSet{MCPToolSetStage, "bogus"}, &mcp.Resource{URI: "test://stage", Name: "a"}, h)
-	addScopedResource(m, []MCPToolSet{MCPToolSetIRC}, &mcp.Resource{URI: "test://irc", Name: "b"}, h)
-	addScopedResource(m, nil, &mcp.Resource{URI: "test://none", Name: "c"}, h)
-	m.scopes.allowTool("bogus", "open_desktop") // no such set: nothing to add to
+	m.scopes.recordResource([]MCPToolSet{MCPToolSetStage, "bogus"}, &mcp.Resource{URI: "test://stage", Name: "a"}, h)
+	m.scopes.recordResource([]MCPToolSet{MCPToolSetIRC}, &mcp.Resource{URI: "test://irc", Name: "b"}, h)
 
 	for set, want := range map[string][]string{"stage": {"test://stage"}, "irc": {"test://irc"}, "bogus": nil} {
 		if got := appResources(t, connectAs(t, srv.URL, strp(set))); !slices.Equal(got, want) {
 			t.Errorf("set %q lists %v, want %v", set, got, want)
 		}
 	}
-	op := appResources(t, connectAs(t, srv.URL, nil))
-	for _, u := range []string{"test://stage", "test://irc", "test://none"} {
-		if !slices.Contains(op, u) {
-			t.Errorf("operator lacks %s", u)
-		}
+	if op := appResources(t, connectAs(t, srv.URL, nil)); slices.Contains(op, "test://stage") || slices.Contains(op, "test://irc") {
+		t.Errorf("operator lists a set's resource: %v", op)
 	}
 }
 
-// checkStageAppDoor checks what one admitted seat gets through a real door.
+// checkNoStageApp checks that an admitted seat has the plain stage set only.
+func checkNoStageApp(t *testing.T, who string, sess *mcp.ClientSession) {
+	t.Helper()
+	if got := appResources(t, sess); len(got) != 0 {
+		t.Errorf("%s: resources/list = %v, want none", who, got)
+	}
+	wantNoResource(t, who, sess, testAppURI(sha256Hex(testAppPage)))
+	res, err := sess.ListTools(t.Context(), nil)
+	if err != nil || hasTool(res.Tools, "open_desktop") || len(res.Tools) != len(stageToolNames) {
+		t.Errorf("%s: tools/list = %d tools (err %v), want the stage set alone", who, len(res.Tools), err)
+	}
+	if _, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "open_desktop"}); err == nil {
+		t.Errorf("%s: may call open_desktop", who)
+	}
+}
+
+// checkStageAppDoor checks what a listed client gets through the real door.
 func checkStageAppDoor(t *testing.T, sess *mcp.ClientSession) {
 	t.Helper()
 	uri := testAppURI(sha256Hex(testAppPage))
@@ -343,11 +369,16 @@ func stageAppAsks() []string {
 	}
 }
 
+// A connector key never opens the page, not even the owner's: a key does not
+// say which AI host holds it.
 func TestStageApp_KeyDoor(t *testing.T) {
 	app := testAppConfig(t, testAppPage)
 	f := newNativeFixtureWith(t, StageUIUpstreamNone, true, func(c *StageUIConfig) { c.App = app })
+	if set := f.m.stageSetForClient(stageOAuthClaudeAIClient); set != MCPToolSetStageApp {
+		t.Fatalf("the page is not served (set %q): the checks below prove nothing", set)
+	}
 	sess := f.connect(nativeKeyWeb)
-	checkStageAppDoor(t, sess)
+	checkNoStageApp(t, "key door", sess)
 
 	hdr := map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
 	for _, body := range stageAppAsks() {
@@ -389,6 +420,44 @@ func TestStageApp_OAuthDoor(t *testing.T) {
 	}
 }
 
+// Only the clients the block lists get the page: another seat signed in at the
+// same door, with the same rights otherwise, gets the plain stage set.
+func TestStageApp_OnlyListedClients(t *testing.T) {
+	app := testAppConfig(t, testAppPage)
+	app.Clients = []string{stageOAuthClaudeAIClient, stageOAuthDuetClient}
+	var doors *stageNativeDoors
+	stageNativeDoorsTestHook = func(d *stageNativeDoors) { doors = d }
+	t.Cleanup(func() { stageNativeDoorsTestHook = nil })
+	e := newOAuthDoorEnv(t, func(c *Config) { c.StageUI.App = app })
+	m := e.s.mcpServer
+
+	for id, want := range map[string]MCPToolSet{
+		stageOAuthClaudeAIClient: MCPToolSetStageApp, stageOAuthDuetClient: MCPToolSetStageApp,
+		stageOAuthDotClient: MCPToolSetStage, stageOAuthCodexClient: MCPToolSetStage, stageOAuthStageWebClient: MCPToolSetStage,
+		"": MCPToolSetStage, "cog-duet": MCPToolSetStage,
+	} {
+		if got := m.stageSetForClient(id); got != want {
+			t.Errorf("client %q gets %q, want %q", id, got, want)
+		}
+	}
+	dot, _ := e.connect(e.signIn(stageOAuthDotClient, doorChatGPTCB, testVerifier).AccessToken)
+	checkNoStageApp(t, "unlisted client", dot)
+	duet, _ := e.connect(e.signIn(stageOAuthDuetClient, doorClaudeCB, doorVerifierAlt).AccessToken)
+	checkStageAppDoor(t, duet)
+
+	// A session with the page is ended and forgotten like any other.
+	if n := doors.sessions.len(); n != 2 {
+		t.Fatalf("records = %d, want 2", n)
+	}
+	closeStageSession(m, duet.ID())
+	for end := time.Now().Add(5 * time.Second); doors.sessions.len() != 1 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := doors.sessions.len(); n != 1 {
+		t.Errorf("records = %d after one session ended, want 1", n)
+	}
+}
+
 func TestStageUIApp_Config(t *testing.T) {
 	load := func(y string) *Config {
 		t.Helper()
@@ -409,13 +478,13 @@ func TestStageUIApp_Config(t *testing.T) {
 	if app := load("stage_ui:\n  keys: enforce\n").StageUI.App; app.Present {
 		t.Errorf("no app block, got %+v", app)
 	}
-	app := load("stage_ui:\n  app:\n    path: /srv/page.html\n    sha256: abc\n    aliases: [d1, d2]\n").StageUI.App
-	if !app.Present || app.Err != nil || app.Path != "/srv/page.html" || app.SHA256 != "abc" || !slices.Equal(app.Aliases, []string{"d1", "d2"}) {
+	app := load("stage_ui:\n  app:\n    path: /srv/page.html\n    sha256: abc\n    clients: [c1]\n    aliases: [d1, d2]\n").StageUI.App
+	if !app.Present || app.Err != nil || app.Path != "/srv/page.html" || app.SHA256 != "abc" || !slices.Equal(app.Clients, []string{"c1"}) || !slices.Equal(app.Aliases, []string{"d1", "d2"}) {
 		t.Errorf("app = %+v", app)
 	}
 	// v3 replaces the block whole.
-	app = load("stage_ui:\n  app: {path: /a, sha256: abc, aliases: [d1]}\nv3:\n  stage_ui:\n    app: {path: /b}\n").StageUI.App
-	if !app.Present || app.Path != "/b" || app.SHA256 != "" || app.Aliases != nil {
+	app = load("stage_ui:\n  app: {path: /a, sha256: abc, clients: [c1], aliases: [d1]}\nv3:\n  stage_ui:\n    app: {path: /b}\n").StageUI.App
+	if !app.Present || app.Path != "/b" || app.SHA256 != "" || app.Clients != nil || app.Aliases != nil {
 		t.Errorf("v3 app = %+v", app)
 	}
 	// A malformed block is kept as an error: the rest of the file still counts.

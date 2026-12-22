@@ -39,8 +39,9 @@
 // (act.sub) must be chaz and its client_id must be a registered connector
 // client (connector_seats.registered_clients(): the legacy claude.ai
 // registration and one per seat). The tool set is then the stage set
-// (MCPToolSetStage); a principal that does not resolve gets no tool set at all
-// (it is refused before the MCP handler, and scopedLocked would give an
+// (MCPToolSetStage), with the page of stage_ui.app for the clients it lists
+// (MCPToolSetStageApp); a principal that does not resolve gets no tool set at
+// all (it is refused before the MCP handler, and scopedLocked would give an
 // unknown set zero tools anyway). Attribution follows mcp_connector._attribution:
 // the legacy claude.ai client is claude-web; a seat (cog-dot, cog-duet,
 // cog-codex, stage-web) is recorded as the seat under the principal, owner-attributed with
@@ -240,6 +241,7 @@ func (d *stageNativeDoors) serveOAuthDoor(w http.ResponseWriter, r *http.Request
 		writeStageKeyRefusal(w, false)
 		return
 	}
+	set = m.stageSetForClient(p.ClientID)
 	// The session binding key: the grant, under a prefix no share-link hash
 	// can take (a link's IntegrityHash is 64 hex), so a key-door session can
 	// never match an OAuth one or the reverse.

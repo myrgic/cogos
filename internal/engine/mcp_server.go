@@ -50,6 +50,10 @@ type MCPServer struct {
 	// cached server and handler of each. See mcp_tool_sets.go.
 	scopes *mcpToolScopes
 
+	// stageAppClients are the OAuth clients that may read the page of
+	// stage_ui.app; empty when none is served (mcp_stage_app.go).
+	stageAppClients map[string]bool
+
 	cfg             *Config
 	nucleus         *Nucleus
 	process         *Process

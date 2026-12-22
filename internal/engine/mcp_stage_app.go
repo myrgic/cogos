@@ -14,11 +14,13 @@
 //     supports MCP Apps shows the page; any other shows the tool's sentence.
 //     The sentence is fixed: the model reads it, so it carries no data.
 //
-// Both go to the stage tool set, and to the operator like every scoped tool
-// (addScopedRawTool): operator means the full catalog, and a tool that names a
-// resource its caller cannot read would be broken there. No other set gets
-// either. The page calls tools as the seat that opened it, through its host;
-// serving it grants nothing.
+// Both go to the stage-app tool set and nowhere else: not to the plain stage
+// set, and not to the operator catalog, because reading the page hands its
+// source to the caller's AI host. stage-app is the stage set and these two; a
+// caller gets it only when it signed in at the OAuth door as one of the
+// configured clients (stageSetForClient). A connector key never does: a key
+// says who a caller acts for, not which host holds it. The page calls tools
+// as the seat that opened it, through its host; serving it grants nothing.
 //
 // The file is read once, here, and the bytes that matched the digest are the
 // bytes served: a later change to the file changes nothing until a restart.
@@ -59,6 +61,11 @@ func (m *MCPServer) registerStageApp() {
 	if m.cfg == nil || !m.cfg.StageUI.App.Present {
 		return
 	}
+	clients, err := stageAppClients(m.cfg.StageUI.App.Clients)
+	if err != nil {
+		slog.Error("mcp: stage_ui.app not served", "err", err)
+		return
+	}
 	page, uris, err := loadStageApp(m.cfg.StageUI.App)
 	if err != nil {
 		slog.Error("mcp: stage_ui.app not served", "err", err)
@@ -78,7 +85,7 @@ func (m *MCPServer) registerStageApp() {
 		}}}, nil
 	}
 	for _, uri := range uris {
-		addScopedResource(m, []MCPToolSet{MCPToolSetStage}, &mcp.Resource{
+		m.scopes.recordResource([]MCPToolSet{MCPToolSetStageApp}, &mcp.Resource{
 			URI:         uri,
 			Name:        "desktop",
 			Title:       "Desktop",
@@ -86,8 +93,7 @@ func (m *MCPServer) registerStageApp() {
 			MIMEType:    stageAppMIMEType,
 		}, read)
 	}
-	m.scopes.allowTool(MCPToolSetStage, stageAppTool)
-	addScopedRawTool(m, &mcp.Tool{
+	tool := &mcp.Tool{
 		Meta: mcp.Meta{
 			"ui":             map[string]any{"resourceUri": uris[0]},
 			"ui/resourceUri": uris[0], // the older flat key, for hosts that read only it
@@ -98,8 +104,37 @@ func (m *MCPServer) registerStageApp() {
 		Annotations:  &mcp.ToolAnnotations{Title: "Open the desktop", ReadOnlyHint: true, DestructiveHint: stageBool(false), OpenWorldHint: stageBool(false)},
 		InputSchema:  &jsonschema.Schema{Type: "object", Title: stageAppTool + "Arguments", Properties: map[string]*jsonschema.Schema{}},
 		OutputSchema: stageTextOutputSchema(stageAppTool),
-	}, stageRawText(stageArgObject, func(context.Context, map[string]json.RawMessage) string { return stageAppText }))
-	slog.Info("mcp: serving stage_ui.app", "uri", uris[0], "bytes", len(page), "aliases", len(uris)-1)
+	}
+	call := stageRawText(stageArgObject, func(context.Context, map[string]json.RawMessage) string { return stageAppText })
+	m.scopes.record(stageAppTool, func(s *mcp.Server) { s.AddTool(tool, call) })
+	m.stageAppClients = clients
+	slog.Info("mcp: serving stage_ui.app", "uri", uris[0], "bytes", len(page), "aliases", len(uris)-1, "clients", len(clients))
+}
+
+// stageAppClients checks the clients the page may go to. An empty list is an
+// error, not "everyone": who reads the source has to be written down.
+func stageAppClients(ids []string) (map[string]bool, error) {
+	if len(ids) == 0 {
+		return nil, errors.New("clients: none listed, want the client_id of each connector client that may read the page")
+	}
+	out := make(map[string]bool, len(ids))
+	for i, id := range ids {
+		if !stageOAuthRegistered(id) {
+			return nil, fmt.Errorf("clients[%d]: %q is not a registered connector client", i, id)
+		}
+		out[id] = true
+	}
+	return out, nil
+}
+
+// stageSetForClient is the stage set as one signed-in OAuth client sees it:
+// with the page when it is served and lists that client, without it otherwise.
+// clientID comes from the client's grant, never from its request.
+func (m *MCPServer) stageSetForClient(clientID string) MCPToolSet {
+	if m.stageAppClients[clientID] {
+		return MCPToolSetStageApp
+	}
+	return MCPToolSetStage
 }
 
 // loadStageApp checks the config, reads the page and returns it with the URIs

@@ -38,24 +38,27 @@
 //	app:                          # optional: one page served as an MCP App (off when absent)
 //	  path: /srv/stage/app.html   # absolute; one self-contained HTML file, at most 8 MiB
 //	  sha256: <64 hex digits>     # its digest; any other content is not served
+//	  clients: [<client_id>]      # the OAuth connector clients that may read it (required)
 //	  aliases: [<64 hex digits>]  # digests of earlier pages, at most 8 (optional)
 //
-// app: with this block present, the kernel's MCP server offers callers of the
-// stage tool set the tool open_desktop and the page it opens, as the resource
-// ui://cogos/desktop/<first 16 digits of sha256>. An operator on the main /mcp
-// gets both too, as with every Stage tool. The page's WHOLE SOURCE is sent to
-// whichever AI host a seat uses (its vendor's servers included), and every
-// seat that can open the stage tool set can read it: configure only a page you
-// have the right to share with all of them. It is the kernel's one page, not a
-// listener's: it is read from this block even when addr is empty, serves the
-// native doors of every listener, and is refused on a stage_ui_listeners
-// entry. The file is read once at start, so a new page needs a new sha256 and
-// a restart; list the old digest under aliases and conversations that hold its
-// address get the current page. Any fault in the block, an unknown key
-// included, is logged as an error and nothing is served; the kernel still
-// starts. An empty app: is the same as none. "cogos node render stage-ui" does
-// not know this key yet and refuses a file that has it, as it does
-// native_doors. See mcp_stage_app.go.
+// app: with this block present, the kernel's MCP server offers the listed
+// clients the tool open_desktop and the page it opens, as the resource
+// ui://cogos/desktop/<first 16 digits of sha256>. The page's WHOLE SOURCE is
+// sent to the AI host of each client (its vendor's servers included), so list
+// only clients of hosts the page may be shared with. A client is named by the
+// client_id it signs in with at the OAuth door on /mcp, and must be one the
+// kernel registers (stageOAuthRegistered). Nobody else gets the page or the
+// tool: not another seat, not a connector key (a key does not say which host
+// holds it), not an operator on the main /mcp. The page is the kernel's one
+// page, not a listener's: it is read from this block even when addr is empty,
+// serves the native doors of every listener, and is refused on a
+// stage_ui_listeners entry. The file is read once at start, so a new page
+// needs a new sha256 and a restart; list the old digest under aliases and
+// conversations that hold its address get the current page. Any fault in the
+// block, an unknown key included, is logged as an error and nothing is served;
+// the kernel still starts. An empty app: is the same as none. "cogos node
+// render stage-ui" does not know this key yet and refuses a file that has it,
+// as it does native_doors. See mcp_stage_app.go.
 //
 // keys (P3b S4): "off" does nothing. "shadow" resolves the key segment of each
 // /r/ /k/ /h/ request against the share-link store and compares the kernel's
@@ -339,6 +342,7 @@ type StageUIAppConfig struct {
 	Present bool     // an app block appeared in kernel.yaml (even a broken one)
 	Path    string   // absolute path of the HTML file
 	SHA256  string   // its full sha256, hex
+	Clients []string // client_ids of the OAuth clients that may read it
 	Aliases []string // sha256 of earlier pages, whose URIs answer with this one
 	Err     error    // the block could not be decoded
 }
@@ -388,6 +392,7 @@ type stageUISection struct {
 type stageUIAppSection struct {
 	Path    string   `yaml:"path"`
 	SHA256  string   `yaml:"sha256"`
+	Clients []string `yaml:"clients"`
 	Aliases []string `yaml:"aliases"`
 	err     error
 }
@@ -406,8 +411,8 @@ func (a *stageUIAppSection) UnmarshalYAML(n *yaml.Node) error {
 		return nil
 	}
 	for k := range keys {
-		if k != "path" && k != "sha256" && k != "aliases" {
-			a.err = fmt.Errorf("unknown key %q (want path, sha256, aliases)", k)
+		if k != "path" && k != "sha256" && k != "clients" && k != "aliases" {
+			a.err = fmt.Errorf("unknown key %q (want path, sha256, clients, aliases)", k)
 		}
 	}
 	return nil
@@ -474,7 +479,7 @@ func applyStageUISection(cfg *Config, s *stageUISection) {
 	}
 	if a := s.App; a != nil {
 		// Replaced whole, never merged: path and sha256 belong together.
-		cfg.StageUI.App = StageUIAppConfig{Present: true, Path: a.Path, SHA256: a.SHA256, Aliases: a.Aliases, Err: a.err}
+		cfg.StageUI.App = StageUIAppConfig{Present: true, Path: a.Path, SHA256: a.SHA256, Clients: a.Clients, Aliases: a.Aliases, Err: a.err}
 	}
 	if sp := s.Supervise; sp != nil {
 		// Overlay rather than replace: a sub-block that names only some fields
