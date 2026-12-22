@@ -50,27 +50,42 @@
 // the caller cannot see.
 //
 // Pages. Events are ordered by recorded time, then stream, log and seq, a total
-// order, and next_before names a position in it. An event that lands between
-// two pages moves none, so older pages neither skip nor repeat one that was
-// there. Time is the writer's clock: a node whose clock runs ahead sorts its
+// order, and next_before is a place in it: that of the last event looked at, or
+// of the oldest one returned when there were more matches. An event that lands
+// between two pages moves none, so older pages neither skip nor repeat one that
+// was there. Time is the writer's clock: a node whose clock runs ahead sorts its
 // events ahead too.
 //
-// Bounds. A call stops, with next_before, at a number of visible events, at an
-// amount of text read (report files included, whether compared or only shown),
-// and at a number of events looked at, withheld ones too. That last stop is at
-// fixed places in the record, counted from its oldest event, and not so many
-// events after `before`: a caller can write a cursor for any time, and could
-// otherwise find a withheld event's time by where calls stop. Every entry of a
-// room counts for it, whatever its kind, as room_events shows them all as
-// positions. An entry of a room the caller cannot see counts for nothing.
+// Cursors. That last event may be a withheld one, and a cursor written by hand
+// could name any time and so find one's. So next_before is encrypted and
+// authenticated (AES-GCM) under a random key made when the backend is wired, and
+// padded, since a length can tell too. It opens only for the seat it was given
+// to, and only with the same session_id: a stop in one room, taken up in all of
+// them, would show which other rooms' events come after it. Every other cursor,
+// one from before a restart included, gets one and the same refusal. Replaying a
+// cursor is no more than looking again from a place the caller had reached: one
+// into a room closed since, or at an event withheld since, still names the place
+// and brings nothing of either back.
 //
-// The cursor names the last visible event looked at. Only when withheld ones
-// were passed after it does it also hold the position of the last of those: the
-// log and seq room_events gives it under, and neither its time nor its kind. A
-// caller can put any such position in a cursor; what it learns is between which
-// two visible events that entry stands. A position that is not (or no longer) in
-// a room of the caller's is passed over, and the call goes on from the visible
-// event, so nothing older is lost.
+// Bounds. Every call copies and sorts the entries of the visible rooms (of the
+// one room, with session_id), whatever its limit. Past that it stops, with
+// next_before, at a number of visible events, at an amount of text read, and at
+// a number of events looked at, withheld ones too.
+//   - Text read is what the query was compared with, report files, compared or
+//     only shown, and the body of each visible card event, which is hashed to
+//     find its place in the card. A body counts in steps of 4 KiB: it can hold
+//     a value replaced since, whose exact length is not the caller's to know.
+//     The body of a withheld event is not counted, since the stop would show it;
+//     it is hashed only when it names a live card that did not take it, and only
+//     the last stop bounds those.
+//   - The last stop is at fixed places in the record, counted from its oldest
+//     event, and not so many events after `before`. Where a call stops tells
+//     between which two visible events the place is, and a caller can start at
+//     any visible event it likes: a stop that moved along with the start would
+//     tell that of withheld events one after the other. The places move only
+//     when a room or an older event comes to or leaves the caller's view. Every
+//     entry of a room counts, whatever its kind, as room_events shows them all
+//     as positions. An entry of a room the caller cannot see counts for nothing.
 //
 // It is a read: it slides no binding and writes nothing.
 package engine
@@ -79,10 +94,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -100,16 +117,18 @@ const (
 	stageObsLimitMax      = 100 // cap on limit
 	stageObsExcerpt       = 80  // characters kept on each side of a match past a cut
 	stageObsCursorPrefix  = "o1."
-	stageObsCursorMax     = 4 << 10 // bytes, before it is decoded
+	stageObsCursorPad     = 256     // a cursor's place is padded to a multiple of this; most take about 150 bytes
+	stageObsBodyStep      = 4 << 10 // bytes; see the file header
 	stageObsGuestRefusal  = "observatory_read is not available on a guest connector"
-	stageObsCursorRefusal = "before is not a next_before observatory_read returned; leave it out to start at the newest event"
+	stageObsCursorRefusal = "before is not a next_before that can be used here: it is good only on the connector that got it, with the same " +
+		"session_id, and until the kernel restarts; leave it out to start again at the newest event"
 )
 
 // stageObsBounds bounds one call.
 type stageObsBounds struct {
 	events int // visible events looked at
 	looked int // events looked at, withheld ones included (see the file header)
-	bytes  int // text read: compared with the query, and reports
+	bytes  int // text read: compared with the query, reports, and card events' bodies
 	event  int // characters of one event's JSON; past it the content is dropped
 	reply  int // characters of the events' JSON together
 }
@@ -127,14 +146,16 @@ const stageObservatoryReadDescription = "Search and read the kernel's recorded e
 	"    `query` = case-insensitive substring of: message text, sender and signer names, file names, card values, a run's\n" +
 	"    title, task, report and end reason, and room, message, card, file and run ids. Times, kinds and log ids are\n" +
 	"    not searched. Empty = the newest events, by the time they were recorded (an imported message: when it was\n" +
-	"    imported, not when it was written). `session_id` = one stream only: a room id (list_rooms) or a run_id; an id\n" +
-	"    that names neither gives no events. `limit` (default 10) is capped at 100. `before` = `next_before` of the last\n" +
-	"    call, for the next older page.\n" +
+	"    imported, not when it was written). `session_id` = one stream only: a room id (list_rooms), which leaves out\n" +
+	"    that room's worker runs, or a run_id; an id that names neither gives no events. `limit` (default 10) is capped\n" +
+	"    at 100. `before` = `next_before` of the last call, for the next older page: pass it as is, with the same\n" +
+	"    session_id. It is refused after a kernel restart; then start again without it.\n" +
 	"    Output JSON: {mode, total, returned, truncated, events: [{source, stream, event, truncated?, excerpt?}, ...],\n" +
 	"    scanned, next_before, incomplete_rooms?}, newest last. `event` is a room event as room_events shows it plus\n" +
 	"    room_id, or {room_id, kind: \"run.open\" | \"run.end\", run_id, title, ...} with the run's `task` or `report`. Text\n" +
 	"    is cut at 1500 characters and the event marked truncated: read_board, read_work_brief or fetch_message has it in\n" +
-	"    full, but fetch_message only a message's newest revision; an older one's cut text cannot be read. `excerpt` is\n" +
+	"    full, but fetch_message only a message's newest revision; an older one's cut text cannot be read. An event too\n" +
+	"    large to show is marked truncated too, and has lost its content: only what names it is left. `excerpt` is\n" +
 	"    the text around a match past the cut of a message, task or report; a board card is matched only up to its cut.\n" +
 	"    `total` counts the matches in the `scanned` events, not in the whole record: one call looks at a bounded number,\n" +
 	"    newest first. While `next_before` is not null, older events may be left: pass it even when `events` is empty.\n" +
@@ -213,61 +234,46 @@ func (k stageObsKey) compare(o stageObsKey) int {
 		strings.Compare(k.Log, o.Log), cmp.Compare(k.Seq, o.Seq))
 }
 
-// stageObsCursor is a decoded cursor (see the file header): the last visible
-// event, none when Stream is "", and the withheld one the call went on to.
-type stageObsCursor struct {
-	stageObsKey
-	Past *stageObsPos `json:"p,omitempty"`
+// newStageObsCursors makes the key next_before is sealed under (see the file
+// header) and gives the cipher.
+func newStageObsCursors() cipher.AEAD {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key) // it never fails: the process ends first
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		panic("observatory_read: cursor key: " + err.Error()) // only for a wrong key length
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		panic("observatory_read: cursor cipher: " + err.Error()) // only for another block size
+	}
+	return aead
 }
 
-// stageObsPos is where room_events shows an entry.
-type stageObsPos struct {
-	Room string `json:"r"`
-	Log  string `json:"l"`
-	Seq  uint64 `json:"q"`
+// stageObsCursorFor is what a cursor is bound to: the seat and the stream.
+func stageObsCursorFor(ctx context.Context, sessionID string) []byte {
+	return fmt.Appendf(nil, "%q %q", stageSeatOf(ctx), sessionID)
 }
 
-func (c stageObsCursor) text() string {
-	b, _ := json.Marshal(c) // strings and integers always encode
-	return stageObsCursorPrefix + base64.RawURLEncoding.EncodeToString(b)
+func stageObsCursorText(seal cipher.AEAD, k stageObsKey, boundTo []byte) string {
+	b, _ := json.Marshal(k) // strings and integers always encode
+	b = append(b, bytes.Repeat([]byte(" "), stageObsCursorPad-len(b)%stageObsCursorPad)...)
+	return stageObsCursorPrefix + base64.RawURLEncoding.EncodeToString(seal.Seal(nil, nil, b, boundTo))
 }
 
-func stageObsCursorOf(s string) (c stageObsCursor, ok bool) {
+func stageObsCursorOf(seal cipher.AEAD, s string, boundTo []byte) (k stageObsKey, ok bool) {
 	enc, ok := strings.CutPrefix(s, stageObsCursorPrefix)
-	if !ok || len(s) > stageObsCursorMax {
-		return c, false
+	if !ok {
+		return k, false
 	}
 	b, err := base64.RawURLEncoding.DecodeString(enc)
 	if err != nil {
-		return c, false
+		return k, false
 	}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&c) != nil || (c.Stream == "" && c.Past == nil) {
-		return c, false
+	if b, err = seal.Open(nil, nil, b, boundTo); err != nil {
+		return k, false
 	}
-	_, err = dec.Token()
-	return c, err == io.EOF
-}
-
-// after is where in events, newest first, the cursor's call stopped: the index
-// of the first event it did not look at.
-func (c stageObsCursor) after(events []stageObsEvent) int {
-	if p := c.Past; p != nil {
-		if i := slices.IndexFunc(events, func(e stageObsEvent) bool {
-			return e.entry != nil && e.entry.Seq == p.Seq && e.entry.Log == p.Log && e.room.id == p.Room
-		}); i >= 0 {
-			return i + 1
-		}
-	}
-	if c.Stream == "" {
-		return 0
-	}
-	i, found := slices.BinarySearchFunc(events, c.stageObsKey, func(e stageObsEvent, k stageObsKey) int { return k.compare(e.key) })
-	if found {
-		i++
-	}
-	return i
+	return k, json.Unmarshal(b, &k) == nil
 }
 
 // stageObsRoom is one room of a call.
@@ -480,6 +486,24 @@ func (rm *stageObsRoom) wholeLine(h stageHistLine) string {
 	return text
 }
 
+// stageObsBodySize is about how much text v, a decoded JSON value, is.
+func stageObsBodySize(v any) int {
+	n := 8
+	switch x := v.(type) {
+	case string:
+		n += len(x)
+	case map[string]any:
+		for k, v := range x {
+			n += len(k) + stageObsBodySize(v)
+		}
+	case []any:
+		for _, v := range x {
+			n += stageObsBodySize(v)
+		}
+	}
+	return n
+}
+
 // stageObsStrings calls f with every string value in v. A key is not one.
 func stageObsStrings(v any, f func(string)) {
 	switch x := v.(type) {
@@ -575,23 +599,30 @@ func (m *MCPServer) stageObservatoryText(ctx context.Context, in stageObservator
 	if errText != "" {
 		return errText
 	}
-	var at stageObsCursor // how far this call has looked, from where the last one stopped
+	var at stageObsKey // the last event looked at, by this call or the one before it
+	boundTo := stageObsCursorFor(ctx, in.SessionID)
 	if in.Before != "" {
 		var ok bool
-		if at, ok = stageObsCursorOf(in.Before); !ok {
+		if at, ok = stageObsCursorOf(w.obsCursors, in.Before, boundTo); !ok {
 			return stageErr(stageObsCursorRefusal, false)
 		}
 	}
 	query := strings.ToLower(in.Query)
 	events, damaged := w.stageObsEvents(rooms, in.SessionID)
-	events = events[at.after(events):]
+	if in.Before != "" {
+		i, found := slices.BinarySearchFunc(events, at, func(e stageObsEvent, k stageObsKey) int { return k.compare(e.key) })
+		if found {
+			i++
+		}
+		events = events[i:]
+	}
 
 	var (
 		page                      []pyObj // newest first
 		total, scanned, read, out int
 		full, cut                 bool
 		complete                  = true
-		oldest                    stageObsCursor // the oldest event returned
+		oldest                    stageObsKey // the oldest event returned
 	)
 	for i, e := range events {
 		if ctx.Err() != nil {
@@ -603,12 +634,12 @@ func (m *MCPServer) stageObservatoryText(ctx context.Context, in stageObservator
 			break
 		}
 		if full && query == "" && (e.run != nil || e.entry.Kind == room.KindLine) {
-			scanned, total, at = scanned+1, total+1, stageObsCursor{stageObsKey: e.key} // always visible: only counted
+			scanned, total, at = scanned+1, total+1, e.key // always visible: only counted
 			continue
 		}
 		s, ok := w.stageObsShow(e)
 		if !ok {
-			at.Past = &stageObsPos{Room: e.room.id, Log: e.entry.Log, Seq: e.entry.Seq}
+			at = e.key
 			continue
 		}
 		if s.unread && full {
@@ -622,7 +653,11 @@ func (m *MCPServer) stageObservatoryText(ctx context.Context, in stageObservator
 			w.addReport(&s, e.run)
 			read += s.read
 		}
-		scanned, at = scanned+1, stageObsCursor{stageObsKey: e.key}
+		if e.entry != nil && stageIsItemEntry(e.entry) {
+			steps := (stageObsBodySize(e.entry.Body) + stageObsBodyStep - 1) / stageObsBodyStep
+			read += steps * stageObsBodyStep
+		}
+		scanned, at = scanned+1, e.key
 		excerpt := ""
 		if query != "" {
 			var match bool
@@ -651,9 +686,9 @@ func (m *MCPServer) stageObservatoryText(ctx context.Context, in stageObservator
 
 	var next any
 	if total > len(page) {
-		next = oldest.text()
+		next = stageObsCursorText(w.obsCursors, oldest, boundTo)
 	} else if !complete {
-		next = at.text()
+		next = stageObsCursorText(w.obsCursors, at, boundTo)
 	}
 	mode := "recent"
 	switch {

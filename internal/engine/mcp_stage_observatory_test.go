@@ -74,20 +74,44 @@ func (f *syncFixture) observe(ctx context.Context, args map[string]any) obsOut {
 	return f.observeIn(ctx, args, stageObsDefaultBounds)
 }
 
-// observeAll pages back to the oldest event and returns them oldest first.
-func (f *syncFixture) observeAll(ctx context.Context, args map[string]any, bounds stageObsBounds) (all []obsEvent) {
+// observePages pages back to the oldest event, most calls at the most, and
+// gives each page to each, when set. It returns the events oldest first.
+func (f *syncFixture) observePages(ctx context.Context, args map[string]any, bounds stageObsBounds, most int, each func(o obsOut)) (all []obsEvent) {
 	f.t.Helper()
 	args = maps.Clone(args)
-	for range 1000 {
+	for range most {
 		o := f.observeIn(ctx, args, bounds)
 		all = append(slices.Clone(o.Events), all...)
+		if each != nil {
+			each(o)
+		}
 		if o.Next == nil {
 			return all
 		}
 		args["before"] = *o.Next
 	}
-	f.t.Fatal("paging did not end")
+	f.t.Fatalf("paging %v did not end in %d calls", args, most)
 	return nil
+}
+
+func (f *syncFixture) observeAll(ctx context.Context, args map[string]any, bounds stageObsBounds) []obsEvent {
+	f.t.Helper()
+	return f.observePages(ctx, args, bounds, 1000, nil)
+}
+
+// obsCursor is the cursor the tool gives ctx's seat at k for a call with that
+// session_id, and obsPlace the place in one it gave.
+func (f *syncFixture) obsCursor(ctx context.Context, sessionID string, k stageObsKey) string {
+	return stageObsCursorText(f.m.stageReady().obsCursors, k, stageObsCursorFor(ctx, sessionID))
+}
+
+func (f *syncFixture) obsPlace(ctx context.Context, sessionID, cursor string) stageObsKey {
+	f.t.Helper()
+	k, ok := stageObsCursorOf(f.m.stageReady().obsCursors, cursor, stageObsCursorFor(ctx, sessionID))
+	if !ok {
+		f.t.Fatalf("cursor %q does not open", cursor)
+	}
+	return k
 }
 
 func obsNames(events []obsEvent) []string {
@@ -225,9 +249,11 @@ func TestStageObservatory_VisibilityMatchesAttachRoom(t *testing.T) {
 		}
 	}
 	// Archived later: gone from the next call, also with a cursor into it.
-	c := stageObsCursor{stageObsKey: stageObsKey{Time: "9999", Stream: "aaaa01"}}.text()
+	c := v.obsCursor(seat("link-web"), "", stageObsKey{Time: "9999", Stream: "aaaa01"})
 	entries := maps.Clone(v.ids)
+	key := v.m.stageReady().obsCursors
 	v.useRoomMap(entries, map[string]StageRoomAccess{"aaaa01": {Archived: true}, "cccc03": {}})
+	v.m.stageReady().obsCursors = key // the fixture wires the backend anew, the room map does not
 	if o := v.observe(seat("link-web"), map[string]any{"before": c}); !slices.Equal(obsStreams(o.Events), []string{"cccc03"}) {
 		t.Errorf("after aaaa01 was archived: %+v", o)
 	}
@@ -496,19 +522,13 @@ func TestStageObservatory_PagesWithoutLossOrRepeat(t *testing.T) {
 		text, _ := msg["text"].(string)
 		return strings.HasPrefix(text, "late-")
 	}
-	var got []obsEvent
-	args := map[string]any{"limit": 3}
 	landed := 0
-	for {
-		o := p.observe(ctx, args)
-		got = append(slices.Clone(o.Events), got...)
-		if o.Next == nil {
-			break
+	got := p.observePages(ctx, map[string]any{"limit": 3}, d, 100, func(o obsOut) {
+		if o.Next != nil {
+			p.kernelLine(fmt.Sprintf("late-%d", landed))
+			landed++
 		}
-		args["before"] = *o.Next
-		p.kernelLine(fmt.Sprintf("late-%d", landed))
-		landed++
-	}
+	})
 	if got := obsNames(slices.DeleteFunc(got, isLate)); !slices.Equal(got, want) {
 		t.Errorf("while entries land: %d events, want the %d there were, in order", len(got), len(want))
 	}
@@ -517,43 +537,107 @@ func TestStageObservatory_PagesWithoutLossOrRepeat(t *testing.T) {
 	}
 }
 
-func TestStageObservatory_BadCursorsRefused(t *testing.T) {
+// Only a cursor the tool gave this seat, for this session_id and since the
+// backend was wired, is taken; every other gets one and the same refusal.
+func TestStageObservatory_OnlyItsOwnCursors(t *testing.T) {
 	p := newEventsFixture(t)
 	p.flip()
-	good := *p.observe(seat("l"), map[string]any{"limit": 1}).Next
-	mk := func(js string) string {
-		return stageObsCursorPrefix + base64.RawURLEncoding.EncodeToString([]byte(js))
-	}
-	for name, c := range map[string]string{
-		"room_events'": p.observeCursorOfRoomEvents(), "not base64": "o1.!!", "cut": good[:len(good)-3], "empty": "o1.", "other version": "o2." + good[3:],
-		"no stream": mk(`{"t":"x"}`), "negative": mk(`{"s":"x","q":-1}`), "trailing": mk(`{"s":"x"} {}`), "unknown key": mk(`{"s":"x","z":1}`),
-		"oversized": "o1." + strings.Repeat("A", stageObsCursorMax),
-	} {
-		if got := p.observeText(seat("l"), map[string]any{"before": c}, stageObsDefaultBounds); got != stageErr(stageObsCursorRefusal, false) {
+	ctx := seat("l")
+	good := *p.observe(ctx, map[string]any{"limit": 1}).Next
+	ofRoom := *p.observe(ctx, map[string]any{"limit": 1, "session_id": syncPyRoom}).Next
+	place, _ := json.Marshal(p.obsPlace(ctx, "", good))
+	raw, _ := base64.RawURLEncoding.DecodeString(good[len(stageObsCursorPrefix):])
+	enc := func(b []byte) string { return stageObsCursorPrefix + base64.RawURLEncoding.EncodeToString(b) }
+	refused := func(name string, ctx context.Context, args map[string]any) {
+		t.Helper()
+		if got := p.observeText(ctx, args, stageObsDefaultBounds); got != stageErr(stageObsCursorRefusal, false) {
 			t.Errorf("%s: %s", name, got)
 		}
 	}
-	// A withheld position that is in no room of the caller's: the call goes on
-	// from the visible event, or from the newest one.
-	for with, without := range map[string]string{`{"p":{"r":"zz","l":"x","q":1}}`: "", mk0(good): good} {
-		if with[0] == '{' {
-			with = mk(with)
-		}
-		if a, b := p.observeText(seat("l"), map[string]any{"before": with}, stageObsDefaultBounds), p.observeText(seat("l"), map[string]any{"before": without}, stageObsDefaultBounds); a != b {
-			t.Errorf("a position nobody knows: %s\nwant %s", a, b)
-		}
+	for name, c := range map[string]string{
+		"room_events'": p.observeCursorOfRoomEvents(), "not base64": "o1.!!", "cut": good[:len(good)-3], "empty": "o1.", "other version": "o2." + good[3:],
+		"written by hand": enc(place), "oversized": "o1." + strings.Repeat("A", 1<<20), "of a call with session_id": ofRoom,
+	} {
+		refused(name, ctx, map[string]any{"before": c})
 	}
-	// One that names nothing, even in a hidden room, is only a position.
-	if o := p.observe(seat("l"), map[string]any{"before": mk(`{"t":"0","s":"zz"}`)}); o.Total != 0 || o.Next != nil {
-		t.Errorf("before everything = %+v", o)
+	for i := range raw {
+		b := slices.Clone(raw)
+		b[i] ^= 1
+		refused(fmt.Sprint("changed at byte ", i), ctx, map[string]any{"before": enc(b)})
+	}
+	for _, id := range []string{syncPyRoom, "nothing"} {
+		refused("with session_id "+id, ctx, map[string]any{"before": good, "session_id": id})
+	}
+	for name, other := range map[string]context.Context{"another link": seat("l2"), "an oauth client": dotSeat(), "claude.ai oauth": claudeOAuthSeat()} {
+		if o := p.observe(other, map[string]any{"limit": 1}); o.Next == nil {
+			t.Fatalf("precondition: %s = %+v", name, o)
+		}
+		refused(name, other, map[string]any{"before": good})
+	}
+	for _, args := range []map[string]any{{"before": good}, {"before": ofRoom, "session_id": syncPyRoom}, {"before": good, "query": "x", "limit": 3}} {
+		p.observe(ctx, args)
+	}
+	p.m.SetStageBackend(p.m.stageReady().b) // as a restart does
+	refused("from before a restart", ctx, map[string]any{"before": good})
+
+	// Two seats and streams that would join to one text are told apart.
+	if a, b := stageObsCursorFor(seat("l\" \"x"), "y"), stageObsCursorFor(seat("l"), "x\" \"y"); string(a) == string(b) {
+		t.Errorf("two callers' cursors are bound to one text: %s", a)
 	}
 }
 
-// mk0 is cursor c with a withheld position no room has.
-func mk0(c string) string {
-	k, _ := stageObsCursorOf(c)
-	k.Past = &stageObsPos{Room: "zz", Log: "x", Seq: 1}
-	return k.text()
+// A cursor kept from before its room was closed to the caller, or before its
+// event was withheld, gives nothing of either: the call goes on from the place.
+func TestStageObservatory_OldCursorsReplayed(t *testing.T) {
+	v := newVisFixture(t)
+	v.flip()
+	ctx := seat("link-web")
+	card := func(text string) string {
+		t.Helper()
+		_, it, err := v.rooms.ApplyOp(v.ids["cccc03"], "create", "", map[string]any{"section": "tasks", "text": text}, eventsAdmin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it.ID
+	}
+	card("stays")
+	gone := card("NEEDLE-archived")
+	card("stays too")
+	type kept struct {
+		cursor string
+		older  []obsEvent // what the pages after it hold
+	}
+	all := v.observeAll(ctx, map[string]any{"limit": 1}, stageObsDefaultBounds)
+	var cursors []kept
+	left := len(all)
+	v.observePages(ctx, map[string]any{"limit": 1}, stageObsDefaultBounds, 100, func(o obsOut) {
+		if left--; o.Next != nil {
+			cursors = append(cursors, kept{*o.Next, all[:left]})
+		}
+	})
+	if len(cursors) < 4 {
+		t.Fatalf("precondition: %d cursors", len(cursors))
+	}
+	if _, _, err := v.rooms.ApplyOp(v.ids["cccc03"], "archive", gone, map[string]any{"closure": "done"}, eventsAdmin); err != nil {
+		t.Fatal(err)
+	}
+	key := v.m.stageReady().obsCursors
+	v.useRoomMap(maps.Clone(v.ids), map[string]StageRoomAccess{"aaaa01": {Archived: true}, "cccc03": {}})
+	v.m.stageReady().obsCursors = key
+	now := obsNames(v.observe(ctx, map[string]any{"limit": 100}).Events)
+	for i, c := range cursors {
+		want := []string{}
+		for _, name := range obsNames(c.older) {
+			if slices.Contains(now, name) {
+				want = append(want, name)
+			}
+		}
+		s := v.observeText(ctx, map[string]any{"limit": 100, "before": c.cursor}, stageObsDefaultBounds)
+		got := v.observe(ctx, map[string]any{"limit": 100, "before": c.cursor})
+		if !slices.Equal(obsNames(got.Events), want) || strings.Contains(s, "NEEDLE") || strings.Contains(s, "aaaa01") {
+			t.Errorf("cursor %d of %d: %s\nwant %v", i, len(cursors), s, want)
+		}
+	}
 }
 
 func (p *eventsPeer) observeCursorOfRoomEvents() string {
@@ -608,32 +692,32 @@ func TestStageObservatory_WithheldEntriesAreBounded(t *testing.T) {
 		f.putEntries(f.kroom, n, func(i int, e *room.Entry) {
 			e.Kind, e.Body = room.KindItemSet, map[string]any{"item": it.ID, "field": "text", "value": obsHashed{&hashed}}
 		})
-		var got []obsEvent
-		args, calls, empty := map[string]any{"limit": 100}, 0, 0
-		for {
-			before := hashed
-			o := f.observeIn(seat("l"), args, bounds)
-			if calls++; calls > 20 {
-				t.Fatal("paging did not end")
-			}
-			got = append(slices.Clone(o.Events), got...)
+		calls, empty, before, sizes := 0, 0, 0, map[int]bool{}
+		got := f.observePages(seat("l"), map[string]any{"limit": 100}, bounds, 20, func(o obsOut) {
+			calls++
 			if d := hashed - before; (archived && d != 0) || d > bounds.looked {
 				t.Fatalf("archived %v: call %d hashed %d entries", archived, calls, d)
 			}
+			before = hashed
 			if o.Next == nil {
-				break
+				return
 			}
+			sizes[len(*o.Next)] = true
 			if o.Returned == 0 {
 				empty++
 				if !o.Truncated || o.Total != 0 || o.Scanned != 0 {
 					t.Errorf("archived %v: a page that stopped among withheld events = %+v", archived, o)
 				}
-				raw, _ := base64.RawURLEncoding.DecodeString((*o.Next)[len(stageObsCursorPrefix):])
-				if s := string(raw); strings.Contains(s, "2100") || strings.Contains(s, "item") {
-					t.Errorf("the cursor tells more than the position: %s", s)
+				raw, err := base64.RawURLEncoding.DecodeString((*o.Next)[len(stageObsCursorPrefix):])
+				if s := string(raw); err != nil || strings.Contains(s, "2100") || strings.Contains(s, syncPyRoom) {
+					t.Errorf("the cursor can be read: %q", s)
 				}
 			}
-			args["before"] = *o.Next
+		})
+		// Nor does its length tell how long the clock and position in it are.
+		sizes[len(f.obsCursor(seat("l"), "", stageObsKey{Stream: "x"}))] = true
+		if len(sizes) != 1 {
+			t.Errorf("archived %v: cursors of %v characters", archived, sizes)
 		}
 		if !slices.Equal(obsNames(got), want) || calls != n/bounds.looked+1 || empty != calls-1 {
 			t.Errorf("archived %v: %d calls (%d empty) returned %v\nwant %v", archived, calls, empty, obsNames(got), want)
@@ -670,29 +754,117 @@ func TestStageObservatory_LongItemHistory(t *testing.T) {
 	}
 }
 
-// Where a call stops among withheld events does not depend on the time in the
-// caller's cursor, so their times cannot be found by trying some.
-func TestStageObservatory_StopsAreNoClock(t *testing.T) {
+// Where a call stops among withheld events does not move with where it starts,
+// so a caller that starts at each visible event in turn, or adds one, still
+// learns only where a few fixed places are.
+func TestStageObservatory_StopsAreAtFixedPlaces(t *testing.T) {
 	f := newSyncFixture(t)
 	f.flip()
-	f.putEntries(f.kroom, 100, func(i int, e *room.Entry) { e.Kind = room.KindMark })
+	ctx := seat("l")
 	bounds := stageObsDefaultBounds
 	bounds.looked = 40
-	stops := map[string]bool{}
-	for i := 99; i > 0; i-- {
-		c := stageObsCursor{stageObsKey: stageObsKey{Time: "2100-01-01T00:00:00.000Z", N: uint64(i), Stream: syncPyRoom}}
-		o := f.observeIn(seat("l"), map[string]any{"before": c.text()}, bounds)
-		if o.Next == nil {
-			continue
+	stops := map[stageObsKey]bool{}
+	starts := 0
+	// A visible one, then two withheld, and so on.
+	f.putEntries(f.kroom, 120, func(i int, e *room.Entry) {
+		if i%3 != 0 {
+			e.Kind = room.KindMark
 		}
-		k, _ := stageObsCursorOf(*o.Next)
-		if k.Past == nil {
-			t.Fatalf("a stop among withheld events holds no position: %+v", k)
+	})
+	for round := range 3 {
+		f.putEntries(f.kroom, 1, func(_ int, e *room.Entry) {
+			e.HLC, e.Kind = fmt.Sprintf("2101-01-01T00:00:00.000Z/%d", round), room.KindLine
+		})
+		before := []string{""}
+		f.observePages(ctx, map[string]any{"limit": 1}, stageObsDefaultBounds, 100, func(o obsOut) {
+			if o.Next != nil {
+				before = append(before, *o.Next)
+			}
+		})
+		for _, c := range before {
+			starts++
+			o := f.observeIn(ctx, map[string]any{"limit": 100, "before": c}, bounds)
+			if o.Next != nil {
+				stops[f.obsPlace(ctx, "", *o.Next)] = true
+			}
 		}
-		stops[fmt.Sprint(k.Past.Seq)] = true
 	}
-	if len(stops) == 0 || len(stops) > 100/bounds.looked {
-		t.Errorf("calls stop at %d places, want the %d fixed ones", len(stops), 100/bounds.looked)
+	if starts < 100 || len(stops) < 2 || len(stops) > 4 {
+		t.Errorf("calls from %d events stop at %d places, want the few fixed ones", starts, len(stops))
+	}
+}
+
+// A visible card event's body counts for the bound before the next is hashed,
+// to the caller only in coarse steps; a withheld one's never moves a stop.
+func TestStageObservatory_CardBodiesAreBounded(t *testing.T) {
+	f := newSyncFixture(t)
+	f.flip()
+	ctx := seat("l")
+	_, it, err := f.rooms.ApplyOp(f.kroom, "create", "", map[string]any{"section": "tasks", "text": "card"}, eventsAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	board, _ := f.rooms.Board(f.kroom)
+	folded := board.Items[it.ID]
+	base := len(f.rooms.entriesForTest(f.kroom))
+	const n = 60
+	hashed := 0
+	// Entries of a live card, every third not part of it and so withheld; the
+	// values of the others have been replaced since.
+	put := func(shown, withheld string) {
+		t.Helper()
+		f.rooms.mu.Lock()
+		rec := f.rooms.rooms[f.kroom]
+		rec.entries = rec.entries[:base:base]
+		f.rooms.mu.Unlock()
+		folded.History = folded.History[:1]
+		f.putEntries(f.kroom, n, func(i int, e *room.Entry) {
+			value := shown
+			if i%3 == 0 {
+				value = withheld
+			}
+			e.Kind, e.Body = room.KindItemSet, map[string]any{"item": it.ID, "field": "text", "value": value, "n": obsHashed{&hashed}}
+			if i%3 != 0 {
+				id, err := e.ID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				folded.History = append(folded.History, id)
+			}
+		})
+	}
+	stops := func(bytes int) (out []stageObsKey) {
+		t.Helper()
+		b := stageObsDefaultBounds
+		b.bytes = bytes
+		f.observePages(ctx, map[string]any{"limit": 100}, b, 100, func(o obsOut) {
+			if o.Next != nil {
+				out = append(out, f.obsPlace(ctx, "", *o.Next))
+			}
+		})
+		return out
+	}
+	big := strings.Repeat("v", 100<<10)
+	put(big, big)
+	hashed = 0
+	b := stageObsDefaultBounds
+	b.bytes = 1
+	if o := f.observeIn(ctx, map[string]any{"limit": 100}, b); o.Scanned != 1 || o.Next == nil || hashed > 2 {
+		t.Errorf("a call bounded to one byte looked at %d events and hashed %d", o.Scanned, hashed)
+	}
+	few := stops(500 << 10)
+	if len(few) < 5 {
+		t.Errorf("%d stops over 4 MB of visible bodies, 500 KB a call", len(few))
+	}
+	put(big, "")
+	if got := stops(500 << 10); !slices.Equal(got, few) {
+		t.Errorf("the size of withheld bodies moved the stops:\n%v\n%v", got, few)
+	}
+	put("", big)
+	short := stops(40 << 10)
+	put("a replaced text of another length", big)
+	if got := stops(40 << 10); len(got) < 2 || !slices.Equal(got, short) {
+		t.Errorf("the length of a short replaced value moved the stops:\n%v\n%v", got, short)
 	}
 }
 
@@ -709,16 +881,15 @@ func TestStageObservatory_HiddenRoomsMoveNoBound(t *testing.T) {
 	}
 	pages := func() (out []string) {
 		for name, b := range bounds {
-			args := map[string]any{"limit": 1}
-			for {
-				s := v.observeText(ctx, args, b)
-				out = append(out, name+s)
-				o := v.observeIn(ctx, args, b)
-				if o.Next == nil {
-					break
+			v.observePages(ctx, map[string]any{"limit": 1}, b, 100, func(o obsOut) {
+				place := ""
+				if o.Next != nil { // sealed anew each time: compare the place
+					place = fmt.Sprint(v.obsPlace(ctx, "", *o.Next))
 				}
-				args["before"] = *o.Next
-			}
+				o.Next = nil
+				s, _ := json.Marshal(o)
+				out = append(out, name+place+string(s))
+			})
 		}
 		slices.Sort(out)
 		return out
@@ -775,14 +946,9 @@ func TestStageObservatory_ReportReadsAreBounded(t *testing.T) {
 		if (q == "tail-word" || q == base.Title) && len(want) < n {
 			t.Fatalf("precondition: query %q finds %d events", q, len(want))
 		}
-		args := map[string]any{"query": q, "limit": 100}
-		var got []obsEvent
-		for calls := 1; ; calls++ {
-			if calls > 100 {
-				t.Fatal("paging did not end")
-			}
-			o := f.observeIn(f.b, args, few)
-			got = append(slices.Clone(o.Events), got...)
+		calls := 0
+		got := f.observePages(f.b, map[string]any{"query": q, "limit": 100}, few, 100, func(o obsOut) {
+			calls++
 			reports := 0
 			for _, e := range o.Events {
 				if e.Event["kind"] == "run.end" {
@@ -792,13 +958,9 @@ func TestStageObservatory_ReportReadsAreBounded(t *testing.T) {
 			if reports > 5 || o.Scanned > n+5 {
 				t.Errorf("query %q: a call bounded to five reports returned %d of %d events", q, reports, o.Scanned)
 			}
-			if o.Next == nil {
-				if calls < n/5 {
-					t.Errorf("query %q: %d calls read %d reports", q, calls, n)
-				}
-				break
-			}
-			args["before"] = *o.Next
+		})
+		if calls < n/5 {
+			t.Errorf("query %q: %d calls read %d reports", q, calls, n)
 		}
 		if !slices.Equal(obsNames(got), want) {
 			t.Errorf("query %q: %d events in bounded calls, want %d", q, len(got), len(want))
@@ -883,7 +1045,7 @@ func TestStageObservatory_LargeRecord(t *testing.T) {
 		t.Fatalf("first call = %+v, want it to stop at the bound and say so", o)
 	}
 	calls := 1
-	for ; o.Total == 0 && o.Next != nil; calls++ {
+	for ; o.Total == 0 && o.Next != nil && calls < 10; calls++ {
 		o = f.observe(seat("l"), map[string]any{"query": "oldest-needle", "before": *o.Next})
 	}
 	if o.Total != 1 || calls != 3 {
