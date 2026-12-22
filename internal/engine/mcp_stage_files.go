@@ -121,7 +121,8 @@ func stageListFilesArgs(raw json.RawMessage) (stageListFilesIn, error) {
 // stageLaxOffset reads an offset as pydantic reads an int (pyLaxInt decides
 // what is accepted), but keeps its value: pyLaxInt clamps to 1..50, a limit's
 // range, which an offset must not take. Negative is 0; the value is capped at
-// maxRoomMetaFiles, past any room's last file.
+// maxRoomMetaFiles, past any room's last file and any map's last room
+// (maxStageRoomMapRooms).
 func stageLaxOffset(v json.RawMessage) (int, error) {
 	n, err := stageLaxNat(v, maxRoomMetaFiles)
 	return int(n), err

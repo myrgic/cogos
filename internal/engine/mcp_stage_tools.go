@@ -59,6 +59,7 @@ var stageToolNames = []string{
 	"stage_sync",
 	"fetch_message",
 	"room_events",
+	"read_presence",
 	"list_rooms",
 	"list_pending",
 	"read_board",
@@ -126,6 +127,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStageSyncTools()
 	m.registerStageMessageTools()
 	m.registerStageEventsTools()
+	m.registerStagePresenceTools()
 	m.registerStageRoomTools()
 	m.registerStagePendingTools()
 	m.registerStageBoardTools()

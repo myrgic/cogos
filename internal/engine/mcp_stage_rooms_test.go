@@ -102,6 +102,8 @@ type listRoomsOut struct {
 	Count     int  `json:"count"`
 	Total     int  `json:"total"`
 	Truncated bool `json:"truncated"`
+	Offset    int  `json:"offset"`
+	More      bool `json:"more"`
 	Rooms     []struct {
 		ID       string `json:"id"`
 		Title    string `json:"title"`
@@ -493,6 +495,91 @@ func TestStageListRooms_LimitCap(t *testing.T) {
 	}
 }
 
+// Paged by offset, list_rooms gives every room the caller may see once, in one
+// order (newest activity first, ties by id) that is the same on every walk and
+// at every page size, and never a hidden one. Most rooms here share a ts, or
+// have no line, so an order left to chance would repeat or lose one.
+func TestStageListRooms_OffsetPagesReachEveryRoomOnce(t *testing.T) {
+	f := newSyncFixture(t)
+	const n = 2*stageListRoomsMax + 7
+	entries := map[string]string{}
+	access := map[string]StageRoomAccess{}
+	var byTS [3][]string // rooms by ts: 2000, 1000, none
+	add := func(py string, acc StageRoomAccess, ts int) {
+		k, _, err := f.rooms.CreateRoom("pg-"+py, "Room "+py, RoomCaller{Actor: "chaz"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ts != 0 {
+			if _, err := f.rooms.AppendLines(k, []map[string]any{{"id": "m-1", "rev": 1, "kind": "me", "text": "x", "ts": ts}}, RoomCaller{Admin: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		entries[py], access[py] = k, acc
+	}
+	for i := 0; i < n; i++ {
+		py, b := fmt.Sprintf("pg%03d", i), i%3
+		add(py, StageRoomAccess{}, []int{2000, 1000, 0}[b])
+		byTS[b] = append(byTS[b], py)
+	}
+	// Hidden rooms with the newest lines: they must not take a place in a page.
+	add("hidden-private", StageRoomAccess{Private: true}, 9000)
+	add("hidden-archived", StageRoomAccess{Archived: true}, 9001)
+	f.useRoomMap(entries, access)
+	want := strings.Join(append(append(append([]string{}, byTS[0]...), byTS[1]...), byTS[2]...), ",")
+
+	web := seat("link-web")
+	for _, limit := range []int{0, 50, 13, 1} { // 0 is the default, 50
+		var ids []string
+		for offset, pages := 0, 0; ; pages++ {
+			if pages > n {
+				t.Fatalf("limit %d: no last page", limit)
+			}
+			got := f.listRooms(web, map[string]any{"limit": limit, "offset": offset})
+			o := decodeListRooms(t, got)
+			if strings.Contains(got, "hidden-") {
+				t.Fatalf("limit %d offset %d shows a hidden room: %s", limit, offset, got)
+			}
+			if o.Total != n || o.Offset != offset || o.Count != len(o.Rooms) || o.Truncated != (o.Count < n) || o.More != (offset+o.Count < n) {
+				t.Fatalf("limit %d offset %d: count %d of %d, total %d offset %d truncated %v more %v",
+					limit, offset, o.Count, len(o.Rooms), o.Total, o.Offset, o.Truncated, o.More)
+			}
+			for _, r := range o.Rooms {
+				ids = append(ids, r.ID)
+			}
+			offset += o.Count
+			if !o.More {
+				break
+			}
+		}
+		if got := strings.Join(ids, ","); got != want {
+			t.Errorf("limit %d walks\n%s\nwant\n%s", limit, got, want)
+		}
+	}
+	// Past the end: an empty page, not an error.
+	if o := decodeListRooms(t, f.listRooms(web, map[string]any{"offset": 100000})); o.Count != 0 || len(o.Rooms) != 0 || o.More || o.Offset != n || o.Total != n {
+		t.Errorf("past the end = %+v", o)
+	}
+	// A guest and an unattributed caller page through nothing.
+	guest := withStageAttribution(context.Background(), StageAttribution{Guest: "guest", By: "guest"})
+	for name, ctx := range map[string]context.Context{"guest": guest, "unattributed": context.Background()} {
+		if o := decodeListRooms(t, f.listRooms(ctx, map[string]any{"offset": 3})); o.Total != 0 || o.Count != 0 || o.More || o.Offset != 0 {
+			t.Errorf("%s = %+v", name, o)
+		}
+	}
+	// offset is read as list_files reads it.
+	for raw, want := range map[string]int{`{}`: 0, `{"offset": -4}`: 0, `{"offset": "60"}`: 60, `{"offset": 51.0}`: 51, `{"offset": 1e9}`: maxRoomMetaFiles} {
+		if in, err := stageListRoomsArgs(json.RawMessage(raw)); err != nil || in.Offset != want || in.Limit != stageListRoomsMax {
+			t.Errorf("args %s = %+v, %v; want offset %d", raw, in, err, want)
+		}
+	}
+	for _, bad := range []string{`{"offset": null}`, `{"offset": 1.5}`, `{"offset": "next"}`} {
+		if _, err := stageListRoomsArgs(json.RawMessage(bad)); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+}
+
 // Unwired, list_rooms answers the not-ready text as attach_room does; with
 // no map written it lists no room.
 func TestStageListRooms_NotReadyAndEmpty(t *testing.T) {
@@ -507,7 +594,7 @@ func TestStageListRooms_NotReadyAndEmpty(t *testing.T) {
 		Rooms: f.rooms, Bindings: &stageMappedBindings{bindings: f.table, roomMap: f.rm, rooms: f.rooms},
 		Attribute: stageAttributionFromContext, KernelMayWrite: f.own.KernelMayWrite,
 	})
-	if got := f.listRooms(seat("link-web"), map[string]any{"include_archived": true}); got != `{"count": 0, "total": 0, "truncated": false, "rooms": []}` {
+	if got := f.listRooms(seat("link-web"), map[string]any{"include_archived": true}); got != `{"count": 0, "total": 0, "truncated": false, "offset": 0, "more": false, "rooms": []}` {
 		t.Errorf("list_rooms with no map = %s", got)
 	}
 }
@@ -659,7 +746,7 @@ func TestStageListRooms_ToolsList(t *testing.T) {
 	}
 	got := asJSONValue(t, tool)
 	b, _ := json.Marshal(got.(map[string]any)["inputSchema"])
-	if want := `{"properties":{"include_archived":{"default":false,"title":"Include Archived","type":"boolean"},"limit":{"default":50,"title":"Limit","type":"integer"}},"title":"list_roomsArguments","type":"object"}`; string(b) != want {
+	if want := `{"properties":{"include_archived":{"default":false,"title":"Include Archived","type":"boolean"},"limit":{"default":50,"title":"Limit","type":"integer"},"offset":{"default":0,"title":"Offset","type":"integer"}},"title":"list_roomsArguments","type":"object"}`; string(b) != want {
 		t.Errorf("inputSchema = %s\nwant %s", b, want)
 	}
 	b, _ = json.Marshal(got.(map[string]any)["outputSchema"])
