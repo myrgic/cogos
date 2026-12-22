@@ -110,7 +110,8 @@ func newEnvOpts(t *testing.T, gateDisabled bool, skipMirror string) *env {
 	}
 	cfg := &engine.Config{WorkspaceRoot: root, CogDir: filepath.Join(root, ".cog"), Port: 0,
 		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90,
-		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: gateDisabled}
+		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: gateDisabled,
+		AllowedHosts: []string{"example.com"}} // httptest.NewRequest's Host; the kernel's Host allowlist refuses unlisted names
 	nuc := &engine.Nucleus{Name: "Test", Role: "tester", Card: "# Test\n", WorkspaceRoot: root, LoadedAt: time.Now()}
 	srv, svc := newServer(t, cfg, nuc)
 	bindings := srv.ConnectorBindings()
@@ -992,7 +993,8 @@ func TestLookAlikeMentionsImport(t *testing.T) {
 func (e *env) restart(t *testing.T) {
 	t.Helper()
 	cfg := &engine.Config{WorkspaceRoot: e.root, CogDir: filepath.Join(e.root, ".cog"), Port: 0,
-		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90, ToolCallValidationEnabled: true}
+		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90, ToolCallValidationEnabled: true,
+		AllowedHosts: []string{"example.com"}}
 	nuc := &engine.Nucleus{Name: "Test", Role: "tester", Card: "# Test\n", WorkspaceRoot: e.root, LoadedAt: time.Now()}
 	srv, svc := newServer(t, cfg, nuc)
 	e.srv, e.svc, e.bindings, e.handler = srv, svc, srv.ConnectorBindings(), srv.Handler()

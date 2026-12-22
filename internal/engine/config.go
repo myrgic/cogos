@@ -71,6 +71,27 @@ type Config struct {
 	// network boundary themselves (trusted network, VPN, firewall).
 	BindAddr string
 
+	// AllowedHosts lists the extra DNS names the main HTTP listener answers
+	// to (allowed_hosts in kernel.yaml). IP literals and "localhost" are
+	// always answered, with any port; a request whose Host header is any
+	// other name gets 421 Misdirected Request before CORS, auth or any
+	// handler runs — the DNS-rebinding guard in serve_host_allow.go. List a
+	// name here when a real caller reaches the kernel by it: a container
+	// service name, a tailnet name, a reverse proxy that forwards the
+	// client's Host. Entries are bare names ("kernel.example.internal");
+	// a port or trailing dot is ignored, matching is case-insensitive.
+	AllowedHosts []string
+
+	// CORSOrigins lists browser origins ("http://localhost:7860",
+	// "https://dash.example.internal") that may read the kernel's content
+	// and credential routes cross-origin, with credentials (cors_origins in
+	// kernel.yaml). The kernel's own origin and the origin of Mod3URL are
+	// always trusted; any other origin, including another port on localhost,
+	// gets no Access-Control-Allow-Origin on content routes and "*" without
+	// credentials on metadata routes. A loopback entry also matches the
+	// other loopback spellings (localhost, 127.0.0.1, [::1]) on its port.
+	CORSOrigins []string
+
 	// ConsolidationInterval is how often the consolidation loop fires (seconds).
 	ConsolidationInterval int
 
@@ -346,6 +367,8 @@ type uiConfigSection struct {
 type kernelConfigSection struct {
 	Port                        int      `yaml:"port"`
 	BindAddr                    string   `yaml:"bind_addr"`
+	AllowedHosts                []string `yaml:"allowed_hosts"`
+	CORSOrigins                 []string `yaml:"cors_origins"`
 	ConsolidationInterval       int      `yaml:"consolidation_interval"`
 	HeartbeatInterval           int      `yaml:"heartbeat_interval"`
 	SalienceDaysWindow          int      `yaml:"salience_days_window"`
@@ -506,6 +529,12 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	}
 	if s.BindAddr != "" {
 		cfg.BindAddr = s.BindAddr
+	}
+	if len(s.AllowedHosts) > 0 {
+		cfg.AllowedHosts = s.AllowedHosts
+	}
+	if len(s.CORSOrigins) > 0 {
+		cfg.CORSOrigins = s.CORSOrigins
 	}
 	if s.ConsolidationInterval != 0 {
 		cfg.ConsolidationInterval = s.ConsolidationInterval

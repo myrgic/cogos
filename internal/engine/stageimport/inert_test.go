@@ -121,7 +121,8 @@ func TestImportedTasksAreNeverDecodedOrRun(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg := &engine.Config{WorkspaceRoot: k.Root, CogDir: filepath.Join(k.Root, ".cog"), Port: 0,
 		ConsolidationInterval: 99999, HeartbeatInterval: 99999, SalienceDaysWindow: 90,
-		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: true}
+		ToolCallValidationEnabled: true, WriteRouteGrantAuthDisabled: true,
+		AllowedHosts: []string{"example.com"}} // httptest.NewRequest's Host; the kernel's Host allowlist refuses unlisted names
 	nuc := &engine.Nucleus{Name: "Test", Role: "tester", Card: "# Test\n", WorkspaceRoot: k.Root, LoadedAt: time.Now()}
 	srv := engine.NewServer(cfg, nuc, engine.NewProcess(cfg, nuc))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

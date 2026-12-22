@@ -586,8 +586,11 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// header forces that preflight in the first place — see
 	// serve_grant_auth.go's CSRF threat-model note for why that's the actual
 	// fix) and grant-auth only ever sees requests CORS has already decided
-	// to forward past OPTIONS handling.
-	handler := corsMiddleware(s.grantAuthMiddleware(mux))
+	// to forward past OPTIONS handling. The Host allowlist wraps all of it
+	// (serve_host_allow.go): a rebound name gets 421 before CORS decides
+	// anything, and CORS trusts only the kernel's own and configured origins.
+	handler := hostAllowMiddleware(newServerHostAllowList(cfg, bindAddr),
+		corsMiddleware(newServerOriginTrust(cfg), s.grantAuthMiddleware(mux)))
 
 	s.srv = &http.Server{
 		Addr:         fmt.Sprintf("%s:%d", bindAddr, cfg.Port),
