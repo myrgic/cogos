@@ -515,7 +515,7 @@ func ParseCIChecks(src []byte, filename string) ([]RequiredCheck, error) {
 			}
 		}
 		for _, b := range out {
-			if a.Prefix && b != a && len(b.Name) > len(a.Name)+3 && strings.EqualFold(b.Name[:len(a.Name)+3], a.Name+" / ") {
+			if a.Prefix && b != a && len(b.Name) >= len(a.Name)+3 && strings.EqualFold(b.Name[:len(a.Name)+3], a.Name+" / ") {
 				return nil, fmt.Errorf("runner: %s: job %q is named under reusable job %q, so one could hide the other", filename, b.Name, a.Name)
 			}
 		}

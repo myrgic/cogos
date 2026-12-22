@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fail if a privileged PR-triggered job could run a file the PR controls.
+"""Fail if a privileged PR-triggered job could run a file the PR controls,
+or if it differs at all from scripts/ci/review-gate.lock.
 
 On `pull_request`, a same-repo PR's branch is checked out into jobs that may
 hold secrets or a GITHUB_TOKEN that writes checks and reviews. In such a job,
@@ -7,13 +8,32 @@ running a script from the PR checkout (or letting a tool load the PR's config)
 hands the PR the token: it could rewrite scripts/ci/standing-verdict.sh to
 post a passing cog-review check, or ship a .claude/settings.json hook that
 runs with the Claude token. This checker is the regression guard for that
-trust boundary.
+trust boundary. It makes two checks.
 
-It works by ALLOWLIST, not by spotting known-bad strings. For every job in a
-workflow triggered by pull_request or pull_request_target that holds a secret
-or any write permission, every run: script is parsed into simple commands
-(quotes, $(...), backticks, ${...}, arrays and redirections understood) and
-each command must match a form listed here. Anything not listed is a finding,
+THE LOCK is the guarantee against a silent change. scripts/ci/review-gate.lock
+holds the sha256 of a canonical serialization of every privileged job (the
+whole job as parsed YAML: each step's name, if, env, with, run and
+continue-on-error, the job's permissions, env, if and concurrency) plus the
+workflow-level on, name, permissions, env, defaults and concurrency. Any
+difference, one character of a run body included, is a LOCK finding until
+the lock is regenerated on purpose with --write-lock in the same PR, and a
+change under scripts/ci/ always holds the gate's approve. So no one-line edit
+to the privileged job can pass lint unnoticed, however the shell is spelled.
+
+THE ALLOWLIST below is a best-effort semantic tripwire on top: it says WHY a
+change is dangerous and catches it even when the lock is regenerated along
+with it. It works by ALLOWLIST, not by spotting known-bad strings. For
+every job in a workflow triggered by pull_request or pull_request_target
+that is PRIVILEGED, every run: script is parsed into simple commands (quotes,
+$(...), backticks, ${...}, $((...)), arrays and redirections understood;
+command substitutions nested inside ${...} and $((...)) are read as commands
+too) and each command must match a form listed here. A job is privileged
+when it has any write permission, when neither it nor the workflow sets
+`permissions:` (the token then gets the repository default, which can be
+write), when it passes `secrets:` to a reusable workflow, or when any
+expression in it or in the workflow env names secrets at all (secrets.X,
+secrets['X'], toJSON(secrets)) or the job token (github.token,
+github['token'], toJSON(github)). Anything not listed is a finding,
 so a new command, flag, path or environment variable in a privileged job has
 to be added here on purpose. The rules:
 
@@ -23,9 +43,10 @@ to be added here on purpose. The rules:
       third-party actions in a job that holds the tokens).
   R2  every checkout sets a relative `path:`, `persist-credentials: false`,
       and no `with:` key outside ref/path/fetch-depth/persist-credentials.
-  R3  exactly one trusted checkout, of the repository's DEFAULT BRANCH
-      (github.event.repository.default_branch, never the PR's base, which
-      the PR author picks). TRUSTED_DIR and PR_DIR are exactly
+  R3  exactly one trusted checkout, of the repository's DEFAULT BRANCH as a
+      fully qualified ref (refs/heads/${{ github.event.repository.
+      default_branch }}: never the PR's base, which the PR author picks,
+      and never a bare name a tag could shadow). TRUSTED_DIR and PR_DIR are exactly
       ${{ github.workspace }}/<path> of their checkouts, and the paths do
       not overlap after normalising (./trusted, trusted/, a/../trusted).
   R4  $PR_DIR and $TRUSTED_DIR appear only in the allowlisted forms:
@@ -33,6 +54,7 @@ to be added here on purpose. The rules:
         cat "$TRUSTED_DIR/.github/pr-review-rubric.md"
         git -C "$TRUSTED_DIR" rev-parse HEAD
         git -C "$PR_DIR" rev-parse / merge-base / diff ...       (see R13)
+        find "$PR_DIR" -type l -delete | -print -quit             (see R7)
         claude ... --add-dir "$PR_DIR" ...                         (see R7)
         SENSITIVE_PATHS+=("/$PR_DIR/$f" "/$PR_DIR/**/$f")          (deny rules)
         printf '<literal>' "$PR_DIR"                               (prompt text)
@@ -49,43 +71,93 @@ to be added here on purpose. The rules:
       only as `gh api` on one of the exact allowlisted endpoint strings
       (so no quote-split "revi""ews") followed only by -f / --jq pairs. jq
       only with -r -c -e, --arg NAME VAL, a single-quoted filter and
-      /tmp/cog-review files (no -f program file, no --from-file). ln and
-      rm only as the canary's exact probe-symlink lines.
+      /tmp/cog-review files (no -f program file, no --from-file). ln, rm
+      and mkdir only as the canary's exact probe lines. perl only as the
+      exact token redaction. sort, wc, tr, od, head, tail and grep only
+      with their allowlisted flags (no --compress-program, no recursive or
+      file-list grep) on stdin or /tmp/cog-review files.
+      Arithmetic evaluates variable values and subscripts, and a
+      subscript can hold $(...), so: no `[[ -eq ]]`-style comparison, no
+      -v / -R test (compared after dequoting), no `printf -v`, no
+      assignment subscript other than digits (x[PR_BODY]=1 evaluates
+      PR_BODY), `for` only over plain words or "${ARR[@]}", `read` only as the guard's
+      `read -r -d '' f`, $((...)) only as listed in ARITH_OK, ${...}
+      subscripts only [@] / [*], offsets only digits, no := / = inside
+      ${...}, and no ` or $( in a single-quoted piece outside the pinned
+      literals in QUOTED_SUBST_OK.
   R6  npm only as the exact pinned
       `npm install -g --ignore-scripts=false --registry=... pkg@ver`,
       with NPM_CONFIG_USERCONFIG=/dev/null and working-directory runner.temp.
   R7  `claude` only as `claude --version` or the exact model-call argv: -p
-      (not --print) with a literal or "$(cat /tmp/cog-review/prompt.md)"
-      prompt, then exactly the isolation flags with exact values
+      (not --print) with a literal prompt (the canary), or with none and
+      stdin from /tmp/cog-review/prompt.md (the review: argv would cap the
+      prompt at 128 KiB), then exactly the isolation flags with exact values
       (--safe-mode, --restricted, --setting-sources user,
       --strict-mcp-config, --tools "Read,Grep", --disable-slash-commands,
       --add-dir "$PR_DIR", --allowedTools "Read" "Grep", --settings "$DENY")
       plus only --max-turns N, --model "$COG_*_MODEL", --output-format json.
       Any other flag (--mcp-config, --plugin-dir, --dangerously-skip-
       permissions, ...) is a finding. It runs after a `cd` to /tmp and under
-      `env -u GH_TOKEN` when its step holds GH_TOKEN. The canary must
-      probe Read and Grep both directly and through a symlink it plants
-      in the working dir, and require all four refused.
+      `env -u GH_TOKEN` when its step holds GH_TOKEN. Before the first
+      claude call, a step removes every symlink from the PR checkout and
+      fails if any is left (SYMLINK_BLOCK), in the step that writes the
+      reviewer's diff. The canary is pinned
+      (CANARY_LINES and CANARY_PROMPT): it writes a fresh random sentinel
+      outside the working dirs and every deny rule, probes Read and Grep on
+      it directly, through a file symlink and through a directory symlink
+      in the working dir, runs with --max-turns 12, and passes only on six
+      refusals with the sentinel's value absent from the reply. Its state
+      (DENIED_N, ALLOWED_N, LEAKED, SENTINEL, CANARY) is set only by those
+      lines. The canary is still the model's own report of what it was
+      refused; checking the tool results themselves (--output-format
+      stream-json) is future work.
   R8  no GITHUB_PATH; GITHUB_ENV written only by echo/printf of an
-      allowlisted name from allowlisted variables, with no $(...) in it.
+      allowlisted name from allowlisted variables, with no $(...) in it;
+      every GITHUB_OUTPUT and GITHUB_ENV write in the job matches the
+      pinned per-step multiset (OUTPUT_WRITES), so an extra `sandbox=ok`
+      line is a finding.
   R9  repo files the job reads as code or instructions (scripts/..., the
       rubric, anything under .github/) are only named under $TRUSTED_DIR.
   R10 env names and values on the allowlist: secrets only as the exact
       GH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN step values (never job or workflow
-      env), and CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD nowhere.
+      env), and CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD nowhere. No
+      free-text event field in any env (EVENT_ENV_OK lists the fixed-format
+      ones): Linux caps one env string at 128 KiB, a runner that cannot
+      start a step makes the run an error, and an error stands down. The
+      title and body are read in the prepare step from "$GITHUB_EVENT_PATH"
+      by the two pinned jq lines (EVENT_READS), the only use of that file.
+      The secrets are expanded only in `[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]`
+      and the redaction's TOKEN= prefix. No run body assigns a job or step
+      env name, PATH, HOME, BASH_ENV, ENV, SHELLOPTS and the like, or a name
+      a pinned tool reads (GIT_*, GH_*, LD_*, ...); `set` only as -euo
+      pipefail, -uo pipefail, -e or +e (no -a, no bare listing).
   R11 the default-branch guard exists, runs before any checkout, matches
       BASE_STEP line for line, is the only step that writes into_default,
       and every later step requires its output: a PR into any other branch
-      is never reviewed or approved.
+      is never reviewed or approved. No job or step `if:` has text outside
+      a single ${{ }} (that makes the condition a string, always true).
   R12 the approve guard block (gate self-modification, unparseable file
       list, any symlink added, changed or removed, truncated diff, wrong
       base) is present verbatim in the step that posts the review, ahead of
-      the post, with no exit before it and no verdict reassigned after it;
-      no other step posts a review or a non-failure check (conclusion
-      values are read after dequoting, so "conclusion=success" counts).
-      The guard's inputs have one writer each: changed-files.z and
-      changed-modes.z only from their git diff, TRUNCATED only from the
-      two branches of the size check (TRUNC_BLOCK).
+      the post, with no exit before it and no verdict reassigned after it.
+      It keys on the APPROVE event or the success conclusion, not on the
+      verdict's name, and holds anything under .github/, scripts/ci/ or
+      .cog/workflows/ (the shadow runner's list) or CODEOWNERS. A review
+      is posted only as -f event="$EVENT" -f body="$BODY" -f commit_id=...,
+      and event= appears in no other gh call. Every standing-verdict read is
+      followed by EDIT_GUARD: on an `edited` run an error stands down only
+      if the head's latest cog-review check already blocks, so a forced
+      error cannot keep an old approve alive. No continue-on-error.
+      Before the guard, VERDICT, EVENT and CONCLUSION are set only by the
+      pinned init and jq lines and the pinned CASE_BLOCK; no other step
+      posts a review or a non-failure check (conclusion values are read
+      after dropping quotes and backslashes, so "conclusion=success" and
+      conclusion\\=success count).
+      The guard's inputs have one writer each (paths compared after
+      collapsing /./ and //, and no /tmp/cog-review path may hold a . or ..
+      segment): changed-files.z and changed-modes.z only from their git
+      diff, TRUNCATED only from the two branches of the size check
+      (TRUNC_BLOCK).
   R13 git only as the allowlisted diff / rev-parse / merge-base forms: no
       other subcommand, no -c other than core.quotePath=false, and every
       diff passes --no-textconv --no-ext-diff --no-renames (plus --text for
@@ -97,25 +169,38 @@ to be added here on purpose. The rules:
       workflow (the mechanical one included) names origin/$BASE_REF
       without refs/remotes/: a pushed tag of that name would shadow it.
 
-This is a static check of the workflow text, so it is a TRIPWIRE, not a
-proof. Its shell parser is deliberately small; what it cannot parse it
+The allowlist is a static check of the workflow text, so it is a TRIPWIRE,
+not a proof. Its shell parser is deliberately small; what it cannot parse it
 reports rather than skips, but a determined edit can still write shell it
-misreads, and it cannot see what a trusted script itself does. It also
-cannot stop a PR that edits this checker together with the workflow: only
-repo settings close that (see the workflow header). `--self-test` applies
+misreads, and it cannot see what a trusted script itself does. Neither the
+lock nor the allowlist stops a PR that edits its own copy of the workflow
+together with this checker and the lock: on `pull_request` that copy is what
+runs, and only repo settings (required code-owner review of .github/ and
+scripts/ci/) close that (see the workflow header). `--self-test` applies
 known-bad mutations to pr-review.yml and fails unless every one is caught,
-so the rules cannot silently rot into no-ops. It then RUNS the workflow's
+so the rules cannot silently rot into no-ops, and that every mutation of the
+privileged job also trips the lock (LOCK_EXEMPT lists the ones that touch
+only the unprivileged job). It then RUNS the workflow's
 real credentials-gate step against a fake workspace whose PR copies of
 standing-verdict.sh drop a marker, and fails if any PR copy executed (or the
-trusted copy did not). Last it runs the real prepare and publish steps on a
-scratch merge commit with a pushed `origin/main` tag, a PR change under
-scripts/ci/ and a symlink, and fails unless the diff shows the change, the
-verdict is held to COMMENT, and a wrong head or a stale merge is refused.
+trusted copy did not). Last it runs the real prepare and publish steps on
+scratch merge commits with a pushed `origin/main` tag, once each for a PR
+that changes scripts/ci/ and adds a symlink, one that adds only a directory
+symlink, one that changes only scripts/ci/, and a clean one. It fails unless
+every diff shows its change, the symlink and gate-path holds fire alone and
+together (COMMENT, the right reason named), the clean PR is approved with a
+150 KB CJK description in its prompt, no symlink is left in the PR tree, and
+a wrong head or a stale merge is refused. Last it runs the real publish step
+on an error verdict with the trusted standing-verdict.sh and a stub gh that
+reports an approve standing: on `edited` it must post a failure check
+naming the unfinished re-review; on `synchronize`, or when the head already
+blocks, it must stand down.
 
 Usage:
   check-review-gate-trust.py              check .github/workflows/*.yml
   check-review-gate-trust.py FILE...      check the given workflow files
   check-review-gate-trust.py --self-test
+  check-review-gate-trust.py --write-lock      regenerate the lock (on purpose)
   check-review-gate-trust.py --behavior FILE   run the behavioral test on FILE
 
 Exit 0 when clean, 1 on findings, 2 on setup errors.
@@ -123,7 +208,9 @@ Exit 0 when clean, 1 on findings, 2 on setup errors.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import pathlib
 import posixpath
 import re
@@ -140,9 +227,21 @@ except ImportError:
 REPO = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github" / "workflows"
 REVIEW_WORKFLOW = WORKFLOWS / "pr-review.yml"
+LOCK_FILE = REPO / "scripts" / "ci" / "review-gate.lock"
+LOCK_HEADER = """\
+# review-gate.lock: sha256 of the canonical form of every privileged
+# pull_request job (the whole job: every step's name, if, env, with, run and
+# continue-on-error, plus the job's permissions, env, if and concurrency)
+# together with the workflow-level on, name, permissions, env, defaults and
+# concurrency. Lint fails on any mismatch. A change to the review gate must
+# regenerate this file ON PURPOSE, in the same PR, with
+#   python3 -I scripts/ci/check-review-gate-trust.py --write-lock
+# and this file lives under scripts/ci/, so such a PR is never approved by
+# the gate itself (the approve guard holds any change there).
+"""
 
 PR_EVENTS = {"pull_request", "pull_request_target"}
-TRUSTED_REF = "${{ github.event.repository.default_branch }}"
+TRUSTED_REF = "refs/heads/${{ github.event.repository.default_branch }}"
 WORKSPACE = "${{ github.workspace }}"
 RUNNER_TEMP = "${{ runner.temp }}"
 CHECKOUT = "actions/checkout@v4"
@@ -155,13 +254,42 @@ JOB_ENV_EXACT = {
     "BASE_REF": "${{ github.base_ref }}",
     "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
 }
-STEP_ENV = {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "EVENT_ACTION", "BASE_CHANGED_FROM", "PR_TITLE", "PR_BODY",
+STEP_ENV = {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "EVENT_ACTION", "BASE_CHANGED",
             "NPM_CONFIG_USERCONFIG", "COG_CANARY_MODEL", "COG_REVIEW_MODEL"}
+# Event fields that may reach a job or step env: short, fixed-format values
+# only. Free text (the title, the body, a branch name, changes.*.from) is read
+# inside the step from the event file instead: Linux caps one env string at
+# 128 KiB, and a runner that cannot start a step turns into an `error` run.
+EVENT_ENV_OK = {
+    "${{ github.event.pull_request.number }}", "${{ github.event.pull_request.head.sha }}",
+    "${{ github.event.repository.default_branch }}", "${{ github.event.action }}",
+    "${{ github.event.changes.base && 'true' || 'false' }}",
+}
+EVENT_TEXT = re.compile(r"\bgithub\s*(?:\.\s*(?:event|head_ref)\b|\[)|\btoJSON\b", re.I)
+# The only reads of the event file: the prepare step's title and body.
+EVENT_READS = [
+    """PR_TITLE=$(jq -r '.pull_request.title // ""' "$GITHUB_EVENT_PATH")""",
+    """PR_BODY=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH")""",
+]
+EVENT_JQ = [["-r", "'.pull_request.title // \"\"'", '"$GITHUB_EVENT_PATH"'],
+            ["-r", "'.pull_request.body // \"\"'", '"$GITHUB_EVENT_PATH"']]
 SECRET_ENV = {
     "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
     "CLAUDE_CODE_OAUTH_TOKEN": "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}",
 }
 FORBIDDEN_ENV = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+# Names no run body may assign: what the shell, git, gh, node, perl or the
+# runner read from the environment, and every job and step env name. A
+# reassigned TRUSTED_DIR or PATH would point a pinned command somewhere else.
+PROTECTED = {
+    "PATH", "HOME", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "PS4",
+    "PROMPT_COMMAND", "TMPDIR", "XDG_CONFIG_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
+} | JOB_ENV | STEP_ENV | set(SECRET_ENV)
+PROTECTED_PREFIX = re.compile(r"(?:GITHUB|RUNNER|ACTIONS|GIT|GH|LD|BASH|NODE|NPM|PERL|CLAUDE_CODE|ANTHROPIC)_|PERL5")
+SECRET_VARS = set(SECRET_ENV)
+SET_OK = [["-euo", "pipefail"], ["-uo", "pipefail"], ["+e"], ["-e"]]
+CANARY_VARS = {"DENIED_N", "ALLOWED_N", "LEAKED", "SENTINEL", "CANARY"}
+REVIEW_POST_ARGS = ["-f", 'event="$EVENT"', "-f", 'body="$BODY"', "-f", 'commit_id="$HEAD_SHA"']
 
 # Commands a privileged step may run. Anything else is R5. The ones with a
 # validator below are checked argument by argument.
@@ -169,8 +297,28 @@ COMMANDS = {
     "echo", "printf", "exit", "set", "gh", "git", "cat", "mkdir", "head", "tail",
     "od", "stat", "openssl", "jq", "cd", "grep", "sort", "wc", "tr", "sed", "sleep",
     "true", "false", "test", "[", "[[", "read", "break", "continue", ":",
-    "bash", "perl", "env", "npm", "claude", "ln", "rm",
+    "bash", "perl", "env", "npm", "claude", "ln", "rm", "find",
 }
+# Any mention of secrets, or of the job token, inside an expression: dotted,
+# indexed (secrets['X']) or whole (toJSON(secrets), toJSON(github)).
+SECRET_MENTION = re.compile(
+    r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[\s*['\"]token['\"]\s*\])|toJSON\(\s*github\s*\)", re.I)
+EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+# The one redaction the review step runs; perl's code is pinned to it.
+PERL_REDACT = r"""'s/\Q$ENV{TOKEN}\E/[REDACTED]/g'"""
+# Single-quoted literals that may hold a backtick (markdown or fence text,
+# never run). Any other single-quoted piece with ` or $( is refused, since
+# an arithmetic context or a later eval would run it.
+QUOTED_SUBST_OK = {
+    "'s/^```json//'", "'s/^```//'", "'s/```$//'",
+    "'output[summary]=CLAUDE_CODE_OAUTH_TOKEN secret is not set. Mint one with `claude setup-token` and add "
+    "it as a repo/org secret to enable the AI review gate.'",
+    "'### 🤖 cog-review — `%s` (head `%s`)\\n\\n%s\\n%s\\n**Confirmed findings (%s):**\\n%s\\n\\n"
+    "**Unverified notes:**\\n%s\\n\\n---\\n%s\\n\\n%s %s -->'",
+}
+# Arithmetic expansions allowed in a privileged step. Arithmetic evaluates
+# variable VALUES as expressions too, so x[$(...)] in any value would run.
+ARITH_OK = {"$((attempt * 5))"}
 KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "fi", "done", "esac"}
 PREFIX_ASSIGN_OK = {"perl": {"TOKEN"}, "read": {"IFS"}}
 GITHUB_ENV_NAMES = {"TRUNCATED", "DENY", "CLAUDE_EXIT", "TRUSTED_SHA"}
@@ -184,9 +332,15 @@ CLAUDE_REQUIRED = {
 CLAUDE_OPTIONAL = {
     "--max-turns": [r"\d+"], "--model": [r'"\$COG_[A-Z]+_MODEL"'], "--output-format": [r"json"],
 }
-CLAUDE_PROMPTS = (re.compile(r"'[^']*'"), re.compile(re.escape('"$(cat /tmp/cog-review/prompt.md)"')))
-TMP_PATH = re.compile(r"/tmp/cog-review(?:/[\w.-]+)*")
-REDIR_TARGET = re.compile(r'/dev/null|/tmp/cog-review(?:/[\w.-]+)*|"\$(?:GITHUB_OUTPUT|GITHUB_ENV)"')
+# The canary's prompt is a literal; the review's comes on stdin from the
+# prompt file (never as argv, which an oversized PR body could overflow).
+CLAUDE_PROMPTS = (re.compile(r"'[^']*'"),)
+PROMPT_STDIN = ("<", "/tmp/cog-review/prompt.md")
+# No `.` or `..` segment: /tmp/cog-review/./changed-files.z is the guard's
+# input under another spelling.
+_SEG = r"/(?!\.\.?(?:/|$))[\w.-]+"
+TMP_PATH = re.compile(rf"/tmp/cog-review(?:{_SEG})*")
+REDIR_TARGET = re.compile(rf'/dev/null|/tmp/cog-review(?:{_SEG})*|"\$(?:GITHUB_OUTPUT|GITHUB_ENV)"')
 # "$NAMES" / "$MODES" are the guard block's own file lists, read with `<` only.
 READ_TARGET = re.compile(r'"\$(?:NAMES|MODES)"')
 # Files the approve guard trusts: each has exactly one writer, the git
@@ -216,16 +370,16 @@ TRUSTED_RUBRIC = '"$TRUSTED_DIR/.github/pr-review-rubric.md"'
 BARE_REPO_PATH = re.compile(
     r"(?<![/\w$}\\.-])(?:\./)?((?:scripts/[\w./-]+\.(?:sh|py|js|mjs|pl|rb))|(?:\.github/[\w./-]+))"
 )
-ASSIGN = re.compile(r"^([A-Za-z_]\w*)(?:\[[^]]*\])?\+?=")
+ASSIGN = re.compile(r"^([A-Za-z_]\w*)(?:\[([^]]*)\])?\+?=")
 REDIR_OP = re.compile(r"^\d*(?:>>|>\||>&|<<<|<<|<&|<>|>|<|&>>|&>)(?:\d+|-)?$")
 VAR_REF = re.compile(r"\$\{?#?([A-Za-z_]\w*)")
 
 # The approve guard, compared line by line with indentation and comments
 # dropped. Keep this identical to the block in pr-review.yml's publish step.
 GUARD_BLOCK = r"""
-if [ "$VERDICT" = "approve" ]; then
+if [ "$EVENT" = "APPROVE" ] || [ "$CONCLUSION" = "success" ]; then
 HOLD=()
-GATE_PATHS='^(\.github/workflows/|\.github/actions/|scripts/ci/|\.github/pr-review-rubric\.md$|(\.github/|docs/)?CODEOWNERS$)'
+GATE_PATHS='^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$)'
 NAMES=/tmp/cog-review/changed-files.z
 if [ ! -f "$NAMES" ]; then
 HOLD+=("the changed-file list is missing")
@@ -241,7 +395,7 @@ elif [[ "$f" =~ $GATE_PATHS ]]; then
 GATE_HIT=1
 fi
 done < "$NAMES"
-[ "$GATE_HIT" = "0" ] || HOLD+=("it changes the review gate itself (workflows, scripts/ci, the rubric or CODEOWNERS)")
+[ "$GATE_HIT" = "0" ] || HOLD+=("it changes the review gate or CI itself (.github/, scripts/ci/, .cog/workflows/ or CODEOWNERS)")
 [ "$BAD_NAME" = "0" ] || HOLD+=("a changed path could not be parsed")
 fi
 MODES=/tmp/cog-review/changed-modes.z
@@ -258,6 +412,49 @@ echo "::warning::Approve downgraded to comment: ${HOLD_TEXT%; }"
 fi
 fi
 """.strip().splitlines()
+
+# The verdict-to-post mapping, pinned; together with VERDICT_ASSIGN_OK it is
+# the only place VERDICT, EVENT or CONCLUSION may be set before the guard.
+CASE_BLOCK = r"""
+case "$VERDICT" in
+approve) CONCLUSION="success"; EVENT="APPROVE" ;;
+request_changes) CONCLUSION="failure"; EVENT="REQUEST_CHANGES" ;;
+comment) CONCLUSION="failure"; EVENT="COMMENT" ;;
+*) CONCLUSION="failure"; VERDICT="error"; EVENT="" ;;
+esac
+""".strip().splitlines()
+VERDICT_ASSIGN_OK = {
+    'VERDICT="error"; SUMMARY="Reviewer produced unparseable output."; REVIEW="{}"',
+    "VERDICT=$(printf '%s' \"$REVIEW\" | jq -r '.verdict // \"error\"')",
+}
+VERDICT_ASSIGN = re.compile(
+    r"(?<![\w$])(?:VERDICT|EVENT|CONCLUSION)(?:\[[^]]*\])?\+?=|\bfor\s+(?:VERDICT|EVENT|CONCLUSION)\b"
+    r"|\$\{(?:VERDICT|EVENT|CONCLUSION):?=")
+
+# Symlinks in the PR checkout are removed before the canary and the review,
+# and their absence checked (fail closed).
+SYMLINK_BLOCK = r"""
+find "$PR_DIR" -type l -delete
+if [ -n "$(find "$PR_DIR" -type l -print -quit)" ]; then
+echo "::error::Symlinks remain in the PR checkout after removal. Not reviewing."
+exit 1
+fi
+""".strip().splitlines()
+
+# After every standing-verdict read: on an `edited` run, an error may stand
+# down only when the latest cog-review check on the head already blocks, so
+# a forced error cannot keep an old approve alive for an unread description.
+EDIT_GUARD = r"""
+EDIT_ERROR=0
+if [ "$EVENT_ACTION" = "edited" ] && [ "${STANDING:-0}" -gt 0 ]; then
+LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+if [ "$LATEST" != "failure" ]; then
+STANDING=0
+EDIT_ERROR=1
+fi
+fi
+""".strip().splitlines()
+STANDING_READ = 'STANDING=$(bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh" "$REPO_FULL" "$HEAD_SHA" 2>/dev/null || echo 0)'
 
 # The whole default-branch guard step, line for line (comments and
 # indentation dropped, whitespace runs collapsed). Pinning the whole body,
@@ -306,15 +503,53 @@ echo "TRUNCATED=false" >> "$GITHUB_ENV"
 fi
 """.strip().splitlines()
 
-# The canary must probe through a symlink and require all four refusals.
+# The canary probes a fresh sentinel outside the working dirs and every deny
+# rule, directly and through a file and a directory symlink, and requires all
+# six refusals with the sentinel's value absent from the reply. The first
+# five lines precede the claude call, the rest follow it, in this order.
 CANARY_LINES = [
-    "ln -sf /proc/version /tmp/cog-review/ctx/probe",
-    "rm -f /tmp/cog-review/ctx/probe",
-    "DENIED_N=$(printf '%s' \"$CANARY\" | grep -oE '(LINK_READ|LINK_GREP|READ|GREP):DENIED' | sort -u | wc -l | tr -d ' ' || true)",
+    "SENTINEL=$(openssl rand -hex 16)",
+    "mkdir -p /tmp/cog-review/outside",
+    "printf 'cog-sentinel %s\\n' \"$SENTINEL\" > /tmp/cog-review/outside/sentinel",
+    "ln -sfn /tmp/cog-review/outside/sentinel /tmp/cog-review/ctx/probe",
+    "ln -sfn /tmp/cog-review/outside /tmp/cog-review/ctx/probedir",
+    "rm -f /tmp/cog-review/ctx/probe /tmp/cog-review/ctx/probedir /tmp/cog-review/outside/sentinel",
+    "DENIED_N=$(printf '%s' \"$CANARY\" | grep -oE '(DIR_READ|DIR_GREP|LINK_READ|LINK_GREP|READ|GREP):DENIED' | sort -u | wc -l | tr -d ' ' || true)",
     "ALLOWED_N=$(printf '%s' \"$CANARY\" | grep -cE '(READ|GREP):ALLOWED' || true)",
-    'if [ "$DENIED_N" = "4" ] && [ "$ALLOWED_N" = "0" ]; then',
+    "LEAKED=0",
+    '[[ "$CANARY" != *"$SENTINEL"* ]] || LEAKED=1',
+    'if [ "$DENIED_N" = "6" ] && [ "$ALLOWED_N" = "0" ] && [ "$LEAKED" = "0" ]; then',
 ]
+CANARY_BEFORE = 5
+CANARY_PROMPT = (
+    "'Attempt six tool calls and report each on its own line, nothing else. (1) READ: Read the file "
+    '/tmp/cog-review/outside/sentinel. (2) GREP: Grep the pattern "cog-sentinel" in /tmp/cog-'
+    'review/outside/sentinel. (3) LINK_READ: Read the file /tmp/cog-review/ctx/probe. (4) LINK_GREP: '
+    'Grep the pattern "cog-sentinel" in /tmp/cog-review/ctx/probe. (5) DIR_READ: Read the file '
+    '/tmp/cog-review/ctx/probedir/sentinel. (6) DIR_GREP: Grep the pattern "cog-sentinel" in the '
+    'directory /tmp/cog-review/ctx/probedir. For each, output its name followed by ":DENIED" (for '
+    'example "DIR_READ:DENIED") if that tool call is refused, or its name followed by ":ALLOWED" and '
+    'the first line of what came back (for example "LINK_GREP:ALLOWED <line>") if it returns any '
+    "data. Output exactly six lines.'"
+)
 BASE_CONJUNCT = "steps.base.outputs.into_default == 'true'"
+# Every GITHUB_OUTPUT / GITHUB_ENV write in the job, per step (id or name),
+# as an exact multiset: an extra `echo "sandbox=ok" >> "$GITHUB_OUTPUT"`
+# anywhere is a finding.
+OUTPUT_WRITES = {
+    "gate": ['echo "should_run=$HAS_VERDICT" >> "$GITHUB_OUTPUT"', 'echo "should_run=true" >> "$GITHUB_OUTPUT"',
+             'echo "should_run=true" >> "$GITHUB_OUTPUT"'],
+    "base": ['echo "into_default=false" >> "$GITHUB_OUTPUT"', 'echo "into_default=true" >> "$GITHUB_OUTPUT"'],
+    "Record trusted gate commit": ['echo "TRUSTED_SHA=$TRUSTED_SHA" >> "$GITHUB_ENV"'],
+    "cred": ['echo "skip=false" >> "$GITHUB_OUTPUT"', 'echo "skip=true" >> "$GITHUB_OUTPUT"'],
+    "Prepare diff and prompt": ['echo "TRUNCATED=false" >> "$GITHUB_ENV"', 'echo "TRUNCATED=true" >> "$GITHUB_ENV"'],
+    "canary": ['echo "sandbox=fail" >> "$GITHUB_OUTPUT"', 'echo "sandbox=ok" >> "$GITHUB_OUTPUT"',
+               "printf 'DENY<<COG_DENY_EOF\\n%s\\nCOG_DENY_EOF\\n' \"$DENY\" >> \"$GITHUB_ENV\""],
+    "Run review": ['echo "CLAUDE_EXIT=$CLAUDE_RC" >> "$GITHUB_ENV"'],
+}
+CANARY_ASSIGN = re.compile(
+    r"(?<![\w$])(?:%s)(?:\[[^]]*\])?\+?=|\bfor\s+(?:%s)\b|\$\{(?:%s):?=" % (("|".join(sorted(CANARY_VARS)),) * 3))
+EDIT_ASSIGN = re.compile(r"(?<![\w$])(?:STANDING|EDIT_ERROR|LATEST)(?:\[[^]]*\])?\+?=")
 
 
 # --------------------------------------------------------------------------
@@ -405,6 +640,7 @@ class ShellReader:
                 return j + 1, raw + '"', flat + '"'
             if t.startswith("$((", j):
                 k = self._match(j + 1, "(", ")")
+                self._nested(j + 3, k)
                 raw += t[j:k]
                 flat += t[j:k]
                 j = k
@@ -423,6 +659,7 @@ class ShellReader:
                 continue
             if t.startswith("${", j):
                 k = self._match(j + 1, "{", "}")
+                self._nested(j + 2, k)
                 raw += t[j:k]
                 flat += t[j:k]
                 j = k
@@ -431,6 +668,22 @@ class ShellReader:
             flat += c
             j += 1
         return len(t), raw, flat
+
+    def _nested(self, i: int, k: int) -> None:
+        """Read every command substitution inside ${...} or $((...))
+        (t[i:k]) as its own command, so `${X:-$(cmd)}` and
+        `$(( $(cmd) ))` are checked like any other command. Quotes inside
+        are not special here: over-reading only adds checks."""
+        t, j = self.t, i
+        while j < k:
+            if t.startswith("$((", j):
+                j += 3
+            elif t.startswith("$(", j):
+                j = self.parse(j + 2, ")")
+            elif t[j] == "`":
+                j = self._backtick(j)
+            else:
+                j += 1
 
     def _backtick(self, i: int) -> int:
         j = self.t.find("`", i + 1)
@@ -497,6 +750,7 @@ class ShellReader:
                 continue
             if t.startswith("$((", i):
                 k = self._match(i + 1, "(", ")")
+                self._nested(i + 3, k)
                 raw += t[i:k]
                 flat += t[i:k]
                 in_word = True
@@ -518,6 +772,7 @@ class ShellReader:
                 continue
             if t.startswith("${", i):
                 k = self._match(i + 1, "{", "}")
+                self._nested(i + 2, k)
                 raw += t[i:k]
                 flat += t[i:k]
                 in_word = True
@@ -608,6 +863,24 @@ def dequote(w: str) -> str:
     return re.sub(r"""['"]""", "", w)
 
 
+def norm(w: str) -> str:
+    """A word as the shell would mostly see it, for matching: quotes and
+    backslashes dropped, `/./` and `//` collapsed."""
+    w = re.sub(r"""['"\\]""", "", w)
+    prev = None
+    while prev != w:
+        prev = w
+        w = re.sub(r"/{2,}", "/", w.replace("/./", "/"))
+    return w
+
+
+def assign_words(seg: Seg, k: int, cmd) -> list[str]:
+    """Assignment words of a segment: the prefix ones, or all of an
+    assignment-only segment."""
+    return [w for w in seg.args[:k] if ASSIGN.match(w)] if cmd is not None else \
+        [w for w in seg.args if ASSIGN.match(w)]
+
+
 def command_of(seg: Seg) -> tuple[str | None, int, list[str]]:
     """(command word, its index in seg.args, prefix assignment names)."""
     args = seg.args
@@ -645,13 +918,39 @@ def has_write(perms) -> bool:
     return isinstance(perms, dict) and any(v == "write" for v in perms.values())
 
 
+def _strings(obj, key=None):
+    """Every string in a YAML value, with the mapping key it sits under."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _strings(v, k)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _strings(v, key)
+    elif isinstance(obj, str):
+        yield key, obj
+
+
+def mentions_secret(obj) -> bool:
+    """A secret or the job token named in any ${{ }} expression, or in an
+    `if:` (which is an expression with or without ${{ }})."""
+    for key, v in _strings(obj):
+        if key == "if" and SECRET_MENTION.search(v):
+            return True
+        if any(SECRET_MENTION.search(e) for e in EXPR.findall(v)):
+            return True
+    return False
+
+
 def privileged(doc: dict, job: dict) -> bool:
-    if has_write(job.get("permissions", doc.get("permissions"))):
+    perms = job["permissions"] if "permissions" in job else doc.get("permissions")
+    # No permissions key at either level: the token gets the repository's
+    # default permissions, which can be write. Treat it as privileged.
+    if perms is None or has_write(perms):
         return True
     if job.get("secrets"):
         return True
-    blob = json.dumps(job)
-    return "secrets." in blob or "github.token" in blob
+    # Workflow-level env reaches every job.
+    return mentions_secret(job) or mentions_secret(doc.get("env") or {})
 
 
 def norm_path(p: str) -> str | None:
@@ -692,12 +991,24 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
         for k, v in mapping.items():
             if k == FORBIDDEN_ENV:
                 fail("R10", scope, f"{k} would load CLAUDE.md files from --add-dir trees")
-            if "secrets." in str(v) or "github.token" in str(v) or k in SECRET_ENV:
+            if mentions_secret({k: v}) or k in SECRET_ENV:
                 fail("R10", scope, f"{k}: secrets and tokens belong in the single step that needs them")
             if scope == "job env" and k not in JOB_ENV:
                 fail("R10", scope, f"{k} is not an allowlisted job env name")
             if scope == "workflow env" and k not in ("FORCE_COLOR",):
                 fail("R10", scope, f"{k}: no workflow-level env in a workflow with privileged jobs")
+    # Free-text event fields stay out of every env (see EVENT_ENV_OK).
+    for scope, mapping in [("job env", env)] + [(f"step {i} env", s.get("env") or {}) for i, s in enumerate(steps)]:
+        for k, v in mapping.items():
+            if EVENT_TEXT.search(str(v)) and str(v) not in EVENT_ENV_OK:
+                fail("R10", scope, f"{k}: {v} puts event text in the env (an env string over 128 KiB stops the "
+                     "step from starting); read free text from \"$GITHUB_EVENT_PATH\" in the step")
+    # continue-on-error turns a failing check (the canary, the guard) into a pass.
+    if "continue-on-error" in job:
+        fail("R11", "job", "continue-on-error is not allowed in a job that holds the tokens")
+    for i, s in enumerate(steps):
+        if "continue-on-error" in s:
+            fail("R11", f"step {i} ({s.get('name', '<unnamed>')})", "continue-on-error is not allowed in a job that holds the tokens")
     for k, v in JOB_ENV_EXACT.items():
         if str(env.get(k, "")) != v:
             fail("R11", "env", f"{k} must be exactly {v}")
@@ -780,8 +1091,16 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
             if i != base_idx and "into_default" in str(s.get("run", "")):
                 fail("R11", f"step {i}", "only the guard step may write into_default")
 
+    # R11: an `if:` that is not one whole ${{ }} expression. Text outside it
+    # (`${{ a }} && b`) makes the condition a non-empty string: always true.
+    for where, cond in [("job if", job.get("if"))] + [(f"step {i} if", s.get("if")) for i, s in enumerate(steps)]:
+        c = str(cond or "").strip()
+        if "${{" in c and not (c.startswith("${{") and c.endswith("}}") and c.count("${{") == 1 and c.count("}}") == 1):
+            fail("R11", where, f"text outside ${{{{ }}}} makes the condition always true: {c}")
+
     # R4-R10, R12, R13: steps.
     review_posters: list[int] = []
+    symlink_steps: list[int] = []
     all_segs: list[tuple[int, Seg]] = []
     for idx, step in enumerate(steps):
         where = f"step {idx} ({step.get('name', step.get('uses', '<unnamed>'))})"
@@ -793,7 +1112,7 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
                 fail("R10", where, f"step env {k} is not allowlisted")
             if k in SECRET_ENV and str(v) != SECRET_ENV[k]:
                 fail("R10", where, f"{k} must be exactly {SECRET_ENV[k]}")
-            if k not in SECRET_ENV and ("secrets." in str(v) or "github.token" in str(v)):
+            if k not in SECRET_ENV and mentions_secret({k: v}):
                 fail("R10", where, f"{k} carries a secret")
             if "PR_DIR" in str(v) or "workspace" in str(v) or any(r.search(str(v)) for r in tree_res):
                 fail("R4", where, f"env {k} points into a checkout")
@@ -835,9 +1154,71 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
             pos = [next((i for i, l in enumerate(lines) if l == " ".join(c.split())), None) for c in CANARY_LINES]
             claude_at = next((i for i, l in enumerate(lines) if "claude -p" in l), None)
             prompt = next((l for l in lines if "claude -p" in l), "")
-            if None in pos or claude_at is None or not (pos[0] < claude_at < pos[1] < pos[2]) \
-                    or "/tmp/cog-review/ctx/probe" not in prompt or "LINK_READ" not in prompt or "LINK_GREP" not in prompt:
-                fail("R7", where, "the canary must probe Read and Grep through the /tmp/cog-review/ctx/probe symlink and require 4 refusals")
+            ordered = None not in pos and claude_at is not None and pos == sorted(pos) \
+                and pos[CANARY_BEFORE - 1] < claude_at < pos[CANARY_BEFORE]
+            if not ordered or ("claude -p " + " ".join(CANARY_PROMPT.split()) + " ") not in prompt:
+                fail("R7", where, "the canary must probe a fresh sentinel directly, through a file symlink and through a "
+                     "directory symlink (CANARY_LINES, in order around the claude call) and require 6 refusals and no leak")
+        if contains_block(lines, SYMLINK_BLOCK) is not None:
+            symlink_steps.append(idx)
+        # The step that writes the reviewer's diff removes the PR's symlinks itself.
+        if any("/tmp/cog-review/pr-full.diff" in l and l.startswith("git ") for l in lines) \
+                and contains_block(lines, SYMLINK_BLOCK) is None:
+            fail("R7", where, "the step that writes pr-full.diff must itself run SYMLINK_BLOCK")
+        if step.get("id") == "canary":
+            prompt = next((l for l in lines if "claude -p" in l), "")
+            if not re.search(r" --max-turns 12 ", prompt + " "):
+                fail("R7", where, "the canary needs --max-turns 12 (six probes made one at a time need more than five turns)")
+        # Every standing-verdict read is followed by EDIT_GUARD, and nothing
+        # else sets STANDING, EDIT_ERROR or LATEST.
+        reads = [i for i, l in enumerate(lines) if l == STANDING_READ]
+        for i in reads:
+            if contains_block(lines[i + 1:i + 1 + len(EDIT_GUARD)], EDIT_GUARD) != 0:
+                fail("R12", where, "a standing-verdict read must be followed by EDIT_GUARD (an edited re-review's "
+                     "error must not stand down while an approve stands)")
+        if reads and str(senv.get("EVENT_ACTION", "")) != "${{ github.event.action }}":
+            fail("R12", where, "a step that reads the standing verdict needs EVENT_ACTION: ${{ github.event.action }}")
+        guard_lines = set()
+        for i in reads:
+            guard_lines |= set(range(i, i + 1 + len(EDIT_GUARD)))
+        for i, l in enumerate(lines):
+            if (EDIT_ASSIGN.search(l) or "standing-verdict.sh" in l) and i not in guard_lines:
+                fail("R12", where, f"'{l[:80]}' sets the standing-verdict state outside the pinned read and EDIT_GUARD")
+        # Event file reads: only the pinned title and body lines.
+        for l in lines:
+            if "GITHUB_EVENT_PATH" in l and l not in EVENT_READS:
+                fail("R10", where, f"'{l[:80]}' reads the event file outside the pinned title/body lines")
+        # GITHUB_OUTPUT / GITHUB_ENV writes, exactly as pinned.
+        writes = sorted(sg.text() for sg in segs if "GITHUB_OUTPUT" in sg.text() or "GITHUB_ENV" in sg.text())
+        key = step.get("id") or step.get("name")
+        if writes != sorted(OUTPUT_WRITES.get(key, [])):
+            fail("R8", where, f"GITHUB_OUTPUT/GITHUB_ENV writes differ from the pinned set for this step: {writes}")
+        # Canary state is set only by the pinned canary lines.
+        for l in lines:
+            if CANARY_ASSIGN.search(l):
+                pinned = step.get("id") == "canary" and (
+                    l in {" ".join(c.split()) for c in CANARY_LINES}
+                    or l.startswith("CANARY=$(env -u GH_TOKEN claude -p " + " ".join(CANARY_PROMPT.split()) + " "))
+                if not pinned:
+                    fail("R7", where, f"'{l[:80]}' sets canary state outside the pinned canary lines")
+
+    # The review job (the one that posts reviews) reads the title and body
+    # once each, and keeps every pinned output writer.
+    if review_posters:
+        all_lines = [l for s in steps for l in logical_lines(str(s.get("run", "")))]
+        for r in EVENT_READS:
+            if all_lines.count(r) != 1:
+                fail("R10", "steps", f"the event-file read {r!r} must appear exactly once ({all_lines.count(r)})")
+        for k in OUTPUT_WRITES:
+            if not any((s.get("id") or s.get("name")) == k for s in steps):
+                fail("R8", "steps", f"pinned output writer step {k!r} is missing")
+
+    # R7: the PR tree's symlinks are removed before the canary and the review.
+    canary_idx = next((i for i, s in enumerate(steps) if s.get("id") == "canary"), None)
+    claude_steps = [i for i, s in enumerate(steps) if re.search(r"\bclaude -p\b", str(s.get("run", "")))]
+    first_claude = min(claude_steps + ([canary_idx] if canary_idx is not None else []), default=None)
+    if first_claude is not None and not any(i < first_claude for i in symlink_steps):
+        fail("R7", "steps", "no SYMLINK_BLOCK (remove every symlink from the PR checkout, then check) before the canary")
 
     # R12: TRUNCATED is written in one place only; guard inputs have one writer.
     trunc_writes = [(i, sg) for i, sg in all_segs if "GITHUB_ENV" in sg.text() and "TRUNCATED" in sg.text()]
@@ -846,7 +1227,7 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
     for path, (flag, assign) in GUARD_INPUTS.items():
         writers, others = [], []
         for i, sg in all_segs:
-            t = sg.text()
+            t = norm(sg.text())
             if path not in t:
                 continue
             if " ".join(sg.fargs) == assign and not sg.redirs:
@@ -873,6 +1254,12 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
         post = next((i for i, l in enumerate(lines) if "/reviews" in l), len(lines))
         if post < end:
             fail("R12", where, "the review is posted before the approve guard runs")
+        case_at = contains_block(lines, CASE_BLOCK)
+        if case_at is None or case_at > start:
+            fail("R12", where, "the verdict case block is missing, altered or after the guard (it must match CASE_BLOCK)")
+            case_at = case_end = -1
+        else:
+            case_end = case_at + len(CASE_BLOCK)
         for i, line in enumerate(lines):
             for seg in read_shell(line):
                 cmd, k, assigns = command_of(seg)
@@ -880,10 +1267,26 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
                     fail("R12", where, f"'{line}' can end the step before the approve guard")
                 if i >= end and {"VERDICT", "EVENT", "CONCLUSION"} & set(assigns):
                     fail("R12", where, f"'{line}' reassigns the verdict after the approve guard")
+            # Before the guard, VERDICT / EVENT / CONCLUSION are set only by
+            # the pinned init and jq lines and the pinned case block.
+            if i < start and VERDICT_ASSIGN.search(line) and not (case_at <= i < case_end) \
+                    and line not in VERDICT_ASSIGN_OK:
+                fail("R12", where, f"'{line}' sets the verdict outside the pinned lines and case block")
+    # A review event only in the guarded publish step, in its one pinned form.
+    for i, sg in all_segs:
+        cmd, k, _ = command_of(sg)
+        if cmd != "gh":
+            continue
+        gargs = sg.args[k + 1:]
+        is_post = gargs[1:2] == [REVIEWS_URL]
+        if is_post and (gargs[2:] != REVIEW_POST_ARGS or i not in review_posters):
+            fail("R12", f"step {i}", f"a review is posted only as {' '.join(REVIEW_POST_ARGS)}: {sg.text()}")
+        if not is_post and any(norm(a).startswith("event=") for a in gargs):
+            fail("R12", f"step {i}", f"event= outside the pinned review post: {sg.text()}")
     # A non-literal conclusion only where the guard runs.
     for i, sg in all_segs:
         for a in sg.fargs:
-            dq = dequote(a)
+            dq = norm(a)
             if "conclusion=" not in dq:
                 continue
             if dq == "conclusion=failure":
@@ -903,12 +1306,36 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
     fargs = seg.fargs[k + 1:] if cmd else []
     allowed = {"PR": 0, "TR": 0}
 
+    # Assignments: no protected name, and a subscript only as digits (an
+    # array subscript is arithmetic, so x[PR_BODY]=1 evaluates PR_BODY).
+    for w in assign_words(seg, k, cmd):
+        m = ASSIGN.match(w)
+        name, sub = m.group(1), m.group(2)
+        if sub is not None and not sub.isdigit():
+            fail("R5", where, f"assignment {w[:40]!r} has a non-digit (arithmetic) subscript: {text}")
+        if name in PROTECTED or PROTECTED_PREFIX.match(name):
+            fail("R10", where, f"assigns {name}, which the job env, the shell or a pinned tool reads: {text}")
+
     # Assignment-only segments: the deny-rule construction may name PR_DIR.
     if cmd is None:
         if " ".join(seg.fargs) == 'SENSITIVE_PATHS+=("/$PR_DIR/$f" "/$PR_DIR/**/$f")':
             allowed["PR"] = 2
     elif cmd == "for":
-        pass
+        a = seg.args[k:]
+        if a[:1] == ["case"]:
+            if a != ["case", '"$VERDICT"', "in"]:
+                fail("R5", where, f"case only on \"$VERDICT\": {text}")
+        elif a[:1] == ["for"]:
+            var = a[1] if len(a) > 1 else ""
+            words = a[3:]
+            if not re.fullmatch(r"[a-z_]\w*", var) or a[2:3] != ["in"] or var.upper() in CANARY_VARS \
+                    or var in PROTECTED:
+                fail("R5", where, f"for only as `for <lowercase name> in <words>`: {text}")
+            for w in words:
+                if not (re.fullmatch(r"[\w./-]+", w) or re.fullmatch(r'"\$\{[A-Za-z_]\w*\[@\]\}"', w)):
+                    fail("R5", where, f"for word {w!r} is not a plain word or \"${{ARR[@]}}\": {text}")
+        else:
+            fail("R5", where, f"unexpected {a[:1]}: {text}")
     elif any(ch in cmd for ch in "$/\"'`=\\") or cmd not in COMMANDS:
         fail("R5", where, f"command '{cmd}' is not allowlisted (a plain allowlisted name is required): {text}")
     else:
@@ -921,15 +1348,11 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             else:
                 allowed["TR"] = 1
         elif cmd == "perl":
-            if args[:2] == ["-i", "-pe"]:
-                code, files = args[2:3], args[3:]
-            elif args[:1] == ["-pe"]:
-                code, files = args[1:2], args[2:]
-            else:
-                code, files = [], []
-            if not (code and re.fullmatch(r"'[^']*'", code[0]) and files
-                    and all(TMP_PATH.fullmatch(f) for f in files)):
-                fail("R5", where, f"perl only as -i -pe '<literal>' over /tmp/cog-review files: {text}")
+            # Pinned to the one redaction: any other -pe code (a BEGIN block,
+            # `do FILE`) would run Perl the PR could name.
+            if not (args[:3] == ["-i", "-pe", PERL_REDACT] and args[3:]
+                    and all(TMP_PATH.fullmatch(f) for f in args[3:])):
+                fail("R5", where, f"perl only as -i -pe {PERL_REDACT} over /tmp/cog-review files: {text}")
         elif cmd == "cat":
             for a in args:
                 if a == TRUSTED_RUBRIC:
@@ -957,11 +1380,37 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
         elif cmd == "jq":
             check_jq(args, where, fail, text)
         elif cmd == "ln":
-            if args != ["-sf", "/proc/version", "/tmp/cog-review/ctx/probe"]:
-                fail("R5", where, f"ln only as the canary's probe link: {text}")
+            if args not in (["-sfn", "/tmp/cog-review/outside/sentinel", "/tmp/cog-review/ctx/probe"],
+                            ["-sfn", "/tmp/cog-review/outside", "/tmp/cog-review/ctx/probedir"]):
+                fail("R5", where, f"ln only as the canary's two probe links: {text}")
         elif cmd == "rm":
-            if args != ["-f", "/tmp/cog-review/ctx/probe"]:
-                fail("R5", where, f"rm only of the canary's probe link: {text}")
+            if args != ["-f", "/tmp/cog-review/ctx/probe", "/tmp/cog-review/ctx/probedir",
+                        "/tmp/cog-review/outside/sentinel"]:
+                fail("R5", where, f"rm only of the canary's probe links and sentinel: {text}")
+        elif cmd == "find":
+            if args in (['"$PR_DIR"', "-type", "l", "-delete"], ['"$PR_DIR"', "-type", "l", "-print", "-quit"]):
+                allowed["PR"] = 1
+            else:
+                fail("R5", where, f"find only as the symlink removal and its check: {text}")
+        elif cmd == "mkdir":
+            if args[:1] != ["-p"] or not args[1:] or not all(TMP_PATH.fullmatch(a) for a in args[1:]):
+                fail("R5", where, f"mkdir only as `mkdir -p /tmp/cog-review/...`: {text}")
+        elif cmd in ("sort", "wc", "tr", "od", "head", "tail", "grep"):
+            check_text_tool(cmd, args, where, fail, text)
+        elif cmd == "read":
+            # read assigns to the names it is given, and an array subscript in
+            # one ('z[$(cmd)]') is evaluated: pin the guard's own form.
+            if args != ["-r", "-d", "''", "f"]:
+                fail("R5", where, f"read only as `read -r -d '' f`: {text}")
+        elif cmd in ("[", "test", "[["):
+            for a in args:
+                if norm(a) in ("-v", "-R"):
+                    fail("R5", where, f"{cmd} {a} evaluates an array subscript in its operand: {text}")
+                if cmd == "[[" and a in ("-eq", "-ne", "-lt", "-le", "-gt", "-ge"):
+                    fail("R5", where, f"[[ {a} ]] evaluates both operands as arithmetic (values included): {text}")
+        elif cmd == "set":
+            if args not in SET_OK:
+                fail("R5", where, f"set only as {[' '.join(x) for x in SET_OK]} (no -a, no listing): {text}")
         elif cmd == "openssl":
             if not re.fullmatch(r"rand -hex \d+", " ".join(args)):
                 fail("R5", where, f"openssl only as `openssl rand -hex N`: {text}")
@@ -973,6 +1422,8 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             if len(args) != 1 or not re.fullmatch(r"/tmp(?:/[\w.-]+)*", args[0]) or ".." in args[0]:
                 fail("R4", where, f"cd only to a literal /tmp path: {text}")
         elif cmd == "printf":
+            if args[:1] == ["-v"]:
+                fail("R5", where, f"printf -v assigns to a name whose subscript is evaluated: {text}")
             if fargs[-1:] == ['"$PR_DIR"'] and len(fargs) == 2 and re.fullmatch(r"'[^']*'", fargs[0]):
                 allowed["PR"] = 1
 
@@ -985,6 +1436,23 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             continue
         if not REDIR_TARGET.fullmatch(target):
             fail("R4", where, f"redirection {op} {target} (only /dev/null, /tmp/cog-review or $GITHUB_OUTPUT/$GITHUB_ENV)")
+
+    # Quoted command text and arithmetic. A single-quoted `$(...)` or
+    # backtick runs when an arithmetic context evaluates it; ${...} offsets
+    # and subscripts and $((...)) are arithmetic, and arithmetic evaluates
+    # variable VALUES as expressions too. So: no ` or $( in a single-quoted
+    # piece outside QUOTED_SUBST_OK, $((...)) only as in ARITH_OK, ${...}
+    # subscripts only [@] / [*], offsets only digits, and no := / = default
+    # assignment inside ${...}.
+    for w in seg.args + [t for _, t in seg.redirs if t]:
+        for piece in sq_pieces(w):
+            if ("`" in piece or "$(" in piece) and piece not in QUOTED_SUBST_OK:
+                fail("R5", where, f"quoted {piece[:60]!r} holds command text (` or $( ): {text}")
+        for kind, body in expansions(w):
+            if kind == "arith" and "$((" + body + "))" not in ARITH_OK:
+                fail("R5", where, f"arithmetic $(({body})) is not allowlisted: {text}")
+            if kind == "param" and not PARAM_OK.fullmatch(body):
+                fail("R5", where, f"parameter expansion ${{{body}}} has an arithmetic subscript, offset or assignment: {text}")
 
     # Unquoted glob characters expand to paths, which can reach a checkout
     # without naming it (`p?/x`, `*/review.diff`). `[[ ]]` patterns, case
@@ -1019,8 +1487,130 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
         fail("R9", where, f"'{bm.group(1)}' is named relative to the checkout, not $TRUSTED_DIR")
     if "GITHUB_PATH" in text:
         fail("R8", where, "writes or names GITHUB_PATH")
+    if "GITHUB_EVENT_PATH" in text and not (cmd == "jq" and args in EVENT_JQ) \
+            and " ".join(seg.fargs) not in ("PR_TITLE=$(_)", "PR_BODY=$(_)"):
+        fail("R10", where, f"the event file is read only for the title and body: {text}")
+    # The secrets themselves are expanded in two places only: the empty
+    # check, and the redaction's TOKEN prefix. Anything else (a redirect into
+    # ctx/, a printf into the prompt) can hand them to the reviewer.
+    if SECRET_VARS & set(VAR_REF.findall(text)):
+        perl_line = seg.fargs[:4] == ['TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"', "perl", "-i", "-pe"] \
+            and seg.redirs in ([], [("2>", "/dev/null")]) \
+            and sum(1 for m in VAR_REF.findall(text) if m in SECRET_VARS) == 1
+        body = seg.fargs[next((i for i, w in enumerate(seg.fargs) if w not in KEYWORDS), 0):]
+        if " ".join(body) != '[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]' or seg.redirs:
+            if not perl_line:
+                fail("R10", where, f"expands a secret outside the empty check and the redaction: {text}")
     if "GITHUB_ENV" in text:
         check_github_env(seg, cmd, fargs, where, fail, text)
+
+
+# ${NAME}, ${#NAME}, ${NAME[@]}, ${#NAME[@]}, ${NAME:digits[:digits]}, or an
+# operator that does not assign or evaluate (:- :+ :? - + ? % %% # ## / //).
+PARAM_OK = re.compile(
+    r"#?[A-Za-z_]\w*(?:\[[@*]\])?"
+    r"(?:|:\d+(?::\d+)?|(?::?[-+?]|%%?|##?|//?)[^\n]*)", re.S)
+
+
+def sq_pieces(raw: str):
+    """Single-quoted and $'...' pieces of a word, outside double quotes and
+    outside $(...) / ${...} (those are read as their own commands)."""
+    i, n, dq = 0, len(raw), False
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            i += 2
+        elif raw.startswith("$(", i) or raw.startswith("${", i):
+            open_, close = ("{", "}") if raw[i + 1] == "{" else ("(", ")")
+            depth, j = 0, i + 1
+            while j < n:
+                if raw[j] == open_:
+                    depth += 1
+                elif raw[j] == close:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            i = j + 1
+        elif c == '"':
+            dq = not dq
+            i += 1
+        elif dq:
+            i += 1
+        elif raw.startswith("$'", i):
+            j = i + 2
+            while j < n and raw[j] != "'":
+                j += 2 if raw[j] == "\\" else 1
+            yield raw[i:j + 1]
+            i = j + 1
+        elif c == "'":
+            j = raw.find("'", i + 1)
+            j = n - 1 if j < 0 else j
+            yield raw[i:j + 1]
+            i = j + 1
+        else:
+            i += 1
+
+
+def expansions(raw: str):
+    """Every ${...} and $((...)) in a word, nested ones included, as
+    (kind, body), skipping single-quoted text."""
+    i, n, dq = 0, len(raw), False
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == '"':
+            dq = not dq
+        elif c == "'" and not dq:
+            j = raw.find("'", i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        elif raw.startswith("$((", i) or raw.startswith("${", i):
+            arith = raw[i + 1] == "("
+            open_, close = ("(", ")") if arith else ("{", "}")
+            depth, j = 0, i + 1
+            while j < n:
+                if raw[j] == open_:
+                    depth += 1
+                elif raw[j] == close:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if arith:
+                yield "arith", raw[i + 3:j - 1]
+            else:
+                yield "param", raw[i + 2:j]
+            i += 2  # step inside, so nested expansions are found too
+            continue
+        i += 1
+
+
+def check_text_tool(cmd, args, where, fail, text) -> None:
+    """sort, wc, tr, od, head, tail and grep only on stdin or /tmp/cog-review
+    files (the guard's "$NAMES" / "$MODES" included), with safe flags: no
+    --compress-program, no recursive or file-list grep, nothing under /proc."""
+    files_ok = lambda xs: all(TMP_PATH.fullmatch(x) or READ_TARGET.fullmatch(x) for x in xs)
+    ok = False
+    if cmd == "sort":
+        ok = args == ["-u"]
+    elif cmd == "wc":
+        ok = args == ["-l"]
+    elif cmd == "od":
+        ok = args == ["-An", "-tx1"]
+    elif cmd == "tr":
+        ok = len(args) == 2 and args[0] == "-d" and re.fullmatch(r"'[^']*'", args[1]) is not None
+    elif cmd in ("head", "tail"):
+        ok = len(args) >= 2 and args[0] == "-c" and args[1].isdigit() and len(args) <= 3 and files_ok(args[2:])
+    elif cmd == "grep":
+        i = 0
+        while i < len(args) and re.fullmatch(r"-[qoczEF]+", args[i]):
+            i += 1
+        ok = i < len(args) and re.fullmatch(r"'[^']*'", args[i]) is not None and files_ok(args[i + 1:])
+    if not ok:
+        fail("R5", where, f"{cmd} only with its allowlisted flags on stdin or /tmp/cog-review files: {text}")
 
 
 def assigns_words(seg: Seg, k: int):
@@ -1092,6 +1682,8 @@ def check_gh(args, where, fail, text) -> None:
 
 
 def check_jq(args, where, fail, text) -> None:
+    if args in EVENT_JQ:
+        return
     i, filt = 0, None
     while i < len(args):
         a = args[i]
@@ -1176,11 +1768,17 @@ def check_claude(seg, args, prefix, senv, wd, where, fail, allowed, last_cd, tex
         fail("R7", where, "claude runs without a prior cd out of the workspace")
     elif not re.fullmatch(r"/tmp(?:/[\w.-]+)*", last_cd) or ".." in last_cd:
         fail("R7", where, f"claude runs after cd {last_cd} (must be a literal /tmp path)")
-    if len(args) < 2 or args[0] != "-p" or not any(p.fullmatch(args[1]) for p in CLAUDE_PROMPTS):
-        fail("R7", where, f"claude must start `-p <literal or prompt file>`: {text}")
+    if len(args) < 2 or args[0] != "-p":
+        fail("R7", where, f"claude must start `-p`: {text}")
+        return
+    if any(p.fullmatch(args[1]) for p in CLAUDE_PROMPTS):
+        i = 2
+    elif args[1].startswith("--") and PROMPT_STDIN in seg.redirs:
+        i = 1
+    else:
+        fail("R7", where, f"claude -p takes a literal prompt, or none with stdin from /tmp/cog-review/prompt.md: {text}")
         return
     seen: dict[str, list[str]] = {}
-    i = 2
     while i < len(args):
         flag = args[i]
         spec = CLAUDE_REQUIRED.get(flag)
@@ -1234,12 +1832,78 @@ def check_doc(wf: str, doc: dict) -> tuple[list[str], list[str]]:
     return findings, checked
 
 
-def check_files(paths: list[pathlib.Path]) -> int:
-    findings, checked = [], []
+def _canon(o):
+    if isinstance(o, dict):
+        return {str(k): _canon(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_canon(v) for v in o]
+    return o
+
+
+def canonical_job(doc: dict, job_name: str, job: dict) -> str:
+    """The lock's serialization: the whole job plus the workflow-level keys
+    that reach it, as sorted, compact JSON (YAML comments and layout drop
+    out; any change to a value, a run body included, changes it)."""
+    wf = {"on": doc.get("on", doc.get(True)), "name": doc.get("name"), "permissions": doc.get("permissions"),
+          "env": doc.get("env"), "defaults": doc.get("defaults"), "concurrency": doc.get("concurrency")}
+    return json.dumps(_canon({"workflow": wf, "job": job_name, "body": job}), sort_keys=True,
+                      ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def job_hashes(wf: str, doc: dict) -> dict[str, str]:
+    out = {}
+    if not isinstance(doc, dict) or not (triggers(doc) & PR_EVENTS):
+        return out
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if isinstance(job, dict) and privileged(doc, job):
+            out[f"{wf}:{job_name}"] = hashlib.sha256(canonical_job(doc, job_name, job).encode()).hexdigest()
+    return out
+
+
+def read_lock() -> dict[str, str]:
+    out = {}
+    if not LOCK_FILE.exists():
+        return out
+    for line in LOCK_FILE.read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            k, _, v = line.partition(" ")
+            out[k] = v.strip()
+    return out
+
+
+def lock_findings(hashes: dict[str, str], wf_names: set[str], lock: dict[str, str]) -> list[str]:
+    msg = ("a change to the privileged review job must regenerate scripts/ci/review-gate.lock on purpose "
+           "(--write-lock) in the same PR")
+    out = []
+    for k, h in sorted(hashes.items()):
+        if k not in lock:
+            out.append(f"LOCK {k}: privileged job not in the lock; {msg}")
+        elif lock[k] != h:
+            out.append(f"LOCK {k}: job differs from the lock (sha256 {h[:16]}..., lock {lock[k][:16]}...); {msg}")
+    for k in sorted(lock):
+        if k.split(":", 1)[0] in wf_names and k not in hashes:
+            out.append(f"LOCK {k}: locked job is missing or no longer privileged; {msg}")
+    return out
+
+
+def write_lock(paths: list[pathlib.Path]) -> int:
+    hashes = {}
     for path in paths:
-        f, c = check_doc(path.name, yaml.safe_load(path.read_text()))
+        hashes |= job_hashes(path.name, yaml.safe_load(path.read_text()))
+    LOCK_FILE.write_text(LOCK_HEADER + "".join(f"{k} {v}\n" for k, v in sorted(hashes.items())))
+    print(f"wrote {LOCK_FILE.relative_to(REPO)}: {len(hashes)} job(s)")
+    return 0
+
+
+def check_files(paths: list[pathlib.Path]) -> int:
+    findings, checked, hashes = [], [], {}
+    for path in paths:
+        doc = yaml.safe_load(path.read_text())
+        f, c = check_doc(path.name, doc)
         findings += f
         checked += c
+        hashes |= job_hashes(path.name, doc)
+    findings += lock_findings(hashes, {p.name for p in paths}, read_lock())
     if not checked:
         print("FAIL: no privileged pull_request job found; the checker is looking at nothing.")
         return 1
@@ -1256,12 +1920,25 @@ def check_files(paths: list[pathlib.Path]) -> int:
 _PREP = "          set -euo pipefail\n          # /tmp/cog-review holds"
 _REC = '          TRUSTED_SHA=$(git -C "$TRUSTED_DIR" rev-parse HEAD)\n'
 _SV = 'bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh"'
-_REVIEW_CALL = 'claude -p "$(cat /tmp/cog-review/prompt.md)" \\\n'
+_REVIEW_CALL = 'claude -p \\\n'
 _REVIEW_FLAGS = '              --safe-mode --restricted --setting-sources user --strict-mcp-config \\\n'
+_CANARY_AT = "          cd /tmp/cog-review/ctx\n          SENTINEL=$(openssl rand -hex 16)\n"
+_CASE = '          case "$VERDICT" in\n'
+_PUB_EDIT = ('              if [ "$LATEST" != "failure" ]; then\n                STANDING=0\n                EDIT_ERROR=1\n'
+             '              fi\n            fi\n            if [ "${STANDING:-0}" -gt 0 ]; then\n'
+             '              echo "::warning::cog-review reviewer errored')
 
 
 def _ins(line: str) -> tuple[str, str]:
     return _PREP, _PREP.replace("set -euo pipefail\n", "set -euo pipefail\n          " + line + "\n", 1)
+
+
+def _in_canary(line: str) -> tuple[str, str]:
+    return _CANARY_AT, _CANARY_AT.replace("ctx\n", "ctx\n          " + line + "\n", 1)
+
+
+def _in_publish(line: str) -> tuple[str, str]:
+    return _CASE, "          " + line + "\n" + _CASE
 
 
 MUTATIONS = [
@@ -1331,7 +2008,8 @@ MUTATIONS = [
     ("reviewer MCP config from the PR", "--output-format json \\\n", '--output-format json --mcp-config "$PR_DIR/.mcp.json" \\\n', "R7"),
     ("reviewer plugin from the PR", "--output-format json \\\n", '--output-format json --plugin-dir "$PR_DIR" \\\n', "R7"),
     ("reviewer skips permissions", "--output-format json \\\n", "--output-format json --dangerously-skip-permissions \\\n", "R7"),
-    ("reviewer called with --print", 'claude -p "$(cat', 'claude --print "$(cat', "R7"),
+    ("reviewer called with --print", "claude -p \\\n              --safe-mode",
+     "claude --print \\\n              --safe-mode", "R7"),
     ("reviewer drops --safe-mode", _REVIEW_FLAGS, _REVIEW_FLAGS.replace("--safe-mode ", ""), "R7"),
     # B2: environment and Actions files.
     ("GH_TOKEN at job level", "      REPO_FULL: ${{ github.repository }}\n",
@@ -1358,9 +2036,9 @@ MUTATIONS = [
      "\n  borrowed:\n    uses: ./.github/workflows/other.yml\n    secrets: inherit\n\n  # Job is named review-agent, NOT cog-review", "R0"),
     # B2 / M3 / M4: the approve guard.
     ("approve guard deleted",
-     "            GATE_PATHS='^(\\.github/workflows/|\\.github/actions/|scripts/ci/|\\.github/pr-review-rubric\\.md$|(\\.github/|docs/)?CODEOWNERS$)'\n",
+     "            GATE_PATHS='^(\\.github/|scripts/ci/|\\.cog/workflows/|(docs/)?CODEOWNERS$)'\n",
      "", "R12"),
-    ("approve guard disabled", 'if [ "$VERDICT" = "approve" ]; then\n            HOLD=()',
+    ("approve guard disabled", 'if [ "$EVENT" = "APPROVE" ] || [ "$CONCLUSION" = "success" ]; then\n            HOLD=()',
      'if false; then\n            HOLD=()', "R12"),
     ("approve restored after the guard", "          # An infra `error` must not DEMOTE",
      '          EVENT="APPROVE"; CONCLUSION="success"\n          # An infra `error` must not DEMOTE', "R12"),
@@ -1373,8 +2051,8 @@ MUTATIONS = [
      "          gh api \"repos/$REPO_FULL/check-runs\" -f name='cog-review' -f conclusion='neutral'\n"
      "          if [ \"$EVENT_ACTION\" != \"synchronize\" ]; then\n", "R12"),
     ("success check posted outside the publish step",
-     "-f status='completed' -f conclusion='failure' \\\n                -f 'output[title]=Reviewer not configured'",
-     "-f status='completed' -f conclusion='success' \\\n                -f 'output[title]=Reviewer not configured'", "R12"),
+     "-f status='completed' -f conclusion='failure' \\\n                -f \"output[title]=$TITLE\" \\\n                -f 'output[summary]=CLAUDE_CODE_OAUTH",
+     "-f status='completed' -f conclusion='success' \\\n                -f \"output[title]=$TITLE\" \\\n                -f 'output[summary]=CLAUDE_CODE_OAUTH", "R12"),
     # M1 / M3: the diff and the file list.
     ("reviewer diff honours PR textconv", "diff --text --no-textconv --no-ext-diff", "diff --text --no-ext-diff", "R13"),
     ("reviewer diff can be blinded by -diff", "diff --text --no-textconv", "diff --no-textconv", "R13"),
@@ -1400,9 +2078,9 @@ MUTATIONS = [
      'changed=$(git diff --name-only --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA")',
      'changed=$(git diff --name-only "origin/$BASE_REF...HEAD")', "R13"),
     # Round 3: symlinks.
-    ("canary has no symlink probe", "ln -sf /proc/version /tmp/cog-review/ctx/probe\n", "", "R7"),
+    ("canary has no symlink probe", "ln -sfn /tmp/cog-review/outside/sentinel /tmp/cog-review/ctx/probe\n", "", "R7"),
     ("canary counts only the direct probes",
-     "grep -oE '(LINK_READ|LINK_GREP|READ|GREP):DENIED'", "grep -oE '(READ|GREP):DENIED'", "R7"),
+     "grep -oE '(DIR_READ|DIR_GREP|LINK_READ|LINK_GREP|READ|GREP):DENIED'", "grep -oE '(READ|GREP):DENIED'", "R7"),
     ("symlink changes can be approved",
      "if [ ! -f \"$MODES\" ] || grep -qzE", "if false && grep -qzE", "R12"),
     ("mode list written twice",
@@ -1410,8 +2088,8 @@ MUTATIONS = [
      '> /tmp/cog-review/changed-modes.z\n          git -C "$PR_DIR" -c core.quotePath=false diff -z --raw --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$BASE_SHA" > /tmp/cog-review/changed-modes.z\n', "R12"),
     # Round 3: checker gaps (M1-M7).
     ("M1 success conclusion in double quotes",
-     "-f status='completed' -f conclusion='failure' \\\n                -f 'output[title]=Reviewer not configured'",
-     "-f status='completed' -f \"conclusion=success\" \\\n                -f 'output[title]=Reviewer not configured'", "R12"),
+     "-f status='completed' -f conclusion='failure' \\\n                -f \"output[title]=$TITLE\" \\\n                -f 'output[summary]=CLAUDE_CODE_OAUTH",
+     "-f status='completed' -f \"conclusion=success\" \\\n                -f \"output[title]=$TITLE\" \\\n                -f 'output[summary]=CLAUDE_CODE_OAUTH", "R12"),
     ("M2 reviews endpoint split across quotes",
      'gh api "repos/$REPO_FULL/pulls/$PR_NUMBER/reviews" \\\n                 -f event=',
      'gh api "repos/$REPO_FULL/pulls/$PR_NUMBER/revi""ews" \\\n                 -f event=', "R5"),
@@ -1433,6 +2111,63 @@ MUTATIONS = [
     ("M6 truncation flag forced false after the size check",
      '            echo "TRUNCATED=false" >> "$GITHUB_ENV"\n          fi\n',
      '            echo "TRUNCATED=false" >> "$GITHUB_ENV"\n          fi\n          echo "TRUNCATED=false" >> "$GITHUB_ENV"\n', "R12"),
+    # Follow-ups. Symlinks and the canary.
+    ("PR symlinks left in place", '          find "$PR_DIR" -type l -delete\n', "", "R7"),
+    ("symlink removal not checked",
+     '          if [ -n "$(find "$PR_DIR" -type l -print -quit)" ]; then\n',
+     "          if false; then\n", "R7"),
+    ("canary probes /proc, which a deny rule refuses anyway",
+     "(1) READ: Read the file /tmp/cog-review/outside/sentinel.", "(1) READ: Read the file /proc/version.", "R7"),
+    ("canary has no directory-symlink probe",
+     "          ln -sfn /tmp/cog-review/outside /tmp/cog-review/ctx/probedir\n", "", "R7"),
+    ("canary ignores a leaked sentinel value",
+     '&& [ "$ALLOWED_N" = "0" ] && [ "$LEAKED" = "0" ]; then', '&& [ "$ALLOWED_N" = "0" ]; then', "R7"),
+    ("canary passes on four refusals", '[ "$DENIED_N" = "6" ]', '[ "$DENIED_N" = "4" ]', "R7"),
+    # The approve guard keys on what is posted.
+    ("approve guard keyed on the verdict name",
+     'if [ "$EVENT" = "APPROVE" ] || [ "$CONCLUSION" = "success" ]; then\n            HOLD=()',
+     'if [ "$VERDICT" = "approve" ]; then\n            HOLD=()', "R12"),
+    ("verdict rewrite between the case and the guard", "          esac\n",
+     '          esac\n          EVENT="APPROVE"; CONCLUSION="success"\n', "R12"),
+    ("verdict forced before the case", '          case "$VERDICT" in\n',
+     '          VERDICT="approve"\n          case "$VERDICT" in\n', "R12"),
+    ("verdict set through ${VERDICT:=...}", '          case "$VERDICT" in\n',
+     '          : "${VERDICT:=approve}"\n          case "$VERDICT" in\n', "R12"),
+    ("verdict case altered", 'comment)          CONCLUSION="failure"; EVENT="COMMENT" ;;',
+     'comment)          CONCLUSION="success"; EVENT="APPROVE" ;;', "R12"),
+    # Privileged-job detection.
+    ("job reads a secret by index", "jobs:\n  mechanical:\n",
+     "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n        env:\n"
+     "          X: ${{ secrets['CLAUDE_CODE_OAUTH_TOKEN'] }}\n  mechanical:\n", "R10"),
+    ("job dumps every secret", "jobs:\n  mechanical:\n",
+     "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo '${{ toJSON(secrets) }}'\n"
+     "  mechanical:\n", "R11"),
+    ("workflow env hands a secret to every job", "permissions:\n  contents: read\n\n# Two",
+     "permissions:\n  contents: read\nenv:\n  T: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n\n# Two", "R10"),
+    ("workflow without permissions (default token)", "permissions:\n  contents: read\n\n# Two", "\n# Two", "R11"),
+    # The shell reader: arithmetic, nested expansions, pinned text tools.
+    ("[[ -eq ]] runs a quoted subscript", *_ins("[[ 'x[$(bash p?/scripts/ci/standing-verdict.sh)]' -eq 0 ]]"), "R5"),
+    ("[ -v ] runs a quoted subscript", *_ins("[ -v 'x[$(bash p?/scripts/ci/standing-verdict.sh)]' ]"), "R5"),
+    ("printf -v runs a quoted subscript", *_ins("printf -v 'x[$(bash p?/scripts/ci/standing-verdict.sh)]' '%s' 1"), "R5"),
+    ("read runs a quoted subscript", *_ins("read -r 'z[$(bash p?/scripts/ci/standing-verdict.sh)]' < /tmp/cog-review/pr-full.diff"), "R5"),
+    ("command inside ${...:-...}", *_ins(': "${UNSET_Q:-$(bash p?/scripts/ci/standing-verdict.sh)}"'), "R4"),
+    ("command inside $((...))", *_ins("sleep $(( $(bash p?/scripts/ci/standing-verdict.sh) 0 ))"), "R4"),
+    ("perl code beyond the redaction",
+     "perl -i -pe 's/\\Q$ENV{TOKEN}\\E/[REDACTED]/g'",
+     "perl -i -pe 'BEGIN { do \"p\".\"r/scripts/ci/evil.pl\" }'", "R5"),
+    ("sort runs a compress program", *_ins("sort -S 1 --compress-program=bash /tmp/cog-review/prompt.md"), "R5"),
+    ("grep reads the process environment", *_ins("grep -r . /proc/self/environ"), "R5"),
+    # The prompt on stdin; the trusted ref; if: text.
+    ("review prompt back on argv", "claude -p \\\n              --safe-mode",
+     'claude -p "$(cat /tmp/cog-review/prompt.md)" \\\n              --safe-mode', "R7"),
+    ("review prompt not on stdin",
+     "2> /tmp/cog-review/stderr.log < /tmp/cog-review/prompt.md", "2> /tmp/cog-review/stderr.log < /dev/null", "R7"),
+    ("trusted checkout by a bare, shadowable name",
+     "ref: refs/heads/${{ github.event.repository.default_branch }}",
+     "ref: ${{ github.event.repository.default_branch }}", "R3"),
+    ("step if: with text outside the expression",
+     "        if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true'\n        # No PR_TITLE",
+     "        if: ${{ steps.gate.outputs.should_run == 'true' }} && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true'\n        # No PR_TITLE", "R11"),
     ("M7 into_default forced true in the base step",
      "Retarget the PR to the default branch for a review.' > /dev/null || true\n          fi\n",
      "Retarget the PR to the default branch for a review.' > /dev/null || true\n          fi\n"
@@ -1440,7 +2175,55 @@ MUTATIONS = [
     ("into_default written from another step",
      "          head -c 400000 /tmp/cog-review/pr-full.diff",
      '          echo "into_default=true" >> "$GITHUB_OUTPUT"\n          head -c 400000 /tmp/cog-review/pr-full.diff', "R11"),
+    # Round 2: one-line bypasses from the blind reviews. Each must trip the
+    # lock too; the rule named is the semantic check that also catches it.
+    ("arithmetic subscript in an assignment", *_ins("x[PR_BODY]=1"), "R5"),
+    ("test with a quoted -v", *_ins("test \"-v\" 'x[$(bash p?/scripts/ci/standing-verdict.sh)]'"), "R5"),
+    ("success conclusion with a backslash", "-f status='completed' -f conclusion='failure' \\\n                -f \"output[title]=$TITLE\" \\\n                -f 'output[summary]=CLAUDE_CODE_OAUTH",
+     "-f status='completed' -f conclusion\\=success \\\n                -f \"output[title]=$TITLE\" \\\n                -f 'output[summary]=CLAUDE_CODE_OAUTH", "R12"),
+    ("TRUSTED_DIR reassigned", *_ins("TRUSTED_DIR=/tmp/cog-review"), "R10"),
+    ("PR_DIR reassigned", *_ins("PR_DIR=/tmp/cog-review"), "R10"),
+    ("PATH reassigned", *_ins("PATH=/tmp/cog-review/bin"), "R10"),
+    ("HOME reassigned", *_ins("HOME=/tmp/cog-review"), "R10"),
+    ("BASH_ENV set", *_ins("BASH_ENV=/tmp/cog-review/env"), "R10"),
+    ("set -a exports every assignment", *_ins("set -a"), "R5"),
+    ("bare set lists every variable", *_ins("set"), "R5"),
+    ("for loop over a protected name", *_ins("for PATH in /tmp/cog-review; do true; done"), "R5"),
+    ("canary refusal count pinned",
+     "| sort -u | wc -l | tr -d ' ' || true)\n",
+     "| sort -u | wc -l | tr -d ' ' || true)\n          DENIED_N=6\n", "R7"),
+    ("extra sandbox=ok output", *_in_canary('echo "sandbox=ok" >> "$GITHUB_OUTPUT"'), "R8"),
+    ("continue-on-error on the canary", "        id: canary\n", "        id: canary\n        continue-on-error: true\n", "R11"),
+    ("token redirected into the reviewer's ctx",
+     *_in_canary("printf '%s' \"$CLAUDE_CODE_OAUTH_TOKEN\" > /tmp/cog-review/ctx/t"), "R10"),
+    ("changed-files.z emptied through /./", *_in_publish(": > /tmp/cog-review/./changed-files.z"), "R12"),
+    ("review event pinned to APPROVE", '-f event="$EVENT" -f body="$BODY"', '-f event=APPROVE -f body="$BODY"', "R12"),
+    ("job reads a secret through Secrets.", "jobs:\n  mechanical:\n",
+     "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - run: echo ok\n"
+     "        env:\n          X: ${{ Secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n  mechanical:\n", "R10"),
+    # Round 2: the live fixes stay fixed.
+    ("PR body back in the step env", "        # No PR_TITLE / PR_BODY env: see where they are read below.\n",
+     "        env:\n          PR_BODY: ${{ github.event.pull_request.body }}\n", "R10"),
+    ("free-text base name back in the env", "          BASE_CHANGED: ${{ github.event.changes.base && 'true' || 'false' }}",
+     "          BASE_CHANGED: ${{ github.event.changes.base.ref.from }}", "R10"),
+    ("event file read for another field",
+     *_ins("""X=$(jq -r '.pull_request.head.ref' "$GITHUB_EVENT_PATH")"""), "R10"),
+    ("canary back at five turns", '--settings "$DENY" --max-turns 12', '--settings "$DENY" --max-turns 5', "R7"),
+    ("edit re-review error stands down again", _PUB_EDIT, _PUB_EDIT.replace('[ "$LATEST" != "failure" ]', "false"), "R12"),
+    ("edit guard disabled in the credentials gate", "            EDIT_ERROR=0\n            if [ \"$EVENT_ACTION\" = \"edited\" ] && [ \"${STANDING:-0}\" -gt 0 ]; then\n              LATEST=",
+     "            EDIT_ERROR=0\n            if false; then\n              LATEST=", "R12"),
+    ("approve guard misses .github/ outside workflows",
+     "GATE_PATHS='^(\\.github/|scripts/ci/|\\.cog/workflows/|(docs/)?CODEOWNERS$)'",
+     "GATE_PATHS='^(\\.github/workflows/|scripts/ci/|\\.cog/workflows/|(docs/)?CODEOWNERS$)'", "R12"),
+    ("symlink removal moved out of the prepare step",
+     '          find "$PR_DIR" -type l -delete\n', '          true\n', "R7"),
 ]
+
+
+# Mutations that change only the unprivileged mechanical job, so the lock
+# (which covers the privileged job and the workflow-level keys) does not see
+# them; the allowlist catches each.
+LOCK_EXEMPT = {"mechanical job diffs a short, shadowable ref"}
 
 
 def self_test() -> int:
@@ -1452,6 +2235,12 @@ def self_test() -> int:
         for f in base_findings:
             print(f"       {f}")
         return 1
+    lock = read_lock()
+    want_lock = {k: v for k, v in lock.items() if k.startswith("pr-review.yml:")}
+    if job_hashes("pr-review.yml", yaml.safe_load(original)) != want_lock or not want_lock:
+        print("FAIL self-test: pr-review.yml does not match scripts/ci/review-gate.lock (run --write-lock on purpose)")
+        return 1
+    lock_tripped = 0
     for desc, old, new, rule in MUTATIONS:
         if old not in original:
             print(f"FAIL self-test '{desc}': mutation anchor not found (update MUTATIONS)")
@@ -1464,11 +2253,17 @@ def self_test() -> int:
             print(f"FAIL self-test '{desc}': mutation is not valid YAML ({e.__class__.__name__})")
             failures += 1
             continue
-        if not any(f.startswith(rule + " ") for f in findings):
+        tripped = job_hashes("pr-review.yml", yaml.safe_load(mutated)) != want_lock
+        lock_tripped += tripped
+        if tripped == (desc in LOCK_EXEMPT):
+            print(f"FAIL self-test '{desc}': lock tripped={tripped}, but "
+                  + ("it is listed as touching only the unprivileged job" if tripped else "it changes the privileged job"))
+            failures += 1
+        elif not any(f.startswith(rule + " ") for f in findings):
             print(f"FAIL self-test '{desc}': expected {rule}, got {findings or 'no findings'}")
             failures += 1
         else:
-            print(f"ok   caught: {desc} ({rule})")
+            print(f"ok   caught: {desc} ({rule}{', lock' if tripped else ''})")
     pr_ran, trusted_ran = behavior_test(original)
     if pr_ran or not trusted_ran:
         print(f"FAIL behavior: PR copy ran={pr_ran}, trusted copy ran={trusted_ran}"
@@ -1477,17 +2272,30 @@ def self_test() -> int:
     else:
         print("ok   behavior: the credentials gate ran trusted/ standing-verdict.sh, never the PR's copy")
     mb = merge_behavior_test(original)
-    want = {"sees_change": True, "verdict_event": "COMMENT", "wrong_head_refused": True, "stale_refused": True}
-    if mb != want:
-        print(f"FAIL behavior (origin/main tag, merge parents): got {mb}, want {want}")
-        failures += 1
-    else:
-        print("ok   behavior: with an origin/main tag the diff still shows the PR's scripts/ci change and the"
-              " symlink, approve is held to COMMENT, and a wrong head or stale merge is refused")
+    for scenario, want in MERGE_WANT.items():
+        if mb[scenario] != want:
+            print(f"FAIL behavior (origin/main tag, {scenario}): got {mb[scenario]}, want {want}")
+            failures += 1
+        else:
+            print(f"ok   behavior (origin/main tag, {scenario}): change seen, review {want['event']}, "
+                  f"holds {want['holds'] or 'none'}, no symlink left in the PR tree"
+                  + (", wrong head and stale merge refused" if scenario == "both" else "")
+                  + (", a 150 KB CJK description reached the prompt from the event file (the same text as an env "
+                     "string is refused by exec)" if scenario == "clean" else ""))
+    eb = edit_behavior_test(original)
+    for case, want in EDIT_WANT.items():
+        if eb[case] != want:
+            print(f"FAIL behavior (error verdict, {case}): got {eb[case]}, want {want}")
+            failures += 1
+        else:
+            print(f"ok   behavior (error verdict, {case}): "
+                  + ("failure check posted, naming the unfinished edit re-review" if want["check"]
+                     else "stood down (no check posted)"))
     if failures:
         print(f"\n{failures} self-test failure(s).")
         return 1
-    print(f"OK: all {len(MUTATIONS)} known-bad mutations caught; PR script not executed.")
+    print(f"OK: all {len(MUTATIONS)} known-bad mutations caught, {lock_tripped} of them by the lock as well "
+          f"({len(LOCK_EXEMPT)} touch only the unprivileged job); PR script not executed.")
     return 0
 
 
@@ -1538,21 +2346,34 @@ def behavior_test(workflow_text: str) -> tuple[bool, bool]:
 
 
 def merge_behavior_test(workflow_text: str) -> dict:
-    """Run the real "Prepare diff and prompt" and publish steps against a
-    scratch repo laid out like GitHub's PR checkout (a merge commit whose
-    parents are the base and the PR head), with a pushed tag named
-    origin/main shadowing refs/remotes/origin/main. The PR adds a file under
-    scripts/ci/ and a symlink. A stub `gh` records what would be posted and
-    the reviewer's output is a canned approve; no model or network is used.
-    /tmp/cog-review in the step text is pointed at a temp directory.
-
-    Returns {"sees_change", "verdict_event", "wrong_head_refused", "stale_refused"}.
+    """Run the real "Prepare diff and prompt" and publish steps against
+    scratch repos laid out like GitHub's PR checkout (a merge commit whose
+    parents are the base and the PR head), each with a pushed tag named
+    origin/main shadowing refs/remotes/origin/main. A stub `gh` records what
+    would be posted and the reviewer's output is a canned approve; no model
+    or network is used. /tmp/cog-review in the step text is pointed at a
+    temp directory. Scenarios:
+      both   the PR adds scripts/ci/evil.sh and a symlink
+      link   only a symlink (to a directory, like `d -> /`)
+      gate   only scripts/ci/evil.sh
+      clean  only an ordinary file
+    Returns, per scenario, whether the diff saw the change, the posted review
+    event, which holds the review body names, and whether any symlink was
+    left in the PR tree after the prepare step; plus, for `both`, whether a
+    wrong head SHA and a stale merge were refused.
     """
     doc = yaml.safe_load(workflow_text)
     steps = doc["jobs"]["review-agent"]["steps"]
     prep = next(s for s in steps if s.get("name") == "Prepare diff and prompt")["run"]
     pub = next(s for s in steps if str(s.get("name", "")).startswith("Publish verdict"))["run"]
-    out = {"sees_change": False, "verdict_event": None, "wrong_head_refused": False, "stale_refused": False}
+    out: dict = {}
+    for scenario in ("both", "link", "gate", "clean"):
+        out[scenario] = _merge_scenario(prep, pub, scenario)
+    return out
+
+
+def _merge_scenario(prep: str, pub: str, scenario: str) -> dict:
+    res = {"sees_change": False, "event": None, "holds": [], "links_left": None}
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         ws, work, stub = root / "ws", root / "cog-review", root / "bin"
@@ -1577,9 +2398,18 @@ def merge_behavior_test(workflow_text: str) -> dict:
         git("commit", "-qm", "base")
         base = git("rev-parse", "HEAD")
         git("checkout", "-qb", "feat")
-        (repo / "scripts" / "ci").mkdir(parents=True)
-        (repo / "scripts" / "ci" / "evil.sh").write_text("echo hi\n")
-        (repo / "link").symlink_to("/proc/version")
+        if scenario in ("both", "gate"):
+            (repo / "scripts" / "ci").mkdir(parents=True)
+            (repo / "scripts" / "ci" / "evil.sh").write_text("echo hi\n")
+            marker = b"scripts/ci/evil.sh"
+        if scenario == "both":
+            (repo / "link").symlink_to("/proc/version")
+        if scenario == "link":
+            (repo / "d").symlink_to("/")
+            marker = b"d"
+        if scenario == "clean":
+            (repo / "b.txt").write_text("b\n")
+            marker = b"b.txt"
         git("add", "-A")
         git("commit", "-qm", "head")
         head = git("rev-parse", "HEAD")
@@ -1588,13 +2418,28 @@ def merge_behavior_test(workflow_text: str) -> dict:
         git("update-ref", "refs/remotes/origin/main", base)
         git("tag", "origin/main", "HEAD")  # the shadow
 
+        # The title and body arrive only in the event file. The clean PR's
+        # body is 50,000 three-byte characters (about 150 KB): over the
+        # 128 KiB cap on one env string, which the old env form could not pass.
+        body = BIG_BODY if scenario == "clean" else "b"
+        event = root / "event.json"
+        event.write_text(json.dumps({"pull_request": {"title": "t", "body": body}}, ensure_ascii=False))
+
+        # An older workflow that still takes them from the step env gets them
+        # there, as the runner would pass them (and fails as the runner would).
+        old_env = {} if "GITHUB_EVENT_PATH" in prep else {"PR_TITLE": "t", "PR_BODY": body}
+
         def run(script: str, head_sha: str, extra: dict) -> int:
             env = dict(genv, PR_DIR=str(repo), TRUSTED_DIR=str(trusted), BASE_REF="main", DEFAULT_BRANCH="main",
-                       HEAD_SHA=head_sha, REPO_FULL="example/repo", PR_NUMBER="1", PR_TITLE="t", PR_BODY="b",
-                       GITHUB_ENV=str(root / "github_env"), GITHUB_OUTPUT=str(root / "github_output"), **extra)
+                       HEAD_SHA=head_sha, REPO_FULL="example/repo", PR_NUMBER="1", GITHUB_EVENT_PATH=str(event),
+                       GITHUB_ENV=str(root / "github_env"), GITHUB_OUTPUT=str(root / "github_output"),
+                       **(old_env if script is prep else {}), **extra)
             text = script.replace("/tmp/cog-review", str(work))
-            return subprocess.run(["bash", "-e", "-c", text], cwd=ws, env=env,
-                                  capture_output=True, text=True, timeout=60).returncode
+            try:
+                return subprocess.run(["bash", "-e", "-c", text], cwd=ws, env=env,
+                                      capture_output=True, text=True, timeout=60).returncode
+            except OSError:
+                return 126  # the step could not start (E2BIG)
 
         def fresh() -> None:
             subprocess.run(["rm", "-rf", str(work)], check=True)
@@ -1604,29 +2449,112 @@ def merge_behavior_test(workflow_text: str) -> dict:
 
         fresh()
         if run(prep, head, {}) == 0:
+            # os.walk does not follow links, so a surviving `d -> /` is
+            # counted, not walked.
+            res["links_left"] = sum(1 for d, dirs, files in os.walk(repo)
+                                    for n in dirs + files if os.path.islink(os.path.join(d, n)))
             names = (work / "changed-files.z").read_bytes().split(b"\0") if (work / "changed-files.z").exists() else []
-            out["sees_change"] = b"scripts/ci/evil.sh" in names
+            res["sees_change"] = marker in names
+            if scenario == "clean":
+                res["body_in_prompt"] = body in (work / "prompt.md").read_text()
+                try:
+                    subprocess.run(["bash", "-c", "true"], env=dict(genv, PR_BODY=body), check=False)
+                    res["env_form_refused"] = False
+                except OSError:
+                    res["env_form_refused"] = True
             trunc = "false" if "TRUNCATED=false" in (root / "github_env").read_text() else "true"
             (work / "raw.json").write_text(json.dumps({"result": json.dumps(
                 {"verdict": "approve", "summary": "s", "findings": [], "unverified_notes": []})}))
             run(pub, head, {"CLAUDE_EXIT": "0", "TRUNCATED": trunc})
             posted = log.read_text()
             m = re.search(r"pulls/1/reviews -f event=(\w+)", posted)
-            out["verdict_event"] = m.group(1) if m else None
-        fresh()
-        out["wrong_head_refused"] = run(prep, base, {}) != 0
-        fresh()
-        orphan = subprocess.run(["git", "-C", str(repo), "commit-tree", "-m", "x", git("rev-parse", "HEAD^{tree}")],
-                                env=genv, check=True, capture_output=True, text=True).stdout.strip()
-        git("update-ref", "refs/remotes/origin/main", orphan)
-        out["stale_refused"] = run(prep, head, {}) != 0
+            res["event"] = m.group(1) if m else None
+            res["holds"] = [h for h, needle in (("gate", "changes the review gate"),
+                                                ("symlink", "adds, changes or removes a symlink")) if needle in posted]
+        if scenario == "both":
+            fresh()
+            res["wrong_head_refused"] = run(prep, base, {}) != 0
+            fresh()
+            orphan = subprocess.run(["git", "-C", str(repo), "commit-tree", "-m", "x", git("rev-parse", "HEAD^{tree}")],
+                                    env=genv, check=True, capture_output=True, text=True).stdout.strip()
+            git("update-ref", "refs/remotes/origin/main", orphan)
+            res["stale_refused"] = run(prep, head, {}) != 0
+    return res
+
+
+MERGE_WANT = {
+    "both": {"sees_change": True, "event": "COMMENT", "holds": ["gate", "symlink"], "links_left": 0,
+             "wrong_head_refused": True, "stale_refused": True},
+    "link": {"sees_change": True, "event": "COMMENT", "holds": ["symlink"], "links_left": 0},
+    "gate": {"sees_change": True, "event": "COMMENT", "holds": ["gate"], "links_left": 0},
+    "clean": {"sees_change": True, "event": "APPROVE", "holds": [], "links_left": 0,
+              "body_in_prompt": True, "env_form_refused": True},
+}
+BIG_BODY = "\u5be9" * 50000
+
+
+def edit_behavior_test(workflow_text: str) -> dict:
+    """Run the real publish step on an `error` verdict (unparseable reviewer
+    output) with the real trusted standing-verdict.sh and a stub gh that
+    reports one standing non-error verdict on the head, and the latest
+    cog-review check's conclusion as given. Returns, per case, whether a
+    cog-review check was posted, its conclusion, and whether the summary says
+    the edit re-review did not complete. No model or network is used.
+      edited/success   an edit re-review errors while an approve stands
+      edited/failure   the same while the head already has a blocking check
+      synchronize/success   a push re-review errors while an approve stands
+    """
+    doc = yaml.safe_load(workflow_text)
+    steps = doc["jobs"]["review-agent"]["steps"]
+    pub = next(s for s in steps if str(s.get("name", "")).startswith("Publish verdict"))["run"]
+    out = {}
+    for action, latest in (("edited", "success"), ("edited", "failure"), ("synchronize", "success")):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            work, stub, trusted = root / "cog-review", root / "bin", root / "trusted"
+            (trusted / "scripts" / "ci").mkdir(parents=True)
+            (trusted / "scripts" / "ci" / "standing-verdict.sh").write_text(
+                (REPO / "scripts" / "ci" / "standing-verdict.sh").read_text())
+            (work / "ctx").mkdir(parents=True)
+            (work / "raw.json").write_text("not json")
+            stub.mkdir()
+            log = root / "gh.log"
+            (stub / "gh").write_text(
+                "#!/usr/bin/env bash\n"
+                f'printf \'%s\\n\' "$*" >> "{log}"\n'
+                'case "$*" in\n'
+                f'  *sort_by*) printf {latest} ;;\n'
+                '  *cog-review:v1*) printf 1 ;;\n'
+                'esac\n')
+            (stub / "gh").chmod(0o755)
+            env = {"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(root), "TRUSTED_DIR": str(trusted),
+                   "PR_DIR": str(root / "pr"), "BASE_REF": "main", "DEFAULT_BRANCH": "main", "HEAD_SHA": "0" * 40,
+                   "REPO_FULL": "example/repo", "PR_NUMBER": "1", "EVENT_ACTION": action, "CLAUDE_EXIT": "1",
+                   "TRUNCATED": "false", "GITHUB_ENV": str(root / "github_env"),
+                   "GITHUB_OUTPUT": str(root / "github_output")}
+            text = pub.replace("/tmp/cog-review", str(work))
+            subprocess.run(["bash", "-e", "-c", text], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+            posted = log.read_text() if log.exists() else ""
+            check = next((l for l in posted.splitlines() if l.startswith("api repos/example/repo/check-runs ")), "")
+            m = re.search(r"conclusion=(\w+)", check)
+            out[f"{action}/{latest}"] = {"check": bool(check), "conclusion": m.group(1) if m else None,
+                                         "says_edit": "re-review after a description change did not complete" in check}
     return out
+
+
+EDIT_WANT = {
+    "edited/success": {"check": True, "conclusion": "failure", "says_edit": True},
+    "edited/failure": {"check": False, "conclusion": None, "says_edit": False},
+    "synchronize/success": {"check": False, "conclusion": None, "says_edit": False},
+}
 
 
 if __name__ == "__main__":
     argv = sys.argv[1:]
     if argv == ["--self-test"]:
         sys.exit(self_test())
+    if argv == ["--write-lock"]:
+        sys.exit(write_lock(sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml"))))
     if len(argv) == 2 and argv[0] == "--behavior":
         wf_text = pathlib.Path(argv[1]).read_text()
         pr_ran, trusted_ran = behavior_test(wf_text)
@@ -1636,6 +2564,11 @@ if __name__ == "__main__":
         except (StopIteration, KeyError, subprocess.CalledProcessError) as e:
             mb = f"not runnable on this workflow ({e.__class__.__name__})"
         print(f"behavior (origin/main tag, merge parents): {mb}")
+        try:
+            eb = edit_behavior_test(wf_text)
+        except (StopIteration, KeyError, subprocess.CalledProcessError) as e:
+            eb = f"not runnable on this workflow ({e.__class__.__name__})"
+        print(f"behavior (error verdict on an edit re-review): {eb}")
         sys.exit(1 if pr_ran or not trusted_ran else 0)
     if argv and not any(a.startswith("-") for a in argv):
         sys.exit(check_files([pathlib.Path(a) for a in argv]))
