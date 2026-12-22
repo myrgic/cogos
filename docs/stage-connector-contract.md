@@ -24,6 +24,7 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 | `await_run` | wait for a turn or a worker run | yes | yes |
 | `stage_sync` | what is new since a cursor: lines, board, activity | yes | yes |
 | `room_events` | exact replay and follow | yes | no |
+| `observatory_read` | search and read the event record of the rooms you may attach | no | |
 | `fetch_message` | one line in full | yes | no |
 | `read_board` | cards, by page or by id | yes | no |
 | `write_board` | change one card | yes | yes |
