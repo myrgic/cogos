@@ -24,9 +24,9 @@ import (
 )
 
 // AppendLine signs one `line` entry with body on this node's log for the
-// room and appends it. body must carry "text" (a string); it must not carry
-// "to" (a line addressed to named agents is arbitrated differently, and no
-// kernel caller needs that yet). It returns the stored entry.
+// room and appends it. body must carry "text" (a string). It may carry "to",
+// a non-empty list of names: the fold does not arbitrate the floor for a line
+// addressed that way (room/floor.go). It returns the stored entry.
 func (st *RoomBoardStore) AppendLine(roomID string, body map[string]any, caller RoomCaller) (RoomEntryView, error) {
 	if err := checkLineBody(body); err != nil {
 		return RoomEntryView{}, err
@@ -75,8 +75,16 @@ func checkLineBody(body map[string]any) error {
 	if _, ok := body["text"].(string); !ok {
 		return fmt.Errorf("%w: a line needs a string text", ErrRoomInvalid)
 	}
-	if _, ok := body["to"]; ok {
-		return fmt.Errorf("%w: AppendLine does not write addressed lines", ErrRoomInvalid)
+	if to, ok := body["to"]; ok {
+		l, isList := to.([]any)
+		if !isList || len(l) == 0 {
+			return fmt.Errorf("%w: a line's to is a non-empty list of names", ErrRoomInvalid)
+		}
+		for _, x := range l {
+			if s, isStr := x.(string); !isStr || s == "" {
+				return fmt.Errorf("%w: a line's to is a non-empty list of names", ErrRoomInvalid)
+			}
+		}
 	}
 	return nil
 }
