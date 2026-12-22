@@ -835,6 +835,71 @@ func (st *RoomBoardStore) WaitAfter(ctx context.Context, roomID string, after ma
 	return entries, heads, true
 }
 
+// entryLog returns a room's stored entries, in stored order, and the channel closed when the next one lands,
+// read under one lock so no append falls between them. The slice is shared, not copied: every append stores a
+// new slice and no stored entry is changed, so it may be read without the lock. Callers must not modify it.
+func (st *RoomBoardStore) entryLog(roomID string) (entries []*room.Entry, landed <-chan struct{}, ok bool) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	rec := st.rooms[roomID]
+	if rec == nil {
+		return nil, nil, false
+	}
+	return rec.entries, rec.notify, true
+}
+
+// pageAfter returns the first limit entries past the heads vector after, whether there are more, and how far
+// each log can be read (heads). gaps names the first missing seq of each log that has entries behind a missing
+// one; nil when there is none. Per log it hands out only the contiguous run from seq 1, in seq order, so
+// advancing after to the last entry returned for each log never passes over an entry that was not returned.
+// Across logs the order is the stored order. The live append path stores each log in seq order without gaps,
+// but a rebuild keeps whatever lines the ledger still holds: an entry stored early waits here for its
+// predecessors, one behind a missing predecessor is not handed out until that arrives (the fold holds it for
+// the same reason), and a second entry stored at one (log, seq) is passed over.
+func pageAfter(entries []*room.Entry, after map[string]uint64, limit int) (page []*room.Entry, heads, gaps map[string]uint64, more bool) {
+	type position struct {
+		log string
+		seq uint64
+	}
+	heads = make(map[string]uint64, len(after)+1)
+	early := map[position]*room.Entry{}
+	for _, e := range entries {
+		next := heads[e.Log] + 1
+		if e.Seq > next {
+			if at := (position{e.Log, e.Seq}); early[at] == nil {
+				early[at] = e
+			}
+		}
+		if e.Seq != next {
+			continue
+		}
+		for e != nil {
+			heads[e.Log] = e.Seq
+			if e.Seq > after[e.Log] {
+				if len(page) < limit {
+					page = append(page, e)
+				} else {
+					more = true
+				}
+			}
+			if len(early) == 0 {
+				break
+			}
+			at := position{e.Log, e.Seq + 1}
+			e = early[at]
+			delete(early, at)
+		}
+	}
+	// An early entry left over is one whose predecessors never came.
+	for at := range early {
+		if gaps == nil {
+			gaps = map[string]uint64{}
+		}
+		gaps[at.log] = heads[at.log] + 1
+	}
+	return page, heads, gaps, more
+}
+
 // Board returns the folded board for a room.
 func (st *RoomBoardStore) Board(roomID string) (*room.Board, bool) {
 	st.mu.Lock()

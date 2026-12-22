@@ -393,17 +393,22 @@ func (h stageHistLine) kind() string {
 	return ""
 }
 
+// stageHistLineOf is a stored line body as a history line.
+func stageHistLineOf(body map[string]any) stageHistLine {
+	h := stageHistLine{body: body}
+	if r, ok := stageLineRev(body["rev"]); ok {
+		h.rev = r
+	}
+	return h
+}
+
 // stageRoomHistory is room.history for a kernel room: its stored line
 // bodies in log order.
 func stageRoomHistory(rooms *RoomBoardStore, roomID string) []stageHistLine {
 	lines := rooms.LineBodies(roomID)
 	out := make([]stageHistLine, 0, len(lines))
 	for _, l := range lines {
-		h := stageHistLine{body: l.Body}
-		if r, ok := stageLineRev(l.Body["rev"]); ok {
-			h.rev = r
-		}
-		out = append(out, h)
+		out = append(out, stageHistLineOf(l.Body))
 	}
 	return out
 }
@@ -552,6 +557,27 @@ func stageOriginMeta(h stageHistLine) pyObj {
 	return origin
 }
 
+// stageInboxItem is one line as stage_sync's inbox shows it.
+func stageInboxItem(owner string, h stageHistLine) pyObj {
+	full := stagePyStr(h.get("text"))
+	var rev any
+	if v, ok := h.body["rev"]; ok {
+		rev = pyValue(v)
+	}
+	item := pyObj{{"id", h.id()}, {"rev", rev}, {"from", stageSender(owner, h)},
+		{"text", clipRunes(full, stageInboxTextCap)}, {"ts", pyValue(h.get("ts"))}, {"thread", pyValue(h.get("thread"))}}
+	if origin := stageOriginMeta(h); origin != nil {
+		item = append(item, pyKV{"origin", origin})
+	}
+	if len([]rune(full)) > stageInboxTextCap {
+		item = append(item, pyKV{"truncated", true})
+	}
+	if files := stageAttachmentMeta(h); len(files) > 0 {
+		item = append(item, pyKV{"files", files})
+	}
+	return item
+}
+
 type stageDigest struct {
 	cursor   string
 	inbox    []pyObj
@@ -612,23 +638,7 @@ func stageDigestHistory(owner string, raw []stageHistLine, cursor string, limit 
 	d.cursor = "r" + strconv.FormatInt(newCursor, 10)
 	d.inbox = make([]pyObj, 0, len(shown))
 	for _, h := range shown {
-		full := stagePyStr(h.get("text"))
-		var rev any
-		if v, ok := h.body["rev"]; ok {
-			rev = pyValue(v)
-		}
-		item := pyObj{{"id", h.id()}, {"rev", rev}, {"from", stageSender(owner, h)},
-			{"text", clipRunes(full, stageInboxTextCap)}, {"ts", pyValue(h.get("ts"))}, {"thread", pyValue(h.get("thread"))}}
-		if origin := stageOriginMeta(h); origin != nil {
-			item = append(item, pyKV{"origin", origin})
-		}
-		if len([]rune(full)) > stageInboxTextCap {
-			item = append(item, pyKV{"truncated", true})
-		}
-		if files := stageAttachmentMeta(h); len(files) > 0 {
-			item = append(item, pyKV{"files", files})
-		}
-		d.inbox = append(d.inbox, item)
+		d.inbox = append(d.inbox, stageInboxItem(owner, h))
 	}
 	return d
 }
