@@ -24,7 +24,7 @@ func TestRoomFromOwner_StrictForm(t *testing.T) {
 		"stage:room:lab/x":                      "",
 		"stage:room:lab\n":                      "",
 		"stage:room:-lab":                       "",
-		"stage:room:" + strings.Repeat("a", 64): "",
+		"stage:room:" + strings.Repeat("a", 65): "",
 		"Stage:room:lab":                        "",
 		"stage:rooms:lab":                       "",
 		" stage:room:lab":                       "",
@@ -37,8 +37,14 @@ func TestRoomFromOwner_StrictForm(t *testing.T) {
 			t.Errorf("roomFromOwner(%q) = %q, want %q", owner, got, want)
 		}
 	}
-	if got := roomFromOwner("stage:room:" + strings.Repeat("a", 63)); got != strings.Repeat("a", 63) {
-		t.Errorf("63-char room = %q", got)
+	// A kernel room id: 64 lowercase hex, the form the Stage front turner
+	// puts in its owner label.
+	const kernelRoom = "f660337da351db539ef44e119f0bc4bfdf0bfc5d13385d01e75a15a1db422d57"
+	if got := roomFromOwner("stage:room:" + kernelRoom); got != kernelRoom {
+		t.Errorf("kernel room id = %q", got)
+	}
+	if !validRoomID(kernelRoom) || validRoomID(kernelRoom+"0") || validRoomID(strings.ToUpper(kernelRoom)) {
+		t.Error("validRoomID must take a 64-hex kernel room id and nothing longer or upper-case")
 	}
 }
 
@@ -225,5 +231,22 @@ func TestApprovalAutonomy_OwnerDerivedRoom(t *testing.T) {
 	}
 	if by := e.s.approvalOnHeld(late.ID(), late.Info().Room, raiseFor(t, b, "g", `{"command":"ls"}`, "")); !strings.HasPrefix(by, "standing:") {
 		t.Fatalf("every-room grant on a derived room answered by %q", by)
+	}
+}
+
+// The Stage front turner names its room explicitly when the id is valid; a
+// kernel room id (64 hex) must pass, so its sessions are in their room.
+func TestManagedSession_KernelRoomIDIsARoom(t *testing.T) {
+	d, _ := classDriver(t)
+	const kernelRoom = "f660337da351db539ef44e119f0bc4bfdf0bfc5d13385d01e75a15a1db422d57"
+	s, err := d.Create(context.Background(), HermesACPOpts{Class: "chat", Cwd: t.TempDir(), Owner: "stage:room:" + kernelRoom, Room: kernelRoom})
+	if err != nil {
+		t.Fatalf("64-hex room refused: %v", err)
+	}
+	if got := s.Info().Room; got != kernelRoom {
+		t.Fatalf("room = %q", got)
+	}
+	if _, err := d.Create(context.Background(), HermesACPOpts{Class: "chat", Cwd: t.TempDir(), Room: kernelRoom + "0"}); !errors.Is(err, ErrInvalidManagedSession) {
+		t.Fatalf("65-char room: err = %v", err)
 	}
 }

@@ -91,8 +91,10 @@ type HermesACPOpts struct {
 	LeaseTTLSecs int    `json:"lease_ttl_secs,omitempty"`
 }
 
-// roomIDPattern bounds a managed session's room name.
-const roomIDPattern = `^[a-z0-9][a-z0-9-]{0,62}$`
+// roomIDPattern bounds a managed session's room name. 64 characters at
+// most, so a kernel room id (64 lowercase hex, the Stage front turner's
+// room) fits as well as a short Stage room id.
+const roomIDPattern = `^[a-z0-9][a-z0-9-]{0,63}$`
 
 var roomIDRe = regexp.MustCompile(roomIDPattern)
 
@@ -100,7 +102,8 @@ func validRoomID(s string) bool { return roomIDRe.MatchString(s) }
 
 // stageRoomOwnerPrefix is the owner label a Stage room's front session
 // carries ("stage:room:<room>"): stage-python creates its front sessions
-// with that owner and no room.
+// with that owner and no room, and sessions made before kernel room ids fit
+// roomIDPattern carry it with no room too.
 const stageRoomOwnerPrefix = "stage:room:"
 
 // roomFromOwner is the room an owner label names: only the exact form
