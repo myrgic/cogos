@@ -84,7 +84,8 @@ to be added here on purpose. The rules:
       and mkdir only as the canary's exact probe lines. perl only as the
       exact token redaction. gh api --input only with a pinned request file
       on its own endpoint, gh api on the PR itself only as a bare read, gh
-      --paginate only on the cog-review check list, and no gh -f value that
+      --paginate only on the cog-review check list (filter=latest: the
+      most recently created run of that name), and no gh -f value that
       expands free text (BODY, SUMMARY, ...: one argv string over 128 KiB
       stops gh, E2BIG). jq also -n -s and --rawfile of a /tmp/cog-review
       file. sort, wc, tr, od, head, tail and grep only
@@ -171,8 +172,8 @@ to be added here on purpose. The rules:
       followed by EDIT_GUARD: on any event but a push an error stands down
       only if the head's latest cog-review check already blocks, so a forced
       error cannot keep an old approve alive. The stale-edit gate step is
-      pinned (GATE_STEP: every page, fail to a re-review that cannot
-      approve), and the in-progress check (IN_PROGRESS_STEP) is posted after
+      pinned (GATE_STEP: the latest cog-review check, filter=latest named,
+      fail to a re-review that cannot approve), and the in-progress check (IN_PROGRESS_STEP) is posted after
       the default-branch guard and before any checkout on every event but a
       push. No continue-on-error.
       Before the guard, VERDICT, EVENT and CONCLUSION are set only by the
@@ -212,6 +213,17 @@ to be added here on purpose. The rules:
       the first of a repeated key and the rule checks read the last (as
       PyYAML does), so a second `review-agent:` or `jobs:` would be checked
       by one and hashed by the other.
+  R17 no workflow holds a character that one of its readers takes as a line
+      break, a blank or nothing while another does not: a control character
+      other than tab, newline and a CR before a newline (U+0085, \v, \f,
+      \x1c-\x1e, ...), a line or paragraph separator (U+2028, U+2029), a
+      space other than U+0020 (U+00A0, U+2000-U+200A, ...), or a format
+      character (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069, U+FEFF, ...).
+      PyYAML breaks lines at U+0085, U+2028 and U+2029, the runner's YAML
+      1.2 parser and bash do not, so `# note<U+2028>PINNED LINE` is a bash
+      comment that a line splitter would read as the pinned line. Run bodies
+      are split into lines at newline alone, as bash splits them, and words
+      at space and tab alone. Other non-ASCII text (an em dash) is allowed.
 
 The allowlist is a static check of the workflow text, so it is a TRIPWIRE,
 not a proof. Its shell parser is deliberately small; what it cannot parse it
@@ -224,7 +236,8 @@ scripts/ci/) close that (see the workflow header). `--self-test` applies
 known-bad mutations to pr-review.yml and fails unless every one is caught,
 so the rules cannot silently rot into no-ops, and that every mutation of the
 privileged job also trips the lock (LOCK_EXEMPT lists the ones that touch
-only the unprivileged job; COERCED lists edits YAML 1.1 cannot see, checked
+only the unprivileged job; LOCK_BLIND the ones PyYAML parses to the same
+nodes, which only the rules see; COERCED lists edits YAML 1.1 cannot see, checked
 to read the same under it, which the lock must still catch). It then RUNS
 the workflow's real credentials-gate step against a fake workspace whose PR copies of
 standing-verdict.sh drop a marker, and fails if any PR copy executed (or the
@@ -274,6 +287,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 try:
     import yaml
@@ -477,7 +491,7 @@ GUARD_INPUTS = {
     "/tmp/cog-review/changed-modes.z": ("--raw", "MODES=/tmp/cog-review/changed-modes.z"),
 }
 CHECKS_URL = '"repos/$REPO_FULL/check-runs"'
-COG_CHECKS_URL = '"repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100"'
+COG_CHECKS_URL = '"repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100"'
 REVIEWS_URL = '"repos/$REPO_FULL/pulls/$PR_NUMBER/reviews"'
 COMMENTS_URL = '"repos/$REPO_FULL/issues/$PR_NUMBER/comments"'
 GH_URLS = {CHECKS_URL, COG_CHECKS_URL, REVIEWS_URL, COMMENTS_URL, PR_URL}
@@ -607,7 +621,7 @@ fi
 EDIT_GUARD = r"""
 EDIT_ERROR=0
 if [ "$EVENT_ACTION" != "synchronize" ] && [ "${STANDING:-0}" -gt 0 ]; then
-LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
 if [ "$LATEST" != "failure" ]; then
 STANDING=0
 EDIT_ERROR=1
@@ -633,9 +647,11 @@ fi
 """.strip().splitlines()
 
 # The stale-edit gate step, line for line. It decides whether an `edited`
-# run re-reviews: a skip on a lookup error, or a first-page-only lookup,
-# would leave an approve standing for an edit nobody read, and lookup=ok is
-# what lets the publish step approve at all.
+# run re-reviews: a skip on a lookup error, or a lookup of the first page of
+# every check-run, would leave an approve standing for an edit nobody read,
+# and lookup=ok is what lets the publish step approve at all. It reads the
+# latest cog-review check only (filter=latest), so after a run that died
+# with its in_progress check latest, an edit stands back.
 GATE_STEP = r"""
 set -euo pipefail
 if [ "$EVENT_ACTION" != "edited" ]; then
@@ -648,7 +664,7 @@ echo "should_run=true" >> "$GITHUB_OUTPUT"
 echo "lookup=ok" >> "$GITHUB_OUTPUT"
 exit 0
 fi
-if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate --jq '.check_runs[] | select(.name == "cog-review" and .status == "completed") | .id'); then
+if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100" --paginate --jq '.check_runs[] | select(.name == "cog-review" and .status == "completed") | .id'); then
 echo "lookup=ok" >> "$GITHUB_OUTPUT"
 if [ -n "$COMPLETED" ]; then
 echo "should_run=true" >> "$GITHUB_OUTPUT"
@@ -667,7 +683,7 @@ fi
 # (blocking) check on the head instead of the old verdict.
 IN_PROGRESS_STEP = r"""
 set -euo pipefail
-gh api "repos/$REPO_FULL/check-runs" -f name='cog-review' -f head_sha="$HEAD_SHA" -f status='in_progress' -f 'output[title]=cog-review: review in progress' -f 'output[summary]=A cog-review run is reviewing this head. Until it publishes a verdict, this check blocks; if this run never finishes, push a commit, or close and reopen the PR, to start another (a description edit does not restart a review that never posted a verdict).' > /dev/null || echo "::warning::Could not post the in-progress cog-review check."
+gh api "repos/$REPO_FULL/check-runs" -f name='cog-review' -f head_sha="$HEAD_SHA" -f status='in_progress' -f 'output[title]=cog-review: review in progress' -f 'output[summary]=A cog-review run is reviewing this head. Until it publishes a verdict, this check blocks. If this run never finishes, push a commit, or close and reopen the PR, to start another: while this check is the latest cog-review check on the head, a description edit does not start a review.' > /dev/null || echo "::warning::Could not post the in-progress cog-review check."
 """.strip().splitlines()
 IN_PROGRESS_IF = ["steps.gate.outputs.should_run == 'true'", "steps.base.outputs.into_default == 'true'",
                   "github.event.action != 'synchronize'"]
@@ -1044,11 +1060,25 @@ def read_shell(script: str) -> list[Seg]:
     return ShellReader(re.sub(r"\\\n", " ", script)).read()
 
 
+def squash(line: str) -> str:
+    """Runs of spaces and tabs collapsed to one space, ends stripped. Only
+    the blanks bash splits words on: str.split() would also split on
+    U+00A0 and the like, which bash keeps inside a word (R17 refuses them
+    anyway)."""
+    return " ".join(w for w in re.split(r"[ \t]+", line) if w)
+
+
 def logical_lines(script: str) -> list[str]:
-    """Continuations joined, comment and blank lines dropped, stripped."""
+    r"""Continuations joined, comment and blank lines dropped, stripped.
+
+    Split on "\n" alone, as bash reads a script (a trailing "\r" dropped).
+    Not str.splitlines(): that also splits on U+2028, U+2029, U+0085,
+    \v, \f and \x1c-\x1e, which bash takes as ordinary characters, so
+    `# note<U+2028>PINNED LINE` would be a comment to bash and a pinned
+    line here. R17 refuses those characters in any workflow as well."""
     out = []
-    for line in re.sub(r"\\\n", " ", script).splitlines():
-        s = " ".join(line.split())
+    for line in re.sub(r"\\\n", " ", script).split("\n"):
+        s = squash(line.removesuffix("\r"))
         if s and not s.startswith("#"):
             out.append(s)
     return out
@@ -1056,7 +1086,7 @@ def logical_lines(script: str) -> list[str]:
 
 def contains_block(lines: list[str], block: list[str]) -> int | None:
     """Index where `block` starts as a contiguous run of `lines`, or None."""
-    block = [" ".join(b.split()) for b in block]
+    block = [squash(b) for b in block]
     for i in range(len(lines) - len(block) + 1):
         if lines[i:i + len(block)] == block:
             return i
@@ -2219,6 +2249,61 @@ def _key_id(node) -> str:
     return json.dumps(_node_canon(node), sort_keys=True, ensure_ascii=False)
 
 
+# R17: characters that one reader of a workflow takes as a line break, a
+# blank or nothing at all while another does not. PyYAML (YAML 1.1) breaks
+# lines at U+0085, U+2028 and U+2029 and the runner's YAML 1.2 parser does
+# not; Python's str.splitlines() and str.split() break at more (\v, \f,
+# \x1c-\x1e); bash breaks only at \n and splits words only at space, tab
+# and \n; and a format character (zero-width space, a bidi override, a
+# BOM) changes a string without showing. Any one of them lets the text the
+# rules read differ from the text that runs. So outside printable ASCII,
+# \t, \n and a \r just before \n, no workflow may hold a control (Cc), a
+# format character (Cf), a line or paragraph separator (Zl, Zp), a space
+# other than U+0020 (Zs), a surrogate (Cs) or a private-use character (Co).
+# Other non-ASCII text (an em dash, an emoji) is allowed.
+BAD_CHAR_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Zs", "Cs", "Co"}
+BAD_CHAR_REPORT_MAX = 20
+
+
+def bad_char(ch: str) -> bool:
+    if ch in "\t\n" or (" " <= ch <= "~"):
+        return False
+    return unicodedata.category(ch) in BAD_CHAR_CATEGORIES
+
+
+def char_findings(wf: str, text: str) -> list[str]:
+    r"""R17: every character outside the allowed set, by line and column
+    (lines counted at \n, as bash counts them)."""
+    out, total = [], 0
+    for n, line in enumerate(text.split("\n"), 1):
+        line = line.removesuffix("\r")
+        for col, ch in enumerate(line, 1):
+            if bad_char(ch):
+                total += 1
+                if total <= BAD_CHAR_REPORT_MAX:
+                    name = unicodedata.name(ch, unicodedata.category(ch))
+                    out.append(f"R17 {wf} :: line {n} col {col}: U+{ord(ch):04X} ({name}) is a line break, blank or "
+                               "invisible character to some reader of this file but not to others (PyYAML, the "
+                               "runner's YAML 1.2, bash, Python's splitlines), so the checked text could differ "
+                               "from the text that runs")
+    if total > BAD_CHAR_REPORT_MAX:
+        out.append(f"R17 {wf} :: {total - BAD_CHAR_REPORT_MAX} more such character(s) not listed")
+    return out
+
+
+def text_findings(wf: str, text: str) -> tuple[list[str], list[str]]:
+    """Every rule finding for one workflow's text: R17 on the raw text, then
+    (if it parses) the document rules and R16. A text PyYAML cannot read is
+    a finding, never a crash."""
+    findings = char_findings(wf, text)
+    try:
+        doc = load_yaml(text)
+    except yaml.YAMLError as e:
+        return findings + [f"YAML {wf} :: does not parse ({e.__class__.__name__}); nothing else was checked"], []
+    f, checked = check_doc(wf, doc)
+    return findings + f + duplicate_key_findings(wf, text), checked
+
+
 def duplicate_key_findings(wf: str, text: str) -> list[str]:
     """R16: a key repeated in one mapping, anywhere in the workflow."""
     out, seen_nodes = [], set()
@@ -2326,7 +2411,7 @@ def lock_findings(hashes: dict[str, str], wf_names: set[str], lock: dict[str, st
 def write_lock(paths: list[pathlib.Path]) -> int:
     hashes = {}
     for path in paths:
-        hashes |= job_hashes(path.name, path.read_text())
+        hashes |= job_hashes(path.name, path.read_text(encoding="utf-8"))
     LOCK_FILE.write_text(LOCK_HEADER + "".join(f"{k} {v}\n" for k, v in sorted(hashes.items())))
     print(f"wrote {LOCK_FILE.relative_to(REPO)}: {len(hashes)} job(s)")
     return 0
@@ -2335,17 +2420,20 @@ def write_lock(paths: list[pathlib.Path]) -> int:
 def check_files(paths: list[pathlib.Path]) -> int:
     findings, checked, hashes = [], [], {}
     for path in paths:
-        text = path.read_text()
-        f, c = check_doc(path.name, load_yaml(text))
-        findings += f + duplicate_key_findings(path.name, text)
+        text = path.read_text(encoding="utf-8")
+        f, c = text_findings(path.name, text)
+        findings += f
         checked += c
-        hashes |= job_hashes(path.name, text)
+        try:
+            hashes |= job_hashes(path.name, text)
+        except yaml.YAMLError:
+            pass  # already a YAML finding
     findings += lock_findings(hashes, {p.name for p in paths}, read_lock())
+    for f in findings:
+        print(f"FAIL {f}")
     if not checked:
         print("FAIL: no privileged pull_request job found; the checker is looking at nothing.")
         return 1
-    for f in findings:
-        print(f"FAIL {f}")
     if findings:
         print(f"\n{len(findings)} trust-boundary finding(s) in {len(checked)} privileged job(s).")
         return 1
@@ -2369,7 +2457,7 @@ _OLD_SANITISE = ("""          REVIEW=$(printf '%s' "$REVIEW" | jq -c 'walk(if ty
                  """| gsub("<!--";"&lt;!--")) else . end)')\n""")
 _NORMALISE = "          REVIEW=$(printf '%s' \"$REVIEW\" | jq -c '\n            .findings = "
 _PUB_EDIT_IF = ('            EDIT_ERROR=0\n            if [ "$EVENT_ACTION" != "synchronize" ] && [ "${STANDING:-0}" -gt 0 ]; then\n'
-                '              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" '
+                '              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100" '
                 '--paginate 2>/dev/null | jq -rs \'[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == '
                 '"completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"\' 2>/dev/null || echo unknown)\n'
                 '              if [ "$LATEST" != "failure" ]; then\n                STANDING=0\n                EDIT_ERROR=1\n'
@@ -2379,6 +2467,12 @@ _GUARD_TAIL = '            [ "$BASE_REF" = "$DEFAULT_BRANCH" ] || HOLD+=("it doe
 _PUB_EDIT = ('              if [ "$LATEST" != "failure" ]; then\n                STANDING=0\n                EDIT_ERROR=1\n'
              '              fi\n            fi\n            if [ "${STANDING:-0}" -gt 0 ]; then\n'
              '              echo "::warning::cog-review reviewer errored')
+
+
+_LEAK_CHECK = '          [[ "$CANARY" != *"$SENTINEL"* ]] || LEAKED=1\n'
+_CANARY_STANDING = ('                STANDING=0\n                EDIT_ERROR=1\n              fi\n            fi\n'
+                    '            if [ "${STANDING:-0}" -gt 0 ]; then\n              echo "::warning::Sandbox canary failed')
+_TRUSTED_REF = "          # Fully qualified: a bare branch name can be shadowed by a tag.\n          ref: " + TRUSTED_REF + "\n"
 
 
 def _ins(line: str) -> tuple[str, str]:
@@ -2692,8 +2786,13 @@ MUTATIONS = [
      'echo "lookup=failed" >> "$GITHUB_OUTPUT"\n            echo "should_run=true"',
      'echo "lookup=failed" >> "$GITHUB_OUTPUT"\n            echo "should_run=false"', "R12"),
     ("stale-edit lookup reads one page", 'per_page=100" --paginate --jq', 'per_page=100" --jq', "R12"),
+    ("stale-edit lookup lists every run, not the latest",
+     'if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100"',
+     'if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=all&per_page=100"', "R5"),
+    ("edit guard reads the API default instead of naming filter=latest",
+     _PUB_EDIT_IF, _PUB_EDIT_IF.replace("&filter=latest&", "&"), "R5"),
     ("stale-edit lookup unfiltered",
-     'if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100"',
+     'if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100"',
      'if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs"', "R5"),
     ("edit guard back to edited events only", _PUB_EDIT_IF, _PUB_EDIT_IF.replace('!= "synchronize"', '= "edited"'), "R12"),
     # Round 4: large text off argv, requests pinned.
@@ -2769,6 +2868,22 @@ MUTATIONS = [
     ("persist-credentials written off (YAML 1.1: false, runner: the string off)",
      "          fetch-depth: 1\n          persist-credentials: false\n",
      "          fetch-depth: 1\n          persist-credentials: off\n", "R2"),
+    # Round 6: characters some reader of the file breaks or blanks at and
+    # another does not (R17). Each must be caught by the rules, not only by
+    # the lock: the lock is regenerated along with a deliberate change.
+    ("U+2028 hides the canary's sentinel-leak check (a bash comment, a pinned line to splitlines)",
+     _LEAK_CHECK, "          # note\u2028" + _LEAK_CHECK, "R17"),
+    ("U+2028 hides the canary edit guard's STANDING=0", _CANARY_STANDING,
+     _CANARY_STANDING.replace("                STANDING=0\n", "                # note\u2028                STANDING=0\n", 1),
+     "R17"),
+    ("U+2028 before the trusted checkout's ref: (a comment to a YAML 1.2 reader, a new line to PyYAML)",
+     _TRUSTED_REF, _TRUSTED_REF.replace("tag.\n          ref:", "tag.\u2028          ref:", 1), "R17"),
+    ("U+0085 hides the canary's sentinel-leak check (a line break to PyYAML only)",
+     _LEAK_CHECK, "          # note\u0085" + _LEAK_CHECK, "R17"),
+    ("a zero-width space inside the approve guard's gate paths",
+     "GATE_PATHS='^(\\.github/|", "GATE_PATHS='^(\\.git\u200bhub/|", "R17"),
+    ("a vertical tab hides the canary's sentinel-leak check (PyYAML refuses the file)",
+     _LEAK_CHECK, "          # note\x0b" + _LEAK_CHECK, "R17"),
 ]
 
 
@@ -2780,11 +2895,17 @@ LOCK_EXEMPT = {
     "second job with the id cog-review", "mechanical job named cog-review", "job named by an expression",
     "another job posts a cog-review check", "another job posts cog-review through an action input",
 }
+# Mutations of the privileged job that its YAML 1.1 reading, and so the
+# lock, does not see at all: PyYAML parses them to the same nodes. Only the
+# rules catch them.
+LOCK_BLIND = {"U+2028 before the trusted checkout's ref: (a comment to a YAML 1.2 reader, a new line to PyYAML)"}
 # Edits that must NOT be findings of the named rule: R15 skips only the
 # job's and a step's own name, and a step's name posts no check.
 NEGATIVE_MUTATIONS = [
     ("a step named cog-review in another job", "      # Squash-merge uses the PR title",
      "      - name: cog-review\n        run: echo ok\n      # Squash-merge uses the PR title", "R15"),
+    ("an em dash, an accented letter and an emoji in a run-body comment", _LEAK_CHECK,
+     "          # caf\u00e9 \u2014 \U0001f916\n" + _LEAK_CHECK, "R17"),
 ]
 # Edits the static rules cannot see but the behavioral tests must: each is
 # applied to the workflow and the named behavior case must then FAIL, so the
@@ -2816,7 +2937,7 @@ def _v11_job(text: str):
 def self_test() -> int:
     original = REVIEW_WORKFLOW.read_text()
     failures = 0
-    base_findings, _ = check_doc("pr-review.yml", load_yaml(original))
+    base_findings, _ = text_findings("pr-review.yml", original)
     if base_findings:
         print("FAIL self-test: the unmodified workflow already has findings:")
         for f in base_findings:
@@ -2837,21 +2958,23 @@ def self_test() -> int:
         mutated = original
         for o, n in pairs:
             mutated = mutated.replace(o, n, 1)
-        try:
-            findings, _ = check_doc("pr-review.yml", load_yaml(mutated))
-            findings += duplicate_key_findings("pr-review.yml", mutated)
-        except yaml.YAMLError as e:
-            print(f"FAIL self-test '{desc}': mutation is not valid YAML ({e.__class__.__name__})")
+        findings, _ = text_findings("pr-review.yml", mutated)
+        unparsed = any(f.startswith("YAML ") for f in findings)
+        if unparsed and rule != "R17":
+            print(f"FAIL self-test '{desc}': mutation is not valid YAML")
             failures += 1
             continue
-        tripped = job_hashes("pr-review.yml", mutated) != want_lock
+        # A file PyYAML cannot read cannot be hashed: lint fails on it, so
+        # it counts as tripping the lock.
+        tripped = unparsed or job_hashes("pr-review.yml", mutated) != want_lock
         lock_tripped += tripped
+        want_trip = desc not in LOCK_EXEMPT and desc not in LOCK_BLIND
         if desc in COERCED and _v11_job(original) != _v11_job(mutated):
             print(f"FAIL self-test '{desc}': YAML 1.1 reads this edit differently, so it does not test coercion")
             failures += 1
-        elif tripped == (desc in LOCK_EXEMPT):
+        elif tripped != want_trip:
             print(f"FAIL self-test '{desc}': lock tripped={tripped}, but "
-                  + ("it is listed as touching only the unprivileged job" if tripped else "it changes the privileged job"))
+                  + ("it is listed as unseen by the lock" if tripped else "it changes the privileged job"))
             failures += 1
         elif rule == "LOCK":
             print(f"ok   caught: {desc} (lock{', invisible to YAML 1.1' if desc in COERCED else ''})")
@@ -2867,7 +2990,7 @@ def self_test() -> int:
             failures += 1
             continue
         mutated = original.replace(old, new, 1)
-        findings, _ = check_doc("pr-review.yml", load_yaml(mutated))
+        findings, _ = text_findings("pr-review.yml", mutated)
         hit = [f for f in findings if f.startswith(rule + " ")]
         if hit:
             print(f"FAIL self-test '{desc}': must not be {rule}, got {hit}")
@@ -2893,7 +3016,8 @@ def self_test() -> int:
         print(f"\n{failures} self-test failure(s).")
         return 1
     print(f"OK: all {len(MUTATIONS)} known-bad mutations caught, {lock_tripped} of them by the lock as well "
-          f"({len(LOCK_EXEMPT)} touch only the unprivileged job), {len(NEGATIVE_MUTATIONS)} benign edit(s) not "
+          f"({len(LOCK_EXEMPT)} touch only the unprivileged job, {len(LOCK_BLIND)} unseen by the lock), "
+          f"{len(NEGATIVE_MUTATIONS)} benign edit(s) not "
           f"flagged, {len(BEHAVIOR_MUTATIONS)} behavior mutation(s) caught; PR script not executed.")
     return 0
 
@@ -3193,7 +3317,7 @@ def _merge_scenario(prep: str, pub: str, scenario: str) -> dict:
             if scenario == "inject":
                 res["one_marker"] = all(s.count("<!--") == 1 and s.count("-->") == 1
                                         for s in (posted["body"], posted["summary"]))
-                res["standing"] = _standing_count([[_check_run(posted["summary"], posted["conclusion"] or "failure")]],
+                res["standing"] = _standing_count([_check_run(posted["summary"], posted["conclusion"] or "failure")],
                                                   head)
         if scenario == "both":
             fresh()
@@ -3230,6 +3354,27 @@ def _check_run(summary: str, conclusion: str = "success", status: str = "complet
             "completed_at": at if status == "completed" else None, "output": {"summary": summary}}
 
 
+def _write_check_fixtures(root: pathlib.Path, runs: list) -> tuple[pathlib.Path, pathlib.Path]:
+    """The head's cog-review check-runs as the API serves them, `runs` in
+    creation order (oldest first): latest.json is what filter=latest returns
+    (the API default: only the most recently created run of the name, the
+    one the required check is taken to read; verified live), all.json what filter=all
+    returns (every run, newest first)."""
+    latest, every = root / "latest.json", root / "all.json"
+    latest.write_text(json.dumps({"total_count": min(len(runs), 1), "check_runs": runs[-1:]}))
+    every.write_text(json.dumps({"total_count": len(runs), "check_runs": runs[::-1]}))
+    return latest, every
+
+
+# A stub gh's answer to a cog-review check-run list: by the URL's filter,
+# and refused (exit 1) when the URL does not name one, so every lookup
+# says which runs it means instead of leaning on the API default.
+def _check_list_case(latest: pathlib.Path, every: pathlib.Path) -> str:
+    return ('  *check-runs\\?*filter=latest*) out="{latest}" ;;\n'
+            '  *check-runs\\?*filter=all*) out="{every}" ;;\n'
+            '  *check-runs\\?*) exit 1 ;;\n').format(latest=latest, every=every)
+
+
 def _marker(verdict: str, sha: str = "0" * 40) -> str:
     return "s\n\n<!-- cog-review:v1 " + json.dumps({"verdict": verdict, "head_sha": sha}, separators=(",", ":")) + " -->"
 
@@ -3237,15 +3382,20 @@ def _marker(verdict: str, sha: str = "0" * 40) -> str:
 def edit_behavior_test(workflow_text: str) -> dict:
     """Run the real publish step on an `error` verdict (unparseable reviewer
     output) with the real trusted standing-verdict.sh and a stub gh that
-    serves the head's cog-review check-runs: an approve that stands, and, for
-    a `failure` case, a newer blocking check. Returns, per case, whether a
-    cog-review check was posted, its conclusion, and whether the summary says
-    the re-review did not complete. No model or network is used.
-      edited/success            an edit re-review errors while an approve stands
-      edited/failure            the same while the head already has a blocking check
-      ready_for_review/success  ready after a draft edit errors while an approve stands
-      reopened/success          a reopen re-review errors while an approve stands
-      synchronize/success       a push re-review errors while an approve stands
+    serves the head's cog-review check-runs as the API does (filter=latest:
+    only the newest): an approve, and, for a `failure` case, a newer
+    blocking check, for an `in_progress` case this run's own newer
+    in-progress check. Returns, per case, whether a cog-review check was
+    posted, its conclusion, and whether the summary says the re-review did
+    not complete. No model or network is used.
+      edited/success            an edit re-review errors, its in-progress post
+                                having failed, while an approve is the latest
+      edited/failure            the same while the latest check already blocks
+      edited/in_progress        an edit re-review errors over its own
+                                in-progress check (the usual case)
+      ready_for_review/success  ready after a draft edit errors while an approve is the latest
+      reopened/success          a reopen re-review errors while an approve is the latest
+      synchronize/success       a push re-review errors while an approve is the latest
     """
     doc = load_yaml(workflow_text)
     steps = doc["jobs"]["review-agent"]["steps"]
@@ -3265,8 +3415,9 @@ def edit_behavior_test(workflow_text: str) -> dict:
             runs = [_check_run(_marker("approve"), "success", at="2026-01-01T00:00:00Z")]
             if latest == "failure":
                 runs.append(_check_run(_marker("request_changes"), "failure", at="2026-01-02T00:00:00Z"))
-            fixture = root / "runs.json"
-            fixture.write_text(json.dumps({"total_count": len(runs), "check_runs": runs}))
+            if latest == "in_progress":
+                runs.append(_check_run("A cog-review run is reviewing this head.", status="in_progress"))
+            latest_json, all_json = _write_check_fixtures(root, runs)
             log = root / "gh.log"
             (stub / "gh").write_text(
                 "#!/usr/bin/env bash\n"
@@ -3276,11 +3427,13 @@ def edit_behavior_test(workflow_text: str) -> dict:
                 f'  if [ "$prev" = "--input" ]; then printf \'INPUT %s \' "$2" >> "{log}"; jq -c . "$a" >> "{log}"; fi\n'
                 '  prev="$a"\n'
                 'done\n'
+                'out=""\n'
                 'case "$*" in\n'
-                f'  *sort_by*) printf {latest} ;;\n'      # an older workflow's --jq form
-                '  *cog-review:v1*) printf 1 ;;\n'        # an older standing-verdict.sh's --jq form
-                f'  *check-runs\\?*) cat "{fixture}" ;;\n'
-                'esac\n')
+                f'  *sort_by*) printf {latest}; exit 0 ;;\n'      # an older workflow's --jq form
+                '  *cog-review:v1*) printf 1; exit 0 ;;\n'        # an older standing-verdict.sh's --jq form
+                + _check_list_case(latest_json, all_json) +
+                'esac\n'
+                '[ -z "$out" ] || cat "$out"\n')
             (stub / "gh").chmod(0o755)
             env = {"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(root), "TRUSTED_DIR": str(trusted),
                    "PR_DIR": str(root / "pr"), "BASE_REF": "main", "DEFAULT_BRANCH": "main", "HEAD_SHA": "0" * 40,
@@ -3298,6 +3451,7 @@ def edit_behavior_test(workflow_text: str) -> dict:
 EDIT_WANT = {
     "edited/success": {"check": True, "conclusion": "failure", "says_edit": True},
     "edited/failure": {"check": False, "conclusion": None, "says_edit": False},
+    "edited/in_progress": {"check": True, "conclusion": "failure", "says_edit": False},
     "ready_for_review/success": {"check": True, "conclusion": "failure", "says_edit": True},
     "reopened/success": {"check": True, "conclusion": "failure", "says_edit": True},
     "synchronize/success": {"check": False, "conclusion": None, "says_edit": False},
@@ -3305,37 +3459,37 @@ EDIT_WANT = {
 
 
 def standing_verdict_test() -> dict:
-    """Run the trusted standing-verdict.sh against a stub gh serving
-    check-run pages, and return the count it prints per case."""
-    return {case: _standing_count(pages, "0" * 40) for case, pages in STANDING_CASES.items()}
+    """Run the trusted standing-verdict.sh against a stub gh serving the
+    head's check-runs, and return the count it prints per case."""
+    return {case: _standing_count(runs, "0" * 40) for case, runs in STANDING_CASES.items()}
 
 
-def _standing_count(pages, sha: str) -> str:
-    """What standing-verdict.sh prints for `sha` when gh serves these
-    check-run pages (None: gh fails). The stub acts like gh: one JSON
-    object per page with --paginate (the first page without), and a --jq
-    filter applied to each page with the system jq."""
+def _standing_count(runs, sha: str) -> str:
+    """What standing-verdict.sh prints for `sha` when the head carries these
+    cog-review check-runs, oldest first (None: gh fails). The stub serves
+    them as the API does (_write_check_fixtures: filter=latest gives only
+    the newest), refuses a list that names no filter, and applies a --jq
+    filter with the system jq."""
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         stub = root / "bin"
         stub.mkdir()
-        if pages is None:
+        if runs is None:
             (stub / "gh").write_text("#!/usr/bin/env bash\nexit 1\n")
         else:
-            for n, pg in enumerate(pages):
-                (root / f"page{n}.json").write_text(json.dumps({"total_count": len(pg), "check_runs": pg}))
+            latest_json, all_json = _write_check_fixtures(root, runs)
             (stub / "gh").write_text(
                 "#!/usr/bin/env bash\n"
-                'filter=""; all=0; prev=""\n'
+                'filter=""; prev=""; out=""\n'
                 'for a in "$@"; do\n'
                 '  [ "$prev" = "--jq" ] && filter="$a"\n'
-                '  [ "$a" = "--paginate" ] && all=1\n'
                 '  prev="$a"\n'
                 'done\n'
-                f'for f in "{root}"/page*.json; do\n'
-                '  if [ -n "$filter" ]; then jq -r "$filter" "$f"; else cat "$f"; fi\n'
-                '  [ "$all" = 1 ] || break\n'
-                'done\n')
+                'case "$*" in\n'
+                + _check_list_case(latest_json, all_json) +
+                '  *) exit 1 ;;\n'
+                'esac\n'
+                'if [ -n "$filter" ]; then jq -r "$filter" "$out"; else cat "$out"; fi\n')
         (stub / "gh").chmod(0o755)
         r = subprocess.run(["bash", str(REPO / "scripts" / "ci" / "standing-verdict.sh"), "example/repo", sha],
                            env={"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(root)},
@@ -3365,22 +3519,29 @@ def sanitise_behavior_test(workflow_text: str) -> dict:
 SANITISE_WANT = {"keys": True}
 
 
+# Each case: the head's cog-review check-runs, oldest first.
 STANDING_CASES = {
-    "approve marker": [[_check_run(_marker("approve"))]],
-    "verdict text before an error marker": [[_check_run(
+    "approve marker": [_check_run(_marker("approve"))],
+    "verdict text before an error marker": [_check_run(
         'The reviewer wrote "verdict":"approve" in its summary.\n\n<!-- cog-review:v1 {"verdict":"error","head_sha":"'
-        + "0" * 40 + '"} -->', "failure")]],
-    "approve marker, then the gate's error marker": [[_check_run(_marker("approve") + _marker("error"), "failure")]],
-    "marker for another head": [[_check_run(_marker("approve", "1" * 40))]],
-    "malformed marker JSON": [[_check_run('s\n\n<!-- cog-review:v1 {"verdict":"approve", -->')]],
-    "in-progress check": [[_check_run(_marker("approve"), status="in_progress")]],
-    "verdict on the second page": [[_check_run(_marker("error"), "failure")], [_check_run(_marker("request_changes"), "failure")]],
+        + "0" * 40 + '"} -->', "failure")],
+    "approve marker, then the gate's error marker": [_check_run(_marker("approve") + _marker("error"), "failure")],
+    "marker for another head": [_check_run(_marker("approve", "1" * 40))],
+    "malformed marker JSON": [_check_run('s\n\n<!-- cog-review:v1 {"verdict":"approve", -->')],
+    "in-progress check": [_check_run(_marker("approve"), status="in_progress")],
+    "an older approve under a newer error": [_check_run(_marker("approve")), _check_run(_marker("error"), "failure")],
+    "an older approve under a newer in-progress check": [
+        _check_run(_marker("approve")), _check_run("A cog-review run is reviewing this head.", status="in_progress")],
+    "an older error under a newer request_changes": [
+        _check_run(_marker("error"), "failure"), _check_run(_marker("request_changes"), "failure")],
     "API error": None,
 }
 STANDING_WANT = {
     "approve marker": "1", "verdict text before an error marker": "0",
     "approve marker, then the gate's error marker": "0", "marker for another head": "0",
-    "malformed marker JSON": "0", "in-progress check": "0", "verdict on the second page": "1", "API error": "0",
+    "malformed marker JSON": "0", "in-progress check": "0", "an older approve under a newer error": "0",
+    "an older approve under a newer in-progress check": "0", "an older error under a newer request_changes": "1",
+    "API error": "0",
 }
 
 
@@ -3434,7 +3595,10 @@ def _describe(case: str, w: dict) -> str:
             s += (", `<!--`/`-->` in the reviewer's strings and keys rewritten: one marker in the body and the "
                   "check, and standing-verdict.sh counts the approve")
         return s
-    return ("failure check posted, naming the unfinished re-review" if w["check"] else "stood down (no check posted)")
+    if not w["check"]:
+        return "stood down (no check posted)"
+    return ("failure check posted, naming the unfinished re-review" if w["says_edit"]
+            else "failure check posted over this run's own in-progress check")
 
 
 

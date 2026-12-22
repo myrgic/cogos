@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# standing-verdict.sh — how many REAL cog-review verdicts already judged this head?
+# standing-verdict.sh — is the latest cog-review check on this head a REAL verdict?
 #
 # Ledger L24. `cog-review` is a required check, so any infra failure that
 # publishes a blocking check-run can DEMOTE a verdict that already judged the
@@ -12,10 +12,13 @@
 # the sandbox canary's fail-closed check). Guarding only one of them is the
 # same class of bug, so the rule lives here and both callers use it.
 #
-# Prints a COUNT to stdout:
-#   >0  a real verdict (approve / request_changes / comment) already stands
-#       on this head — an INFRA failure must stand down rather than demote it.
-#    0  no such verdict — publish the blocking check exactly as before.
+# Prints a COUNT to stdout (0 or 1: only the latest run is read):
+#   >0  the latest cog-review check on this head is a completed real verdict
+#       (approve / request_changes / comment) — an INFRA failure must stand
+#       down rather than demote it.
+#    0  it is not (none, an error, or an in_progress check, such as the one
+#       a non-push run posts before it reviews) — publish the blocking check
+#       exactly as before.
 #
 # Fail-closed by construction: every failure mode below (API error, malformed
 # JSON, missing output, in-progress run) yields 0, i.e. "publish and block".
@@ -53,9 +56,13 @@ HEAD_SHA="${2:?usage: standing-verdict.sh <owner/repo> <head_sha>}"
 # trust.py behavior test `inject` posts such an output and runs this script
 # on the result. output.text is never written by the gate and is not read.
 #
-# Every page of the cog-review check-runs on this head (filtered by name, 100
-# a page), not just the first 30 check-runs of every name.
-RUNS=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" \
+# Only the LATEST cog-review check-run on this head: filter=latest, named
+# explicitly though it is the API default, returns the most recently created
+# run of that name (the one the required check is taken to read). An older
+# verdict under a newer error or in_progress run does not stand: it no
+# longer decides the check. Filtered by name, so it is never the first 30
+# check-runs of every name; --paginate is kept as a guard.
+RUNS=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100" \
   --paginate 2>/dev/null) || RUNS=""
 COUNT=$(printf '%s' "$RUNS" | jq -s --arg sha "$HEAD_SHA" '
   [ .[] | (.check_runs // [])[]

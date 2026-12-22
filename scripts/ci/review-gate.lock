@@ -9,4 +9,4 @@
 #   python3 -I scripts/ci/check-review-gate-trust.py --write-lock
 # and this file lives under scripts/ci/, so such a PR is never approved by
 # the gate itself (the approve guard holds any change there).
-pr-review.yml:review-agent db632117249715a381f384b02b853260736000890625bcd9b5f3535d44f8830e
+pr-review.yml:review-agent 6feaf03d2d1f5dc2561fb9e32deff2a492ba41f61ea47eec5ff44c368975c737

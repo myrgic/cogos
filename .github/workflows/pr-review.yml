@@ -23,8 +23,9 @@ name: PR Review Gate
 # a BLOCKING conclusion. (GitHub treats a `neutral` required check as PASSING,
 # so neutral would be fail-OPEN — never use it here.) Silence is not approval.
 # The `edited`-event gate (see the review-agent job's first step) is another
-# deliberate silent path: when no verdict yet exists for the current head SHA
-# it posts NOTHING and lets the run already in flight for that SHA speak —
+# deliberate silent path: when the latest cog-review check on the current
+# head SHA is not a completed verdict (none yet, or one in progress) it posts
+# NOTHING and lets the run already in flight for that SHA speak —
 # same absence-blocks-merge logic as a superseded diff run, below.
 # Silence must never leave an OLD approve standing, though: on every event
 # but a push the job first posts an in_progress cog-review check (pending,
@@ -116,8 +117,8 @@ permissions:
 # (The 'meta' lane no longer cancels 'diff' — that split is what fixed
 # #527/#528 — so this pair would not even be serialized away by
 # concurrency.) The rule that closes both problems without reopening either:
-# an `edited` run reviews ONLY IF a completed cog-review check-run already
-# exists for the CURRENT head SHA, or the lookup itself fails (then it
+# an `edited` run reviews ONLY IF the latest cog-review check-run on the
+# CURRENT head SHA is completed, or the lookup itself fails (then it
 # re-reviews but cannot approve) (implemented as the "Skip stale edits" gate
 # step, review-agent's first step, below — `if:` expressions can't call the
 # API, so this has to be a step, not a job condition). Three cases it covers:
@@ -250,22 +251,28 @@ jobs:
       # Non-`edited` events (opened/synchronize/reopened/ready_for_review)
       # always proceed unchanged — should_run=true, no API call needed.
       #
-      # `edited` events proceed ONLY IF a completed `cog-review` check-run
-      # already exists for the CURRENT head SHA (github.event.pull_request.
-      # head.sha — the same HEAD_SHA every downstream step in this job uses).
-      # No completed check-run for this SHA means no verdict has landed yet,
-      # most commonly because the PR was just opened and its body is being
-      # set within seconds of that (the #527/#528 pattern) — so this run
-      # backs off and lets whichever run is already in flight for this SHA
-      # finish and speak. A completed check-run — success OR failure — means
-      # a verdict already stands and an edit CAN legitimately change what it
-      # should say (#534: a corrected description; or an approve a later
-      # edit quietly contradicts), so this run proceeds and re-reviews.
+      # `edited` events proceed ONLY IF the latest `cog-review` check-run on
+      # the CURRENT head SHA (github.event.pull_request.head.sha — the same
+      # HEAD_SHA every downstream step in this job uses) is completed. The
+      # lookup asks for filter=latest by name (it is also the API default):
+      # GitHub then returns only the most recently created cog-review run on
+      # the head (the one the required check is taken to read). No such run, or
+      # an in_progress one, means no verdict is the latest yet, most commonly
+      # because the PR was just opened and its body is being set within
+      # seconds of that (the #527/#528 pattern) — so this run backs off and
+      # lets whichever run is already in flight for this SHA finish and
+      # speak. A completed latest run — success OR failure — means a verdict
+      # stands and an edit CAN legitimately change what it should say (#534:
+      # a corrected description; or an approve a later edit quietly
+      # contradicts), so this run proceeds and re-reviews.
       #
-      # The lookup reads every page of the cog-review check-runs on this SHA
-      # (filtered by name), not the first page of every check-run: an
-      # undercount would skip the re-review and leave a standing approve in
-      # place for a description nobody read.
+      # The same holds when an earlier non-push run died after posting its
+      # in_progress check: that check stays the latest, so an edit stands
+      # back here even if an older completed verdict is on the head. Only a
+      # push, a reopen or ready_for_review starts another run then (see the
+      # in-progress step). The lookup is filtered by name, so it never reads
+      # the first page of every check-run instead; --paginate is kept as a
+      # guard, though filter=latest returns one run per name.
       #
       # If the lookup fails (API error, bad page), this run cannot tell
       # whether a verdict stands, and skipping would leave any approve on
@@ -298,9 +305,9 @@ jobs:
             echo "lookup=ok" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # One check-run id per line, across every page; empty means no
-          # completed cog-review check on this head yet.
-          if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate --jq '.check_runs[] | select(.name == "cog-review" and .status == "completed") | .id'); then
+          # The latest cog-review check-run's id if it is completed; empty
+          # means none yet, or the latest one is still in progress.
+          if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100" --paginate --jq '.check_runs[] | select(.name == "cog-review" and .status == "completed") | .id'); then
             echo "lookup=ok" >> "$GITHUB_OUTPUT"
             if [ -n "$COMPLETED" ]; then
               echo "should_run=true" >> "$GITHUB_OUTPUT"
@@ -358,12 +365,18 @@ jobs:
       # verdict lands after it. Not on `synchronize`: a new head has no
       # verdict to hide, and an error re-review of a head whose real verdict
       # stands must not demote it (ledger L24). In-progress checks are never
-      # counted as a verdict (every lookup filters on status completed). If
-      # the post fails the review still runs; only the cancel cover is lost.
-      # If the run dies after this post and no completed cog-review check is
-      # on the head yet, a description edit stands back (the stale-edit step
-      # sees no verdict), so only a push, a reopen or ready_for_review starts
-      # another; the summary says so.
+      # counted as a verdict (every lookup filters on status completed), and
+      # while this check is the latest, standing-verdict.sh finds no
+      # standing verdict, so an error in this run publishes a failure rather
+      # than standing down over its own pending check. If the post fails the
+      # review still runs; only the cancel cover is lost.
+      # If the run dies after this post, this check stays the latest
+      # cog-review check on the head, whatever completed verdict is older. A
+      # description edit then stands back (the stale-edit step reads only
+      # the latest check, which is not completed), so only a push, closing
+      # and reopening the PR, or ready_for_review starts another; the
+      # summary says so. (Updating this check in place by id when the
+      # verdict lands is a possible follow-up.)
       - name: Mark the re-review in progress
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && github.event.action != 'synchronize'
         env:
@@ -373,7 +386,7 @@ jobs:
           gh api "repos/$REPO_FULL/check-runs" \
             -f name='cog-review' -f head_sha="$HEAD_SHA" -f status='in_progress' \
             -f 'output[title]=cog-review: review in progress' \
-            -f 'output[summary]=A cog-review run is reviewing this head. Until it publishes a verdict, this check blocks; if this run never finishes, push a commit, or close and reopen the PR, to start another (a description edit does not restart a review that never posted a verdict).' > /dev/null \
+            -f 'output[summary]=A cog-review run is reviewing this head. Until it publishes a verdict, this check blocks. If this run never finishes, push a commit, or close and reopen the PR, to start another: while this check is the latest cog-review check on the head, a description edit does not start a review.' > /dev/null \
             || echo "::warning::Could not post the in-progress cog-review check."
 
       # The default branch, never the PR or its base: a PR from any pushed
@@ -444,7 +457,7 @@ jobs:
             # (EDIT_ERROR names why in the check).
             EDIT_ERROR=0
             if [ "$EVENT_ACTION" != "synchronize" ] && [ "${STANDING:-0}" -gt 0 ]; then
-              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
               if [ "$LATEST" != "failure" ]; then
                 STANDING=0
                 EDIT_ERROR=1
@@ -754,7 +767,7 @@ jobs:
             # (EDIT_ERROR names why in the check).
             EDIT_ERROR=0
             if [ "$EVENT_ACTION" != "synchronize" ] && [ "${STANDING:-0}" -gt 0 ]; then
-              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
               if [ "$LATEST" != "failure" ]; then
                 STANDING=0
                 EDIT_ERROR=1
@@ -1061,9 +1074,11 @@ jobs:
           # nothing, posts no review, and carries no findings — stands down
           # when a genuine verdict already exists for this SHA.
           #
-          # Fail-closed is preserved: standing down requires an EXISTING
-          # completed cog-review check on this head. When there is none, the
-          # error verdict publishes exactly as before and blocks the merge.
+          # Fail-closed is preserved: standing down requires the LATEST
+          # cog-review check on this head (filter=latest, the one the required
+          # check reads) to be a completed real verdict. When it is not (none,
+          # an error, or the in_progress check this run posted), the error
+          # verdict publishes exactly as before and blocks the merge.
           # On an `edited` run it also requires that check to be blocking
           # already (see EDIT_ERROR): otherwise a forced error, an oversized
           # description say, would keep an old approve alive.
@@ -1077,7 +1092,7 @@ jobs:
             # (EDIT_ERROR names why in the check).
             EDIT_ERROR=0
             if [ "$EVENT_ACTION" != "synchronize" ] && [ "${STANDING:-0}" -gt 0 ]; then
-              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
               if [ "$LATEST" != "failure" ]; then
                 STANDING=0
                 EDIT_ERROR=1
