@@ -340,9 +340,9 @@ async function pollOnce(){
     const n=build(h); cards.set(h.hold_id,n); list.querySelector(".empty")?.remove(); list.append(n.el); if(!first) alertNew(h); }
   for(const [id,e] of cards){ if(!seen.has(id)&&!e.done){ e.done=true; e.line.textContent="No longer waiting: answered elsewhere, or the agent stopped asking.";
       for(const b of e.el.querySelectorAll("button"))b.disabled=true; setTimeout(()=>{e.el.remove(); cards.delete(id); render();},4000); } }
-  if(j.autonomy){ autonomy=j.autonomy; renderAuto(); }
   first=false; render(); tick();
   status.textContent="Live. Checked "+new Date().toLocaleTimeString([], {hour:"numeric",minute:"2-digit",second:"2-digit"})+".";
+  if(j.autonomy){ autonomy=j.autonomy; renderAuto(); }
 }
 function schedule(){ clearTimeout(timer); timer=setTimeout(poll, document.hidden?15000:(failures?Math.min(30000,3000*failures):3000)); }
 document.addEventListener("visibilitychange",()=>{ if(!document.hidden&&!stopped) poll(); });
@@ -364,8 +364,15 @@ async function setting(body){
   autoSig=""; renderAuto();
 }
 function num(id){ const v=document.getElementById(id); return v?Number(v.value):NaN; }
+// renderAuto never throws: a bad settings payload must not stop the hold
+// list above it from updating.
 function renderAuto(){
-  if(!autonomy)return; const a=autonomy, sig=JSON.stringify(Object.assign({},a,{csrf:""}));
+  try{ drawAuto(); }
+  catch(e){ autoSig=""; autoBox.replaceChildren(el("p","dim","The YOLO controls could not be shown. Approvals above still work.")); }
+}
+function arr(v){ return Array.isArray(v)?v:[]; }
+function drawAuto(){
+  if(!autonomy)return; const a=Object.assign({},autonomy,{grants:arr(autonomy.grants),rooms:arr(autonomy.rooms),presets:arr(autonomy.presets),recent:arr(autonomy.recent)}), sig=JSON.stringify(Object.assign({},a,{csrf:""}));
   if(sig===autoSig){ for(const [span,g] of autoTimers)span.textContent=grantText(g); return; }
   autoSig=sig; autoTimers=[]; const grants=new Map(a.grants.map(g=>[g.room,g]));
   const rooms=[...new Set([...(a.grants.some(g=>g.room==="*")?["*"]:[]),...a.rooms,...a.grants.map(g=>g.room)])];
