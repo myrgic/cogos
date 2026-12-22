@@ -371,12 +371,21 @@ func dispatchTriggersLockPath(root string) string {
 // Same read-modify-write class as issue #449, same fix: atomic tmp+rename
 // write plus a cross-process filelock across the full cycle.
 func writeDispatchTrigger(root, experimentID string, force bool) error {
+	return writeDispatchTriggerWithin(root, experimentID, force, dispatchTriggersLockTimeout)
+}
+
+// writeDispatchTriggerWithin is writeDispatchTrigger with the lock wait
+// given. Only tests pass anything but dispatchTriggersLockTimeout: the
+// 50-writer race tests queue every writer on one lock, and on a loaded CI
+// runner the last one can wait longer than the production budget with
+// nothing wrong (eval_sidecar_multiwriter_test.go).
+func writeDispatchTriggerWithin(root, experimentID string, force bool, lockTimeout time.Duration) error {
 	stateDir := filepath.Join(root, ".cog", "state")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", stateDir, err)
 	}
 
-	lock, err := filelock.Acquire(dispatchTriggersLockPath(root), dispatchTriggersLockTimeout)
+	lock, err := filelock.Acquire(dispatchTriggersLockPath(root), lockTimeout)
 	if err != nil {
 		return fmt.Errorf("acquire dispatch-triggers lock: %w", err)
 	}
@@ -478,12 +487,18 @@ func pinBaselineLockPath(root string) string {
 // bug class, same fix: atomic tmp+rename write plus a cross-process filelock
 // spanning the full read-modify-write cycle.
 func writePinBaseline(root, experimentID, runID string) error {
+	return writePinBaselineWithin(root, experimentID, runID, dispatchTriggersLockTimeout)
+}
+
+// writePinBaselineWithin is writePinBaseline with the lock wait given; see
+// writeDispatchTriggerWithin for why only tests pass another value.
+func writePinBaselineWithin(root, experimentID, runID string, lockTimeout time.Duration) error {
 	stateDir := filepath.Join(root, ".cog", "state")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", stateDir, err)
 	}
 
-	lock, err := filelock.Acquire(pinBaselineLockPath(root), dispatchTriggersLockTimeout)
+	lock, err := filelock.Acquire(pinBaselineLockPath(root), lockTimeout)
 	if err != nil {
 		return fmt.Errorf("acquire pin-baseline lock: %w", err)
 	}

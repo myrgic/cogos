@@ -1924,7 +1924,7 @@
     {
       "file": "internal/eval/mcp_tools.go",
       "primitive": "os.MkdirAll",
-      "func": "writeDispatchTrigger",
+      "func": "writeDispatchTriggerWithin",
       "pattern": "{p.root}/.cog/state",
       "category": "cog",
       "resolved": true,
@@ -1954,7 +1954,7 @@
     {
       "file": "internal/eval/mcp_tools.go",
       "primitive": "os.MkdirAll",
-      "func": "writePinBaseline",
+      "func": "writePinBaselineWithin",
       "pattern": "{p.root}/.cog/state",
       "category": "cog",
       "resolved": true,
