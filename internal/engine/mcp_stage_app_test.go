@@ -260,6 +260,7 @@ func TestStageApp_AbsentOrBrokenChangesNothing(t *testing.T) {
 	}{
 		{"empty block", StageUIAppConfig{Present: true}, "clients: none listed"},
 		{"undecodable block", with(func(c *StageUIAppConfig) { c.Err = errors.New("bad block") }), "bad block"},
+		{"undecodable block without clients", with(func(c *StageUIAppConfig) { c.Err, c.Clients = errors.New("bad block"), nil }), "bad block"},
 		{"relative path", with(func(c *StageUIAppConfig) { c.Path = "page.html" }), "absolute path"},
 		{"missing file", with(func(c *StageUIAppConfig) { c.Path += ".gone" }), "no such file"},
 		{"directory", with(func(c *StageUIAppConfig) { c.Path = filepath.Dir(c.Path) }), "not a regular file"},

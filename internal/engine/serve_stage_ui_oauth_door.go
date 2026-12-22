@@ -241,7 +241,9 @@ func (d *stageNativeDoors) serveOAuthDoor(w http.ResponseWriter, r *http.Request
 		writeStageKeyRefusal(w, false)
 		return
 	}
-	set = m.stageSetForClient(p.ClientID)
+	if set == MCPToolSetStage {
+		set = m.stageSetForClient(p.ClientID)
+	}
 	// The session binding key: the grant, under a prefix no share-link hash
 	// can take (a link's IntegrityHash is 64 hex), so a key-door session can
 	// never match an OAuth one or the reverse.

@@ -61,6 +61,11 @@ func (m *MCPServer) registerStageApp() {
 	if m.cfg == nil || !m.cfg.StageUI.App.Present {
 		return
 	}
+	// First, so a misspelled `clients` is logged as that and not as an empty list.
+	if err := m.cfg.StageUI.App.Err; err != nil {
+		slog.Error("mcp: stage_ui.app not served", "err", err)
+		return
+	}
 	clients, err := stageAppClients(m.cfg.StageUI.App.Clients)
 	if err != nil {
 		slog.Error("mcp: stage_ui.app not served", "err", err)
@@ -140,9 +145,6 @@ func (m *MCPServer) stageSetForClient(clientID string) MCPToolSet {
 // loadStageApp checks the config, reads the page and returns it with the URIs
 // that answer with it, the current one first.
 func loadStageApp(c StageUIAppConfig) (page string, uris []string, err error) {
-	if c.Err != nil {
-		return "", nil, c.Err
-	}
 	if !filepath.IsAbs(c.Path) {
 		return "", nil, fmt.Errorf("path %q: want an absolute path", c.Path)
 	}
