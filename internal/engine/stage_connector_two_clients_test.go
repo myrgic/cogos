@@ -25,11 +25,13 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -248,6 +250,27 @@ func (c *roomClient) readBoard() error {
 	return nil
 }
 
+// board is the whole board as the client reads it now, its view left alone.
+func (c *roomClient) board(t *testing.T) map[string]map[string]any {
+	t.Helper()
+	fresh := *c
+	fresh.view = newRoomView()
+	if err := fresh.readBoard(); err != nil {
+		t.Fatal(err)
+	}
+	return fresh.view.Cards
+}
+
+// heldPage is one page read with the longest wait there is. sent is called
+// once the request is on the wire.
+func (c *roomClient) heldPage(limit int, sent func()) error {
+	traced := *c
+	traced.ctx = httptrace.WithClientTrace(c.ctx, &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { sent() }})
+	_, err := traced.page(limit, stageEventsWaitMaxS)
+	c.cursor = traced.cursor
+	return err
+}
+
 // follow holds reads open until the view satisfies done.
 func (c *roomClient) follow(limit int, done func(*roomView) bool) error {
 	for !done(c.view) {
@@ -293,15 +316,11 @@ func (c *roomClient) awaitDone(t *testing.T, run string) {
 	}
 }
 
-// writeBoard is a compare-and-set write: it reads the board's revision once
-// and, refused as stale, tries again on the revision the refusal names.
-func (c *roomClient) writeBoard(args map[string]any) (id string, retries int, err error) {
-	at, err := c.call("read_board", map[string]any{})
-	if err != nil {
-		return "", 0, err
-	}
+// writeBoard is a compare-and-set write from the board revision rev: refused
+// as stale, it tries again on the revision the refusal names.
+func (c *roomClient) writeBoard(rev any, args map[string]any) (id string, retries int, err error) {
 	args = maps.Clone(args)
-	for rev := at["board_rev"]; ; retries++ {
+	for ; ; retries++ {
 		args["board_rev"] = rev
 		out, err := c.try("write_board", args)
 		if err != nil {
@@ -350,7 +369,7 @@ func (v *roomView) apply(e map[string]any, fullText func(id string) (string, err
 				return false, err
 			}
 		}
-		v.message(id, text, msg["ts"], msg["rev"], msg["files"])
+		v.message(id, text, msg["from"], msg["ts"], msg["rev"], msg["files"])
 		return false, nil
 	}
 	item := e["item"].(map[string]any)
@@ -359,16 +378,18 @@ func (v *roomView) apply(e map[string]any, fullText func(id string) (string, err
 		v.Cards[id] = map[string]any{}
 	}
 	for name, val := range fields {
-		v.field(id, name, val)
+		if err := v.field(id, name, val); err != nil {
+			return false, fmt.Errorf("event %s: %w", at, err)
+		}
 	}
 	return item["op"] == "append" || item["truncated"] == true, nil
 }
 
-func (v *roomView) message(id, text string, ts, rev, files any) {
+func (v *roomView) message(id, text string, from, ts, rev, files any) {
 	if _, known := v.Messages[id]; !known {
 		v.Order = append(v.Order, id)
 	}
-	v.Messages[id] = map[string]any{"text": text, "ts": ts, "rev": rev}
+	v.Messages[id] = map[string]any{"text": text, "from": from, "ts": ts, "rev": rev}
 	list, _ := files.([]any)
 	for _, f := range list {
 		f := f.(map[string]any)
@@ -376,12 +397,18 @@ func (v *roomView) message(id, text string, ts, rev, files any) {
 	}
 }
 
-func (v *roomView) field(id, name string, val any) {
-	if val == nil {
-		delete(v.Cards[id], name)
-	} else {
-		v.Cards[id][name] = val
+// field sets one field of a card; nil clears it.
+func (v *roomView) field(id, name string, val any) error {
+	card := v.Cards[id]
+	if card == nil {
+		return fmt.Errorf("field %s of card %q, which the view does not have", name, id)
 	}
+	if val == nil {
+		delete(card, name)
+	} else {
+		card[name] = val
+	}
+	return nil
 }
 
 func (v *roomView) find(match func(id string, m map[string]any) bool) string {
@@ -425,7 +452,9 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 			}
 			val = by
 		}
-		v.field(public[card], name, val)
+		if err := v.field(public[card], name, val); err != nil {
+			t.Fatalf("the ledger sets a %v", err)
+		}
 	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, ledgerLineMaxBytes)
@@ -460,7 +489,11 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 			if !ok {
 				id = body["id"].(string) // written by the agent
 			}
-			v.message(id, body["text"].(string), body["ts"], body["rev"], body["files"])
+			from := body["kind"] // the agent's and the worker's lines have one
+			if from == nil {
+				from = body["by"]
+			}
+			v.message(id, body["text"].(string), from, body["ts"], body["rev"], body["files"])
 		case room.KindItemCreate:
 			card := body["id"].(string)
 			var ok bool
@@ -530,17 +563,30 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		t.Fatalf("A's binding in B's hands = %v, %v", out, err)
 	}
 
-	// A posts and the agent answers. B is in a held read from before the post.
+	// A posts and the agent answers. B is in a held read from before the post,
+	// and it is the post that ends it, not the end of the hold.
 	const question = "how many of us are here?"
 	answer := func(v *roomView) string {
 		return v.find(func(_ string, m map[string]any) bool {
 			return m["text"] != question && strings.Contains(m["text"].(string), question)
 		})
 	}
-	held := make(chan error, 1)
+	const hold = time.Duration(stageEventsWaitMaxS * float64(time.Second))
+	holding, held := make(chan struct{}), make(chan error, 1)
+	var woken time.Time
 	go func() {
-		held <- b.follow(50, func(v *roomView) bool { return v.hasText(question) && answer(v) != "" })
+		err := b.heldPage(50, sync.OnceFunc(func() { close(holding) }))
+		if woken = time.Now(); err == nil {
+			err = b.follow(50, func(v *roomView) bool { return v.hasText(question) && answer(v) != "" })
+		}
+		held <- err
 	}()
+	select {
+	case <-holding:
+	case err := <-held:
+		t.Fatalf("B's read ended before anything was posted: %v", err)
+	}
+	posting := time.Now()
 	asked, run, err := a.post(question, "reply")
 	if err != nil || run == "" {
 		t.Fatalf("post = %q %q %v", asked, run, err)
@@ -549,23 +595,37 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	if err := <-held; err != nil {
 		t.Fatal(err)
 	}
+	if took := woken.Sub(posting); took > hold/2 {
+		t.Fatalf("B's held read ended %v after the post, so the post did not wake it (it holds for %v)", took, hold)
+	}
 	a.catchUp(t, 50) // done means that the answer is in the room
 	if !a.view.has(asked) || answer(a.view) == "" || answer(a.view) != answer(b.view) {
 		t.Fatalf("after done, A has %v, B has %v", a.view.Messages, b.view.Messages)
+	}
+	// Both doors' seats are called claude-web, and the agent cog.
+	for _, c := range []*roomClient{a, b} {
+		if q, r := c.view.Messages[asked]["from"], c.view.Messages[answer(c.view)]["from"]; q != "claude-web" || r != "cog" {
+			t.Errorf("%s has the question from %v and the answer from %v", c.name, q, r)
+		}
 	}
 
 	// Both write the board from the same revision: one is refused as stale
 	// and gets through on the revision the refusal names.
 	type wrote struct {
-		id  string
-		err error
+		id      string
+		retries int
+		err     error
 	}
-	cards := map[string]string{}
+	boardRev := func(c *roomClient) any {
+		t.Helper()
+		return c.must(t, "read_board", map[string]any{})["board_rev"]
+	}
+	cards, firstRev, refused := map[string]string{}, boardRev(a), 0
 	results := map[*roomClient]chan wrote{a: make(chan wrote, 1), b: make(chan wrote, 1)}
 	for c, ch := range results {
 		go func() {
-			id, _, err := c.writeBoard(map[string]any{"op": "add", "section": "tasks", "text": "card of " + c.name})
-			ch <- wrote{id, err}
+			id, retries, err := c.writeBoard(firstRev, map[string]any{"op": "add", "section": "tasks", "text": "card of " + c.name})
+			ch <- wrote{id, retries, err}
 		}()
 	}
 	for c, ch := range results {
@@ -574,6 +634,37 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 			t.Fatal(w.err)
 		}
 		cards[c.name] = w.id
+		refused += w.retries
+	}
+	if refused != 1 {
+		t.Errorf("two writes from one board_rev had %d refusals, want 1", refused)
+	}
+	// boardShows requires each card, by whoever added it, to have these values
+	// (nil: to be gone) in what each client followed, in what it reads with
+	// read_board, by page and by id, and in the ledger.
+	boardShows := func(when string, want map[string]map[string]any) {
+		t.Helper()
+		places := map[string]map[string]map[string]any{"the ledger": ledgerRoomView(t, root, roomID).Cards}
+		for _, c := range []*roomClient{a, b} {
+			places[c.name+"'s view"], places[c.name+"'s read_board"] = c.view.Cards, c.board(t)
+		}
+		for owner, fields := range want {
+			id := cards[owner]
+			for place, shown := range places {
+				if card, ok := shown[id]; ok != (fields != nil) {
+					t.Errorf("%s: %s has the card of %s: %v, want %v", when, place, owner, ok, fields != nil)
+				} else {
+					for name, val := range fields {
+						if card[name] != val {
+							t.Errorf("%s: in %s the card of %s has %s %v, want %v", when, place, owner, name, card[name], val)
+						}
+					}
+				}
+			}
+			if out, err := b.try("read_board", map[string]any{"item_id": id}); err != nil || (out["error"] == nil) != (fields != nil) {
+				t.Errorf("%s: read_board of the card of %s = %v, %v", when, owner, out, err)
+			}
+		}
 	}
 	// Each changes the other's card.
 	for _, change := range []struct {
@@ -584,10 +675,30 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		{b, map[string]any{"op": "set", "item_id": cards[a.name], "text": "reworded by client B"}},
 		{b, map[string]any{"op": "done", "item_id": cards[b.name]}},
 	} {
-		if _, _, err := change.c.writeBoard(change.args); err != nil {
-			t.Fatal(err)
+		if _, retries, err := change.c.writeBoard(boardRev(change.c), change.args); err != nil || retries != 0 {
+			t.Fatalf("write_board %v: %d refusals, %v", change.args, retries, err)
 		}
 	}
+	for _, c := range []*roomClient{a, b} {
+		c.catchUp(t, 50)
+	}
+	edited := map[string]map[string]any{
+		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued"},
+		b.name: {"section": "tasks", "text": "card of client B", "state": "done"},
+	}
+	boardShows("after the edits", edited)
+
+	// A write decided on a board that has moved on writes nothing, and says
+	// where the board is now.
+	now := boardRev(a)
+	out, err := a.try("write_board", map[string]any{"op": "set", "item_id": cards[a.name], "text": "decided on an old board", "board_rev": firstRev})
+	if err != nil || out["error"] == nil || out["retryable"] != true || out["board_rev"] != now || now == firstRev {
+		t.Errorf("a write on board_rev %v with the board at %v = %v, %v", firstRev, now, out, err)
+	}
+	if rev := boardRev(b); rev != now {
+		t.Errorf("the refused write moved the board from %v to %v", now, rev)
+	}
+	boardShows("after the refused write", edited)
 
 	// A file goes by digest: A uploads, B hears of it, lists it and fetches it.
 	content := make([]byte, 70_000)
@@ -619,13 +730,13 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	// B delegates; the report reaches A as a line, and the card is closed.
 	task := b.must(t, "delegate_task", map[string]any{"task": "count the lines", "title": "count lines"})
 	b.awaitDone(t, task["run_id"].(string))
-	report := func(v *roomView) bool {
+	report := func(v *roomView) string {
 		return v.find(func(_ string, m map[string]any) bool {
 			return strings.HasPrefix(m["text"].(string), "Worker report: run "+task["run_id"].(string))
-		}) != ""
+		})
 	}
 	a.catchUp(t, 50)
-	if !report(a.view) || a.view.Cards[task["card_id"].(string)]["state"] != "done" {
+	if id := report(a.view); id == "" || a.view.Messages[id]["from"] != "work" || a.view.Cards[task["card_id"].(string)]["state"] != "done" {
 		t.Fatalf("after the run was done, A has lines %v and cards %v", a.view.Messages, a.view.Cards)
 	}
 
@@ -713,12 +824,17 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		{"op": "add", "section": "questions", "text": "who restarts the kernel?"},
 		{"op": "remove", "item_id": cards[a.name]},
 	} {
-		if _, _, err := b.writeBoard(args); err != nil {
+		if _, _, err := b.writeBoard(boardRev(b), args); err != nil {
 			t.Fatal(err)
 		}
 	}
 	say("last words", "none")
 
+	for _, c := range []*roomClient{a, b} {
+		if err := c.sess.Close(); err != nil {
+			t.Fatalf("%s: close: %v", c.name, err)
+		}
+	}
 	k.stop()
 	k = bootTwoClientsKernel(t, root, false)
 	for _, c := range []*roomClient{a, b} {
@@ -740,14 +856,21 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		if !c.view.has(missed...) {
 			t.Errorf("%s has not all of %v", c.name, missed)
 		}
-		// By stage_sync's own cursor: the lines among them.
+		// By stage_sync's own cursor: the lines among them, oldest first, a
+		// page at a time while there are more.
 		var got []string
-		for _, m := range c.must(t, "stage_sync", map[string]any{"cursor": left[c].sync, "limit": 50})["inbox"].([]any) {
-			got = append(got, m.(map[string]any)["id"].(string))
+		for cur, more := left[c].sync, true; more; {
+			out := c.must(t, "stage_sync", map[string]any{"cursor": cur, "limit": 2})
+			for _, m := range out["inbox"].([]any) {
+				got = append(got, m.(map[string]any)["id"].(string))
+			}
+			cur, more = out["cursor"], out["more"].(bool)
 		}
 		if want := ledger.Order[slices.Index(ledger.Order, missed[0]):]; !slices.Equal(got, want) {
 			t.Errorf("%s: stage_sync from the old cursor = %v, want %v", c.name, got, want)
 		}
 	}
+	edited[a.name] = nil
+	boardShows("after the restart", edited)
 	replay("after the restart")
 }

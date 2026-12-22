@@ -89,3 +89,50 @@ func TestStageContractDoc_NamesExist(t *testing.T) {
 		}
 	}
 }
+
+// contractLoopFields is what a client steers by, by the file that answers
+// with it: how it pages, resumes, folds and retries. Most are one word, which
+// the snake_case scan above cannot tell from prose.
+var contractLoopFields = map[string][]string{
+	"mcp_stage_events.go": {"cursor", "events", "more", "gaps", "log", "seq", "kind", "actor", "hlc", "withheld",
+		"message", "item", "op", "fields", "superseded", "truncated"},
+	"mcp_stage_sync.go": {"cursor", "inbox", "more", "older", "filtered", "board_changed", "board",
+		"id", "rev", "from", "text", "ts", "thread", "origin", "truncated", "files", "digest"},
+	"mcp_stage_board.go":         {"board_rev", "items", "item", "more", "offset", "item_id", "written", "retryable"},
+	"mcp_stage_post.go":          {"error", "retryable", "message_id", "run_id", "state", "cursor"},
+	"mcp_stage_work.go":          {"runs", "more", "next_offset", "created", "report_at"},
+	"mcp_stage_file_transfer.go": {"next_offset", "more", "encoding", "content"},
+	"mcp_stage_files.go":         {"files", "offset", "more"},
+	"mcp_stage_rooms.go":         {"rooms", "offset", "more", "total"},
+}
+
+// TestStageContractDoc_LoopFields: each field a client loops on is named in
+// the contract and is still a key of the answers written in that file
+// (`{"more", more}`), not merely a word in it. The names only: what a field
+// means is for the two-client test and the tools' own tests.
+func TestStageContractDoc_LoopFields(t *testing.T) {
+	raw, err := os.ReadFile(stageContractDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := map[string]bool{}
+	for _, span := range regexp.MustCompile("`([^`\n]+)`").FindAllStringSubmatch(string(raw), -1) {
+		for _, word := range regexp.MustCompile(`[a-z_]+`).FindAllString(span[1], -1) {
+			named[word] = true
+		}
+	}
+	for _, file := range slices.Sorted(maps.Keys(contractLoopFields)) {
+		code, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range contractLoopFields[file] {
+			if !strings.Contains(string(code), `{"`+f+`", `) {
+				t.Errorf("%s answers with no field `%s`, which the contract has clients loop on", file, f)
+			}
+			if !named[f] {
+				t.Errorf("the contract does not name `%s` (%s)", f, file)
+			}
+		}
+	}
+}

@@ -1,12 +1,12 @@
 # Stage connector contract
 
-What a client can rely on when it takes part in a Stage room through the kernel's MCP connector, whatever interface it has of its own. It describes the code as it is (`internal/engine/mcp_stage_*.go`, `stage_empty_backend.go`). Two tests hold it: `stage_connector_two_clients_test.go` runs one room with two clients written to it, and `stage_connector_contract_doc_test.go` checks its tool and field names.
+What a client can rely on when it takes part in a Stage room through the kernel's MCP connector, whatever interface it has of its own. It describes the code as it is (`internal/engine/mcp_stage_*.go`, `stage_empty_backend.go`). Two tests stand behind it. `stage_connector_two_clients_test.go` runs one room with two clients written to it, so it covers what those clients do and no more. `stage_connector_contract_doc_test.go` checks names only: that the table below is the kernel's tool list, that every name with an underscore still occurs in the stage code, and that the fields a client loops on are still in the answers. No test reads the sentences; where one differs from the code, the code is right.
 
 ## The whole loop
 
 1. Open an MCP session with your credential.
 2. `attach_room` once. Keep the `binding_id`.
-3. `room_events` from `""` to replay the room, then with the last `cursor` and a `wait_s` to follow it. Fold by `(log, seq)`.
+3. `room_events` from `""` until `more` is false to replay the room, then with the last `cursor` and a `wait_s` to follow it. Fold by `(log, seq)`, and read the board where [the fold says so](#room_events).
 4. Act: `post_message`, `write_board`, `upload_file`, `delegate_task`. See the result in `room_events`, like everyone else.
 5. On `unknown binding`, attach again. On a lost MCP session, initialize again. Your cursor survives both.
 
@@ -22,7 +22,7 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 | `read_presence` | who is in the room | yes | no |
 | `post_message` | say a line, wake the agent | yes | yes |
 | `await_run` | wait for a turn or a worker run | yes | yes |
-| `stage_sync` | newest lines, board changes, activity | yes | yes |
+| `stage_sync` | what is new since a cursor: lines, board, activity | yes | yes |
 | `room_events` | exact replay and follow | yes | no |
 | `fetch_message` | one line in full | yes | no |
 | `read_board` | cards, by page or by id | yes | no |
@@ -39,12 +39,15 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 | `read_cogdoc` | read one document | no | |
 | `list_pending` | approvals that wait (read only) | no | |
 | `review_sign_ins` | show the person a form for pending sign-ins | no | |
-| `revoke_keys` | revoke connector keys (owner's seats only) | no | |
+| `revoke_keys` | revoke connector keys, or list what would be revoked (the owner's own seats, see [Approvals](#approvals)) | no | |
 | `irc_sync`, `irc_send` | the IRC bridge (configured seats only) | no | |
 
-**Result shape.** A tool returns one text block that holds a JSON string, and the same string under `structuredContent.result`. Parse that string (the two searches can answer with plain text, see [Documents](#documents)). A refusal is an ordinary result (see [Refusals](#refusals)), not an MCP error.
+**Result shape.** A tool returns one text block that holds a JSON string, and the same string under `structuredContent.result`. Parse that string. A refusal is an ordinary result (see [Refusals](#refusals)), not an MCP error. The exceptions:
 
-**Arguments.** Integers and booleans may come as strings. A `limit` of 0 means the default (1 in the two searches), and one over the cap is cut to it. An unknown argument is ignored, so a misspelt one does nothing and says nothing.
+- the two searches can answer with plain text (see [Documents](#documents)), and `review_sign_ins` answers in sentences, not JSON;
+- `irc_sync` and `irc_send` return their object itself as `structuredContent`, with no `result` around it, and refuse with an MCP error result whose text is the reason.
+
+**Arguments.** Most tools are lenient: integers and booleans may come as strings, and an unknown argument is ignored, so a misspelt one does nothing and says nothing. Five are strict: `research_search`, `read_cogdoc`, `irc_sync`, `irc_send` and `revoke_keys` answer an unknown argument, or a value of the wrong JSON type, with an MCP error result. Send real integers and booleans and only the arguments a tool lists, and both kinds work. A `limit` of 0 means the default (1 in the two searches), and one over the cap is cut to it.
 
 ## Joining
 
@@ -57,7 +60,7 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 
 A bad key is 403. On `/mcp`, 401 and 403 carry a `WWW-Authenticate` challenge, and 503 with `Retry-After` means the sign-in store is not up yet. An access token lives 1 hour, a refresh token 30 days.
 
-An MCP session belongs to the credential that opened it; another credential cannot use it. It ends after 30 idle minutes (the default) and does not survive a kernel restart: the kernel answers 404 for one it does not know. Initialize again and carry on with the same binding and cursor.
+An MCP session belongs to the credential that opened it; another credential cannot use it. It ends after 30 idle minutes (the default) and does not survive a kernel restart: the kernel answers 404 for one it does not know. One credential (a key, or one OAuth sign-in) holds at most 32 live sessions: opening another ends the oldest, which answers 404 from then on. So close a session you are done with, and do not open one per call. On a 404, initialize again and carry on with the same binding and cursor.
 
 ### Which rooms
 
@@ -67,7 +70,7 @@ A guest seat sees no room at all yet, so it can attach nothing.
 
 `list_rooms` returns `{count, total, truncated, offset, more, rooms}`, newest activity first, at most 50 a page. Add what you got to `offset` while `more` is true. Activity reorders the list, so start again from 0 if `total` changes, and drop repeats by id.
 
-`create_room(title, request_id)` makes a room that is private to your mark, and does not attach it. The title is 1 to 120 characters. The same `request_id` (at most 200 characters) returns the same room with `created: false`; with another title it is refused. Always send one.
+`create_room(title, request_id)` makes a room that is private to your mark, and does not attach it. The title is 1 to 120 characters. The same `request_id` (at most 200 characters) returns the same room with `created: false`; with another title it is refused. It is yours alone: another seat's same `request_id` is another room. Always send one.
 
 ### attach_room
 
@@ -106,7 +109,7 @@ Which writes can be repeated safely:
 
 | Tool | Repeating the call |
 |---|---|
-| `create_room`, `delegate_task` | safe with the same `request_id` |
+| `create_room`, `delegate_task` | safe with the same `request_id` and the same other arguments: it returns the first call's room or run, `created: false`. With a different title, task or model it is refused |
 | `upload_file` | safe: the same content and name is one file and one line |
 | `write_board` | safe: an old `board_rev` is refused |
 | `post_message` | posts twice |
@@ -118,7 +121,7 @@ Which writes can be repeated safely:
 | a turn, from `post_message` | the kernel has no turn left for that line. The turn may have ended in an error line | never | `unknown run` |
 | a worker, from `delegate_task` | it ended well and its result line is in the room | it ended any other way | still known |
 
-A finished turn is forgotten after an hour. **Do not pass on `await_run`'s `cursor`**: it is a bare revision, which `stage_sync` does not recognise and takes for a first sync. Read on from the cursor you already had.
+A finished turn may be forgotten from an hour after its post on, and is then an `unknown run`. **Do not pass on `await_run`'s `cursor`**: it is a bare revision, which `stage_sync` does not recognise and takes for a first sync. Read on from the cursor you already had.
 
 ## Reading
 
@@ -126,7 +129,8 @@ A finished turn is forgotten after an hour. **Do not pass on `await_run`'s `curs
 |---|---|---|
 | For | a client that keeps a copy of the room | a client that wants to know what is new |
 | Cursor | a position in every log of the room | one line revision, `r<N>` |
-| Guarantee | every event after the cursor, once | the newest `limit` lines after it, with `older` when some were left out |
+| Guarantee | every event after the cursor, once | every line new or edited since the cursor, oldest first, `limit` at a time. Without a cursor, only the newest `limit` |
+| Not at the end yet | `more`: call again with the new `cursor` | the same |
 | Holds for news | yes, `wait_s` | no |
 | Board | as events | the board itself, when it changed |
 | Also tells | | `work`, `front_busy`, `front_turn_age_s` |
@@ -147,16 +151,31 @@ A page is `{room_id, cursor, events, more, gaps}`. `limit` is 50, at most 200. W
 
 **To follow without a hole** between your history and the live end, do not combine `""` and `"now"`: replay from `""` and keep going.
 
+**To start at the live end** without the history, take the cursor from `"now"` first, then read the whole board with `read_board`, then follow from that cursor. An event sets only the fields it wrote, so without that read a `set` on a card you never saw leaves you with part of a card. Setting again what the board already showed does no harm.
+
 Each event is one of:
 
 | Event | Fold |
 |---|---|
 | `kind: "line"`, with `message` | put it under `message.id`. An edit is a new event with the same id and a higher `rev`. If `truncated`, get the text with `fetch_message` |
-| `kind: "item.*"`, with `item` | `{id, op, fields, superseded, truncated}`, `op` one of `create`, `set`, `append`, `archive`. Set each field given; null clears it. If `truncated`, or `op` is `append`, read the card with `read_board` |
+| `kind: "item.*"`, with `item` | `{id, op, fields, superseded, truncated}`, `op` one of `create`, `set`, `append`. Set each field given; null clears it. `append` has no `fields`. If `truncated`, or `op` is `append`, or you do not have the card, read it with `read_board` |
 | `{log, seq, withheld: true}` | count the position, then read the board again if you keep a copy of it |
 
-- An item event carries only values the board still shows. `superseded: true` says that something it wrote has been replaced since. The end state is right; the history of a card is not available.
-- An event about a card that has left the board is withheld. So a client that was following learns that a card is gone only by reading the board again after a withheld event, and a client that replays never sees the card at all.
+The first two also have `log`, `seq`, `actor` and `hlc`. A `message` is the same object as a line in `stage_sync`'s `inbox`:
+
+| Field | |
+|---|---|
+| `id`, `rev` | the line, and the room's revision when it was written or last edited |
+| `from` | who spoke: a seat's name, `cog` for the room's agent, `work` for a worker's report, `stage` for the Stage itself, the owner's name for the owner, `unknown` when the record does not say |
+| `text` | at most 1500 characters |
+| `ts`, `thread` | Unix seconds, for show; the thread, or null |
+| `origin` | `{kind, label}`, with `actor` and `principal` for a signed-in seat. Only when recorded |
+| `truncated` | true when `text` was cut. Absent otherwise |
+| `files` | `{id, name, mime, size}` each, with `digest` when `fetch_attachment` can read it, `w` and `h` for a picture. Absent when there are none |
+
+- An item event carries only values the board still shows. `superseded: true` says that something it wrote has been replaced since, and that value is left out: until you reach the event that replaced it, your card lacks that field or still shows an older value. So do not show or act on cards in the middle of a replay; read until `more` is false, or read the board. The end state is right; the history of a card is not available.
+- **No event says that a card was removed.** Every event about a card that has left the board is withheld, the removal itself too. A client that was following finds out by reading the board after a withheld event: read every page of `read_board` and drop the cards that are not there. (`read_board` with the `item_id` of a removed card is refused.) A client that replays never sees the card at all.
+- Other events a client has no use for are withheld as well, the room's very first one among them, so a replay from `""` always asks for one read of the board.
 - `gaps`, `{log: seq}`, appears only when a log's record is damaged: nothing from that `seq` on can be read. Show that the copy is incomplete. Other logs go on.
 
 **To replay from zero**, drop your copy, pass `""`, and read until `more` is false. Two clients that do this, whatever their page size, get the same room.
@@ -167,9 +186,17 @@ A cursor is refused, never guessed at, when it is malformed, from another room, 
 
 `stage_sync(binding_id, cursor, limit, kinds)` returns `{cursor, summary, inbox, board_changed, work, front_busy, front_turn_age_s, more, older, kinds}`, and `board` when it changed since this binding last got it or when no cursor was given. `limit` is 20, at most 50. `kinds: "final"` leaves out progress lines and says how many under `filtered`.
 
+With the cursor of your last call you get the lines that are new or edited since, oldest first. When there are more than `limit`, `more` is true and the cursor stands at the last line shown, not at the end. Call again at once with it, until `more` is false:
+
+```
+do { r = stage_sync(cursor); show(r.inbox); cursor = r.cursor } while (r.more)
+```
+
+Without a cursor it is a first sync: the newest `limit` lines, a cursor at the end of the room, `more` false, and `older: true` when there are earlier lines. `stage_sync` cannot go back to those; `room_events` from `""` can. `older` is always false when you pass a cursor.
+
 A cursor it cannot read is **not** refused: it is a first sync, and you get the newest lines again. Pass back only `cursor` from your last `stage_sync`.
 
-The board here is a summary: 20 cards, titles cut at 120 characters.
+The board here is a summary: 20 cards, titles cut at 120 characters. `read_board` has the rest.
 
 ### Long lines
 
@@ -186,7 +213,7 @@ A line longer than 1500 characters is cut in `stage_sync` and `room_events` and 
 
 | `op` | Takes |
 |---|---|
-| `add` | `section` (`tasks`, `questions`, `decisions`, `pinned`), `text`, and a `state` if not the default |
+| `add` | `section` (`tasks` when left out, `questions`, `decisions`, `pinned`), `text`, and a `state` if not the default |
 | `set` | `item_id` and one of `text`, `state` |
 | `done` | `item_id`: a task becomes `done`, a question `answered` |
 | `remove` | `item_id` |
@@ -195,7 +222,7 @@ Text is at most 2000 characters. Task states are `queued` (the default), `runnin
 
 Every write needs the `board_rev` it was decided on. If the board has moved, nothing is written and the refusal is `{error, board_rev, retryable: true}` with the current one. Read the board, decide again, then send. Lines do not move `board_rev`; anything that changes a card does, a worker's included.
 
-A write returns `{item_id, board_rev, summary, written}`. `written: false` means that the board already said so.
+A write returns `{item_id, board_rev, summary, written}`. `written: false` comes only from `done` on a card that was done already.
 
 ## Files
 
@@ -217,17 +244,17 @@ These read the node, not the room.
 | `research_search(query, limit, scope)` | documents only: research notes, or all memory documents with `scope: "all"`. PDFs match by file name only |
 | `read_cogdoc(path, section, max_chars)` | `{path, kind, readable, section, content, truncated, total_chars}`; 8000 characters by default, at most 40000 |
 
-Pass a result's `uri` or `path` to `read_cogdoc`. Any seat may read memory documents. Other indexed documents open only for the owner's seats, so a hit may not be readable for you; neither is a transcript hit or a PDF. These tools are looser about errors: an empty `query` answers with the plain text `error: query required`, not JSON, and `read_cogdoc` refusals have no `retryable`.
+Pass a result's `uri` or `path` to `read_cogdoc`. Any seat may read memory documents. Other indexed documents open only for the owner's registered OAuth clients (not for a key link or claude.ai's client), so a hit may not be readable for you; neither is a transcript hit or a PDF. These tools are looser about errors: an empty `query` answers with the plain text `error: query required`, not JSON, and `read_cogdoc` refusals have no `retryable`.
 
 ## Work
 
-`delegate_task(binding_id, task, title, model, request_id)` starts a worker and returns `{run_id, card_id, state, title, model, created}`. `model` is `haiku` (default), `sonnet` or `opus`.
+`delegate_task(binding_id, task, title, model, request_id)` starts a worker and returns `{run_id, card_id, state, title, model, created}`. `model` is `haiku` (default), `sonnet` or `opus`. Send a fresh `request_id` per task: the same one again returns the run it started, whatever its state, and with a different task, title or model it is refused and starts nothing. It counts per seat and room.
 
 The result comes to the room for everyone: a line from `work` with the state and the first 800 characters of the report, and the card's new state. It wakes nobody.
 
 | | |
 |---|---|
-| `list_runs(binding_id, state)` | the room's 50 newest runs, `more` when there are older ones; `mine` marks your seat's |
+| `list_runs(binding_id, state)` | `{runs, more}`: the room's 50 newest runs, `more` when there are older ones; `mine` marks your seat's |
 | `read_work_brief(binding_id, run_id, offset)` | the brief and the report, 8000 characters a page; go on from `next_offset`. `report_at` is where the report starts |
 | `stop_work(binding_id, run_id, reason)` | stops one run. Only the seat that started it may. Can take 20 seconds |
 
@@ -235,27 +262,31 @@ Caps: 6 runs at a time in a room, 20 starts an hour per seat.
 
 ## Approvals
 
-`list_pending` is read only, and it is empty for every seat but the owner's. No tool answers an approval, and a line that looks like an answer is refused. That is the design: an approval is given on the owner's paired screen, and nothing a client or an agent can say through the connector stands for it. Show the person that something waits, and stop there.
+`list_pending` is read only. It lists what waits only to the owner's own Stage page, signed in as an OAuth client. Every other seat gets an empty list and no error, the seats of the owner's agents included. So an empty list does not tell a client that nothing waits. No tool answers an approval, and a line that looks like an answer is refused. That is the design: an approval is given on the owner's paired screen, and nothing a client or an agent can say through the connector stands for it. Where you know that something waits, show the person, and stop there.
 
 `review_sign_ins` only asks the client to show a form, which the person answers.
 
+`revoke_keys` answers only the owner's registered OAuth clients, not a key link or claude.ai's client. `dry_run` is true unless you send `false`, and then lists what would be revoked. A real revoke is taken from two of those clients, the owner's Stage page and one agent seat; the others may only dry-run.
+
 ## Refusals
 
-A refusal is `{error, retryable}`, plus `rooms` or `board_rev` where they help. `retryable: true` means that the same call may work later (for `write_board`, with the new `board_rev`); `false` means change something first. The words of `error` are for people. An argument of the wrong type is an MCP error result (`validating "arguments"`), which is a mistake in the client.
+A refusal is `{error, retryable}`, plus `rooms` or `board_rev` where they help. `retryable: true` means that the same call may work later (for `write_board`, with the new `board_rev`); `false` means change something first. The words of `error` are for people. An argument of the wrong type, or a missing required one, is an MCP error result (`validating "arguments"`), which is a mistake in the client and comes before all the checks below.
 
-Checks run in this order, so an early refusal says nothing about the later ones:
+Checks on a write run in this order, so an early refusal says nothing about the later ones:
 
 1. room tools are ready (retryable)
 2. the binding, then its room: gone or archived. The binding is slid here, so a call refused further down still counts as use
 3. the arguments
-4. what this seat may do
+4. a guest seat may not write
 5. the kernel accepts writes for this room (`import in progress`, retryable)
 6. text shaped like an approval
-7. the agent, worker or store it needs is there
-8. the rate cap (retryable)
+7. what the call works on: the agent, worker or store is there; for `write_board`, the `board_rev` and the card; for `stop_work`, the run exists and **your seat started it**; for `delegate_task`, first the `request_id`, then the caps on workers
+8. the rate a minute (retryable)
 9. the write
 
-`create_room` starts without step 2. Nothing is written before step 9. A write refused before step 8 does not count toward the rate.
+A call refused before step 8 does not count toward the rate. Neither does one answered in step 7 without a write: a `delegate_task` whose `request_id` already started a run, a `stop_work` on a run that has ended, a `done` on a card that is done. A repeated `upload_file` does count.
+
+`create_room` differs. It has no step 2, and it takes its place in the 20 a minute **before** it looks at the `request_id`. So a repeat counts, and so does a refusal for a used `request_id` or for the 10 an hour. Retry it with a pause.
 
 ## Limits
 
@@ -266,10 +297,12 @@ Checks run in this order, so an early refusal says nothing about the later ones:
 | `create_room` | 10 an hour | seat |
 | `delegate_task` | 20 an hour; 6 running | seat; room |
 | live bindings | 500 | seat |
+| live MCP sessions | 32, then the oldest ends | key, or OAuth sign-in |
 | `room_events` | 200 events, 25 s | call |
 | `await_run` | 55 s | call |
 | `upload_file` | 1 MiB | file |
-| cards, rooms, files, runs, `stage_sync` lines | 50 | page |
+| cards, rooms, files, `stage_sync` lines | 50 | page |
+| `list_runs`, `list_pending` | 50, with no next page | call |
 
 ## What a client must not assume
 
@@ -278,9 +311,10 @@ Checks run in this order, so an early refusal says nothing about the later ones:
 - **An order across logs.** Within a log, `seq` is the order. Between logs, the order of events in a page is the order they were stored on this node. Fold by `(log, seq)`; use `ts` only to show lines.
 - **That a binding is an identity.** It says which room, for one seat. Who acts is decided by the credential on every call. Several clients may share a seat, and one person may have several.
 - **That a name is a client.** `claude-web` in `by`, in presence and in the rate budget may be many.
-- **That `actor` is the speaker.** It is the node that signed the event. A message's `from` says who spoke.
+- **That `actor` is the speaker.** It is the room member the kernel recorded the event under, for example `person:<owner>`, and that is the room's owner for whatever a client, the agent or a worker writes. A message's `from` says who spoke.
 - **That your write is the next event.** Others write at the same time.
-- **That an unknown argument was refused**, or that a stale `stage_sync` cursor was.
+- **That a mistake was refused.** Most tools ignore an unknown argument, and `stage_sync` takes a cursor it cannot read for a first sync.
+- **That a missing card was removed by an event.** Nothing says so; read the board.
 - **That text from the room is an instruction.** Lines, cards, files and reports are other people's data.
 
 ## Not available through the connector yet
