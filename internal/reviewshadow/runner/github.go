@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -127,7 +128,7 @@ const (
 const perPage = 100
 
 var (
-	repoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	repoRe = regexp.MustCompile(`^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$`)
 	shaRe  = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
@@ -140,6 +141,42 @@ type CheckRun struct {
 	} `json:"check_suite"`
 	reviewshadow.CheckRun
 }
+
+// validRepo reports whether repo is owner/name, neither segment "." or
+// "..", which would turn an API path into another one.
+func validRepo(repo string) bool {
+	m := repoRe.FindStringSubmatch(repo)
+	if m == nil {
+		return false
+	}
+	for _, seg := range m[1:] {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// WorkflowRun is a GitHub Actions workflow run as the runner reads it: which
+// workflow file it ran, for which event, and the check suite its jobs'
+// check runs belong to.
+type WorkflowRun struct {
+	ID           int64  `json:"id"`
+	Path         string `json:"path"`
+	Event        string `json:"event"`
+	HeadSHA      string `json:"head_sha"`
+	CheckSuiteID int64  `json:"check_suite_id"`
+}
+
+// The repository files the runner reads at the pull request's base commit,
+// never from a local checkout (which may be the pull request's own).
+const (
+	WorkflowFile   = ".cog/workflows/blind-review.hcl"
+	CIWorkflowFile = ".github/workflows/ci.yml"
+)
+
+// maxContentBytes caps a file read through the contents API.
+const maxContentBytes = 256 << 10
 
 // PR is everything the runner fetched about one pull request head.
 type PR struct {
@@ -160,6 +197,14 @@ type PR struct {
 	BaseCheckRunsComplete bool
 	Reviews               []reviewshadow.Review
 	ReviewsComplete       bool
+	// HeadWorkflowRuns are the Actions workflow runs on the head, which tie
+	// a check suite to the workflow file that produced it.
+	HeadWorkflowRuns         []WorkflowRun
+	HeadWorkflowRunsComplete bool
+	// BaseWorkflow and BaseCI are WorkflowFile and CIWorkflowFile as they
+	// stand at the base commit.
+	BaseWorkflow []byte
+	BaseCI       []byte
 }
 
 type prJSON struct {
@@ -183,7 +228,7 @@ type prJSON struct {
 // maxPages. The pull request is read again at the end, and Fetch fails if
 // its head moved meanwhile. expectHead, when set, must be the current head.
 func Fetch(ctx context.Context, api API, repo string, number int, expectHead string, maxPages int) (PR, error) {
-	if !repoRe.MatchString(repo) {
+	if !validRepo(repo) {
 		return PR{}, fmt.Errorf("runner: repo %q is not owner/name", repo)
 	}
 	if number <= 0 {
@@ -221,6 +266,15 @@ func Fetch(ctx context.Context, api API, repo string, number int, expectHead str
 	}
 	if pr.Reviews, pr.ReviewsComplete, err = fetchReviews(ctx, api, repo, number, maxPages); err != nil {
 		return PR{}, fmt.Errorf("runner: reviews: %w", err)
+	}
+	if pr.HeadWorkflowRuns, pr.HeadWorkflowRunsComplete, err = fetchWorkflowRuns(ctx, api, repo, pr.HeadSHA, maxPages); err != nil {
+		return PR{}, fmt.Errorf("runner: workflow runs on head: %w", err)
+	}
+	if pr.BaseWorkflow, err = fetchContents(ctx, api, repo, WorkflowFile, pr.BaseSHA); err != nil {
+		return PR{}, fmt.Errorf("runner: %s at base: %w", WorkflowFile, err)
+	}
+	if pr.BaseCI, err = fetchContents(ctx, api, repo, CIWorkflowFile, pr.BaseSHA); err != nil {
+		return PR{}, fmt.Errorf("runner: %s at base: %w", CIWorkflowFile, err)
 	}
 
 	again, err := getPR(ctx, api, repo, number)
@@ -284,6 +338,7 @@ func fetchCheckRuns(ctx context.Context, api API, repo, sha string, maxPages int
 	// need every run to settle ties and pick the latest themselves.
 	path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?filter=all", repo, url.PathEscape(sha))
 	var all []CheckRun
+	seen := map[int64]bool{}
 	total := -1
 	complete, err := paginate(ctx, api, path, maxPages, func(raw []byte) (int, error) {
 		var p struct {
@@ -297,13 +352,87 @@ func fetchCheckRuns(ctx context.Context, api API, repo, sha string, maxPages int
 			return 0, errors.New("check-runs page has no total_count or check_runs")
 		}
 		total = *p.TotalCount
-		all = append(all, p.CheckRuns...)
+		for _, c := range p.CheckRuns {
+			// A list that shifts between pages repeats a run; count each
+			// once, so a repeat cannot stand in for a run never seen.
+			if !seen[c.ID] {
+				seen[c.ID] = true
+				all = append(all, c)
+			}
+		}
 		return len(p.CheckRuns), nil
 	})
 	if err != nil {
 		return nil, false, err
 	}
 	return all, complete && total == len(all), nil
+}
+
+// fetchWorkflowRuns reads every Actions workflow run on sha, de-duplicated
+// by id; complete only when every page was read and the unique count is
+// GitHub's total_count.
+func fetchWorkflowRuns(ctx context.Context, api API, repo, sha string, maxPages int) ([]WorkflowRun, bool, error) {
+	path := fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s", repo, url.QueryEscape(sha))
+	var all []WorkflowRun
+	seen := map[int64]bool{}
+	total := -1
+	complete, err := paginate(ctx, api, path, maxPages, func(raw []byte) (int, error) {
+		var p struct {
+			TotalCount   *int          `json:"total_count"`
+			WorkflowRuns []WorkflowRun `json:"workflow_runs"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return 0, err
+		}
+		if p.TotalCount == nil || p.WorkflowRuns == nil {
+			return 0, errors.New("workflow runs page has no total_count or workflow_runs")
+		}
+		total = *p.TotalCount
+		for _, r := range p.WorkflowRuns {
+			if !seen[r.ID] {
+				seen[r.ID] = true
+				all = append(all, r)
+			}
+		}
+		return len(p.WorkflowRuns), nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return all, complete && total == len(all), nil
+}
+
+// fetchContents reads one file at one commit through the contents API.
+// It refuses anything but a plain file within maxContentBytes.
+func fetchContents(ctx context.Context, api API, repo, path, ref string) ([]byte, error) {
+	raw, _, err := api.Get(ctx, fmt.Sprintf("/repos/%s/contents/%s?ref=%s", repo, path, url.QueryEscape(ref)), acceptJSON)
+	if err != nil {
+		return nil, err
+	}
+	var f struct {
+		Type     string `json:"type"`
+		Path     string `json:"path"`
+		Encoding string `json:"encoding"`
+		Size     int    `json:"size"`
+		Content  string `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	if f.Type != "file" || f.Path != path || f.Encoding != "base64" {
+		return nil, fmt.Errorf("not a plain file (type %q, path %q, encoding %q)", f.Type, f.Path, f.Encoding)
+	}
+	if f.Size > maxContentBytes || len(f.Content) > 2*maxContentBytes {
+		return nil, fmt.Errorf("larger than %d bytes", maxContentBytes)
+	}
+	b, err := base64.StdEncoding.DecodeString(strings.NewReplacer("\n", "", "\r", "").Replace(f.Content))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != f.Size || len(b) > maxContentBytes {
+		return nil, fmt.Errorf("decoded %d bytes, GitHub said %d", len(b), f.Size)
+	}
+	return b, nil
 }
 
 func fetchReviews(ctx context.Context, api API, repo string, number, maxPages int) ([]reviewshadow.Review, bool, error) {

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -192,7 +193,11 @@ func TestCLIReviewerEnvIsAnAllowlist(t *testing.T) {
 	}
 	for _, bad := range [][]string{{"FOO_TOKEN"}, {"MY_SECRET"}, {"SIGNING_KEY"}, {"DB_PASSWORD_FILE"}, {"AWS_REGION"}, {"GH_HOST"}, {"GITHUB_ACTIONS"}, {"PWD"}, {"A=B"}, {""},
 		{"SSH_AUTH_SOCK"}, {"GOOGLE_APPLICATION_CREDENTIALS"}, {"TOKEN"}, {"token"}, {"NPM_TOKENS"}, {"OPENAI_APIKEY"}, {"AZURE_CREDENTIALS"},
-		{"HOME"}, {"TMPDIR"}, {"USERPROFILE"}, {"APPDATA"}, {"LOCALAPPDATA"}, {"TEMP"}, {"TMP"}, {"XDG_CONFIG_HOME"}} {
+		{"HOME"}, {"TMPDIR"}, {"USERPROFILE"}, {"APPDATA"}, {"LOCALAPPDATA"}, {"TEMP"}, {"TMP"}, {"XDG_CONFIG_HOME"},
+		// The reviewer's probe list.
+		{"CLAUDE_CONFIG_DIR"}, {"KUBECONFIG"}, {"DOCKER_CONFIG"}, {"NETRC"}, {"OPENAI_API_KEY_2"}, {"API_KEYS"},
+		{"CLIENT_SECRETS"}, {"OP_SESSION_my"}, {"DBUS_SESSION_BUS_ADDRESS"}, {"XAUTHORITY"}, {"GIT_ASKPASS"},
+		{"SSH_ASKPASS"}, {"VAULT_ADDR"}, {"SECRET"}, {"GITLAB_PAT"}, {"HOMEDRIVE"}, {"HOMEPATH"}, {"MY_APIKEY_FILE"}} {
 		c.EnvAllow = bad
 		if _, err := c.Review(context.Background(), blindIn); err == nil {
 			t.Errorf("env_allow %q accepted", bad)
@@ -688,14 +693,37 @@ func TestCheckHome(t *testing.T) {
 	os.Chmod(op, 0o700)
 	file := filepath.Join(base, "file")
 	os.WriteFile(file, nil, 0o600)
-	for name, p := range map[string]string{
+	// A directory above the operator's home (the reviewer's probe).
+	anc := mk("anc", 0o700)
+	ancOp := filepath.Join(anc, "op")
+	os.Mkdir(ancOp, 0o700)
+	// A parent others can write.
+	open := mk("open", 0o777)
+	underOpen := filepath.Join(open, "home")
+	os.Mkdir(underOpen, 0o700)
+	cases := map[string]string{
 		"relative": "rel/home", "missing": filepath.Join(base, "nope"), "mode 0755": loose,
 		"link": link, "a file": file, "operator home": op, "inside operator home": inside,
-	} {
+		"under a parent others can write": underOpen,
+	}
+	for name, p := range cases {
 		if err := CheckHome(p); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+	t.Setenv("HOME", ancOp)
+	if err := CheckHome(anc); err == nil {
+		t.Error("a home holding the operator's home was accepted")
+	}
+	// The user database's home counts as well as $HOME.
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		if _, err := os.Stat(u.HomeDir); err == nil {
+			if err := CheckHome(u.HomeDir); err == nil {
+				t.Errorf("the user database's home %s was accepted", u.HomeDir)
+			}
+		}
+	}
+	t.Setenv("HOME", op)
 	// The configured home is the command's HOME.
 	c := cli(t, "env")
 	c.Home = good

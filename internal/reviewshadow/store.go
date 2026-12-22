@@ -315,19 +315,30 @@ type DeliverDecl struct {
 // in that step's needs, every reviewer is made of known tokens, and its
 // output is this schema.
 func LoadWorkflow(path string) (WorkflowDecl, error) {
-	if err := onlyWorkflowBlocks(path); err != nil {
+	src, err := os.ReadFile(path)
+	if err != nil {
 		return WorkflowDecl{}, err
 	}
-	f, err := nodedecl.Load(path)
+	return ParseWorkflow(src, path)
+}
+
+// ParseWorkflow is LoadWorkflow on source already in hand (the runner reads
+// the declaration at the pull request's base commit, not from disk).
+// filename is used only in messages.
+func ParseWorkflow(src []byte, filename string) (WorkflowDecl, error) {
+	if err := onlyWorkflowBlocks(src, filename); err != nil {
+		return WorkflowDecl{}, err
+	}
+	f, err := nodedecl.Parse(src, filename)
 	if err != nil {
 		return WorkflowDecl{}, err
 	}
 	found := f.Root().Blocks("workflow")
 	if len(found) != 1 {
-		return WorkflowDecl{}, fmt.Errorf("%s: want exactly one workflow block, found %d", path, len(found))
+		return WorkflowDecl{}, fmt.Errorf("%s: want exactly one workflow block, found %d", filename, len(found))
 	}
 	if len(found[0].Labels) != 1 || found[0].Labels[0] != Workflow {
-		return WorkflowDecl{}, fmt.Errorf("%s: workflow block labels %q, want exactly [%q]", path, found[0].Labels, Workflow)
+		return WorkflowDecl{}, fmt.Errorf("%s: workflow block labels %q, want exactly [%q]", filename, found[0].Labels, Workflow)
 	}
 	var w WorkflowDecl
 	if err := found[0].Decode(&w); err != nil {
@@ -337,13 +348,9 @@ func LoadWorkflow(path string) (WorkflowDecl, error) {
 	return w, w.check()
 }
 
-// onlyWorkflowBlocks refuses a file whose top level holds any attribute, or
+// onlyWorkflowBlocks refuses source whose top level holds any attribute, or
 // any block that is not a workflow block.
-func onlyWorkflowBlocks(path string) error {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
+func onlyWorkflowBlocks(src []byte, path string) error {
 	f, diags := hclsyntax.ParseConfig(src, path, hcl.Pos{Line: 1, Column: 1})
 	if diags.HasErrors() {
 		return fmt.Errorf("parse %s: %s", path, diags.Error())
@@ -395,7 +402,13 @@ const blindStep = "review/ai"
 // steps it must need, every one of them.
 const combineStep = "review/combine"
 
-var combineInputs = map[string]bool{"review/mechanical": true, "review/gates": true, blindStep: true}
+var combineInputs = map[string]bool{mechanicalStep: true, gatesStep: true, blindStep: true}
+
+// The deterministic check steps; a workflow has exactly one of each.
+const (
+	mechanicalStep = "review/mechanical"
+	gatesStep      = "review/gates"
+)
 
 // knownReviewer reports whether v is one or more reviewer tokens joined by |.
 func knownReviewer(v string) bool {
@@ -538,6 +551,19 @@ func (w WorkflowDecl) check() error {
 	}
 	if blind < 2 {
 		errs = append(errs, fmt.Errorf("workflow has %d %s steps, want at least two independent blind reviews", blind, blindStep))
+	}
+	// Without its checks a workflow could approve on the reviewers alone,
+	// with no CI at all.
+	for _, u := range []string{mechanicalStep, gatesStep, combineStep} {
+		n := 0
+		for _, st := range w.Steps {
+			if st.Uses == u {
+				n++
+			}
+		}
+		if n != 1 {
+			errs = append(errs, fmt.Errorf("workflow has %d %s steps, want exactly one", n, u))
+		}
 	}
 	if len(w.Outputs) != 1 {
 		errs = append(errs, fmt.Errorf("workflow has %d outputs, want exactly one", len(w.Outputs)))

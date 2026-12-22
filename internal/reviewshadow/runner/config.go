@@ -67,12 +67,11 @@ type ReviewerConfig struct {
 	// The command's own sessions persist there.
 	Home string `json:"home,omitempty"`
 	// EnvAllow (cli) names extra environment variables the command gets,
-	// beyond PATH and locale and terminal settings. Names only; a name that
-	// looks like a credential (*_TOKEN, *_TOKENS, TOKEN, *_SECRET, *_KEY,
-	// *_APIKEY, *_CREDENTIALS, *PASSWORD*, AWS_*, GH_*, GITHUB_*,
-	// SSH_AUTH_SOCK, GOOGLE_APPLICATION_CREDENTIALS), that points at the
-	// operator's config (XDG_*), or that the runner sets (PWD, HOME,
-	// TMPDIR, TEMP, TMP and the Windows profile variables) is refused.
+	// beyond PATH and locale and terminal settings. Names only. CheckEnvAllow
+	// refuses names on a best-effort denylist (credential-looking names,
+	// pointers at the operator's config, agents and sessions, and the names
+	// the runner sets); it cannot tell what an unremarkable name holds, so
+	// list only what the command needs.
 	//
 	// The command must run with its tools disabled (for the Claude Code
 	// CLI, flags that allow no tools); the runner cannot enforce that, and

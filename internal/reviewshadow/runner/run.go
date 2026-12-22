@@ -45,7 +45,11 @@ type Options struct {
 	Head   string
 	DryRun bool // fetch and review, write nothing
 
-	Workflow reviewshadow.WorkflowDecl
+	// The workflow declaration and the CI workflow are not options: Run
+	// reads both at the pull request's base commit (WorkflowFile,
+	// CIWorkflowFile), so neither the head nor a local checkout can change
+	// what judges the head.
+
 	// Reviewers maps each review/ai step's name to its blind reviewer.
 	Reviewers map[string]Reviewer
 	// GateModel is the live gate's effective reviewer model (node-local).
@@ -58,22 +62,22 @@ type Options struct {
 	Now          func() time.Time
 	// Nonce draws the run's prompt nonce; nil means NewNonce.
 	Nonce func() (string, error)
-	// RequiredChecks names the CI check runs the gates step requires on the
-	// head (CIChecks reads them from the repository's CI workflow).
-	RequiredChecks []string
 }
 
 // Result is what one run produced.
 type Result struct {
-	DryRun     bool                    `json:"dry_run"`
-	Repo       string                  `json:"repo"`
-	Number     int                     `json:"number"`
-	Head       string                  `json:"head"`
-	Steps      []StepReport            `json:"steps"`
-	Local      reviewshadow.Record     `json:"local"`
-	GitHub     reviewshadow.Record     `json:"github"`
-	Comparison reviewshadow.Comparison `json:"comparison"`
-	Written    []string                `json:"written"`
+	DryRun bool   `json:"dry_run"`
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+	Head   string `json:"head"`
+	Base   string `json:"base"`
+	// RequiredChecks are the checks the base's CI workflow requires.
+	RequiredChecks []RequiredCheck         `json:"required_checks"`
+	Steps          []StepReport            `json:"steps"`
+	Local          reviewshadow.Record     `json:"local"`
+	GitHub         reviewshadow.Record     `json:"github"`
+	Comparison     reviewshadow.Comparison `json:"comparison"`
+	Written        []string                `json:"written"`
 }
 
 // Step uses this runner knows.
@@ -96,17 +100,34 @@ func (o Options) check() error {
 	if strings.TrimSpace(o.Root) == "" {
 		errs = append(errs, errors.New("root is empty"))
 	}
-	if o.Workflow.Name != reviewshadow.Workflow {
-		errs = append(errs, fmt.Errorf("workflow %q is not the loaded %q declaration", o.Workflow.Name, reviewshadow.Workflow))
-	}
 	if o.MaxAge <= 0 || o.MaxDiffBytes <= 0 || o.MaxPages <= 0 {
 		errs = append(errs, errors.New("max age, max diff bytes and max pages must be positive"))
 	}
 	if o.Now == nil {
 		errs = append(errs, errors.New("no clock"))
 	}
-	combines := 0
-	for _, s := range o.Workflow.Steps {
+	return errors.Join(errs...)
+}
+
+// checkPlan checks the workflow read at the base against the options: the
+// steps it needs (exactly one mechanical, gates and combine step, a combine
+// that needs every check and blind review once), a reviewer of an allowed
+// class for every blind review, and a known CI requirement.
+func (o Options) checkPlan(w reviewshadow.WorkflowDecl, required []RequiredCheck) error {
+	var errs []error
+	if w.Name != reviewshadow.Workflow {
+		errs = append(errs, fmt.Errorf("workflow %q is not the loaded %q declaration", w.Name, reviewshadow.Workflow))
+	}
+	counts := map[string]int{}
+	for _, s := range w.Steps {
+		counts[s.Uses]++
+	}
+	for _, u := range []string{usesMechanical, usesGates, usesCombine} {
+		if counts[u] != 1 {
+			errs = append(errs, fmt.Errorf("workflow has %d %s steps, want exactly one", counts[u], u))
+		}
+	}
+	for _, s := range w.Steps {
 		needs := map[string]bool{}
 		for _, n := range s.Needs {
 			if needs[n] {
@@ -116,14 +137,13 @@ func (o Options) check() error {
 		}
 		switch s.Uses {
 		case usesCombine:
-			combines++
-			for _, x := range o.Workflow.Steps {
+			for _, x := range w.Steps {
 				if (x.Uses == usesAI || x.Uses == usesMechanical || x.Uses == usesGates) && !needs[x.Name] {
 					errs = append(errs, fmt.Errorf("combine step %q does not need %q; it must need every check and blind review", s.Name, x.Name))
 				}
 			}
 		case usesGates:
-			if len(o.RequiredChecks) == 0 {
+			if len(required) == 0 {
 				errs = append(errs, fmt.Errorf("step %q: no required CI checks given", s.Name))
 			}
 		case usesAI:
@@ -149,12 +169,9 @@ func (o Options) check() error {
 			errs = append(errs, fmt.Errorf("step %q uses %q, which this runner does not know", s.Name, s.Uses))
 		}
 	}
-	if combines != 1 {
-		errs = append(errs, fmt.Errorf("workflow has %d combine steps, want exactly one", combines))
-	}
 	for name := range o.Reviewers {
 		found := false
-		for _, s := range o.Workflow.Steps {
+		for _, s := range w.Steps {
 			found = found || (s.Name == name && s.Uses == usesAI)
 		}
 		if !found {
@@ -189,7 +206,21 @@ func Run(ctx context.Context, api API, o Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	res := Result{DryRun: o.DryRun, Repo: pr.Repo, Number: pr.Number, Head: pr.HeadSHA, Steps: []StepReport{}, Written: []string{}}
+	// What judges the head is read at the base: a pull request cannot
+	// rewrite its own workflow or CI requirements.
+	wf, err := reviewshadow.ParseWorkflow(pr.BaseWorkflow, WorkflowFile+"@"+pr.BaseSHA)
+	if err != nil {
+		return Result{}, fmt.Errorf("runner: %w", err)
+	}
+	required, err := ParseCIChecks(pr.BaseCI, CIWorkflowFile+"@"+pr.BaseSHA)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := o.checkPlan(wf, required); err != nil {
+		return Result{}, fmt.Errorf("runner: %w", err)
+	}
+	res := Result{DryRun: o.DryRun, Repo: pr.Repo, Number: pr.Number, Head: pr.HeadSHA, Base: pr.BaseSHA,
+		RequiredChecks: required, Steps: []StepReport{}, Written: []string{}}
 	newNonce := o.Nonce
 	if newNonce == nil {
 		newNonce = NewNonce
@@ -204,13 +235,13 @@ func Run(ctx context.Context, api API, o Options) (Result, error) {
 
 	outs := map[string]*stepOut{}
 	var local *reviewshadow.Record
-	for _, s := range o.Workflow.Steps {
+	for _, s := range wf.Steps {
 		out := &stepOut{uses: s.Uses, findings: []reviewshadow.Finding{}}
 		switch s.Uses {
 		case usesMechanical:
 			out.status, out.findings = StepRan, mechanical(pr)
 		case usesGates:
-			out.status, out.findings = StepRan, gates(pr, s.Baseline, o.RequiredChecks)
+			out.status, out.findings = StepRan, gates(pr, s.Baseline, required)
 			if s.Baseline && !pr.BaseCheckRunsComplete {
 				out.detail = "not every check run on the base was read, so no failure is treated as a baseline failure"
 			}

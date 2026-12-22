@@ -17,13 +17,14 @@ func TestRunRefusesIncompleteInvocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, args := range map[string][]string{
-		"no pr":            {"--config", cfg},
-		"stray argument":   {"--pr", "1", "--config", cfg, "extra"},
-		"missing config":   {"--pr", "1", "--config", filepath.Join(dir, "absent.json")},
-		"key in config":    {"--pr", "1", "--config", cfg},
-		"unknown flag":     {"--pr", "1", "--post"},
-		"missing workflow": {"--pr", "1", "--config", writeConfig(t, dir), "--root", dir},
-		"missing ci":       {"--pr", "1", "--config", writeConfig(t, dir), "--root", dir, "--workflow", filepath.Join("..", "..", ".cog", "workflows", "blind-review.hcl")},
+		"no pr":          {"--config", cfg},
+		"stray argument": {"--pr", "1", "--config", cfg, "extra"},
+		"missing config": {"--pr", "1", "--config", filepath.Join(dir, "absent.json")},
+		"key in config":  {"--pr", "1", "--config", cfg},
+		"unknown flag":   {"--pr", "1", "--post"},
+		"workflow flag":  {"--pr", "1", "--config", writeConfig(t, dir), "--workflow", "x.hcl"},
+		"ci flag":        {"--pr", "1", "--config", writeConfig(t, dir), "--ci-workflow", "x.yml"},
+		"bad config":     {"--pr", "1", "--config", writeConfig(t, dir), "--repo", "../x"},
 	} {
 		var out bytes.Buffer
 		if err := run(context.Background(), args, &out); err == nil {

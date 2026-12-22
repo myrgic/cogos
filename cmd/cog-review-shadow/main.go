@@ -11,8 +11,12 @@
 // Usage:
 //
 //	cog-review-shadow run --pr N [--repo owner/name] [--head SHA]
-//	                      [--root DIR] [--config FILE] [--workflow FILE]
-//	                      [--ci-workflow FILE] [--gate-model ID] [--author-family NAME] [--dry-run]
+//	                      [--root DIR] [--config FILE] [--gate-model ID] [--author-family NAME] [--dry-run]
+//
+// The workflow declaration and the CI workflow are read from GitHub at the
+// pull request's base commit, never from --root, which only says where the
+// shadow store is written (so running it inside the pull request's own
+// checkout cannot change what judges it).
 //
 // Node-local config (default ~/.cog/etc/review-shadow.json) names the
 // reviewers; see runner.Config. A GitHub token in GH_TOKEN or GITHUB_TOKEN
@@ -47,11 +51,10 @@ run --pr N [flags]
     --pr N               pull request number (required)
     --repo OWNER/NAME    repository (default: config repo)
     --head SHA           fail unless the pull request is at this head
-    --root DIR           workspace root (default: current directory)
+    --root DIR           where the shadow store is written (default: current directory)
     --config FILE        node-local config (default ~/.cog/etc/review-shadow.json)
-    --workflow FILE      workflow declaration (default <root>/.cog/workflows/blind-review.hcl)
-    --ci-workflow FILE   CI workflow whose jobs must all report on the head
-                         (default <root>/.github/workflows/ci.yml)
+  The workflow (.cog/workflows/blind-review.hcl) and the CI workflow
+  (.github/workflows/ci.yml) are read at the pull request's base commit.
     --gate-model ID      the live gate's reviewer model (default: config gate_model)
     --author-family NAME model family that wrote the change (default: config)
     --dry-run            fetch and review, write nothing
@@ -93,10 +96,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	pr := fs.Int("pr", 0, "pull request number")
 	repo := fs.String("repo", "", "owner/name")
 	head := fs.String("head", "", "expected head commit")
-	root := fs.String("root", ".", "workspace root")
+	root := fs.String("root", ".", "where the shadow store is written")
 	cfgPath := fs.String("config", defaultConfigPath(), "node-local config")
-	wfPath := fs.String("workflow", "", "workflow declaration")
-	ciPath := fs.String("ci-workflow", "", "CI workflow whose jobs must report on the head")
 	gateModel := fs.String("gate-model", "", "the live gate's reviewer model")
 	authorFamily := fs.String("author-family", "", "model family that wrote the change")
 	dryRun := fs.Bool("dry-run", false, "write nothing")
@@ -120,22 +121,6 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if *wfPath == "" {
-		*wfPath = filepath.Join(absRoot, ".cog", "workflows", "blind-review.hcl")
-	}
-	wf, err := runner.LoadWorkflow(*wfPath)
-	if err != nil {
-		return err
-	}
-	if *ciPath == "" {
-		*ciPath = filepath.Join(absRoot, ".github", "workflows", "ci.yml")
-	}
-	// The required checks come from the local checkout's CI workflow, so
-	// run from a checkout of the base branch.
-	required, err := runner.CIChecks(*ciPath)
-	if err != nil {
-		return err
-	}
 	reviewers, err := cfg.BuildReviewers()
 	if err != nil {
 		return err
@@ -147,10 +132,9 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	maxDiff, maxPages := cfg.Limits()
 	o := runner.Options{
 		Root: absRoot, Repo: firstNonEmpty(*repo, cfg.Repo), Number: *pr, Head: *head, DryRun: *dryRun,
-		Workflow: wf, Reviewers: reviewers,
+		Reviewers: reviewers,
 		GateModel: firstNonEmpty(*gateModel, cfg.GateModel), AuthorFamily: firstNonEmpty(*authorFamily, cfg.AuthorFamily),
 		MaxAge: maxAge, MaxDiffBytes: maxDiff, MaxPages: maxPages, Now: time.Now,
-		RequiredChecks: required,
 	}
 	api := runner.GitHubAPI{Token: firstNonEmpty(os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_TOKEN"))}
 	res, err := runner.Run(ctx, api, o)

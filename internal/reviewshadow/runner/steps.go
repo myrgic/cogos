@@ -20,17 +20,30 @@ var conventionalTitle = regexp.MustCompile(`^(feat|fix|docs|ci|chore|refactor|pe
 // "diff --git a/<x> b/<y>" lines (the b side).
 func changedFiles(diff string) []string {
 	var out []string
+	for _, p := range diffPaths(diff) {
+		out = append(out, p[1])
+	}
+	return out
+}
+
+// diffPaths lists both sides of each "diff --git a/<x> b/<y>" line, so a
+// rename or deletion shows where a file came from as well as where it went.
+func diffPaths(diff string) [][2]string {
+	var out [][2]string
 	for _, line := range strings.Split(diff, "\n") {
 		rest, ok := strings.CutPrefix(line, "diff --git ")
 		if !ok {
 			continue
 		}
 		if i := strings.LastIndex(rest, " b/"); i >= 0 {
-			out = append(out, rest[i+3:])
+			out = append(out, [2]string{strings.TrimPrefix(rest[:i], "a/"), rest[i+3:]})
 		}
 	}
 	return out
 }
+
+// workflowsDir holds the repository's GitHub Actions workflows.
+const workflowsDir = ".github/workflows/"
 
 // CompareFileLimit is the file count at which GitHub's compare API may
 // leave files out of a diff. A pull request at or above it is not reviewed.
@@ -77,6 +90,9 @@ func unreviewable(pr PR, in BlindInput, maxDiff int) string {
 //     a minor finding, which does not block.
 //   - An empty diff gives a blind reviewer nothing to judge: a major
 //     finding.
+//   - A change under .github/workflows/ changes the CI that gates judges
+//     (pull_request runs use the head's workflow files), so the shadow
+//     verdict cannot stand on it: a blocking finding.
 func mechanical(pr PR) []reviewshadow.Finding {
 	out := []reviewshadow.Finding{}
 	if !conventionalTitle.MatchString(pr.Title) {
@@ -85,6 +101,12 @@ func mechanical(pr PR) []reviewshadow.Finding {
 	files := changedFiles(pr.Diff)
 	if strings.TrimSpace(pr.Diff) == "" || len(files) == 0 {
 		out = append(out, reviewshadow.Finding{Issue: "mechanical: the diff is empty", Severity: "major"})
+	}
+	for _, p := range diffPaths(pr.Diff) {
+		if strings.HasPrefix(p[0], workflowsDir) || strings.HasPrefix(p[1], workflowsDir) {
+			out = append(out, reviewshadow.Finding{Issue: "mechanical: the change touches " + workflowsDir + ", so its own CI cannot vouch for it", Severity: "blocking"})
+			break
+		}
 	}
 	goSrc, goTest := false, false
 	for _, f := range files {
@@ -110,7 +132,8 @@ var excludedChecks = map[string]bool{reviewshadow.CogReviewCheck: true, "review-
 // ciApp is the app whose check runs count as CI.
 const ciApp = "github-actions"
 
-// passingConclusions are the conclusions GitHub treats as passing a check.
+// passingConclusions are the conclusions that let a check that is not
+// required pass. A required check must conclude success.
 var passingConclusions = map[string]bool{"success": true, "neutral": true, "skipped": true}
 
 // checkKey names one check within one check suite of one app. A workflow
@@ -141,16 +164,61 @@ func latestByKey(runs []CheckRun) map[checkKey]CheckRun {
 	return out
 }
 
-// gates reads the CI checks GitHub already ran on the head: every check
-// run except the live gate's own, at its newest rerun per app, check suite
-// and name. Nothing is run locally. Every name in required must appear as a
-// check run of the github-actions app, or that is a blocking finding. A
-// check that has not completed, or concluded anything but success, neutral
-// or skipped, is a major finding, except that with baseline set a check
-// whose newest run of the same app and name on the base also failed is a
-// minor finding (the failure was there before this change). Fails closed:
-// an incomplete head list, or no checks at all, is a blocking finding.
-func gates(pr PR, baseline bool, required []string) []reviewshadow.Finding {
+// RequiredCheck is one check the CI workflow must report on the head. For
+// a job that calls a reusable workflow (Prefix), GitHub names its check
+// runs "<Name> / <called job>", and at least one such run is required.
+type RequiredCheck struct {
+	Name   string `json:"name"`
+	Prefix bool   `json:"prefix,omitempty"`
+}
+
+func (r RequiredCheck) matches(name string) bool {
+	if r.Prefix {
+		return strings.HasPrefix(name, r.Name+" / ")
+	}
+	return name == r.Name
+}
+
+func (r RequiredCheck) String() string {
+	if r.Prefix {
+		return r.Name + " / *"
+	}
+	return r.Name
+}
+
+// ciSuite finds the check suite of the CI workflow's pull_request run on
+// the head (the newest, if it ran more than once), or says why it cannot.
+func ciSuite(pr PR) (int64, string) {
+	if !pr.HeadWorkflowRunsComplete {
+		return 0, "gates: not every workflow run on the head was read"
+	}
+	var best WorkflowRun
+	for _, r := range pr.HeadWorkflowRuns {
+		if r.Path == CIWorkflowFile && r.Event == "pull_request" && reviewshadow.NormalizeHead(r.HeadSHA) == pr.HeadSHA && r.ID > best.ID {
+			best = r
+		}
+	}
+	if best.ID == 0 || best.CheckSuiteID == 0 {
+		return 0, "gates: no " + CIWorkflowFile + " pull_request run on the head"
+	}
+	return best.CheckSuiteID, ""
+}
+
+// gates reads the CI checks GitHub already ran on the head; nothing is run
+// locally. The live gate's own checks never count.
+//
+//   - Every required check must come from the github-actions check suite
+//     of the CI workflow's pull_request run on the head, and conclude
+//     success. Missing is a blocking finding; not completed, skipped,
+//     neutral or failed is major, except that with baseline set a failure
+//     that the base's newest run of the same app and name shares is minor.
+//   - Every other check, at its newest rerun per app, check suite and name,
+//     must not fail (success, neutral and skipped pass), with the same
+//     baseline rule.
+//
+// Fails closed: an incomplete head list, no checks at all, no required
+// list, or no findable CI run is a blocking finding.
+func gates(pr PR, baseline bool, required []RequiredCheck) []reviewshadow.Finding {
 	out := []reviewshadow.Finding{}
 	if !pr.HeadCheckRunsComplete {
 		return append(out, reviewshadow.Finding{Issue: "gates: not every check run on the head was read", Severity: "blocking"})
@@ -158,20 +226,6 @@ func gates(pr PR, baseline bool, required []string) []reviewshadow.Finding {
 	head := latestByKey(pr.HeadCheckRuns)
 	if len(head) == 0 {
 		return append(out, reviewshadow.Finding{Issue: "gates: no CI check ran on the head", Severity: "blocking"})
-	}
-	present := map[string]bool{}
-	for k := range head {
-		if k.app == ciApp {
-			present[k.name] = true
-		}
-	}
-	if len(required) == 0 {
-		out = append(out, reviewshadow.Finding{Issue: "gates: no required CI checks are known", Severity: "blocking"})
-	}
-	for _, n := range required {
-		if !present[n] {
-			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: required CI check %q did not run on the head", n), Severity: "blocking"})
-		}
 	}
 	// Baseline: the newest base run per app and name, failing or not.
 	var baseFails map[[2]string]bool
@@ -188,6 +242,12 @@ func gates(pr PR, baseline bool, required []string) []reviewshadow.Finding {
 			baseFails[k] = c.Status == "completed" && !passingConclusions[c.Conclusion]
 		}
 	}
+	failure := func(k checkKey, c CheckRun) reviewshadow.Finding {
+		if baseFails[[2]string{k.app, k.name}] {
+			return reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q concluded %q, as it does on the base", k.name, c.Conclusion), Severity: "minor"}
+		}
+		return reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q concluded %q", k.name, c.Conclusion), Severity: "major"}
+	}
 	keys := make([]checkKey, 0, len(head))
 	for k := range head {
 		keys = append(keys, k)
@@ -202,56 +262,100 @@ func gates(pr PR, baseline bool, required []string) []reviewshadow.Finding {
 		}
 		return a.suite < b.suite
 	})
+
+	judged := map[checkKey]bool{}
+	if len(required) == 0 {
+		out = append(out, reviewshadow.Finding{Issue: "gates: no required CI checks are known", Severity: "blocking"})
+	}
+	suite, why := ciSuite(pr)
+	if why != "" && len(required) > 0 {
+		out = append(out, reviewshadow.Finding{Issue: why, Severity: "blocking"})
+	}
+	for _, req := range required {
+		if why != "" {
+			break
+		}
+		found := false
+		for _, k := range keys {
+			if k.app != ciApp || k.suite != suite || !req.matches(k.name) {
+				continue
+			}
+			found, judged[k] = true, true
+			c := head[k]
+			switch {
+			case c.Status != "completed":
+				out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: required check %q has not completed (%s)", k.name, c.Status), Severity: "major"})
+			case c.Conclusion == "success":
+			case c.Conclusion == "skipped" || c.Conclusion == "neutral":
+				out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: required check %q concluded %q, not success", k.name, c.Conclusion), Severity: "major"})
+			default:
+				out = append(out, failure(k, c))
+			}
+		}
+		if !found {
+			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: required CI check %q did not run in the %s pull_request run on the head", req, CIWorkflowFile), Severity: "blocking"})
+		}
+	}
 	for _, k := range keys {
+		if judged[k] {
+			continue
+		}
 		c := head[k]
 		switch {
 		case c.Status != "completed":
 			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q has not completed (%s)", k.name, c.Status), Severity: "major"})
 		case passingConclusions[c.Conclusion]:
-		case baseFails[[2]string{k.app, k.name}]:
-			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q concluded %q, as it does on the base", k.name, c.Conclusion), Severity: "minor"})
 		default:
-			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q concluded %q", k.name, c.Conclusion), Severity: "major"})
+			out = append(out, failure(k, c))
 		}
 	}
 	return out
 }
 
-// CIChecks reads the check run names a GitHub Actions workflow file
-// produces: each job's name, or its id when it has none. PROTOTYPE. It
-// refuses a job whose check name it cannot predict (a matrix, or a name
-// built from an expression), and a workflow with no jobs.
-func CIChecks(path string) ([]string, error) {
+// CIChecks reads the checks a GitHub Actions workflow file requires, from
+// disk; see ParseCIChecks.
+func CIChecks(path string) ([]RequiredCheck, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	return ParseCIChecks(raw, path)
+}
+
+// ParseCIChecks reads the checks a GitHub Actions workflow produces: each
+// job's name, or its id when it has none, and for a job that calls a
+// reusable workflow (uses:), a prefix match on "<name> / ". PROTOTYPE. It
+// refuses a job whose check name it cannot predict (a matrix, or a name
+// built from an expression), and a workflow with no jobs. filename is used
+// only in messages.
+func ParseCIChecks(src []byte, filename string) ([]RequiredCheck, error) {
 	var wf struct {
 		Jobs map[string]struct {
 			Name     string `yaml:"name"`
+			Uses     string `yaml:"uses"`
 			Strategy any    `yaml:"strategy"`
 		} `yaml:"jobs"`
 	}
-	if err := yaml.Unmarshal(raw, &wf); err != nil {
-		return nil, fmt.Errorf("runner: %s: %w", path, err)
+	if err := yaml.Unmarshal(src, &wf); err != nil {
+		return nil, fmt.Errorf("runner: %s: %w", filename, err)
 	}
 	if len(wf.Jobs) == 0 {
-		return nil, fmt.Errorf("runner: %s declares no jobs", path)
+		return nil, fmt.Errorf("runner: %s declares no jobs", filename)
 	}
-	var out []string
+	var out []RequiredCheck
 	for id, j := range wf.Jobs {
 		if j.Strategy != nil || strings.Contains(j.Name, "${{") {
-			return nil, fmt.Errorf("runner: %s: job %q has a check name that cannot be predicted", path, id)
+			return nil, fmt.Errorf("runner: %s: job %q has a check name that cannot be predicted", filename, id)
 		}
 		name := id
 		if j.Name != "" {
 			name = j.Name
 		}
 		if excludedChecks[name] {
-			return nil, fmt.Errorf("runner: %s: job %q shares a name with the live gate's checks", path, id)
+			return nil, fmt.Errorf("runner: %s: job %q shares a name with the live gate's checks", filename, id)
 		}
-		out = append(out, name)
+		out = append(out, RequiredCheck{Name: name, Prefix: j.Uses != ""})
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, k int) bool { return out[i].Name < out[k].Name })
 	return out, nil
 }

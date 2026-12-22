@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -264,7 +265,9 @@ func stripFence(b []byte) []byte {
 //     other reviewer's sessions.
 //   - The environment is an allowlist (reviewerEnv): PATH, locale and
 //     terminal settings, the per-review HOME/PWD/TMPDIR, and the names in
-//     EnvAllow, never a token, key or profile location (CheckEnvAllow).
+//     EnvAllow, which CheckEnvAllow screens with a best-effort denylist.
+//     On macOS the command may still reach the operator's login Keychain,
+//     which no environment variable controls.
 //   - The command must run with its tools disabled. Nothing here can
 //     enforce that: a command with file or shell tools could read anything
 //     the user can, network included. Before every review a tool canary
@@ -273,9 +276,12 @@ func stripFence(b []byte) []byte {
 //     That is evidence tools are off, not proof: a tool-enabled model that
 //     ignores the request passes it. Prefer the HTTP reviewer, which has no
 //     tools at all.
-//   - It runs in its own process group (unix; on Linux it also dies with
-//     the runner) or Job Object (Windows), and the whole group is killed
-//     when the review ends, times out or is cancelled.
+//   - It runs in its own process group (unix) or Job Object (Windows), and
+//     the whole group is killed when the review ends, times out or is
+//     cancelled. On unix a descendant that calls setsid (or setpgid) leaves
+//     the group and survives that kill; on Linux Pdeathsig kills only the
+//     direct child if the runner dies, not its descendants. Neither is a
+//     containment boundary (that would need a cgroup).
 //
 // With Envelope "result", stdout is a JSON object whose "result" string
 // holds the verdict (the Claude Code CLI's --output-format json); with
@@ -318,19 +324,26 @@ var baseEnv = append([]string{"PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", 
 var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // refusedEnv are names the runner sets itself or that locate the operator's
-// own profile, config or credentials.
+// own profile, config, credentials, agents or sessions.
 var refusedEnv = map[string]bool{
 	"PWD": true, "HOME": true, "TMPDIR": true, "TEMP": true, "TMP": true,
-	"USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true,
+	"USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true, "HOMEDRIVE": true, "HOMEPATH": true,
 	"TOKEN": true, "SSH_AUTH_SOCK": true, "GOOGLE_APPLICATION_CREDENTIALS": true,
+	"CLAUDE_CONFIG_DIR": true, "KUBECONFIG": true, "DOCKER_CONFIG": true, "NETRC": true,
+	"DBUS_SESSION_BUS_ADDRESS": true, "XAUTHORITY": true, "GIT_ASKPASS": true, "SSH_ASKPASS": true,
 }
 
 // CheckEnvAllow refuses an env_allow name that is not a plain variable
-// name, that looks like it holds a credential (*_TOKEN, *_TOKENS, TOKEN,
-// *_SECRET, *_KEY, *_APIKEY, *_CREDENTIALS, *PASSWORD*, AWS_*, GH_*,
-// GITHUB_*, SSH_AUTH_SOCK, GOOGLE_APPLICATION_CREDENTIALS), that points at
-// the operator's config (XDG_*), or that the runner sets itself (PWD, HOME,
-// TMPDIR and the Windows profile variables).
+// name or that is on a denylist of names that hold or point at credentials
+// or the operator's own config: TOKEN and names ending _TOKEN, _TOKENS,
+// _KEY, _APIKEY, _CREDENTIALS or _PAT; names containing SECRET, PASSWORD,
+// API_KEY or APIKEY; names starting AWS_, GH_, GITHUB_, XDG_, VAULT_ or
+// OP_SESSION_; SSH_AUTH_SOCK, SSH_ASKPASS, GIT_ASKPASS,
+// GOOGLE_APPLICATION_CREDENTIALS, CLAUDE_CONFIG_DIR, KUBECONFIG,
+// DOCKER_CONFIG, NETRC, DBUS_SESSION_BUS_ADDRESS, XAUTHORITY; and the names
+// the runner sets itself (PWD, HOME, TMPDIR, TEMP, TMP and the Windows
+// profile variables). It is best effort over names the operator chose, not
+// a guarantee: a credential under an unremarkable name passes.
 func CheckEnvAllow(names []string) error {
 	var errs []error
 	for _, n := range names {
@@ -339,10 +352,12 @@ func CheckEnvAllow(names []string) error {
 		case !envNameRe.MatchString(n):
 			errs = append(errs, fmt.Errorf("env_allow %q is not a variable name", n))
 		case refusedEnv[u],
-			strings.HasSuffix(u, "_TOKEN"), strings.HasSuffix(u, "_TOKENS"), strings.HasSuffix(u, "_SECRET"),
-			strings.HasSuffix(u, "_KEY"), strings.HasSuffix(u, "_APIKEY"), strings.HasSuffix(u, "_CREDENTIALS"),
-			strings.Contains(u, "PASSWORD"), strings.HasPrefix(u, "AWS_"), strings.HasPrefix(u, "GH_"),
-			strings.HasPrefix(u, "GITHUB_"), strings.HasPrefix(u, "XDG_"):
+			strings.HasSuffix(u, "_TOKEN"), strings.HasSuffix(u, "_TOKENS"), strings.HasSuffix(u, "_KEY"),
+			strings.HasSuffix(u, "_APIKEY"), strings.HasSuffix(u, "_CREDENTIALS"), strings.HasSuffix(u, "_PAT"),
+			strings.Contains(u, "SECRET"), strings.Contains(u, "PASSWORD"), strings.Contains(u, "API_KEY"),
+			strings.Contains(u, "APIKEY"),
+			strings.HasPrefix(u, "AWS_"), strings.HasPrefix(u, "GH_"), strings.HasPrefix(u, "GITHUB_"),
+			strings.HasPrefix(u, "XDG_"), strings.HasPrefix(u, "VAULT_"), strings.HasPrefix(u, "OP_SESSION_"):
 			errs = append(errs, fmt.Errorf("env_allow %q may not be passed to a reviewer", n))
 		}
 	}
@@ -389,7 +404,11 @@ func reviewerEnv(extra []string, d reviewDirs) ([]string, error) {
 
 // CheckHome refuses a reviewer login profile directory unless it is an
 // absolute path to an existing directory (not a link) owned by this user
-// with mode 0700, and is neither the operator's home nor inside it.
+// with mode 0700, every directory above it is writable by no one else (or
+// sticky, like /tmp), and it neither is, holds nor lies inside the
+// operator's home. The operator's home is taken both from $HOME and from
+// the user database, and compared by path and by file identity (os.SameFile),
+// so a bind mount of it is caught too.
 func CheckHome(path string) error {
 	if !filepath.IsAbs(path) {
 		return fmt.Errorf("home %q is not an absolute path", path)
@@ -411,15 +430,72 @@ func CheckHome(path string) error {
 	if err != nil {
 		return fmt.Errorf("home: %w", err)
 	}
-	if op, err := os.UserHomeDir(); err == nil && op != "" {
-		if opReal, err := filepath.EvalSymlinks(op); err == nil {
-			op = opReal
+	// Someone else who can write a parent could swap the directory out.
+	for dir := filepath.Dir(real); ; dir = filepath.Dir(dir) {
+		st, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("home: %w", err)
 		}
-		if within(real, op) {
-			return fmt.Errorf("home %q is the operator's home or inside it", path)
+		if st.Mode().Perm()&0o022 != 0 && st.Mode()&fs.ModeSticky == 0 {
+			return fmt.Errorf("home %q: parent %s is writable by others", path, dir)
+		}
+		if next := filepath.Dir(dir); next == dir {
+			break
+		}
+	}
+	for _, op := range operatorHomes() {
+		if within(real, op) || within(op, real) {
+			return fmt.Errorf("home %q is, holds or lies inside the operator's home %s", path, op)
+		}
+		if sameOrAncestor(real, op) || sameOrAncestor(op, real) {
+			return fmt.Errorf("home %q is, holds or lies inside the operator's home %s (by file identity)", path, op)
 		}
 	}
 	return nil
+}
+
+// operatorHomes is the operator's home from $HOME and from the user
+// database, links resolved, without repeats.
+func operatorHomes() []string {
+	var out []string
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			p = r
+		}
+		for _, x := range out {
+			if x == p {
+				return
+			}
+		}
+		out = append(out, p)
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		add(h)
+	}
+	if u, err := user.Current(); err == nil {
+		add(u.HomeDir)
+	}
+	return out
+}
+
+// sameOrAncestor reports whether target, or a directory above it, is the
+// same file as dir.
+func sameOrAncestor(target, dir string) bool {
+	d, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	for p := target; ; p = filepath.Dir(p) {
+		if st, err := os.Stat(p); err == nil && os.SameFile(st, d) {
+			return true
+		}
+		if next := filepath.Dir(p); next == p {
+			return false
+		}
+	}
 }
 
 // within reports whether p is dir or inside it.

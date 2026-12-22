@@ -9,7 +9,9 @@ import (
 )
 
 // procGroup is a CLI reviewer's process group: the command leads a group
-// of its own, and killing the group kills everything it started. PROTOTYPE.
+// of its own, and killing the group kills everything still in it.
+// PROTOTYPE. A descendant that calls setsid or setpgid has left the group
+// and is not killed.
 type procGroup struct{}
 
 func newProcGroup() (*procGroup, error) { return &procGroup{}, nil }
