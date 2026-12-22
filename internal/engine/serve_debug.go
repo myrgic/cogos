@@ -105,11 +105,11 @@
 //     domain that rebinds to 127.0.0.1 after load) can, from the browser's
 //     perspective, legally send neither Origin nor Referer AND set an
 //     arbitrary header without a preflight — same-origin fetches are exempt
-//     from the CORS machinery checks 1-3 lean on. Nothing in this file
-//     inspects the Host header to catch that gap; a Host allowlist
-//     (127.0.0.1/localhost/::1) would be the standard closer and is a
-//     reasonable follow-up if this surface is ever a real target, but it is
-//     not implemented here.
+//     from the CORS machinery checks 1-3 lean on. Nothing in THIS file
+//     inspects the Host header; that gap is closed one layer out, for the
+//     whole main listener, by hostAllowMiddleware (serve_host_allow.go),
+//     which answers 421 to a Host that is not an IP literal, localhost or a
+//     configured allowed_hosts name before this guard ever runs.
 //   - Any LOCAL process already running as the operator (malware, a
 //     compromised dependency, another loopback-bound service). Every check
 //     above is something a local process can trivially construct — they
