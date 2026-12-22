@@ -565,7 +565,9 @@ func TestStageRoomEvents_ConflictedFieldShowsReadBoardsValue(t *testing.T) {
 	}
 	// An entry the fold did not accept (not in the item's history) names no item.
 	all := p.rooms.entriesForTest(p.kroom)
-	if got := stageEventItem(board, all[len(all)-1], "an entry not in the fold"); got != nil {
+	other := *all[len(all)-1]
+	other.HLC = "2026-12-20T00:00:00.000Z/0"
+	if got := stageEventItem(board, stageItemHas, &other); got != nil {
 		t.Errorf("an entry outside the fold shows %v", got)
 	}
 	shown := okObj(t, "read_board", p.readBoard(seat("l"), map[string]any{"binding_id": syncBinding, "item_id": it.ID}))["item"].(map[string]any)["note"]
