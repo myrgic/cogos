@@ -266,7 +266,13 @@ func (d *stageNativeDoors) serveOAuthDoor(w http.ResponseWriter, r *http.Request
 			d.watchStageSession(m, newSID)
 		}}
 	}
-	m.Handler().ServeHTTP(w, r.WithContext(ctx))
+	var ev *stageMCPEvents
+	if d.events != nil {
+		ev = d.events()
+	}
+	// MCP Events: events/* is answered here, initialize gets
+	// capabilities.events, everything else reaches the SDK untouched.
+	ev.serve(w, r.WithContext(ctx), p, m.Handler())
 	if sid != "" && r.Method == http.MethodDelete {
 		d.sessions.drop(sid)
 	}

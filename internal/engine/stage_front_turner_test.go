@@ -686,3 +686,41 @@ func TestStageFrontSessionEndsWithoutTurnEnd(t *testing.T) {
 		t.Errorf("sys = %q", rooms.sys)
 	}
 }
+
+// OnReply (the MCP Events wake) fires once per recorded reply, with the
+// source of the turn, and never for a turn that produced no reply.
+func TestStageFrontOnReplyHook(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		say    string
+		errMsg string
+		want   int
+	}{
+		{"reply fires once", "hello dot", "", 1},
+		{"failed turn does not fire", "partial", "agent crashed", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tr, _, _, _ := newTestFrontTurner(t, func(s *fakeFrontSession, _ string) (string, error) {
+				s.say(c.say)
+				s.end("t1", c.errMsg)
+				return "t1", nil
+			})
+			var mu sync.Mutex
+			var got []string
+			tr.cfg.OnReply = func(room, reply, source string) {
+				mu.Lock()
+				got = append(got, room+"|"+reply+"|"+source)
+				mu.Unlock()
+			}
+			if err := tr.QueueFrontTurn(context.Background(), StageTurnItem{RoomID: "a1b2c3", MessageID: "m-00000001", Text: "hi", Who: "chaz", Source: "connector"}); err != nil {
+				t.Fatal(err)
+			}
+			waitFrontIdle(t, tr, "a1b2c3")
+			mu.Lock()
+			defer mu.Unlock()
+			if len(got) != c.want || (c.want == 1 && got[0] != "a1b2c3|hello dot|connector") {
+				t.Fatalf("OnReply calls = %q", got)
+			}
+		})
+	}
+}

@@ -95,8 +95,12 @@ type Server struct {
 	stageRoomMap *StageRoomMap
 	// stageFront is the one front turner every native Stage backend shares
 	// (stage_front_backend.go); built on first use, closed by Shutdown.
-	stageFrontMu    sync.Mutex
-	stageFront      *KernelStageFrontTurner
+	stageFrontMu sync.Mutex
+	stageFront   *KernelStageFrontTurner
+	// stageEvents is the MCP Events service (stage_mcp_events.go) the OAuth
+	// door and the front turner share; built on first use.
+	stageEventsMu   sync.Mutex
+	stageEvents     *stageMCPEvents
 	stageUIReloadMu sync.Mutex // serialises POST /v1/stage-ui/reload
 	// stageUISup is the Stage upstream supervisor (stage_ui_supervisor.go);
 	// nil unless stage_ui.supervise is configured.

@@ -276,6 +276,11 @@ type StageUIConfig struct {
 	// resolved caller to. Set by startStageUI when NativeDoors is honoured.
 	nativeMCP func() *MCPServer
 
+	// mcpEvents supplies the MCP Events service the OAuth door answers
+	// events/* with (stage_mcp_events.go). Set with nativeMCP; nil serves no
+	// events.
+	mcpEvents func() *stageMCPEvents
+
 	// ownedSet, when set, is the reloadable owned-prefix list the handler
 	// reads per request. Set by startStageUI; nil means the handler builds a
 	// fixed set from OwnedPrefixes.
@@ -1132,6 +1137,7 @@ func (s *Server) prepareStageNativeDoors(c StageUIConfig) StageUIConfig {
 	}
 	if isStageUIUpstreamNone(c.Upstream) {
 		c.nativeMCP = func() *MCPServer { return s.mcpServer }
+		c.mcpEvents = s.stageMCPEventsFor
 	} else {
 		slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
 		c.NativeDoors = false
