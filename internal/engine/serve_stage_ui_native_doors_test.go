@@ -244,6 +244,10 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 	if got := f.call(sess, "list_rooms", map[string]any{}); !strings.Contains(got, `"rooms": []`) {
 		t.Errorf("list_rooms on an empty Stage = %s, want no room", got)
 	}
+	// observatory_read is native (mcp_stage_observatory.go) and covers those rooms.
+	if got := f.call(sess, "observatory_read", map[string]any{}); !strings.Contains(got, `"total": 0`) {
+		t.Errorf("observatory_read on an empty Stage = %s, want no event", got)
+	}
 	// create_room is native (mcp_stage_create_room.go); it makes no room
 	// beside a missing map.
 	if got := f.call(sess, "create_room", map[string]any{"title": "t"}); !strings.Contains(got, `"error"`) {

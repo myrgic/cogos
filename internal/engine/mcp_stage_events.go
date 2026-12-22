@@ -270,23 +270,11 @@ func stageEventsPage(rooms *RoomBoardStore, binding StageBinding, page []*room.E
 	events := make([]pyObj, 0, len(page))
 	for _, e := range page {
 		next[e.Log] = e.Seq
-		at := pyObj{{"log", e.Log}, {"seq", int64(e.Seq)}}
-		var content pyKV
-		switch {
-		case e.Kind == room.KindLine:
-			content = pyKV{"message", stageInboxItem(owner, stageHistLineOf(e.Body))}
-		case stageIsItemEntry(e):
-			id, _ := e.ID()
-			if item := stageEventItem(board, e, id); item != nil {
-				content = pyKV{"item", item}
-			}
+		shown, ok := stageEventShown(owner, board, stageItemHas, e)
+		if !ok {
+			shown = pyObj{{"log", e.Log}, {"seq", int64(e.Seq)}, {"withheld", true}}
 		}
-		if content.K == "" {
-			events = append(events, append(at, pyKV{"withheld", true}))
-			continue
-		}
-		events = append(events, append(at, pyKV{"kind", string(e.Kind)}, pyKV{"actor", e.Actor.String()},
-			pyKV{"hlc", e.HLC}, content))
+		events = append(events, shown)
 	}
 	out := pyObj{{"room_id", binding.PythonRoom}, {"cursor", stageEventsCursorText(binding.RoomID, next)},
 		{"events", events}, {"more", more}}
@@ -300,6 +288,31 @@ func stageEventsPage(rooms *RoomBoardStore, binding StageBinding, page []*room.E
 	return pyJSON(out)
 }
 
+// stageEventShown is an entry as a caller who may see its room sees it, or
+// false when it is withheld (see the file header). board is needed for an
+// item entry only, and must have been read after the entry was; has is
+// stageItemHas or the same answer from an index.
+func stageEventShown(owner string, board *room.Board, has func(*room.Item, string) bool, e *room.Entry) (pyObj, bool) {
+	var content pyKV
+	switch {
+	case e.Kind == room.KindLine:
+		content = pyKV{"message", stageInboxItem(owner, stageHistLineOf(e.Body))}
+	case stageIsItemEntry(e):
+		item := stageEventItem(board, has, e)
+		if item == nil {
+			return nil, false
+		}
+		content = pyKV{"item", item}
+	default:
+		return nil, false
+	}
+	return pyObj{{"log", e.Log}, {"seq", int64(e.Seq)}, {"kind", string(e.Kind)}, {"actor", e.Actor.String()},
+		{"hlc", e.HLC}, content}, true
+}
+
+// stageItemHas reports whether the entry of that id is part of it.
+func stageItemHas(it *room.Item, entryID string) bool { return slices.Contains(it.History, entryID) }
+
 func stageIsItemEntry(e *room.Entry) bool {
 	switch e.Kind {
 	case room.KindItemCreate, room.KindItemSet, room.KindItemAppend, room.KindItemArchive:
@@ -311,14 +324,18 @@ func stageIsItemEntry(e *room.Entry) bool {
 // stageEventItem is what an item.* entry shows: the live item it is about, as
 // read_board names it, and those of its values read_board shows now (see the
 // file header). nil when the entry is not part of a live item.
-func stageEventItem(board *room.Board, e *room.Entry, entryID string) pyObj {
+func stageEventItem(board *room.Board, has func(*room.Item, string) bool, e *room.Entry) pyObj {
 	key := "item"
 	if e.Kind == room.KindItemCreate {
 		key = "id"
 	}
 	ref, _ := e.Body[key].(string)
 	it := board.Items[ref]
-	if it == nil || it.Archived || !slices.Contains(it.History, entryID) {
+	if it == nil || it.Archived {
+		return nil
+	}
+	entryID, _ := e.ID() // canonical JSON and a hash: only for a live item
+	if !has(it, entryID) {
 		return nil
 	}
 	out := pyObj{{"id", stageBoardItemPublicID(it)}, {"op", strings.TrimPrefix(string(e.Kind), "item.")}}
