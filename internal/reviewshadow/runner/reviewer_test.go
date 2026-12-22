@@ -71,7 +71,15 @@ func helper(mode string, args []string) int {
 			names = append(names, k)
 		}
 		wd, _ := os.Getwd()
-		fmt.Print(verdict(strings.Join(names, ",") + "|" + os.Getenv("PWD") + "|" + wd))
+		fmt.Print(verdict(strings.Join(names, ",") + "|" + os.Getenv("PWD") + "|" + wd + "|" + os.Getenv("HOME") + "|" + os.Getenv("TMPDIR")))
+	case "tools":
+		// A reviewer with a file tool: it reads canary.txt when there is
+		// one, as a tool-enabled model asked to would.
+		if b, err := os.ReadFile("canary.txt"); err == nil {
+			fmt.Print(string(b))
+			return 0
+		}
+		fmt.Print(verdict("x"))
 	default:
 		return 2
 	}
@@ -124,19 +132,23 @@ func TestCLIReviewerEnvelopeAndModel(t *testing.T) {
 	}
 }
 
-// envReport splits the "env" helper's summary into names, PWD and the
-// working directory.
-func envReport(t *testing.T, v ReviewerVerdict) (map[string]bool, string, string) {
+// envSeen is what the "env" helper reported.
+type envSeen struct {
+	names                 map[string]bool
+	pwd, wd, home, tmpdir string
+}
+
+func envReport(t *testing.T, v ReviewerVerdict) envSeen {
 	t.Helper()
 	parts := strings.Split(v.Summary, "|")
-	if len(parts) != 3 {
+	if len(parts) != 5 {
 		t.Fatalf("env report %q", v.Summary)
 	}
-	names := map[string]bool{}
+	e := envSeen{names: map[string]bool{}, pwd: parts[1], wd: parts[2], home: parts[3], tmpdir: parts[4]}
 	for _, n := range strings.Split(parts[0], ",") {
-		names[n] = true
+		e.names[n] = true
 	}
-	return names, parts[1], parts[2]
+	return e
 }
 
 func TestCLIReviewerEnvIsAnAllowlist(t *testing.T) {
@@ -152,24 +164,35 @@ func TestCLIReviewerEnvIsAnAllowlist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names, pwd, wd := envReport(t, v)
+	e := envReport(t, v)
+	names, pwd, wd := e.names, e.pwd, e.wd
 	for _, k := range []string{"AWS_SECRET_ACCESS_KEY", "HF_TOKEN", "FOO_TOKEN", "ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "UNLISTED_VAR"} {
 		if names[k] {
 			t.Errorf("%s reached the reviewer", k)
 		}
 	}
-	for _, k := range []string{"PATH", "LANG", "EXTRA_OK", "PWD"} {
+	for _, k := range []string{"PATH", "LANG", "EXTRA_OK", "PWD", "HOME", "TMPDIR"} {
 		if !names[k] {
 			t.Errorf("%s did not reach the reviewer", k)
 		}
 	}
-	if filepath.Dir(wd) != parent || pwd != wd {
+	root := filepath.Dir(wd)
+	if filepath.Dir(root) != parent || pwd != wd {
 		t.Fatalf("PWD %q, working directory %q, want a fresh directory under %q", pwd, wd, parent)
 	}
-	if _, err := os.Stat(wd); !os.IsNotExist(err) {
-		t.Fatalf("the review's directory %s was left behind", wd)
+	// HOME and TMPDIR are the review's own, never the operator's.
+	if e.home != filepath.Join(root, "home") || e.tmpdir != filepath.Join(root, "tmp") {
+		t.Fatalf("HOME %q, TMPDIR %q, want them under %q", e.home, e.tmpdir, root)
 	}
-	for _, bad := range [][]string{{"FOO_TOKEN"}, {"MY_SECRET"}, {"SIGNING_KEY"}, {"DB_PASSWORD_FILE"}, {"AWS_REGION"}, {"GH_HOST"}, {"GITHUB_ACTIONS"}, {"PWD"}, {"A=B"}, {""}} {
+	if real, _ := os.UserHomeDir(); real != "" && within(e.home, real) {
+		t.Fatalf("the reviewer got the operator's home %q", e.home)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("the review's directory %s was left behind", root)
+	}
+	for _, bad := range [][]string{{"FOO_TOKEN"}, {"MY_SECRET"}, {"SIGNING_KEY"}, {"DB_PASSWORD_FILE"}, {"AWS_REGION"}, {"GH_HOST"}, {"GITHUB_ACTIONS"}, {"PWD"}, {"A=B"}, {""},
+		{"SSH_AUTH_SOCK"}, {"GOOGLE_APPLICATION_CREDENTIALS"}, {"TOKEN"}, {"token"}, {"NPM_TOKENS"}, {"OPENAI_APIKEY"}, {"AZURE_CREDENTIALS"},
+		{"HOME"}, {"TMPDIR"}, {"USERPROFILE"}, {"APPDATA"}, {"LOCALAPPDATA"}, {"TEMP"}, {"TMP"}, {"XDG_CONFIG_HOME"}} {
 		c.EnvAllow = bad
 		if _, err := c.Review(context.Background(), blindIn); err == nil {
 			t.Errorf("env_allow %q accepted", bad)
@@ -188,10 +211,10 @@ func TestCLIReviewerFreshWorkdirEachReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, wa := envReport(t, a)
-	_, _, wb := envReport(t, b)
-	if wa == wb || wa == os.TempDir() {
-		t.Fatalf("reviews shared %q / %q", wa, wb)
+	ea, eb := envReport(t, a), envReport(t, b)
+	wa, wb := ea.wd, eb.wd
+	if wa == wb || wa == os.TempDir() || ea.home == eb.home || ea.tmpdir == eb.tmpdir {
+		t.Fatalf("reviews shared %+v / %+v", ea, eb)
 	}
 	cwd, _ := os.Getwd()
 	if wa == cwd {
@@ -343,7 +366,7 @@ func TestHTTPReviewer(t *testing.T) {
 			t.Errorf("%s: gave a verdict %+v", name, v)
 		}
 	}
-	for _, ep := range []string{"https://api.github.com/x", "https://uploads.github.com/x", "ftp://x/y", "http://user:pw@host/x", "not a url", ""} {
+	for _, ep := range []string{"https://api.github.com/x", "https://api.github.com./x", "https://GITHUB.COM./x", "https://raw.githubusercontent.com./x", "https://uploads.github.com/x", "ftp://x/y", "http://user:pw@host/x", "not a url", ""} {
 		h := HTTPReviewer{Endpoint: ep, ModelID: revModel, Client: fakeHTTP(200, chatReply(good))}
 		if _, err := h.Review(context.Background(), blindIn); err == nil {
 			t.Errorf("endpoint %q accepted", ep)
@@ -456,7 +479,7 @@ func TestConfig(t *testing.T) {
     "blind_b": {"kind": "http", "class": "local", "model": "m-b", "endpoint": "http://inference.invalid:8080/v1/chat/completions", "timeout": "5m"}
   }
 }`
-	if _, err := ParseConfig([]byte(strings.Replace(good, `"envelope": "result"`, `"envelope": "result", "env_allow": ["XDG_CONFIG_HOME"]`, 1))); err != nil {
+	if _, err := ParseConfig([]byte(strings.Replace(good, `"envelope": "result"`, `"envelope": "result", "env_allow": ["EXTRA_OK"]`, 1))); err != nil {
 		t.Fatalf("a plain env_allow name was refused: %v", err)
 	}
 	c, err := ParseConfig([]byte(good))
@@ -491,6 +514,10 @@ func TestConfig(t *testing.T) {
 		"env token":      strings.Replace(good, `"envelope": "result"`, `"envelope": "result", "env_allow": ["HF_TOKEN"]`, 1),
 		"env aws":        strings.Replace(good, `"envelope": "result"`, `"envelope": "result", "env_allow": ["AWS_PROFILE"]`, 1),
 		"env value":      strings.Replace(good, `"envelope": "result"`, `"envelope": "result", "env_allow": ["X=1"]`, 1),
+		"env xdg":        strings.Replace(good, `"envelope": "result"`, `"envelope": "result", "env_allow": ["XDG_CONFIG_HOME"]`, 1),
+		"http + home":    strings.Replace(good, `"kind": "http",`, `"kind": "http", "home": "/x",`, 1),
+		"relative home":  strings.Replace(good, `"envelope": "result"`, `"envelope": "result", "home": "rel/home"`, 1),
+		"case variant":   strings.Replace(good, `"repo":`, `"Repo":`, 1),
 	} {
 		if _, err := ParseConfig([]byte(raw)); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -592,5 +619,123 @@ func TestPromptRefusesTheNonceAndBadNonces(t *testing.T) {
 	b, _ := NewNonce()
 	if a == b {
 		t.Fatal("two nonces are equal")
+	}
+}
+
+// Keys are matched by exact spelling, at the top and inside each finding:
+// encoding/json alone would let "Verdict" stand in for (or, coming last,
+// override) "verdict".
+func TestParseVerdictKeysAreExact(t *testing.T) {
+	good := `{"verdict":"approve","summary":"s","findings":[{"file":"a","line":1,"issue":"x","severity":"nit"}],"escalate":false}`
+	if _, err := ParseVerdict([]byte(good)); err != nil {
+		t.Fatalf("a well-formed verdict was refused: %v", err)
+	}
+	for name, s := range map[string]string{
+		"override after":   `{"verdict":"request_changes","summary":"bad","findings":[{"file":"a","line":1,"issue":"x","severity":"blocking"}],"escalate":true,"Verdict":"approve","Findings":[],"Escalate":false}`,
+		"variant only":     `{"VERDICT":"approve","summary":"s","findings":[],"escalate":false}`,
+		"finding override": `{"verdict":"approve","summary":"s","findings":[{"issue":"x","severity":"blocking","Severity":"nit"}],"escalate":false}`,
+		"finding variant":  `{"verdict":"approve","summary":"s","findings":[{"Issue":"x","severity":"nit"}],"escalate":false}`,
+		"finding dup":      `{"verdict":"approve","summary":"s","findings":[{"issue":"x","severity":"blocking","severity":"nit"}],"escalate":false}`,
+		"top dup":          `{"verdict":"request_changes","verdict":"approve","summary":"s","findings":[],"escalate":false}`,
+		"finding object":   `{"verdict":"approve","summary":"s","findings":[{"issue":{"x":1},"severity":"nit"}],"escalate":false}`,
+	} {
+		if v, err := ParseVerdict([]byte(s)); err == nil {
+			t.Errorf("%s: accepted as %+v", name, v)
+		}
+	}
+}
+
+// A command that reads files when asked fails the tool canary and is never
+// given the diff.
+func TestCLIReviewerToolCanary(t *testing.T) {
+	_, err := cli(t, "tools").Review(context.Background(), blindIn)
+	if err == nil || !strings.Contains(err.Error(), "tool canary") {
+		t.Fatalf("a tool-enabled command was not refused: %v", err)
+	}
+	if _, err := cli(t, "approve").Review(context.Background(), blindIn); err != nil {
+		t.Fatalf("a tool-less command was refused: %v", err)
+	}
+}
+
+func TestCheckHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a dedicated home is unix only")
+	}
+	op := t.TempDir()
+	t.Setenv("HOME", op)
+	base := t.TempDir()
+	mk := func(name string, mode os.FileMode) string {
+		p := filepath.Join(base, name)
+		if err := os.Mkdir(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	good := mk("good", 0o700)
+	if err := CheckHome(good); err != nil {
+		t.Fatalf("a dedicated home was refused: %v", err)
+	}
+	loose := mk("loose", 0o755)
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(op, "reviewer")
+	os.Mkdir(inside, 0o700)
+	os.Chmod(op, 0o700)
+	file := filepath.Join(base, "file")
+	os.WriteFile(file, nil, 0o600)
+	for name, p := range map[string]string{
+		"relative": "rel/home", "missing": filepath.Join(base, "nope"), "mode 0755": loose,
+		"link": link, "a file": file, "operator home": op, "inside operator home": inside,
+	} {
+		if err := CheckHome(p); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// The configured home is the command's HOME.
+	c := cli(t, "env")
+	c.Home = good
+	v, err := c.Review(context.Background(), blindIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := envReport(t, v); e.home != good {
+		t.Fatalf("HOME %q, want %q", e.home, good)
+	}
+	// Two reviewers may not share or nest a home.
+	sub := filepath.Join(good, "nested")
+	os.Mkdir(sub, 0o700)
+	other := mk("other", 0o700)
+	for name, homes := range map[string][2]string{"shared": {good, good}, "nested": {good, sub}} {
+		cfg := Config{Repo: "a/b", GateModel: "g", Reviewers: map[string]ReviewerConfig{
+			"blind_a": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: homes[0]},
+			"blind_b": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: homes[1]},
+		}}
+		if _, err := cfg.BuildReviewers(); err == nil {
+			t.Errorf("%s homes accepted", name)
+		}
+	}
+	cfg := Config{Repo: "a/b", GateModel: "g", Reviewers: map[string]ReviewerConfig{
+		"blind_a": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: good},
+		"blind_b": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: other},
+	}}
+	if _, err := cfg.BuildReviewers(); err != nil {
+		t.Fatalf("distinct homes refused: %v", err)
+	}
+}
+
+// The GitHub client follows no redirect: one would resend the token.
+func TestGitHubAPIRefusesRedirects(t *testing.T) {
+	ft := &fakeTransport{status: http.StatusFound, header: http.Header{"Location": {"https://api.github.com/elsewhere"}}}
+	api := GitHubAPI{Token: "t", Client: &http.Client{Transport: ft}}
+	if _, _, err := api.Get(context.Background(), "/repos/a/b", acceptJSON); err == nil {
+		t.Fatal("a redirect was followed or accepted")
+	}
+	if len(ft.reqs) != 1 {
+		t.Fatalf("%d requests; the redirect was followed", len(ft.reqs))
 	}
 }

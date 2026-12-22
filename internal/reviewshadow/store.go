@@ -391,6 +391,12 @@ var (
 // blindStep is the step a blind reviewer runs; a workflow needs two of them.
 const blindStep = "review/ai"
 
+// combineStep joins the checks and blind reviews; combineInputs are the
+// steps it must need, every one of them.
+const combineStep = "review/combine"
+
+var combineInputs = map[string]bool{"review/mechanical": true, "review/gates": true, blindStep: true}
+
 // knownReviewer reports whether v is one or more reviewer tokens joined by |.
 func knownReviewer(v string) bool {
 	for _, tok := range strings.Split(v, "|") {
@@ -470,6 +476,9 @@ func (w WorkflowDecl) check() error {
 			if !seen[n] {
 				errs = append(errs, fmt.Errorf("step %q needs %q, which is not declared before it", s.Name, n))
 			}
+			if needs[n] {
+				errs = append(errs, fmt.Errorf("step %q needs %q twice", s.Name, n))
+			}
 			needs[n] = true
 		}
 		if s.When != "" {
@@ -510,6 +519,22 @@ func (w WorkflowDecl) check() error {
 	}
 	if !reviewed {
 		errs = append(errs, errors.New("no step has a reviewer: a blind review needs one"))
+	}
+	// A combine step that leaves out a check or a blind review could
+	// approve on less than the workflow declares, so it must need them all.
+	for _, s := range w.Steps {
+		if s.Uses != combineStep {
+			continue
+		}
+		needs := map[string]bool{}
+		for _, n := range s.Needs {
+			needs[n] = true
+		}
+		for _, o := range w.Steps {
+			if combineInputs[o.Uses] && !needs[o.Name] {
+				errs = append(errs, fmt.Errorf("step %q (%s) does not need %q (%s); a combine step needs every check and blind review", s.Name, combineStep, o.Name, o.Uses))
+			}
+		}
 	}
 	if blind < 2 {
 		errs = append(errs, fmt.Errorf("workflow has %d %s steps, want at least two independent blind reviews", blind, blindStep))

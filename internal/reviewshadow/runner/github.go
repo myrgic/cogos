@@ -64,6 +64,11 @@ func (g GitHubAPI) client() *http.Client {
 		c = &cp
 	}
 	c.Transport = readOnly{next: c.Transport}
+	// A redirect would resend the token to wherever GitHub pointed; refuse
+	// every one, as the HTTP reviewer does.
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errors.New("runner: GitHub answered with a redirect; redirects are refused")
+	}
 	return c
 }
 
@@ -127,9 +132,12 @@ var (
 )
 
 // CheckRun is a check run as the runner reads it: reviewshadow's fields plus
-// the id, which orders reruns of one check.
+// the id, which orders reruns of one check, and its check suite.
 type CheckRun struct {
-	ID int64 `json:"id"`
+	ID         int64 `json:"id"`
+	CheckSuite struct {
+		ID int64 `json:"id"`
+	} `json:"check_suite"`
 	reviewshadow.CheckRun
 }
 

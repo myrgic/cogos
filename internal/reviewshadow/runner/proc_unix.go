@@ -3,24 +3,33 @@
 package runner
 
 import (
+	"errors"
 	"os/exec"
 	"syscall"
 )
 
-// newProcessGroup starts cmd as the leader of its own process group.
-// PROTOTYPE.
-func newProcessGroup(cmd *exec.Cmd) {
+// procGroup is a CLI reviewer's process group: the command leads a group
+// of its own, and killing the group kills everything it started. PROTOTYPE.
+type procGroup struct{}
+
+func newProcGroup() (*procGroup, error) { return &procGroup{}, nil }
+
+func (*procGroup) prepare(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setPdeathsig(cmd.SysProcAttr)
 }
 
-// killProcessGroup kills cmd's whole process group. A group that is already
-// gone is not an error.
-func killProcessGroup(cmd *exec.Cmd) error {
+func (*procGroup) attach(*exec.Cmd) error { return nil }
+
+// kill kills the whole group. A group that is already gone is not an error.
+func (*procGroup) kill(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
 	}
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
 	return nil
 }
+
+func (*procGroup) close() {}

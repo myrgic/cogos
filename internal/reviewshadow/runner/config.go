@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -53,12 +55,28 @@ type ReviewerConfig struct {
 	// for a JSON object whose result string holds it.
 	Envelope string `json:"envelope,omitempty"`
 	// Workdir (cli) is where each review's fresh temporary directory is
-	// made (default: the system temp directory).
+	// made (default: the system temp directory). The command runs in a
+	// "work" directory inside it, with HOME and TMPDIR pointing at "home"
+	// and "tmp" beside it, all removed after the review.
 	Workdir string `json:"workdir,omitempty"`
+	// Home (cli, unix only) is a dedicated login profile for this reviewer,
+	// used as HOME in place of the fresh per-review one, for a command
+	// that must stay logged in. It must be an existing directory, not a
+	// link, owned by this user with mode 0700, not the operator's home or
+	// inside it, and not shared with or nested in another reviewer's.
+	// The command's own sessions persist there.
+	Home string `json:"home,omitempty"`
 	// EnvAllow (cli) names extra environment variables the command gets,
-	// beyond PATH, HOME and locale settings. Names only; a name that looks
-	// like a credential (*_TOKEN, *_SECRET, *_KEY, *PASSWORD*, AWS_*, GH_*,
-	// GITHUB_*) is refused.
+	// beyond PATH and locale and terminal settings. Names only; a name that
+	// looks like a credential (*_TOKEN, *_TOKENS, TOKEN, *_SECRET, *_KEY,
+	// *_APIKEY, *_CREDENTIALS, *PASSWORD*, AWS_*, GH_*, GITHUB_*,
+	// SSH_AUTH_SOCK, GOOGLE_APPLICATION_CREDENTIALS), that points at the
+	// operator's config (XDG_*), or that the runner sets (PWD, HOME,
+	// TMPDIR, TEMP, TMP and the Windows profile variables) is refused.
+	//
+	// The command must run with its tools disabled (for the Claude Code
+	// CLI, flags that allow no tools); the runner cannot enforce that, and
+	// refuses a review only when its tool canary sees a file read.
 	EnvAllow []string `json:"env_allow,omitempty"`
 	// Endpoint (http) is the full OpenAI-compatible chat completions URL.
 	Endpoint string `json:"endpoint,omitempty"`
@@ -86,7 +104,7 @@ func LoadConfig(path string) (Config, error) {
 
 // ParseConfig decodes and checks a Config.
 func ParseConfig(raw []byte) (Config, error) {
-	if err := noDuplicateKeys(raw); err != nil {
+	if err := strictKeys(raw, reflect.TypeOf(Config{})); err != nil {
 		return Config{}, fmt.Errorf("runner config: %w", err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -149,6 +167,20 @@ func (c Config) BuildReviewers() (map[string]Reviewer, error) {
 		}
 		out[name] = r
 	}
+	// Two reviewers sharing a login profile could read each other's
+	// sessions, which breaks the blind.
+	for i, a := range names {
+		for _, b := range names[i+1:] {
+			ha, hb := c.Reviewers[a].Home, c.Reviewers[b].Home
+			if ha == "" || hb == "" {
+				continue
+			}
+			ra, rb := realPath(ha), realPath(hb)
+			if within(ra, rb) || within(rb, ra) {
+				errs = append(errs, fmt.Errorf("runner config: reviewers %q and %q share a home (one is the other or inside it)", a, b))
+			}
+		}
+	}
 	return out, errors.Join(errs...)
 }
 
@@ -181,9 +213,14 @@ func (rc ReviewerConfig) build() (Reviewer, error) {
 		if err := CheckEnvAllow(rc.EnvAllow); err != nil {
 			return nil, err
 		}
-		return CLIReviewer{Command: rc.Command, ModelID: rc.Model, ClassTok: rc.Class, Envelope: rc.Envelope, Workdir: rc.Workdir, EnvAllow: rc.EnvAllow, Timeout: timeout}, nil
+		if rc.Home != "" {
+			if err := CheckHome(rc.Home); err != nil {
+				return nil, err
+			}
+		}
+		return CLIReviewer{Command: rc.Command, ModelID: rc.Model, ClassTok: rc.Class, Envelope: rc.Envelope, Workdir: rc.Workdir, Home: rc.Home, EnvAllow: rc.EnvAllow, Timeout: timeout}, nil
 	case "http":
-		if len(rc.Command) != 0 || rc.Envelope != "" || rc.Workdir != "" || len(rc.EnvAllow) != 0 {
+		if len(rc.Command) != 0 || rc.Envelope != "" || rc.Workdir != "" || rc.Home != "" || len(rc.EnvAllow) != 0 {
 			return nil, errors.New("an http reviewer takes only an endpoint")
 		}
 		if _, err := checkEndpoint(rc.Endpoint); err != nil {
@@ -192,4 +229,12 @@ func (rc ReviewerConfig) build() (Reviewer, error) {
 		return HTTPReviewer{Endpoint: rc.Endpoint, ModelID: rc.Model, ClassTok: rc.Class, Timeout: timeout}, nil
 	}
 	return nil, fmt.Errorf("kind %q: want cli or http", rc.Kind)
+}
+
+// realPath resolves links where it can, for comparing directories.
+func realPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
 }

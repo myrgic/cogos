@@ -2,9 +2,12 @@ package runner
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/myrgic/cogos/internal/reviewshadow"
 )
@@ -98,67 +101,157 @@ func mechanical(pr PR) []reviewshadow.Finding {
 	return out
 }
 
-// excludedChecks are the live gate's own check runs. gates never reads them:
-// the local verdict must not lean on the verdict it is compared with.
-var excludedChecks = map[string]bool{reviewshadow.CogReviewCheck: true, "review-agent": true}
+// excludedChecks are the live gate's own check runs (pr-review.yml's
+// cog-review verdict check and its review-agent and mechanical jobs). gates
+// never reads them: the local verdict must not lean on the verdict it is
+// compared with, and they must not count as CI having run.
+var excludedChecks = map[string]bool{reviewshadow.CogReviewCheck: true, "review-agent": true, "mechanical": true}
+
+// ciApp is the app whose check runs count as CI.
+const ciApp = "github-actions"
 
 // passingConclusions are the conclusions GitHub treats as passing a check.
 var passingConclusions = map[string]bool{"success": true, "neutral": true, "skipped": true}
 
-// latestByName keeps, for each check name outside excludedChecks, the run
-// with the highest id (GitHub ids grow, so that is the newest rerun).
-func latestByName(runs []CheckRun) map[string]CheckRun {
-	out := map[string]CheckRun{}
+// checkKey names one check within one check suite of one app. A workflow
+// run is one check suite, and a rerun of its job lands in the same suite,
+// so the newest run per key is that job's current result; the same name in
+// another suite (another workflow, or another event's run) is another key
+// and must pass on its own.
+type checkKey struct {
+	app   string
+	suite int64
+	name  string
+}
+
+// latestByKey keeps, for each (app, check suite, name) outside
+// excludedChecks, the run with the highest id (GitHub ids grow, so that is
+// the newest rerun).
+func latestByKey(runs []CheckRun) map[checkKey]CheckRun {
+	out := map[checkKey]CheckRun{}
 	for _, c := range runs {
 		if excludedChecks[c.Name] {
 			continue
 		}
-		if cur, ok := out[c.Name]; !ok || c.ID > cur.ID {
-			out[c.Name] = c
+		k := checkKey{app: c.App.Slug, suite: c.CheckSuite.ID, name: c.Name}
+		if cur, ok := out[k]; !ok || c.ID > cur.ID {
+			out[k] = c
 		}
 	}
 	return out
 }
 
 // gates reads the CI checks GitHub already ran on the head: every check
-// run except the live gate's own, at its newest rerun. Nothing is run
-// locally. A check that has not completed, or concluded anything but
-// success, neutral or skipped, is a major finding, except that with
-// baseline set a check whose newest run on the base also failed is a minor
-// finding (the failure was there before this change). Fails closed: an
-// incomplete head list, or no checks at all, is a blocking finding.
-func gates(pr PR, baseline bool) []reviewshadow.Finding {
+// run except the live gate's own, at its newest rerun per app, check suite
+// and name. Nothing is run locally. Every name in required must appear as a
+// check run of the github-actions app, or that is a blocking finding. A
+// check that has not completed, or concluded anything but success, neutral
+// or skipped, is a major finding, except that with baseline set a check
+// whose newest run of the same app and name on the base also failed is a
+// minor finding (the failure was there before this change). Fails closed:
+// an incomplete head list, or no checks at all, is a blocking finding.
+func gates(pr PR, baseline bool, required []string) []reviewshadow.Finding {
 	out := []reviewshadow.Finding{}
 	if !pr.HeadCheckRunsComplete {
 		return append(out, reviewshadow.Finding{Issue: "gates: not every check run on the head was read", Severity: "blocking"})
 	}
-	head := latestByName(pr.HeadCheckRuns)
+	head := latestByKey(pr.HeadCheckRuns)
 	if len(head) == 0 {
 		return append(out, reviewshadow.Finding{Issue: "gates: no CI check ran on the head", Severity: "blocking"})
 	}
-	var base map[string]CheckRun
+	present := map[string]bool{}
+	for k := range head {
+		if k.app == ciApp {
+			present[k.name] = true
+		}
+	}
+	if len(required) == 0 {
+		out = append(out, reviewshadow.Finding{Issue: "gates: no required CI checks are known", Severity: "blocking"})
+	}
+	for _, n := range required {
+		if !present[n] {
+			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: required CI check %q did not run on the head", n), Severity: "blocking"})
+		}
+	}
+	// Baseline: the newest base run per app and name, failing or not.
+	var baseFails map[[2]string]bool
 	if baseline && pr.BaseCheckRunsComplete {
-		base = latestByName(pr.BaseCheckRuns)
+		baseFails = map[[2]string]bool{}
+		newest := map[[2]string]CheckRun{}
+		for _, c := range pr.BaseCheckRuns {
+			k := [2]string{c.App.Slug, c.Name}
+			if cur, ok := newest[k]; !ok || c.ID > cur.ID {
+				newest[k] = c
+			}
+		}
+		for k, c := range newest {
+			baseFails[k] = c.Status == "completed" && !passingConclusions[c.Conclusion]
+		}
 	}
-	names := make([]string, 0, len(head))
-	for n := range head {
-		names = append(names, n)
+	keys := make([]checkKey, 0, len(head))
+	for k := range head {
+		keys = append(keys, k)
 	}
-	sort.Strings(names)
-	for _, n := range names {
-		c := head[n]
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.name != b.name {
+			return a.name < b.name
+		}
+		if a.app != b.app {
+			return a.app < b.app
+		}
+		return a.suite < b.suite
+	})
+	for _, k := range keys {
+		c := head[k]
 		switch {
 		case c.Status != "completed":
-			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q has not completed (%s)", n, c.Status), Severity: "major"})
+			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q has not completed (%s)", k.name, c.Status), Severity: "major"})
 		case passingConclusions[c.Conclusion]:
+		case baseFails[[2]string{k.app, k.name}]:
+			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q concluded %q, as it does on the base", k.name, c.Conclusion), Severity: "minor"})
 		default:
-			b, onBase := base[n]
-			if onBase && b.Status == "completed" && !passingConclusions[b.Conclusion] {
-				out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q concluded %q, as it does on the base", n, c.Conclusion), Severity: "minor"})
-			} else {
-				out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q concluded %q", n, c.Conclusion), Severity: "major"})
-			}
+			out = append(out, reviewshadow.Finding{Issue: fmt.Sprintf("gates: check %q concluded %q", k.name, c.Conclusion), Severity: "major"})
 		}
 	}
 	return out
+}
+
+// CIChecks reads the check run names a GitHub Actions workflow file
+// produces: each job's name, or its id when it has none. PROTOTYPE. It
+// refuses a job whose check name it cannot predict (a matrix, or a name
+// built from an expression), and a workflow with no jobs.
+func CIChecks(path string) ([]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var wf struct {
+		Jobs map[string]struct {
+			Name     string `yaml:"name"`
+			Strategy any    `yaml:"strategy"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		return nil, fmt.Errorf("runner: %s: %w", path, err)
+	}
+	if len(wf.Jobs) == 0 {
+		return nil, fmt.Errorf("runner: %s declares no jobs", path)
+	}
+	var out []string
+	for id, j := range wf.Jobs {
+		if j.Strategy != nil || strings.Contains(j.Name, "${{") {
+			return nil, fmt.Errorf("runner: %s: job %q has a check name that cannot be predicted", path, id)
+		}
+		name := id
+		if j.Name != "" {
+			name = j.Name
+		}
+		if excludedChecks[name] {
+			return nil, fmt.Errorf("runner: %s: job %q shares a name with the live gate's checks", path, id)
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
 }

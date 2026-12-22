@@ -1,18 +1,21 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package runner
 
-import "os/exec"
+import (
+	"errors"
+	"os/exec"
+)
 
-// newProcessGroup is a no-op off unix. PROTOTYPE: on Windows only the
-// command itself is killed on timeout; WaitDelay still bounds the wait.
-func newProcessGroup(*exec.Cmd) {}
+// procGroup cannot be built here: with no way to kill what a command
+// starts, the CLI reviewer refuses to run (fails closed). PROTOTYPE.
+type procGroup struct{}
 
-// killProcessGroup kills the command itself off unix.
-func killProcessGroup(cmd *exec.Cmd) error {
-	if cmd.Process == nil {
-		return nil
-	}
-	cmd.Process.Kill()
-	return nil
+func newProcGroup() (*procGroup, error) {
+	return nil, errors.New("the CLI reviewer needs process groups or Job Objects, which this platform lacks")
 }
+
+func (*procGroup) prepare(*exec.Cmd)      {}
+func (*procGroup) attach(*exec.Cmd) error { return nil }
+func (*procGroup) kill(*exec.Cmd) error   { return nil }
+func (*procGroup) close()                 {}

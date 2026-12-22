@@ -23,6 +23,7 @@ func TestRunRefusesIncompleteInvocations(t *testing.T) {
 		"key in config":    {"--pr", "1", "--config", cfg},
 		"unknown flag":     {"--pr", "1", "--post"},
 		"missing workflow": {"--pr", "1", "--config", writeConfig(t, dir), "--root", dir},
+		"missing ci":       {"--pr", "1", "--config", writeConfig(t, dir), "--root", dir, "--workflow", filepath.Join("..", "..", ".cog", "workflows", "blind-review.hcl")},
 	} {
 		var out bytes.Buffer
 		if err := run(context.Background(), args, &out); err == nil {

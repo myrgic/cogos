@@ -58,6 +58,9 @@ type Options struct {
 	Now          func() time.Time
 	// Nonce draws the run's prompt nonce; nil means NewNonce.
 	Nonce func() (string, error)
+	// RequiredChecks names the CI check runs the gates step requires on the
+	// head (CIChecks reads them from the repository's CI workflow).
+	RequiredChecks []string
 }
 
 // Result is what one run produced.
@@ -104,9 +107,25 @@ func (o Options) check() error {
 	}
 	combines := 0
 	for _, s := range o.Workflow.Steps {
+		needs := map[string]bool{}
+		for _, n := range s.Needs {
+			if needs[n] {
+				errs = append(errs, fmt.Errorf("step %q needs %q twice", s.Name, n))
+			}
+			needs[n] = true
+		}
 		switch s.Uses {
 		case usesCombine:
 			combines++
+			for _, x := range o.Workflow.Steps {
+				if (x.Uses == usesAI || x.Uses == usesMechanical || x.Uses == usesGates) && !needs[x.Name] {
+					errs = append(errs, fmt.Errorf("combine step %q does not need %q; it must need every check and blind review", s.Name, x.Name))
+				}
+			}
+		case usesGates:
+			if len(o.RequiredChecks) == 0 {
+				errs = append(errs, fmt.Errorf("step %q: no required CI checks given", s.Name))
+			}
 		case usesAI:
 			r, ok := o.Reviewers[s.Name]
 			if !ok || r == nil {
@@ -125,7 +144,7 @@ func (o Options) check() error {
 			if !allowed {
 				errs = append(errs, fmt.Errorf("step %q: reviewer class %q is not one of %q", s.Name, r.Class(), s.Reviewer))
 			}
-		case usesMechanical, usesGates, usesEscalate:
+		case usesMechanical, usesEscalate:
 		default:
 			errs = append(errs, fmt.Errorf("step %q uses %q, which this runner does not know", s.Name, s.Uses))
 		}
@@ -191,7 +210,7 @@ func Run(ctx context.Context, api API, o Options) (Result, error) {
 		case usesMechanical:
 			out.status, out.findings = StepRan, mechanical(pr)
 		case usesGates:
-			out.status, out.findings = StepRan, gates(pr, s.Baseline)
+			out.status, out.findings = StepRan, gates(pr, s.Baseline, o.RequiredChecks)
 			if s.Baseline && !pr.BaseCheckRunsComplete {
 				out.detail = "not every check run on the base was read, so no failure is treated as a baseline failure"
 			}
@@ -310,7 +329,13 @@ func combine(s reviewshadow.StepDecl, outs map[string]*stepOut, head string, o O
 	var reviewers []string
 	reviewed, blind, approvals, changes := true, 0, 0, 0
 	escalate := false
+	counted := map[string]bool{}
 	for _, n := range s.Needs {
+		// Each step counts once, however often it is named.
+		if counted[n] {
+			continue
+		}
+		counted[n] = true
 		out := outs[n]
 		if out == nil {
 			reviewed = false

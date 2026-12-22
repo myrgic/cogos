@@ -128,7 +128,8 @@ func checkRunsJSON(total int, runs ...map[string]any) string {
 
 func checkRunJSON(id int, name, head, status, conclusion, app string, at time.Time) map[string]any {
 	m := map[string]any{"id": id, "name": name, "head_sha": head, "status": status, "conclusion": conclusion,
-		"app": map[string]any{"slug": app}, "output": map[string]any{"summary": sentCheck}}
+		"check_suite": map[string]any{"id": 100 + id},
+		"app":         map[string]any{"slug": app}, "output": map[string]any{"summary": sentCheck}}
 	if !at.IsZero() {
 		m["completed_at"] = at.Format(time.RFC3339)
 	}
@@ -216,8 +217,9 @@ func options(t *testing.T, root string, a, b Reviewer) Options {
 		Root: root, Repo: repo, Number: prNum, Workflow: workflow(t),
 		Reviewers: map[string]Reviewer{"blind_a": a, "blind_b": b},
 		GateModel: gateM, MaxAge: time.Hour, MaxDiffBytes: DefaultMaxDiffBytes, MaxPages: 5,
-		Now:   func() time.Time { return clock },
-		Nonce: func() (string, error) { return testNonce, nil },
+		Now:            func() time.Time { return clock },
+		Nonce:          func() (string, error) { return testNonce, nil },
+		RequiredChecks: []string{"build"},
 	}
 }
 
@@ -591,10 +593,15 @@ func TestFetchErrorsAbort(t *testing.T) {
 
 func TestGates(t *testing.T) {
 	at := clock
-	run := func(id int64, name, status, conclusion string) CheckRun {
+	runIn := func(id, suite int64, app, name, status, conclusion string) CheckRun {
 		c := CheckRun{ID: id}
+		c.CheckSuite.ID = suite
 		c.Name, c.Status, c.Conclusion, c.CompletedAt = name, status, conclusion, at
+		c.App.Slug = app
 		return c
+	}
+	run := func(id int64, name, status, conclusion string) CheckRun {
+		return runIn(id, 1, ciApp, name, status, conclusion)
 	}
 	sev := func(fs []reviewshadow.Finding) string {
 		var s []string
@@ -603,26 +610,77 @@ func TestGates(t *testing.T) {
 		}
 		return strings.Join(s, ",")
 	}
+	build := []string{"build"}
 	cases := map[string]struct {
 		pr       PR
 		baseline bool
+		required []string
 		want     string
 	}{
-		"green":                {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success"), run(2, "x", "completed", "skipped")}}, true, ""},
-		"only the gate":        {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, reviewshadow.CogReviewCheck, "completed", "success"), run(2, "review-agent", "completed", "success")}}, true, "blocking"},
-		"incomplete":           {PR{HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success")}}, true, "blocking"},
-		"pending":              {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "in_progress", "")}}, true, "major"},
-		"rerun fixed it":       {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(2, "build", "completed", "success"), run(1, "build", "completed", "failure")}}, true, ""},
-		"rerun broke it":       {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success"), run(2, "build", "completed", "failure")}}, true, "major"},
-		"new failure":          {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}, BaseCheckRunsComplete: true, BaseCheckRuns: []CheckRun{run(1, "build", "completed", "success")}}, true, "major"},
-		"baseline failure":     {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}, BaseCheckRunsComplete: true, BaseCheckRuns: []CheckRun{run(1, "build", "completed", "timed_out")}}, true, "minor"},
-		"baseline off":         {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}, BaseCheckRunsComplete: true, BaseCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}}, false, "major"},
-		"base list unreadable": {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}, BaseCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}}, true, "major"},
+		"green":         {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success"), run(2, "x", "completed", "skipped")}}, true, build, ""},
+		"only the gate": {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, reviewshadow.CogReviewCheck, "completed", "success"), run(2, "review-agent", "completed", "success")}}, true, build, "blocking"},
+		"only the live gate's three checks": {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{
+			runIn(1, 1, reviewshadow.CogReviewApp, reviewshadow.CogReviewCheck, "completed", "success"),
+			run(2, "review-agent", "completed", "success"), run(3, "mechanical", "completed", "success")}}, true, build, "blocking"},
+		"the live gate's failures are not CI": {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success"),
+			runIn(2, 1, reviewshadow.CogReviewApp, reviewshadow.CogReviewCheck, "completed", "failure"),
+			run(3, "review-agent", "completed", "failure"), run(4, "mechanical", "completed", "failure")}}, true, build, ""},
+		"a required check is missing": {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success")}}, true, []string{"build", "test"}, "blocking"},
+		"no required list":            {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success")}}, true, nil, "blocking"},
+		"another app's build":         {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{runIn(1, 1, "some-app", "build", "completed", "success")}}, true, build, "blocking"},
+		"same name, other suite fails": {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{
+			runIn(1, 1, ciApp, "build", "completed", "failure"), runIn(2, 2, ciApp, "build", "completed", "success")}}, false, build, "major"},
+		"another app fails with the same name": {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{
+			run(2, "build", "completed", "success"), runIn(3, 9, "some-app", "build", "completed", "failure")}}, false, build, "major"},
+		"incomplete":           {PR{HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success")}}, true, build, "blocking"},
+		"pending":              {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "in_progress", "")}}, true, build, "major"},
+		"rerun fixed it":       {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(2, "build", "completed", "success"), run(1, "build", "completed", "failure")}}, true, build, ""},
+		"rerun broke it":       {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "success"), run(2, "build", "completed", "failure")}}, true, build, "major"},
+		"new failure":          {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}, BaseCheckRunsComplete: true, BaseCheckRuns: []CheckRun{run(1, "build", "completed", "success")}}, true, build, "major"},
+		"baseline failure":     {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}, BaseCheckRunsComplete: true, BaseCheckRuns: []CheckRun{run(1, "build", "completed", "timed_out")}}, true, build, "minor"},
+		"baseline off":         {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}, BaseCheckRunsComplete: true, BaseCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}}, false, build, "major"},
+		"base list unreadable": {PR{HeadCheckRunsComplete: true, HeadCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}, BaseCheckRuns: []CheckRun{run(1, "build", "completed", "failure")}}, true, build, "major"},
 	}
 	for name, c := range cases {
-		if got := sev(gates(c.pr, c.baseline)); got != c.want {
+		if got := sev(gates(c.pr, c.baseline, c.required)); got != c.want {
 			t.Errorf("%s: severities %q, want %q", name, got, c.want)
 		}
+	}
+}
+
+func TestCIChecksReadsTheRepoWorkflow(t *testing.T) {
+	got, err := CIChecks(filepath.Join("..", "..", "..", ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := map[string]bool{}
+	for _, n := range got {
+		have[n] = true
+	}
+	for _, n := range []string{"build", "test", "lint"} {
+		if !have[n] {
+			t.Errorf("ci.yml checks %v lack %q", got, n)
+		}
+	}
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"matrix":     "jobs:\n  test:\n    strategy:\n      matrix:\n        go: [1, 2]\n",
+		"expression": "jobs:\n  test:\n    name: test ${{ matrix.go }}\n",
+		"gate name":  "jobs:\n  mechanical:\n    runs-on: x\n",
+		"no jobs":    "on: push\n",
+	} {
+		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".yml")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := CIChecks(p); err == nil {
+			t.Errorf("%s: accepted, checks %v", name, got)
+		}
+	}
+	p := filepath.Join(dir, "named.yml")
+	os.WriteFile(p, []byte("jobs:\n  a:\n    name: Alpha\n  b:\n    runs-on: x\n"), 0o600)
+	if got, err := CIChecks(p); err != nil || strings.Join(got, ",") != "Alpha,b" {
+		t.Fatalf("named jobs: %v %v", got, err)
 	}
 }
 
@@ -703,5 +761,95 @@ func TestRunRefusesATruncatedDiff(t *testing.T) {
 	}
 	if n := diffFileCount(theDiff); n != 2 {
 		t.Fatalf("diffFileCount = %d", n)
+	}
+}
+
+// The combine step must need each blind review once and the checks too: a
+// workflow whose combine needs one reviewer twice, or skips a check, would
+// approve on one reviewer's verdict alone.
+func TestCombineNeedsEveryStepOnce(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), ".cog", "workflows", "blind-review.hcl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const full = `needs = ["mechanical", "gates", "blind_a", "blind_b"]`
+	if !strings.Contains(string(raw), full) {
+		t.Fatalf("the workflow's combine needs changed; update this test")
+	}
+	for name, needs := range map[string]string{
+		"one blind twice": `needs = ["blind_a", "blind_a"]`,
+		"duplicate":       `needs = ["mechanical", "gates", "blind_a", "blind_b", "blind_a"]`,
+		"no gates":        `needs = ["mechanical", "blind_a", "blind_b"]`,
+		"no mechanical":   `needs = ["gates", "blind_a", "blind_b"]`,
+		"one blind":       `needs = ["mechanical", "gates", "blind_a"]`,
+	} {
+		p := filepath.Join(t.TempDir(), "wf.hcl")
+		if err := os.WriteFile(p, []byte(strings.Replace(string(raw), full, needs, 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadWorkflow(p); err == nil {
+			t.Errorf("%s: the workflow loaded", name)
+		}
+	}
+	// Options.check refuses the same, for a declaration built some other way.
+	root := t.TempDir()
+	for name, mutate := range map[string]func(*reviewshadow.WorkflowDecl){
+		"one blind twice": func(w *reviewshadow.WorkflowDecl) { setNeeds(w, []string{"blind_a", "blind_a"}) },
+		"no gates":        func(w *reviewshadow.WorkflowDecl) { setNeeds(w, []string{"mechanical", "blind_a", "blind_b"}) },
+		"duplicate": func(w *reviewshadow.WorkflowDecl) {
+			setNeeds(w, []string{"mechanical", "gates", "blind_a", "blind_b", "blind_a"})
+		},
+	} {
+		o := options(t, root, approving(), approving())
+		w := workflow(t)
+		w.Steps = append(w.Steps[:0:0], w.Steps...)
+		mutate(&w)
+		o.Workflow = w
+		if _, err := Run(context.Background(), approvedAPI(), o); err == nil {
+			t.Errorf("%s: ran", name)
+		}
+	}
+	// And combine counts each step once: one approving reviewer named twice
+	// is one blind review, not two, so the record is unreviewed.
+	ok := ReviewerVerdict{Verdict: reviewshadow.Approve, Findings: []reviewshadow.Finding{}}
+	outs := map[string]*stepOut{"blind_a": {uses: usesAI, status: StepRan, model: "m-a", verdict: &ok}}
+	rec := combine(reviewshadow.StepDecl{Name: "combine", Uses: usesCombine, Needs: []string{"blind_a", "blind_a"}}, outs, headSHA, options(t, root, approving(), approving()))
+	if rec.Verdict == reviewshadow.Approve || rec.Provenance != reviewshadow.Unreviewed || len(rec.Reviewers) != 1 {
+		t.Fatalf("one reviewer named twice gave %s/%s %v", rec.Verdict, rec.Provenance, rec.Reviewers)
+	}
+}
+
+func setNeeds(w *reviewshadow.WorkflowDecl, needs []string) {
+	for i := range w.Steps {
+		if w.Steps[i].Uses == usesCombine {
+			w.Steps[i].Needs = needs
+		}
+	}
+}
+
+func TestOptionsNeedRequiredChecks(t *testing.T) {
+	o := options(t, t.TempDir(), approving(), approving())
+	o.RequiredChecks = nil
+	if _, err := Run(context.Background(), approvedAPI(), o); err == nil {
+		t.Fatal("ran with no required CI checks")
+	}
+}
+
+// Only the live gate's own checks on the head is no CI at all.
+func TestRunBlocksWhenOnlyTheLiveGateRan(t *testing.T) {
+	api := approvedAPI()
+	at := clock.Add(-30 * time.Minute)
+	api.pages[checksPath(headSHA, 1)] = page{body: checkRunsJSON(3,
+		checkRunJSON(12, reviewshadow.CogReviewCheck, headSHA, "completed", "success", reviewshadow.CogReviewApp, at),
+		checkRunJSON(13, "review-agent", headSHA, "completed", "success", "github-actions", at),
+		checkRunJSON(14, "mechanical", headSHA, "completed", "success", "github-actions", at))}
+	o := options(t, t.TempDir(), approving(), approving())
+	o.DryRun = true
+	res, err := Run(context.Background(), api, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Local.Verdict == reviewshadow.Approve {
+		t.Fatalf("approved with only the live gate's checks: %+v", res.Local)
 	}
 }

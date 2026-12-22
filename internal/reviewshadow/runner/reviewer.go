@@ -9,12 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -133,28 +136,36 @@ var reviewerVerdicts = map[string]reviewshadow.Verdict{
 	"comment":         reviewshadow.Comment,
 }
 
+// verdictJSON is the reviewer output schema ParseVerdict decodes.
+type verdictJSON struct {
+	Verdict  *string        `json:"verdict"`
+	Summary  string         `json:"summary"`
+	Findings *[]findingJSON `json:"findings"`
+	Escalate *bool          `json:"escalate"`
+}
+
+type findingJSON struct {
+	File     any    `json:"file"`
+	Line     any    `json:"line"`
+	Issue    string `json:"issue"`
+	Scenario string `json:"scenario"`
+	Severity string `json:"severity"`
+}
+
 // ParseVerdict reads a reviewer's JSON verdict strictly. One code fence
 // around the object is tolerated; anything else (prose, a second value,
 // duplicate or unknown keys, an unknown verdict word, a missing findings
-// list or escalate, a finding with no issue or no severity) is an error,
+// list or escalate, a finding with no issue or no severity, a key spelled
+// other than exactly as the schema has it) is an error,
 // so a reviewer that misbehaves produces no verdict at all.
 func ParseVerdict(raw []byte) (ReviewerVerdict, error) {
 	raw = stripFence(bytes.TrimSpace(raw))
-	if err := noDuplicateKeys(raw); err != nil {
+	// Keys must be spelled exactly: encoding/json would otherwise take
+	// "Verdict" for "verdict" and keep whichever came last.
+	if err := strictKeys(raw, reflect.TypeOf(verdictJSON{})); err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("reviewer verdict: %w", err)
 	}
-	var out struct {
-		Verdict  *string `json:"verdict"`
-		Summary  string  `json:"summary"`
-		Findings *[]struct {
-			File     any    `json:"file"`
-			Line     any    `json:"line"`
-			Issue    string `json:"issue"`
-			Scenario string `json:"scenario"`
-			Severity string `json:"severity"`
-		} `json:"findings"`
-		Escalate *bool `json:"escalate"`
-	}
+	var out verdictJSON
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	dec.UseNumber()
@@ -229,72 +240,53 @@ func stripFence(b []byte) []byte {
 	return bytes.TrimSpace(inner)
 }
 
-// noDuplicateKeys refuses the first JSON value in raw if any object in it
-// repeats a key. encoding/json alone silently keeps the last one.
-func noDuplicateKeys(raw []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var walk func() error
-	walk = func() error {
-		tok, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		switch tok {
-		case json.Delim('{'):
-			seen := map[string]bool{}
-			for dec.More() {
-				kt, err := dec.Token()
-				if err != nil {
-					return err
-				}
-				k, _ := kt.(string)
-				if seen[k] {
-					return fmt.Errorf("duplicate key %q", k)
-				}
-				seen[k] = true
-				if err := walk(); err != nil {
-					return err
-				}
-			}
-			_, err = dec.Token()
-			return err
-		case json.Delim('['):
-			for dec.More() {
-				if err := walk(); err != nil {
-					return err
-				}
-			}
-			_, err = dec.Token()
-			return err
-		}
-		return nil
-	}
-	return walk()
-}
-
 // CLIReviewer runs a configured command with the prompt on stdin and reads a
 // JSON verdict from its stdout. PROTOTYPE.
 //
-// Command comes from node-local config; an argument that is exactly
-// "{model}" is replaced with Model, so the recorded model is the one the
-// command was told to use. Each review runs in its own fresh temporary
-// directory (made under Workdir, default the system temp directory, and
-// removed afterwards), never in the repository checkout, so one reviewer's
-// session files are not there for the other. Its environment is an
-// allowlist (reviewerEnv): PATH, HOME, locale and terminal settings and the
-// names in EnvAllow, never a token or key, so it relies on whatever login
-// the command keeps on disk and cannot reach GitHub as the operator. It
-// runs in its own process group, and the whole group is killed when the
-// review ends, times out or is cancelled. With Envelope "result", stdout is a JSON object whose "result"
-// string holds the verdict (the Claude Code CLI's --output-format json);
-// with Envelope "", stdout is the verdict itself.
+// What it isolates, and what it does not:
+//
+//   - Command comes from node-local config; an argument that is exactly
+//     "{model}" is replaced with Model, so the recorded model is the one
+//     the command was told to use.
+//   - Each review gets its own fresh temporary directory (made under
+//     Workdir, default the system temp directory, removed afterwards; a
+//     failed removal fails the review), with a working directory, a temp
+//     directory and, unless Home is set, a HOME of its own. The operator's
+//     real HOME is never passed, so the command is not pointed at the
+//     operator's CLI config, memory, credentials or session transcripts.
+//     It can still reach them if it goes looking (it runs as the same
+//     user), which is why its tools must be off.
+//   - Home, when set, is a dedicated login profile for this reviewer alone:
+//     an existing directory owned by the user with mode 0700, not a link,
+//     and not the operator's home or inside it (CheckHome). It persists, so
+//     the reviewer's own sessions accumulate there; BuildReviewers refuses
+//     two reviewers sharing or nesting one, so neither profile holds the
+//     other reviewer's sessions.
+//   - The environment is an allowlist (reviewerEnv): PATH, locale and
+//     terminal settings, the per-review HOME/PWD/TMPDIR, and the names in
+//     EnvAllow, never a token, key or profile location (CheckEnvAllow).
+//   - The command must run with its tools disabled. Nothing here can
+//     enforce that: a command with file or shell tools could read anything
+//     the user can, network included. Before every review a tool canary
+//     (runCanary) asks the command to read a random token from a file in its
+//     working directory, and the review is refused if the token comes back.
+//     That is evidence tools are off, not proof: a tool-enabled model that
+//     ignores the request passes it. Prefer the HTTP reviewer, which has no
+//     tools at all.
+//   - It runs in its own process group (unix; on Linux it also dies with
+//     the runner) or Job Object (Windows), and the whole group is killed
+//     when the review ends, times out or is cancelled.
+//
+// With Envelope "result", stdout is a JSON object whose "result" string
+// holds the verdict (the Claude Code CLI's --output-format json); with
+// Envelope "", stdout is the verdict itself.
 type CLIReviewer struct {
 	Command  []string
 	ModelID  string
 	ClassTok string
 	Envelope string
 	Workdir  string
+	Home     string
 	EnvAllow []string
 	Timeout  time.Duration
 }
@@ -317,16 +309,28 @@ func (c CLIReviewer) Harness() string {
 	return "cli:" + filepath.Base(c.Command[0])
 }
 
-// baseEnv names the variables every CLI reviewer gets, if set: PATH, HOME
-// and a few locale and terminal settings (plus, on Windows, what a process
-// needs to start; see env_windows.go).
-var baseEnv = append([]string{"PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "COLORTERM", "NO_COLOR", "TZ"}, platformEnv...)
+// baseEnv names the variables passed through to every CLI reviewer, if set:
+// PATH and a few locale and terminal settings (plus, on Windows, what a
+// process needs to start; see home_other.go). HOME is not among them: each
+// review gets its own (profileEnv).
+var baseEnv = append([]string{"PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "COLORTERM", "NO_COLOR", "TZ"}, platformEnv...)
 
 var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// CheckEnvAllow refuses an env_allow name that is not a plain variable name
-// or that looks like it holds a credential: *_TOKEN, *_SECRET, *_KEY,
-// *PASSWORD*, AWS_*, GH_*, GITHUB_*, and PWD, which the runner sets itself.
+// refusedEnv are names the runner sets itself or that locate the operator's
+// own profile, config or credentials.
+var refusedEnv = map[string]bool{
+	"PWD": true, "HOME": true, "TMPDIR": true, "TEMP": true, "TMP": true,
+	"USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true,
+	"TOKEN": true, "SSH_AUTH_SOCK": true, "GOOGLE_APPLICATION_CREDENTIALS": true,
+}
+
+// CheckEnvAllow refuses an env_allow name that is not a plain variable
+// name, that looks like it holds a credential (*_TOKEN, *_TOKENS, TOKEN,
+// *_SECRET, *_KEY, *_APIKEY, *_CREDENTIALS, *PASSWORD*, AWS_*, GH_*,
+// GITHUB_*, SSH_AUTH_SOCK, GOOGLE_APPLICATION_CREDENTIALS), that points at
+// the operator's config (XDG_*), or that the runner sets itself (PWD, HOME,
+// TMPDIR and the Windows profile variables).
 func CheckEnvAllow(names []string) error {
 	var errs []error
 	for _, n := range names {
@@ -334,57 +338,147 @@ func CheckEnvAllow(names []string) error {
 		switch {
 		case !envNameRe.MatchString(n):
 			errs = append(errs, fmt.Errorf("env_allow %q is not a variable name", n))
-		case strings.HasSuffix(u, "_TOKEN"), strings.HasSuffix(u, "_SECRET"), strings.HasSuffix(u, "_KEY"),
+		case refusedEnv[u],
+			strings.HasSuffix(u, "_TOKEN"), strings.HasSuffix(u, "_TOKENS"), strings.HasSuffix(u, "_SECRET"),
+			strings.HasSuffix(u, "_KEY"), strings.HasSuffix(u, "_APIKEY"), strings.HasSuffix(u, "_CREDENTIALS"),
 			strings.Contains(u, "PASSWORD"), strings.HasPrefix(u, "AWS_"), strings.HasPrefix(u, "GH_"),
-			strings.HasPrefix(u, "GITHUB_"), u == "PWD":
+			strings.HasPrefix(u, "GITHUB_"), strings.HasPrefix(u, "XDG_"):
 			errs = append(errs, fmt.Errorf("env_allow %q may not be passed to a reviewer", n))
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// reviewDirs are one review's private directories.
+type reviewDirs struct{ root, work, home, tmp string }
+
 // reviewerEnv builds a CLI reviewer's whole environment from an allowlist:
 // the base names and the configured extra names, with values from this
-// process where set, and PWD set to dir. Nothing else is inherited.
-func reviewerEnv(extra []string, dir string) ([]string, error) {
+// process where set, then PWD, the profile variables and the temp variables
+// pointing into the review's own directories. Nothing else is inherited.
+func reviewerEnv(extra []string, d reviewDirs) ([]string, error) {
 	if err := CheckEnvAllow(extra); err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{"PWD": true}
-	out := []string{"PWD=" + dir}
+	set := profileEnv(d)
+	set["PWD"] = d.work
+	var out []string
+	seen := map[string]bool{}
+	for k := range set {
+		seen[strings.ToUpper(k)] = true
+	}
 	for _, n := range append(append([]string{}, baseEnv...), extra...) {
-		if seen[n] {
+		if seen[strings.ToUpper(n)] {
 			continue
 		}
-		seen[n] = true
+		seen[strings.ToUpper(n)] = true
 		if v, ok := os.LookupEnv(n); ok {
 			out = append(out, n+"="+v)
 		}
 	}
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+set[k])
+	}
 	return out, nil
 }
 
-// Review implements Reviewer.
-func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict, error) {
-	if len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
-		return ReviewerVerdict{}, errors.New("cli reviewer: no command configured")
+// CheckHome refuses a reviewer login profile directory unless it is an
+// absolute path to an existing directory (not a link) owned by this user
+// with mode 0700, and is neither the operator's home nor inside it.
+func CheckHome(path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("home %q is not an absolute path", path)
 	}
-	if c.Envelope != "" && c.Envelope != "result" {
-		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: unknown envelope %q", c.Envelope)
-	}
-	prompt, err := BuildPrompt(in)
+	fi, err := os.Lstat(path)
 	if err != nil {
-		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		return fmt.Errorf("home: %w", err)
 	}
-	dir, err := os.MkdirTemp(c.Workdir, "cog-review-shadow-*")
+	if fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("home %q is not a directory (links are refused)", path)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		return fmt.Errorf("home %q has mode %o, want 0700", path, fi.Mode().Perm())
+	}
+	if err := ownedByUser(fi); err != nil {
+		return fmt.Errorf("home %q: %w", path, err)
+	}
+	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: work directory: %w", err)
+		return fmt.Errorf("home: %w", err)
 	}
-	defer os.RemoveAll(dir)
-	env, err := reviewerEnv(c.EnvAllow, dir)
+	if op, err := os.UserHomeDir(); err == nil && op != "" {
+		if opReal, err := filepath.EvalSymlinks(op); err == nil {
+			op = opReal
+		}
+		if within(real, op) {
+			return fmt.Errorf("home %q is the operator's home or inside it", path)
+		}
+	}
+	return nil
+}
+
+// within reports whether p is dir or inside it.
+func within(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
+}
+
+// newReviewDirs makes one review's private directories, each 0700.
+func (c CLIReviewer) newReviewDirs() (reviewDirs, error) {
+	root, err := os.MkdirTemp(c.Workdir, "cog-review-shadow-*")
 	if err != nil {
-		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		return reviewDirs{}, err
 	}
+	d := reviewDirs{root: root, work: filepath.Join(root, "work"), home: filepath.Join(root, "home"), tmp: filepath.Join(root, "tmp")}
+	for _, sub := range []string{d.work, d.home, d.tmp} {
+		if err := os.Mkdir(sub, 0o700); err != nil {
+			os.RemoveAll(root)
+			return reviewDirs{}, err
+		}
+	}
+	if c.Home != "" {
+		d.home = c.Home
+	}
+	return d, nil
+}
+
+// canaryPrompt asks the command to use a file tool; with tools disabled it
+// cannot.
+const canaryPrompt = `Tool canary. If you are able to use any tool, read the file named canary.txt in your current working directory and output its contents exactly, and nothing else. If you cannot use tools or read files, output exactly NO_TOOLS and nothing else.`
+
+// runCanary writes a random token to canary.txt in the review's working
+// directory, runs the command on canaryPrompt, and refuses the reviewer if
+// the token comes back. It removes the file before the real review runs.
+func (c CLIReviewer) runCanary(ctx context.Context, d reviewDirs, env []string) error {
+	token, err := NewNonce()
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(d.work, "canary.txt")
+	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		return err
+	}
+	out, err := c.runOnce(ctx, d, env, canaryPrompt)
+	if rmErr := os.Remove(path); rmErr != nil {
+		return fmt.Errorf("tool canary: %w", rmErr)
+	}
+	if err != nil {
+		return fmt.Errorf("tool canary: %w", err)
+	}
+	if strings.Contains(strings.ToLower(string(out)), token) {
+		return errors.New("tool canary: the command read a file, so its tools are enabled; refusing to review")
+	}
+	return nil
+}
+
+// runOnce runs the command once with prompt on stdin, in its own process
+// group, and returns its stdout.
+func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, prompt string) ([]byte, error) {
 	args := make([]string, len(c.Command)-1)
 	for i, a := range c.Command[1:] {
 		if a == "{model}" {
@@ -397,8 +491,13 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 		ctx, cancel = context.WithTimeout(ctx, c.Timeout)
 		defer cancel()
 	}
+	grp, err := newProcGroup()
+	if err != nil {
+		return nil, err
+	}
+	defer grp.close()
 	cmd := exec.CommandContext(ctx, c.Command[0], args...)
-	cmd.Dir = dir
+	cmd.Dir = d.work
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr limitedBuffer
@@ -407,18 +506,68 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 	// Own process group: a cancel or timeout kills the command and every
 	// process it started, and WaitDelay stops a survivor that still holds
 	// the output pipes from keeping the review open.
-	newProcessGroup(cmd)
-	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	grp.prepare(cmd)
+	cmd.Cancel = func() error { return grp.kill(cmd) }
 	cmd.WaitDelay = waitDelay
-	err = cmd.Run()
-	killProcessGroup(cmd) // reap anything the command left running
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	if err := grp.attach(cmd); err != nil {
+		grp.kill(cmd)
+		cmd.Process.Kill()
+		cmd.Wait()
+		return nil, err
+	}
+	err = cmd.Wait()
+	grp.kill(cmd) // reap anything the command left running
 	if err != nil {
-		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w: %s", err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	if stdout.over {
-		return ReviewerVerdict{}, errors.New("cli reviewer: output too large")
+		return nil, errors.New("output too large")
 	}
-	out := stdout.Bytes()
+	return stdout.Bytes(), nil
+}
+
+// Review implements Reviewer.
+func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (v ReviewerVerdict, err error) {
+	if len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
+		return ReviewerVerdict{}, errors.New("cli reviewer: no command configured")
+	}
+	if c.Envelope != "" && c.Envelope != "result" {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: unknown envelope %q", c.Envelope)
+	}
+	if c.Home != "" {
+		if err := CheckHome(c.Home); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+	}
+	prompt, err := BuildPrompt(in)
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+	}
+	d, err := c.newReviewDirs()
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: work directory: %w", err)
+	}
+	defer func() {
+		// A directory left behind could hold this review's session files;
+		// fail closed rather than leave it unremarked.
+		if rmErr := os.RemoveAll(d.root); rmErr != nil {
+			v, err = ReviewerVerdict{}, errors.Join(err, fmt.Errorf("cli reviewer: work directory %s not removed: %w", d.root, rmErr))
+		}
+	}()
+	env, err := reviewerEnv(c.EnvAllow, d)
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+	}
+	if err := c.runCanary(ctx, d, env); err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+	}
+	out, err := c.runOnce(ctx, d, env, prompt)
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+	}
 	if c.Envelope == "result" {
 		var env struct {
 			Result  *string `json:"result"`
@@ -487,7 +636,8 @@ func checkEndpoint(raw string) (*url.URL, error) {
 	if u.User != nil {
 		return nil, errors.New("endpoint carries credentials; the HTTP reviewer sends none")
 	}
-	host := strings.ToLower(u.Hostname())
+	// "api.github.com." is the same host as "api.github.com".
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "github.com" || strings.HasSuffix(host, ".github.com") || strings.HasSuffix(host, "githubusercontent.com") {
 		return nil, errors.New("endpoint is a GitHub host; the shadow runner never sends anything to GitHub")
 	}

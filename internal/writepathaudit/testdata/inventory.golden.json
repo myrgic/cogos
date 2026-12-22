@@ -2364,12 +2364,22 @@
     {
       "file": "internal/reviewshadow/runner/reviewer.go",
       "primitive": "os.MkdirTemp",
-      "func": "(CLIReviewer).Review",
+      "func": "(CLIReviewer).newReviewDirs",
       "pattern": "{rc.Workdir}",
       "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:reviewshadow",
       "raw": "c.Workdir"
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "primitive": "os.WriteFile",
+      "func": "(CLIReviewer).runCanary",
+      "pattern": "{d.work}/canary.txt",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:reviewshadow",
+      "raw": "path"
     },
     {
       "file": "internal/reviewshadow/store.go",
@@ -3013,11 +3023,11 @@
     }
   ],
   "summary": {
-    "total": 301,
+    "total": 302,
     "cog": 125,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 113,
+    "unanchored": 114,
     "dynamic": 49,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 14,
@@ -3029,7 +3039,7 @@
       "os.OpenFile": 37,
       "os.Rename": 46,
       "os.Symlink": 1,
-      "os.WriteFile": 70,
+      "os.WriteFile": 71,
       "sql.Open(sqlite3)": 8
     }
   },
@@ -3708,10 +3718,10 @@
     },
     {
       "file": "internal/reviewshadow/runner/reviewer.go",
-      "func": "(CLIReviewer).Review",
+      "func": "(CLIReviewer).runOnce",
       "subsystem": "internal:reviewshadow",
       "raw": "exec.CommandContext(ctx, c.Command[0], args...)",
-      "dir": "{rc.Workdir}",
+      "dir": "{d.work}",
       "dir_known": true
     },
     {
