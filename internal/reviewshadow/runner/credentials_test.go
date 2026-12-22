@@ -477,16 +477,16 @@ func TestGrantAllowsOnlyTheLocalModelAndChatPath(t *testing.T) {
 	const ep = "http://127.0.0.1:6931/v1/chat/completions"
 	const raw = `{"reviewers": {"b": {"kind": "http", "class": "local", "model": %q, "endpoint": %q%s}}}`
 	withGrant := `, "grant_env": "` + grantVar + `"`
-	review := func(model, endpoint string) (error, int) {
+	review := func(model, endpoint string) (int, error) {
 		ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
 		h := HTTPReviewer{Endpoint: endpoint, ModelID: model, GrantEnv: grantVar, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
 		_, err := h.Review(context.Background(), blindIn)
-		return err, len(ft.reqs)
+		return len(ft.reqs), err
 	}
 	if _, err := ParseConfig([]byte(fmt.Sprintf(raw, "local", ep, withGrant))); err != nil {
 		t.Fatalf("config: local with a grant: %v", err)
 	}
-	if err, n := review("local", ep); err != nil || n != 1 {
+	if n, err := review("local", ep); err != nil || n != 1 {
 		t.Fatalf("review: local with a grant: %v (%d requests)", err, n)
 	}
 	for _, model := range []string{"kernel-agent", "ollama", "sonnet", "claude", "haiku", "opus", "foreground", "deliberation",
@@ -497,7 +497,7 @@ func TestGrantAllowsOnlyTheLocalModelAndChatPath(t *testing.T) {
 		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, model, ep, ""))); err != nil {
 			t.Errorf("config: model %q without a grant: %v", model, err)
 		}
-		if err, n := review(model, ep); err == nil || n != 0 {
+		if n, err := review(model, ep); err == nil || n != 0 {
 			t.Errorf("review: model %q with a grant: %v (%d requests)", model, err, n)
 		}
 	}
@@ -510,7 +510,7 @@ func TestGrantAllowsOnlyTheLocalModelAndChatPath(t *testing.T) {
 		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, "local", endpoint, ""))); err != nil {
 			t.Errorf("config: path %q without a grant: %v", path, err)
 		}
-		if err, n := review("local", endpoint); err == nil || n != 0 {
+		if n, err := review("local", endpoint); err == nil || n != 0 {
 			t.Errorf("review: path %q with a grant: %v (%d requests)", path, err, n)
 		}
 	}
