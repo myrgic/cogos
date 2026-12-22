@@ -20,6 +20,7 @@ class El {
   }
   replaceChildren(...xs) { this.children = []; this._t = ""; this.append(...xs); }
   remove() { if (this.parent) { this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; } }
+  get lastChild() { return this.children[this.children.length - 1] || null; }
   all() { return this.children.flatMap(c => c instanceof El ? [c, ...c.all()] : []); }
   querySelectorAll(sel) {
     if (sel === "button") return this.all().filter(e => e.tagName === "button");
@@ -48,17 +49,31 @@ const navigator = {};
 const realTimeout = setTimeout;
 // A payload may ask for a failure: {"__status": 401} answers that status with
 // an error body, {"__throw": true} fails the request like a network error.
+// A list of payloads is one poll each, in order: the page's next poll and its
+// once-a-second timers are run by hand between them.
+const seq = Array.isArray(payload) ? payload : [payload];
+let polled = 0, nextPoll = null, errors = 0;
+const intervals = [];
 const fetch = async () => {
-  if (payload.__throw) throw new TypeError("network down");
-  if (payload.__status) return { status: payload.__status, json: async () => ({ error: { message: "no" } }) };
-  return { status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
+  const p = seq[Math.min(polled++, seq.length - 1)];
+  if (p.__throw) throw new TypeError("network down");
+  if (p.__status) return { status: p.__status, json: async () => ({ error: { message: "no" } }) };
+  return { status: 200, json: async () => JSON.parse(JSON.stringify(p)) };
 };
-const console = { error() {}, log() {} };
+const console = { error() { errors++; }, log() {} };
 
 new Function("document", "window", "navigator", "fetch", "setTimeout", "setInterval", "clearTimeout", "console", script)(
-  document, window, navigator, fetch, () => 0, () => 0, () => {}, console);
+  document, window, navigator, fetch, fn => { nextPoll = fn; return 0; }, fn => { intervals.push(fn); return 0; }, () => {}, console);
 
-realTimeout(() => {
+const settle = () => new Promise(r => realTimeout(r, 30));
+(async () => {
+  await settle();
+  for (let i = 1; i < seq.length; i++) {
+    for (let k = 0; k < 3; k++) for (const f of intervals) f();
+    const f = nextPoll; nextPoll = null; if (f) f();
+    await settle();
+  }
+  for (let k = 0; k < 3; k++) for (const f of intervals) f();
   process.stdout.write(JSON.stringify({
     status: ids.status.textContent,
     holds: ids.list.querySelectorAll(".hold").length,
@@ -66,5 +81,7 @@ realTimeout(() => {
     autoButtons: ids.auto.querySelectorAll("button").map(b => b.textContent),
     dev: ids.dev.textContent,
     recent: ids.recent.textContent,
+    polls: polled,
+    errors,
   }));
-}, 50);
+})();

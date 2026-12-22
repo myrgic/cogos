@@ -104,8 +104,12 @@ func TestApprovalPage_ScriptRendersHoldsAndYOLO(t *testing.T) {
 		AutoButtons []string `json:"autoButtons"`
 		Dev         string   `json:"dev"`
 		Recent      string   `json:"recent"`
+		Polls       int      `json:"polls"`
+		Errors      int      `json:"errors"`
 	}
-	exec1 := func(name string, p map[string]any) shown {
+	// exec1 runs the page against one payload, or a list of payloads that
+	// are one poll each.
+	exec1 := func(name string, p any) shown {
 		t.Helper()
 		pb, _ := json.Marshal(p)
 		payloadPath := filepath.Join(dir, name+".json")
@@ -122,15 +126,18 @@ func TestApprovalPage_ScriptRendersHoldsAndYOLO(t *testing.T) {
 		}
 		return s
 	}
-	run := func(name string, mutate func(a map[string]any)) shown {
-		t.Helper()
+	payload := func(mutate func(a map[string]any)) map[string]any {
 		var p map[string]any
 		b, _ := json.Marshal(live)
 		_ = json.Unmarshal(b, &p)
 		if mutate != nil {
 			mutate(p["autonomy"].(map[string]any))
 		}
-		s := exec1(name, p)
+		return p
+	}
+	run := func(name string, mutate func(a map[string]any)) shown {
+		t.Helper()
+		s := exec1(name, payload(mutate))
 		if !strings.HasPrefix(s.Status, "Live.") || s.Holds != 1 {
 			t.Errorf("%s: hold list not live: status %q holds %d", name, s.Status, s.Holds)
 		}
@@ -143,7 +150,7 @@ func TestApprovalPage_ScriptRendersHoldsAndYOLO(t *testing.T) {
 		return s
 	}
 
-	if s := run("kernel", nil); !strings.Contains(s.Auto, "No agent rooms are running") {
+	if s := run("kernel", nil); !strings.Contains(s.Auto, "No agent session is running in a room") || !strings.Contains(s.Auto, "Developer mode below") {
 		t.Errorf("kernel: auto = %q", s.Auto)
 	}
 	run("null-rooms", func(a map[string]any) { a["rooms"] = nil })
@@ -161,6 +168,26 @@ func TestApprovalPage_ScriptRendersHoldsAndYOLO(t *testing.T) {
 	// than leaving stale controls beside the error.
 	if s := run("broken", func(a map[string]any) { a["recent"] = []any{nil} }); !strings.Contains(s.Auto, "could not be shown") || s.Dev != "" || s.Recent != "" {
 		t.Errorf("broken: auto %q dev %q recent %q", s.Auto, s.Dev, s.Recent)
+	}
+
+	// With no room listed, developer mode offers every room in one tap.
+	if s := run("dev-no-rooms", func(a map[string]any) { a["developer"] = true }); !strings.Contains(s.Auto, "Every room") || strings.Join(s.AutoButtons, ",") != "15 min,30 min,60 min" {
+		t.Errorf("dev-no-rooms: auto %q switches %v", s.Auto, s.AutoButtons)
+	}
+
+	// A draw that failed is not taken for a drawn panel when the next poll
+	// brings the same settings: the error stays (logged once, not every
+	// second), and settings that can be drawn are drawn at the next poll.
+	broken := func(a map[string]any) { a["recent"] = []any{nil} }
+	oneRoom := func(a map[string]any) { a["rooms"] = []any{"home"} }
+	if s := exec1("broken-twice", []any{payload(broken), payload(broken)}); s.Polls != 2 || !strings.Contains(s.Auto, "could not be shown") || s.Errors != 1 {
+		t.Errorf("broken-twice: polls %d errors %d auto %q", s.Polls, s.Errors, s.Auto)
+	}
+	if s := exec1("broken-then-fixed", []any{payload(broken), payload(broken), payload(oneRoom)}); s.Polls != 3 || strings.Join(s.AutoButtons, ",") != "15 min,30 min,60 min" || !strings.Contains(s.Dev, "developer mode") {
+		t.Errorf("broken-then-fixed: polls %d auto %q switches %v dev %q", s.Polls, s.Auto, s.AutoButtons, s.Dev)
+	}
+	if s := exec1("one-room-twice", []any{payload(oneRoom), payload(oneRoom)}); s.Errors != 0 || strings.Join(s.AutoButtons, ",") != "15 min,30 min,60 min" {
+		t.Errorf("one-room-twice: errors %d switches %v", s.Errors, s.AutoButtons)
 	}
 
 	// When the list itself fails, the panel says why instead of "Loading…".

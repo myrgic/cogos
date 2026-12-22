@@ -350,7 +350,7 @@ document.addEventListener("visibilitychange",()=>{ if(!document.hidden&&!stopped
 if(window.Notification&&Notification.permission==="default"){ alertsBtn.hidden=false;
   alertsBtn.onclick=async()=>{ try{ await Notification.requestPermission(); }catch(e){} alertsBtn.hidden=Notification.permission!=="default"; }; }
 const autoBox=document.getElementById("auto"),autoLine=document.getElementById("autoline"),devBox=document.getElementById("dev"),recentBox=document.getElementById("recent");
-let autonomy=null, autoSig="", autoTimers=[];
+let autonomy=null, autoSig="", autoFail="", autoTimers=[];
 // autoWait says, in place of "Loading…", why the YOLO controls have not
 // arrived yet: the status line's own words.
 function autoWait(){ if(!autonomy) autoBox.replaceChildren(el("p","dim","YOLO controls not loaded: "+status.textContent)); }
@@ -362,28 +362,39 @@ async function setting(body){
   for(const b of document.querySelectorAll("#auto button,#dev button"))b.disabled=true;
   try{ r=await fetch("/approvals/autonomy",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",cache:"no-store",
     body:JSON.stringify(Object.assign({csrf:autonomy.csrf},body))}); try{ j=await r.json(); }catch(e){} }
-  catch(e){ autoLine.textContent="Could not reach the kernel. Nothing changed."; autoSig=""; renderAuto(); return; }
+  catch(e){ autoLine.textContent="Could not reach the kernel. Nothing changed."; autoSig=""; autoFail=""; renderAuto(); return; }
   if(r.status===200&&j.autonomy){ autonomy=j.autonomy; autoLine.textContent="Saved."; }
   else autoLine.textContent=(j.error&&j.error.message)||("Refused ("+r.status+"). Nothing changed.");
-  autoSig=""; renderAuto();
+  autoSig=""; autoFail=""; renderAuto();
 }
 function num(id){ const v=document.getElementById(id); return v?Number(v.value):NaN; }
 // renderAuto never throws: a bad settings payload must not stop the hold
 // list above it from updating.
+// The panel is drawn again only when the settings change. autoSig is set only
+// after a draw that worked, so a draw that failed is never taken for a drawn
+// panel: its error stays on show, and the next change of settings tries again
+// (autoFail keeps it from retrying, and logging, every second meanwhile).
 function renderAuto(){
-  try{ drawAuto(); }
+  if(!autonomy)return;
+  const a=Object.assign({},autonomy,{grants:arr(autonomy.grants),rooms:arr(autonomy.rooms),presets:arr(autonomy.presets),recent:arr(autonomy.recent)}), sig=JSON.stringify(Object.assign({},a,{csrf:""}));
+  if(sig===autoSig){ for(const [span,g] of autoTimers)span.textContent=grantText(g); return; }
+  if(sig===autoFail)return;
+  try{ drawAuto(a); autoSig=sig; autoFail=""; }
   catch(e){ try{ console.error("approvals: YOLO panel", e); }catch(_){}
-    autoSig=""; devBox.replaceChildren(); recentBox.replaceChildren();
+    autoSig=""; autoFail=sig; autoTimers=[]; devBox.replaceChildren(); recentBox.replaceChildren();
     autoBox.replaceChildren(el("p","dim","The YOLO controls could not be shown ("+String(e&&e.message||e).slice(0,120)+"). Approvals above still work.")); }
 }
 function arr(v){ return Array.isArray(v)?v:[]; }
-function drawAuto(){
-  if(!autonomy)return; const a=Object.assign({},autonomy,{grants:arr(autonomy.grants),rooms:arr(autonomy.rooms),presets:arr(autonomy.presets),recent:arr(autonomy.recent)}), sig=JSON.stringify(Object.assign({},a,{csrf:""}));
-  if(sig===autoSig){ for(const [span,g] of autoTimers)span.textContent=grantText(g); return; }
-  autoSig=sig; autoTimers=[]; const grants=new Map(a.grants.map(g=>[g.room,g]));
+function drawAuto(a){
+  autoTimers=[]; const grants=new Map(a.grants.map(g=>[g.room,g]));
   const rooms=[...new Set([...(a.grants.some(g=>g.room==="*")?["*"]:[]),...a.rooms,...a.grants.map(g=>g.room)])];
   const box=document.createDocumentFragment();
-  if(!rooms.length) box.append(el("p","dim","No agent rooms are running right now."));
+  if(!rooms.length) box.append(el("p","dim",a.developer
+    ? "No agent session is running in a room right now. Every room below covers the sessions that start in a room later."
+    : "No agent session is running in a room right now, so there is no room to switch on here. Developer mode below can turn YOLO on for every room, which covers the sessions that start in a room later."));
+  if(a.developer&&!grants.has("*")){ const row=el("div","room"); row.append(el("b","",roomName("*")), el("span","st","Off"));
+    for(const m of a.presets){ const b=el("button","small",m+" min"); b.onclick=()=>setting({action:"yolo_on",room:"*",minutes:m}); row.append(b); }
+    box.append(row); }
   for(const room of rooms){ const g=grants.get(room), row=el("div","room"); row.append(el("b","",roomName(room)));
     const st=el("span","st"+(g?" on":""),grantText(g)); autoTimers.push([st,g]); row.append(st);
     if(g){ const b=el("button","small stop","Turn off"); b.onclick=()=>setting({action:"yolo_off",room:room}); row.append(b); }
