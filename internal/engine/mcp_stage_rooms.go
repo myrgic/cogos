@@ -24,7 +24,11 @@
 // activity first, ties by id, so it is the same on every call until a room's
 // activity changes: a room that gets a line between two pages moves to the
 // front, and the room before it on the page boundary is listed again. No other
-// room is skipped by that.
+// room is skipped by that. A room that leaves the list between two pages
+// (archived, or no longer visible to the caller) moves every later room up one
+// place, so the next page silently skips one; total is the caller's sign of
+// it: when total changes between pages, start again from offset 0. (One room
+// leaving and another joining between two pages leaves total as it was.)
 //
 // It is a read: no binding is minted, slid or digested, no line or ledger
 // event is written.
@@ -52,6 +56,8 @@ const stageListRoomsDescription = "List the stage rooms this connector may attac
 	"    unarchived. `limit` (default 50) is capped at 50; `offset` (default 0) skips that many\n" +
 	"    rooms: while `more` is true, call again with offset + count for the next page. A room that gets a line between\n" +
 	"    two calls moves to the front, so a later page can repeat a room, and the one that moved is at offset 0.\n" +
+	"    A room that leaves the list between two calls makes a later page skip one: when `total` changes between pages,\n" +
+	"    start again from offset 0.\n" +
 	"    Output JSON: {count, total, truncated, offset, more, rooms: [{id, title, archived, bound, last_activity_ts}, ...]}.\n" +
 	"    `id` is what attach_room(room=...) takes; `bound` is true when this connector already holds a live binding\n" +
 	"    the kernel minted for it on the room (reuse it rather than attaching again); `last_activity_ts` is the newest\n" +

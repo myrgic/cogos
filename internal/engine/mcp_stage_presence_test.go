@@ -139,19 +139,10 @@ func TestStageReadPresence_MembersAndSeats(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.useRoomMap(map[string]string{syncPyRoom: f.kroom, "aaaa01": other}, map[string]StageRoomAccess{syncPyRoom: {}, "aaaa01": {}})
-	tbl := f.table()
-	for _, c := range []ConnectorBindingCaller{
-		{Seat: "guest:guest-secret", GuestPID: "guest-secret"},
-		{Seat: "client:https://unregistered.example/c.json", ClientID: "https://unregistered.example/c.json"},
-	} {
-		if _, _, err := tbl.Mint(syncPyRoom, "", c); err != nil {
-			t.Fatal(err)
-		}
-	}
 	web, dot, duet, codex := seat("link-a"), oauthSeat(stageOAuthDotClient), oauthSeat(stageOAuthDuetClient), oauthSeat(stageOAuthCodexClient)
-	f.bind(duet, "aaaa01")
 	f.bind(codex, syncPyRoom)
 	f.advance(20 * time.Hour)
+	f.bind(duet, "aaaa01") // still live below, so only its room keeps it out
 	f.importCW(syncBinding, time.Hour, "")
 	first := f.bind(web, syncPyRoom)
 	f.bind(dot, syncPyRoom)
@@ -164,6 +155,16 @@ func TestStageReadPresence_MembersAndSeats(t *testing.T) {
 	f.sync(web, map[string]any{"binding_id": first})
 	webAt := f.clock().Unix()
 	f.advance(time.Minute)
+	// The newest uses of all, and live: were either row taken for a named seat
+	// it would show as a seat or as a later last_active_ts.
+	for _, c := range []ConnectorBindingCaller{
+		{Seat: "guest:guest-secret", GuestPID: "guest-secret"},
+		{Seat: "client:https://unregistered.example/c.json", ClientID: "https://unregistered.example/c.json"},
+	} {
+		if _, _, err := f.table().Mint(syncPyRoom, "", c); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	want := fmt.Sprintf(`{"room_id": "%s", %s, "attached": [{"seat": "claude-web", "last_active_ts": %d}, {"seat": "cog-dot", "last_active_ts": %d}]}`,
 		syncPyRoom, presenceMembers, webAt, dotAt)
@@ -179,6 +180,110 @@ func TestStageReadPresence_MembersAndSeats(t *testing.T) {
 	if got, want := f.presence(web, first), `"attached": [{"seat": "claude-web"}, {"seat": "cog-dot"}]}`; !strings.HasSuffix(got, want) {
 		t.Errorf("uses not recorded: %s\nwant the end %s", got, want)
 	}
+}
+
+// A seat whose binding is live but that the room is no longer visible to
+// (stageRoomVisible, the rule attach_room and stage_sync apply) is not there.
+func TestStageReadPresence_SeatsTheRoomIsHiddenFrom(t *testing.T) {
+	f := newPresenceFixture(t)
+	web, dot := seat("link-a"), oauthSeat(stageOAuthDotClient)
+	webID, dotID := f.bind(web, syncPyRoom), f.bind(dot, syncPyRoom)
+	f.bind(claudeOAuthSeat(), syncPyRoom)
+	for _, tc := range []struct {
+		createdBy          string
+		ctx, hidden        context.Context
+		id, hiddenID, seat string
+	}{
+		{stageClaudeWeb, web, dot, webID, dotID, "claude-web"},
+		{stageOAuthDotClient, dot, web, dotID, webID, "cog-dot"},
+	} {
+		f.useRoomMap(map[string]string{syncPyRoom: f.kroom}, map[string]StageRoomAccess{syncPyRoom: {Private: true, CreatedBy: tc.createdBy}})
+		if got := f.sync(tc.hidden, map[string]any{"binding_id": tc.hiddenID}); !strings.Contains(got, "is gone; re-attach") {
+			t.Fatalf("private to %s: the other seat still syncs: %s", tc.seat, got)
+		}
+		want := fmt.Sprintf(`"attached": [{"seat": "%s", "last_active_ts": %d}]}`, tc.seat, f.clock().Unix())
+		if got := f.presence(tc.ctx, tc.id); !strings.HasSuffix(got, want) {
+			t.Errorf("private to %s: %s\nwant the end %s", tc.seat, got, want)
+		}
+	}
+}
+
+// A seat whose sign-in was revoked is not there, though its binding is live: a
+// revoked share link, a client with no live grant left, and a client whose
+// approving device was revoked. The production backend is wired to check it.
+func TestStageReadPresence_RevokedSignInIsNotListed(t *testing.T) {
+	f := newPresenceFixture(t)
+	s := &Server{cfg: &Config{WorkspaceRoot: t.TempDir()}, shareLinks: NewShareLinkStoreWithLedger(""), oauth: NewOAuthStoreWithLedger("")}
+	if r := s.newStageEmptyBackend().Bindings.(*stageMappedBindings); r.liveSeats == nil {
+		t.Error("the production backend does not check sign-ins")
+	}
+	f.m.stageReady().b.Bindings.(*stageMappedBindings).liveSeats = s.stageLiveSeats
+	link := func(kind, surface, token string) *ShareLink {
+		t.Helper()
+		l, err := s.shareLinks.Import(ShareLinkImport{Kind: kind, Surface: surface, Actor: oauthActor, Role: "owner",
+			Scope: []string{"stage:x"}, IntegrityHash: sha256Hex(token)}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	grant := func(client string) string {
+		t.Helper()
+		g, err := s.oauth.CreateGrant(OAuthGrantInput{ClientID: client, Actor: oauthActor, Delegate: oauthDelegate,
+			Scope: []string{OAuthScopeMCPConnector}, Resource: doorResource,
+			Consent: OAuthConsent{RequestID: "req", ApprovedVia: OAuthApprovedViaPairedDevice, ApproverDevice: sha256Hex("device")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g.GrantID
+	}
+	revoke := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	device := link(ShareLinkKindDevice, stageSurfacePrefix+"device-a", "device")
+	key := link(ShareLinkKindShare, stageSurfacePrefix+"key-a", "key")
+	grant(stageOAuthDuetClient)
+	dot1, dot2, claude := grant(stageOAuthDotClient), grant(stageOAuthDotClient), grant(stageOAuthClaudeAIClient)
+	duet := oauthSeat(stageOAuthDuetClient)
+	id := f.bind(duet, syncPyRoom)
+	f.bind(seat(key.LinkID), syncPyRoom)
+	f.bind(oauthSeat(stageOAuthDotClient), syncPyRoom)
+	f.bind(claudeOAuthSeat(), syncPyRoom)
+	check := func(when string, want ...string) {
+		t.Helper()
+		var o struct {
+			Attached []struct{ Seat string }
+		}
+		if err := json.Unmarshal([]byte(f.presence(duet, id)), &o); err != nil {
+			t.Fatal(err)
+		}
+		got := []string{}
+		for _, a := range o.Attached {
+			got = append(got, a.Seat)
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: attached %v, want %v", when, got, want)
+		}
+	}
+	check("all live", "claude-web", "cog-dot", "cog-duet")
+	_, err := s.oauth.Revoke(claude, "test", "")
+	revoke(err)
+	check("claude.ai's grant revoked, the key link live", "claude-web", "cog-dot", "cog-duet")
+	_, err = s.shareLinks.Revoke(key.LinkID)
+	revoke(err)
+	check("the key link revoked too", "cog-dot", "cog-duet")
+	_, err = s.oauth.Revoke(dot1, "test", "")
+	revoke(err)
+	check("one of two grants revoked", "cog-dot", "cog-duet")
+	_, err = s.oauth.Revoke(dot2, "test", "")
+	revoke(err)
+	check("both grants revoked", "cog-duet")
+	_, err = s.shareLinks.Revoke(device.LinkID)
+	revoke(err)
+	check("the approving device revoked")
 }
 
 // Nothing that identifies a binding, client, link, grant, session, node or

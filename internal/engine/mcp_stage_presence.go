@@ -21,8 +21,11 @@
 // its messages already carry in the room (stageSeatName), never by its client
 // id, link id or binding, and once however many bindings it holds. Not shown,
 // because the table cannot name them or their binding no longer opens a room:
-// an imported CW- id (a bearer id bound to no seat), a guest's row, and a
-// client that is no longer registered.
+// an imported CW- id (a bearer id bound to no seat), a guest's row, a client
+// that is no longer registered, a seat the room is no longer visible to
+// (stageRoomVisible, attach_room's own rule), and a seat whose sign-in was
+// revoked or has expired (stageLiveSeats): a share link that is gone, or a
+// client with no live OAuth grant left.
 //
 // last_active_ts is the binding's last use. While the kernel does not record
 // uses for the room (writesAdmitted, the fence TouchStageBinding is under) it
@@ -47,9 +50,10 @@ import (
 const stageReadPresenceDescription = "Who is in the bound room: its members, and the connector seats attached to it now. Read-only: it changes\n" +
 	"    nothing (it does not even refresh the binding).\n" +
 	"    `attached` means only that the seat holds a live binding on this room (one lapses after 24 idle hours). It does\n" +
-	"    NOT prove that anyone is watching, or that a message will be read soon. Screens and people using the Stage page,\n" +
-	"    Cog's own turns, and bindings carried over from the old Stage are not listed, so an empty list does not prove\n" +
-	"    that nobody is there.\n" +
+	"    NOT prove that anyone is watching, or that a message will be read soon. Someone with the room open on the Stage\n" +
+	"    page is not listed for that (the page's own connector seat, `stage-web`, is, when it attaches), nor are Cog's\n" +
+	"    own turns, or bindings carried over from the old Stage, so an empty list does not prove that nobody is there.\n" +
+	"    A seat that may no longer open the room, or whose sign-in was revoked, is left out.\n" +
 	"    Output JSON: {room_id, members: [{id, type, role}, ...], attached: [{seat, last_active_ts?}, ...]}.\n" +
 	"    `members` are the people and agents the room's own signed record names. `seat` is the connector's name as its\n" +
 	"    messages show it (`from`, or `origin.actor`), once however many chats it has here. `last_active_ts` is when it\n" +
@@ -74,10 +78,15 @@ var _ StageSeatLister = (*stageMappedBindings)(nil)
 
 // AttachedStageSeats implements StageSeatLister, by name.
 func (r *stageMappedBindings) AttachedStageSeats(b StageBinding) []StageAttachedSeat {
+	acc, known := r.roomMap.Access(b.PythonRoom)
+	var live map[string]bool
+	if r.liveSeats != nil {
+		live = r.liveSeats()
+	}
 	last := map[string]time.Time{}
 	for seat, at := range r.table().LiveMintedSeats(b.PythonRoom) {
 		name, ok := stageSeatName(seat)
-		if !ok {
+		if !ok || !stageRoomVisible(stageSeatContext(seat), acc, known) || (r.liveSeats != nil && !live[seat]) {
 			continue
 		}
 		if cur, seen := last[name]; !seen || at.After(cur) {
@@ -110,6 +119,38 @@ func stageSeatName(seat string) (name string, ok bool) {
 		return stageClaudeWeb, true
 	}
 	return "", false
+}
+
+// stageSeatContext is the attribution the doors give a seat stageSeatName
+// names, for stageRoomVisible: the OAuth client's own, or the legacy
+// claude-web one for a key link and claude.ai's client.
+func stageSeatContext(seat string) context.Context {
+	id, isClient := strings.CutPrefix(seat, "client:")
+	if !isClient {
+		id = stageOAuthClaudeAIClient
+	}
+	return withStageAttribution(context.Background(), stageOAuthAttribution(stageOAuthPrincipal{Actor: oauthActor, ClientID: id}))
+}
+
+// stageLiveSeats is every seat (stageSeatOf) whose sign-in is still live: each
+// live share link, and each client with a live OAuth grant whose approving
+// device is live too (as stageOAuthDecide checks). It is stageMappedBindings'
+// liveSeats in production.
+func (s *Server) stageLiveSeats() map[string]bool {
+	out := map[string]bool{}
+	if s.shareLinks != nil {
+		for _, l := range s.shareLinks.Snapshot() {
+			out["link:"+l.LinkID] = true
+		}
+	}
+	if s.oauth != nil {
+		for _, g := range s.oauth.Snapshot() {
+			if p, ok := stageOAuthPrincipalOf(g); ok && g.ApproverDeviceLive(s.shareLinks) {
+				out[stageSeatOf(withStageAttribution(context.Background(), stageOAuthAttribution(p)))] = true
+			}
+		}
+	}
+	return out
 }
 
 // registerStagePresenceTools adds read_presence. Called from
