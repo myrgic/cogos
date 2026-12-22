@@ -92,6 +92,21 @@ func helper(mode string, args []string) int {
 			return 0
 		}
 		fmt.Print(verdict("leaked " + os.Getenv(args[0])))
+	case "echo-arg":
+		// The same, for a value handed over as an argument (standing in
+		// for a credential reaching the command some other way).
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		fmt.Print(verdict("leaked " + args[0]))
+	case "echo-env-straddle":
+		// The value written to stderr so that the stderr cap cuts it.
+		fmt.Fprint(os.Stderr, strings.Repeat("x", maxStderr-10)+os.Getenv(args[0]))
+		return 3
+	case "stderr-flood":
+		fmt.Fprint(os.Stderr, strings.Repeat("y", 2*maxStderr))
+		return 3
 	case "echo-env-canary":
 		// The same, in its answer to the tool canary.
 		fmt.Print("NO_TOOLS " + os.Getenv(args[0]))

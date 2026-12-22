@@ -385,10 +385,16 @@ type reviewDirs struct{ root, work, home, tmp string }
 // the base names and the configured extra names, with values from this
 // process where set, then PWD, the profile variables and the temp variables
 // pointing into the review's own directories, and, when oauth is not empty,
-// CLAUDE_CODE_OAUTH_TOKEN set to it. Nothing else is inherited.
-func reviewerEnv(extra []string, d reviewDirs, oauth string) ([]string, error) {
+// CLAUDE_CODE_OAUTH_TOKEN set to it. Nothing else is inherited. An extra
+// name that g guards (another reviewer's credential) is refused.
+func reviewerEnv(extra []string, d reviewDirs, oauth string, g secretGuard) ([]string, error) {
 	if err := CheckEnvAllow(extra); err != nil {
 		return nil, err
+	}
+	for _, n := range extra {
+		if g.guards(n) {
+			return nil, fmt.Errorf("env_allow %q is a guarded credential and may not be passed to a reviewer", n)
+		}
 	}
 	set := profileEnv(d)
 	set["PWD"] = d.work
@@ -624,7 +630,10 @@ func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, pr
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr limitedBuffer
-	stdout.max, stderr.max = maxReviewerOutput, 4096
+	stdout.max, stderr.max = maxReviewerOutput, maxStderr
+	// The guard watches the whole of both streams, including what the
+	// caps cut off.
+	stdout.g, stderr.g = g, g
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	// Own process group: a cancel or timeout kills the command and every
 	// process it started, and WaitDelay stops a survivor that still holds
@@ -643,10 +652,17 @@ func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, pr
 	}
 	err = cmd.Wait()
 	grp.kill(cmd) // reap anything the command left running
-	if name := g.hit(stdout.Bytes(), stderr.Bytes()); name != "" {
-		return nil, g.refusal("cli reviewer", name)
+	for _, name := range []string{stdout.hit, stderr.hit, g.hit(stdout.Bytes(), stderr.Bytes())} {
+		if name != "" {
+			return nil, g.refusal("", name) // Review adds the prefix
+		}
 	}
 	if err != nil {
+		if len(g.values) > 0 && (stdout.over || stderr.over) {
+			// What was cut was watched, but keep the error to what is
+			// certain to hold no part of a credential.
+			return nil, fmt.Errorf("%w (output was cut while a credential is guarded, so stderr is left out)", err)
+		}
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	if stdout.over {
@@ -666,13 +682,10 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 	if c.PassClaudeOAuth {
 		own = ClaudeOAuthEnv
 	}
-	g, err := newGuard(own, c.GuardEnv)
+	// The token is read once, here; the guard holds the value passed.
+	g, oauth, err := newGuard(own, c.GuardEnv)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
-	}
-	var oauth string
-	if c.PassClaudeOAuth {
-		oauth, _ = credentialFromEnv(ClaudeOAuthEnv) // newGuard checked it is set
 	}
 	v, err := c.review(ctx, in, oauth, g)
 	return g.check("cli reviewer", v, err)
@@ -708,7 +721,7 @@ func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, g 
 			v, err = ReviewerVerdict{}, errors.Join(err, fmt.Errorf("cli reviewer: work directory %s not removed: %w", d.root, rmErr))
 		}
 	}()
-	env, err := reviewerEnv(c.EnvAllow, d, oauth)
+	env, err := reviewerEnv(c.EnvAllow, d, oauth, g)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 	}
@@ -735,23 +748,49 @@ func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, g 
 	return ParseVerdict(out)
 }
 
-// limitedBuffer keeps at most max bytes and notes whether more came.
+// maxStderr bounds the stderr kept for an error.
+const maxStderr = 4096
+
+// limitedBuffer keeps at most max bytes and notes whether more came. It
+// does not embed bytes.Buffer: a promoted ReadFrom would let io.Copy (as
+// os/exec uses it) fill the buffer past max without calling Write. When g
+// guards any value, every byte written, kept or cut, is checked for each
+// guarded value, across write boundaries, and hit names the first found.
 type limitedBuffer struct {
-	bytes.Buffer
+	buf  bytes.Buffer
 	max  int
 	over bool
+	g    secretGuard
+	tail []byte // the last longest-1 bytes seen, for a value split across writes
+	hit  string
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if room := l.max - l.Len(); room < len(p) {
+	if l.hit == "" && len(l.g.values) > 0 {
+		w := make([]byte, 0, len(l.tail)+len(p))
+		w = append(append(w, l.tail...), p...)
+		l.hit = l.g.hit(w)
+		keep := l.g.longest() - 1
+		if keep > len(w) {
+			keep = len(w)
+		}
+		l.tail = append(l.tail[:0], w[len(w)-keep:]...)
+	}
+	if room := l.max - l.buf.Len(); room < len(p) {
 		l.over = true
 		if room > 0 {
-			l.Buffer.Write(p[:room])
+			l.buf.Write(p[:room])
 		}
 		return len(p), nil
 	}
-	return l.Buffer.Write(p)
+	return l.buf.Write(p)
 }
+
+// Bytes returns what was kept.
+func (l *limitedBuffer) Bytes() []byte { return l.buf.Bytes() }
+
+// String returns what was kept.
+func (l *limitedBuffer) String() string { return l.buf.String() }
 
 // HTTPReviewer asks an OpenAI-compatible chat completions endpoint (a local
 // inference server) for a verdict. PROTOTYPE. Endpoint and model come from
@@ -761,7 +800,10 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 // localhost): the value of that variable as the X-Cogos-Grant header, the
 // CogOS kernel's grant for its OpenAI-compatible route. Redirects are
 // refused, so the header never goes anywhere else, and with no Client a
-// request carrying a grant bypasses any configured proxy. A response,
+// request carrying a grant bypasses any configured proxy and dials loopback
+// addresses only (after resolution). The model may not be a kernel alias
+// that makes the kernel add and run its own tools (kernel-agent, ollama).
+// The grant must be inference-only. A response,
 // status or error holding a guarded credential value is refused and kept
 // nowhere.
 type HTTPReviewer struct {
@@ -819,7 +861,6 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
 	}
-	var grant string
 	if h.GrantEnv != "" {
 		if err := checkGrantEnv(h.GrantEnv); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
@@ -827,13 +868,14 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 		if err := checkLoopback(u); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
 		}
+		if err := checkGrantModel(h.ModelID); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+		}
 	}
-	g, err := newGuard(h.GrantEnv, h.GuardEnv)
+	// The grant is read once, here; the guard holds the value sent.
+	g, grant, err := newGuard(h.GrantEnv, h.GuardEnv)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
-	}
-	if h.GrantEnv != "" {
-		grant, _ = credentialFromEnv(h.GrantEnv) // newGuard checked it is set
 	}
 	v, err := h.review(ctx, in, u, grant, g)
 	return g.check("http reviewer", v, err)
@@ -874,10 +916,9 @@ func (h HTTPReviewer) review(ctx context.Context, in BlindInput, u *url.URL, gra
 		cp := *h.Client
 		client = &cp
 	} else if grant != "" {
-		// A loopback request is not proxied by the default transport
-		// either; this makes it so whatever the proxy settings say.
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.Proxy = nil
+		// No proxy, whatever the proxy settings say, and no connection to
+		// a non-loopback address, whatever "localhost" resolves to.
+		t := grantTransport()
 		defer t.CloseIdleConnections()
 		client.Transport = t
 	}

@@ -92,10 +92,15 @@ type ReviewerConfig struct {
 	// tools off (see the package doc).
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
 	// GrantEnv (http) names an environment variable of the runner whose
-	// value is sent as the X-Cogos-Grant header: a CogOS kernel grant for
-	// the kernel's OpenAI-compatible route. It is allowed only when
-	// Endpoint's host is 127.0.0.1, ::1 or localhost, and refused when the
-	// variable is unset or empty or names another credential.
+	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel
+	// grant for the kernel's OpenAI-compatible route. The grant must be
+	// inference-only, never node-root. It is allowed only when Endpoint's
+	// host is 127.0.0.1, ::1 or localhost, and only with a model other than
+	// the kernel's tool aliases kernel-agent and ollama. The name must
+	// contain GRANT and must not be one env_allow refuses or a base
+	// environment name (PATH, locale and terminal settings); no reviewer's
+	// env_allow may name it. It is refused when the variable is unset or
+	// empty.
 	GrantEnv string `json:"grant_env,omitempty"`
 	// Endpoint (http) is the full OpenAI-compatible chat completions URL.
 	Endpoint string `json:"endpoint,omitempty"`
@@ -185,8 +190,20 @@ func (c Config) BuildReviewers() (map[string]Reviewer, error) {
 		if rc.Kind == "cli" && rc.ClaudeOAuthTokenFromEnv {
 			guard = append(guard, ClaudeOAuthEnv)
 		}
-		if rc.Kind == "http" && rc.GrantEnv != "" {
+		if rc.GrantEnv != "" {
 			guard = append(guard, rc.GrantEnv)
+		}
+	}
+	// No env_allow may name a reviewer's grant variable: the grant would
+	// reach a CLI command (CheckEnvAllow cannot tell, since a grant name
+	// passes it).
+	for _, n := range names {
+		for _, e := range c.Reviewers[n].EnvAllow {
+			for _, gv := range guard {
+				if strings.EqualFold(e, gv) {
+					errs = append(errs, fmt.Errorf("runner config: reviewer %q: env_allow %q is a reviewer's credential variable", n, e))
+				}
+			}
 		}
 	}
 	for _, name := range names {
@@ -264,7 +281,7 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			if rc.Home != "" {
 				return nil, errTwoLoginSources
 			}
-			if _, err := credentialFromEnv(ClaudeOAuthEnv); err != nil {
+			if _, _, err := credentialFromEnv(ClaudeOAuthEnv); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
 		}
@@ -290,7 +307,10 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			if err := checkLoopback(u); err != nil {
 				return nil, fmt.Errorf("grant_env: %w", err)
 			}
-			if _, err := credentialFromEnv(rc.GrantEnv); err != nil {
+			if err := checkGrantModel(rc.Model); err != nil {
+				return nil, fmt.Errorf("grant_env: %w", err)
+			}
+			if _, _, err := credentialFromEnv(rc.GrantEnv); err != nil {
 				return nil, fmt.Errorf("grant_env: %w", err)
 			}
 		}

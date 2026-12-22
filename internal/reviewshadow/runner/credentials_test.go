@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -335,15 +336,19 @@ func TestCLIReviewerGuardRefusesTheTokenInItsOutput(t *testing.T) {
 		{"echo-env-canary", "", ClaudeOAuthEnv, nil},
 		{"echo-env-stderr", "", ClaudeOAuthEnv, nil},
 		{"echo-env-envelope", "result", ClaudeOAuthEnv, nil},
-		// The other reviewer's grant, reaching this one some other way
-		// (here an env_allow name the denylist does not catch), is guarded
-		// too.
-		{"echo-env", "", grantVar, []string{grantVar}},
+		{"echo-env-straddle", "", ClaudeOAuthEnv, nil},
+		// The other reviewer's grant, reaching this one some other way, is
+		// guarded too.
+		{"echo-arg", "", grantVar, []string{grantVar}},
 	} {
-		r := cli(t, c.mode, c.variable)
+		arg := c.variable
+		if c.mode == "echo-arg" {
+			arg = fakeGrant
+		}
+		r := cli(t, c.mode, arg)
 		r.PassClaudeOAuth, r.Envelope, r.GuardEnv = true, c.envelope, c.guard
 		if c.variable == grantVar {
-			r.PassClaudeOAuth, r.EnvAllow = false, []string{grantVar}
+			r.PassClaudeOAuth = false
 		}
 		v, err := r.Review(context.Background(), blindIn)
 		noValue(t, c.mode+"/"+c.variable, err, fakeOAuth, fakeGrant)
@@ -422,5 +427,165 @@ func TestRunKeepsNoGuardedValue(t *testing.T) {
 	})
 	if n == 0 {
 		t.Fatal("nothing was written")
+	}
+}
+
+// An env_allow naming a reviewer's grant variable would hand the grant to
+// the CLI command: refused at config load and at review time.
+func TestEnvAllowCannotNameAGrant(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	for _, name := range []string{grantVar, strings.ToLower(grantVar)} {
+		_, err := ParseConfig([]byte(`{"reviewers": {
+  "blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["reviewer-cli"], "env_allow": ["` + name + `"]},
+  "blind_b": {"kind": "http", "class": "local", "model": "m-b", "endpoint": "http://127.0.0.1:6931/v1", "grant_env": "` + grantVar + `"}}}`))
+		if err == nil || !strings.Contains(err.Error(), "credential variable") {
+			t.Errorf("config: env_allow %q: %v", name, err)
+		}
+		r := cli(t, "echo-env", name)
+		r.EnvAllow, r.GuardEnv = []string{name}, []string{grantVar}
+		v, err := r.Review(context.Background(), blindIn)
+		noValue(t, "review: "+name, err, fakeGrant)
+		if !strings.Contains(err.Error(), "guarded credential") || v.Summary != "" {
+			t.Errorf("review: env_allow %q: %v %q", name, err, v.Summary)
+		}
+	}
+}
+
+func TestGrantEnvNames(t *testing.T) {
+	for _, ok := range []string{grantVar, "cog_review_grant", "KERNEL_GRANT"} {
+		if err := checkGrantEnv(ok); err != nil {
+			t.Errorf("%s refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "HF_TOKEN", "AWS_SESSION_GRANT", "PATH", "LANG", "GH_GRANT",
+		"GITHUB_GRANT", "COG_GRANT_TOKEN", "GRANT_SECRET", "XDG_GRANT", ClaudeOAuthEnv, "COG_REVIEW", "A=B", "x y", ""} {
+		if err := checkGrantEnv(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestGrantRefusesKernelToolAliases(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	for _, model := range []string{"kernel-agent", "ollama", " Kernel-Agent ", "OLLAMA"} {
+		raw := `{"reviewers": {"b": {"kind": "http", "class": "local", "model": "` + model + `", "endpoint": "http://127.0.0.1:6931/v1"%s}}}`
+		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, `, "grant_env": "`+grantVar+`"`))); err == nil || !strings.Contains(err.Error(), "tools") {
+			t.Errorf("config: model %q with a grant: %v", model, err)
+		}
+		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, ""))); err != nil {
+			t.Errorf("config: model %q without a grant: %v", model, err)
+		}
+		ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
+		h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1", ModelID: model, GrantEnv: grantVar, Client: &http.Client{Transport: ft}}
+		if _, err := h.Review(context.Background(), blindIn); err == nil || len(ft.reqs) != 0 {
+			t.Errorf("review: model %q with a grant: %v (%d requests)", model, err, len(ft.reqs))
+		}
+	}
+}
+
+// The buffer caps even when filled through io.Copy from a pipe, as os/exec
+// fills it, and the guard sees a value the cap cuts or a write splits.
+func TestLimitedBufferCapsAndWatchesTheWholeStream(t *testing.T) {
+	g := secretGuard{vars: []string{"V"}, names: []string{"V"}, values: []string{fakeGrant}}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lb := &limitedBuffer{max: 16, g: g}
+	done := make(chan error, 1)
+	go func() { _, err := io.Copy(lb, pr); done <- err }()
+	// The value starts inside the cap, ends past it, and is split across
+	// two writes.
+	half := len(fakeGrant) / 2
+	for _, chunk := range []string{strings.Repeat("x", 10), fakeGrant[:half], fakeGrant[half:], strings.Repeat("z", 100)} {
+		if _, err := pw.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pw.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if lb.buf.Len() != 16 || !lb.over {
+		t.Fatalf("kept %d bytes (over=%v), want the cap of 16", lb.buf.Len(), lb.over)
+	}
+	if strings.Contains(lb.String(), fakeGrant) {
+		t.Fatal("the kept bytes hold the whole value; the test does not straddle the cap")
+	}
+	if lb.hit != "V" {
+		t.Fatalf("the guard missed a value cut by the cap and split across writes (hit %q)", lb.hit)
+	}
+	// Without a guard nothing is flagged.
+	plain := &limitedBuffer{max: 4}
+	io.Copy(plain, io.MultiReader(strings.NewReader(fakeGrant)))
+	if plain.hit != "" || plain.buf.Len() != 4 {
+		t.Fatalf("unguarded buffer: hit %q, %d bytes", plain.hit, plain.buf.Len())
+	}
+}
+
+// With a credential guarded, a failing command whose stderr was cut gets
+// an error without its stderr.
+func TestCLIReviewerLeavesCutStderrOut(t *testing.T) {
+	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
+	r := cli(t, "stderr-flood")
+	r.PassClaudeOAuth = true
+	_, err := r.Review(context.Background(), blindIn)
+	if err == nil || strings.Contains(err.Error(), "yyyy") || !strings.Contains(err.Error(), "stderr is left out") {
+		t.Fatalf("%v", err)
+	}
+	// Without a guarded credential the (cut) stderr is kept as before.
+	r.PassClaudeOAuth = false
+	if _, err := r.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "yyyy") {
+		t.Fatalf("unguarded: %v", err)
+	}
+}
+
+func TestGrantTransportDialsLoopbackOnly(t *testing.T) {
+	for addr, ok := range map[string]bool{"127.0.0.1:80": true, "[::1]:80": true, "127.0.0.2:80": true,
+		"10.0.0.1:80": false, "192.0.2.1:80": false, "[2001:db8::1]:80": false, "0.0.0.0:80": false, "nonsense": false} {
+		if err := loopbackOnly("tcp", addr, nil); (err == nil) != ok {
+			t.Errorf("%s: %v", addr, err)
+		}
+	}
+	// Through the transport itself: refused before any packet is sent.
+	tr := grantTransport()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if c, err := tr.DialContext(ctx, "tcp", "192.0.2.1:9"); err == nil || !strings.Contains(err.Error(), "non-loopback") {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("dialled a non-loopback address: %v", err)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("the grant transport has a proxy")
+	}
+}
+
+// A value set with surrounding white space is sent trimmed, and both forms
+// are guarded.
+func TestCredentialIsTrimmed(t *testing.T) {
+	t.Setenv(ClaudeOAuthEnv, " "+fakeOAuth+"\n")
+	c := cli(t, "oauth-sum")
+	c.PassClaudeOAuth = true
+	v, err := c.Review(context.Background(), blindIn)
+	sum := sha256.Sum256([]byte(fakeOAuth))
+	if err != nil || v.Summary != hex.EncodeToString(sum[:]) {
+		t.Fatalf("the token was not passed trimmed: %q %v", v.Summary, err)
+	}
+	g, own, err := newGuard(ClaudeOAuthEnv, nil)
+	if err != nil || own != fakeOAuth || len(g.values) != 2 || g.values[1] != " "+fakeOAuth+"\n" {
+		t.Fatalf("guard %d values, own trimmed=%v, %v", len(g.values), own == fakeOAuth, err)
+	}
+	t.Setenv(grantVar, fakeGrant+"\n")
+	gs := newGrantServer(t, okVerdict)
+	h := HTTPReviewer{Endpoint: gs.URL + "/v1", ModelID: revModel, GrantEnv: grantVar, Timeout: 10 * time.Second}
+	if _, err := h.Review(context.Background(), blindIn); err != nil {
+		t.Fatal(err)
+	}
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	if len(gs.seen) != 1 || gs.seen[0] != fakeGrant {
+		t.Fatal("the grant was not sent trimmed")
 	}
 }

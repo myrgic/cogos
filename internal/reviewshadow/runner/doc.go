@@ -26,6 +26,20 @@
 //     has, or, with claude_oauth_token_from_env, on the one variable
 //     CLAUDE_CODE_OAUTH_TOKEN passed from the runner's environment (never
 //     together with a configured home, and env_allow still refuses it).
+//   - The kernel grant must be an inference-only grant, never a node-root
+//     one. A reviewer sending a grant may not use the kernel's model
+//     aliases kernel-agent or ollama, for which the kernel's chat route adds
+//     its own MCP tools to a request that names none and runs them on the
+//     server: a prompt injection in the diff could then drive those tools.
+//     With the kernel's default configuration every chat request also runs
+//     the kernel's context assembly, so operator memory is put into the
+//     prompt next to the pull request's text: an HTTP reviewer reached
+//     through the kernel is not fully blind. Its records stay local.
+//     Requests carrying a grant dial loopback addresses only, after name
+//     resolution, and use no proxy.
+//   - No env_allow may name a reviewer's grant variable, and a CLI
+//     reviewer refuses at review time any env_allow name that is a guarded
+//     credential.
 //   - Config names credential variables, never their values. A reviewer's
 //     output, error text and verdict are checked for the exact value of
 //     every configured credential (the login token and the kernel grant)
