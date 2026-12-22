@@ -385,3 +385,37 @@ func TestConnectorBindings_LedgerBucketReserved(t *testing.T) {
 		t.Fatalf("the store's own write path did not write the bucket: %v", err)
 	}
 }
+
+// LiveMintedSeats gives a seat with two live bindings on one room the newest
+// last use of the two, whichever was minted first.
+func TestConnectorBindings_LiveMintedSeatsNewestUse(t *testing.T) {
+	t.Parallel()
+	st, clk := newTestBindingStore(t, "")
+	mint := func(seat string) string {
+		t.Helper()
+		id, _, err := st.Mint("a1b2c3", "", ConnectorBindingCaller{Seat: seat})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	older := mint("link:a") // used again after the newer one is minted
+	mint("link:b")
+	clk.advance(time.Hour)
+	mint("link:a")
+	bNewest := clk.now()
+	mint("link:b") // never used again
+	clk.advance(time.Hour)
+	aNewest := clk.now()
+	if _, err := st.Touch(older, ConnectorBindingCaller{Seat: "link:a"}); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(time.Minute)
+	// Map order is random: ask often enough that both orders are met.
+	for i := 0; i < 50; i++ {
+		got := st.LiveMintedSeats("a1b2c3")
+		if len(got) != 2 || !got["link:a"].Equal(aNewest) || !got["link:b"].Equal(bNewest) {
+			t.Fatalf("seats = %v, want link:a at %v and link:b at %v", got, aNewest, bNewest)
+		}
+	}
+}
