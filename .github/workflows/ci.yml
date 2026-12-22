@@ -125,8 +125,8 @@ jobs:
       # is never executed.
       - name: Review gate runs no PR-controlled code
         run: |
-          python3 scripts/ci/check-review-gate-trust.py
-          python3 scripts/ci/check-review-gate-trust.py --self-test
+          python3 -I scripts/ci/check-review-gate-trust.py
+          python3 -I scripts/ci/check-review-gate-trust.py --self-test
 
       # Shell-hardening gate (ledger L15): every tracked scripts/*.sh file
       # must declare `set -euo pipefail` (or `set -eu` for POSIX sh, which
