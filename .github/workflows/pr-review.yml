@@ -26,10 +26,16 @@ name: PR Review Gate
 # deliberate silent path: when no verdict yet exists for the current head SHA
 # it posts NOTHING and lets the run already in flight for that SHA speak —
 # same absence-blocks-merge logic as a superseded diff run, below.
+# Silence must never leave an OLD approve standing, though: on every event
+# but a push the job first posts an in_progress cog-review check (pending,
+# so blocking) that only this run's own verdict replaces, and the approve
+# guard refuses a re-run, a failed verdict lookup, or a PR whose head, base,
+# title or body changed while it was being reviewed.
 #
 # Trust boundary (checked by scripts/ci/check-review-gate-trust.py in CI).
 # The review-agent job is also LOCKED: scripts/ci/review-gate.lock holds the
-# sha256 of its canonical form, and lint fails on any change to this job (a
+# sha256 of its canonical form (every scalar as written, so `036` or `off`
+# is not read as 30 or false), and lint fails on any change to this job (a
 # comment in a run body included) until the lock is regenerated on purpose
 # with --write-lock in the same PR, which the approve guard then holds.
 # review-agent holds CLAUDE_CODE_OAUTH_TOKEN and a GITHUB_TOKEN that can write
@@ -111,7 +117,8 @@ permissions:
 # #527/#528 — so this pair would not even be serialized away by
 # concurrency.) The rule that closes both problems without reopening either:
 # an `edited` run reviews ONLY IF a completed cog-review check-run already
-# exists for the CURRENT head SHA (implemented as the "Skip stale edits" gate
+# exists for the CURRENT head SHA, or the lookup itself fails (then it
+# re-reviews but cannot approve) (implemented as the "Skip stale edits" gate
 # step, review-agent's first step, below — `if:` expressions can't call the
 # API, so this has to be a step, not a job condition). Three cases it covers:
 #   - body set right after `opened`, no verdict yet -> gate says no,
@@ -136,7 +143,7 @@ jobs:
     # No secrets and a read-only token; the only things run here are git and
     # grep over the PR's title and file names, never a file from the PR.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -255,17 +262,18 @@ jobs:
       # should say (#534: a corrected description; or an approve a later
       # edit quietly contradicts), so this run proceeds and re-reviews.
       #
-      # Checked against the first page only (default 30 check-runs for this
-      # SHA): this repo does not accumulate anywhere near that many reruns
-      # per commit, and undercounting here only makes the gate MORE
-      # conservative (skip when unsure), never less.
+      # The lookup reads every page of the cog-review check-runs on this SHA
+      # (filtered by name), not the first page of every check-run: an
+      # undercount would skip the re-review and leave a standing approve in
+      # place for a description nobody read.
       #
-      # If the API call itself fails, the script (inherited `-e` plus this
-      # step's own `-u`/pipefail) exits non-zero before writing an output.
-      # should_run then reads as empty in every downstream `if:`, which is
-      # neither 'true' nor 'false' — every step below skips, nothing gets
-      # posted for this run. Fail closed by omission: identical in effect to
-      # a superseded diff run posting nothing, per the header comment above.
+      # If the lookup fails (API error, bad page), this run cannot tell
+      # whether a verdict stands, and skipping would leave any approve on
+      # this head standing for an edit it never read: fail OPEN. So it
+      # re-reviews instead (should_run=true) and records lookup=failed, and
+      # the publish step's approve guard refuses to approve on a failed
+      # lookup (this run may be racing the opened-event review, #527/#528).
+      # The re-review can still post a blocking verdict; it cannot approve.
       - name: Skip stale edits (no verdict yet for this head SHA)
         id: gate
         env:
@@ -278,6 +286,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_ACTION" != "edited" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "lookup=ok" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # A retarget changes what the gate must say even with no verdict
@@ -286,11 +295,23 @@ jobs:
           # would sit unreviewed until the next push.
           if [ "$BASE_CHANGED" = "true" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "lookup=ok" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          HAS_VERDICT=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" \
-            --jq '[.check_runs[] | select(.name == "cog-review" and .status == "completed")] | length > 0')
-          echo "should_run=$HAS_VERDICT" >> "$GITHUB_OUTPUT"
+          # One check-run id per line, across every page; empty means no
+          # completed cog-review check on this head yet.
+          if COMPLETED=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate --jq '.check_runs[] | select(.name == "cog-review" and .status == "completed") | .id'); then
+            echo "lookup=ok" >> "$GITHUB_OUTPUT"
+            if [ -n "$COMPLETED" ]; then
+              echo "should_run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "::warning::Could not read the cog-review check-runs on $HEAD_SHA. Re-reviewing this edit, without the power to approve."
+            echo "lookup=failed" >> "$GITHUB_OUTPUT"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # The gate reviews only PRs into the default branch. A PR into any
       # other branch (a stacked PR into another PR's branch, say) is not
@@ -327,12 +348,36 @@ jobs:
               -f 'body=cog-review did not review this PR: it only reviews pull requests into the default branch, because its trusted scripts and rubric come from that branch. Nothing was approved and no cog-review check was posted. Retarget the PR to the default branch for a review.' > /dev/null || true
           fi
 
+      # On every event but a push, the head may already carry a verdict (an
+      # approve, say) that this run is about to replace: an edit, a reopen,
+      # ready-for-review after a draft edit, or a new PR on an old head. If
+      # this run is cancelled, times out or dies before it publishes, that old
+      # verdict would otherwise stand for a description it never judged. So
+      # post an in_progress cog-review check first: the latest cog-review
+      # check on the head is then pending (blocking) until this run's own
+      # verdict lands after it. Not on `synchronize`: a new head has no
+      # verdict to hide, and an error re-review of a head whose real verdict
+      # stands must not demote it (ledger L24). In-progress checks are never
+      # counted as a verdict (every lookup filters on status completed). If
+      # the post fails the review still runs; only the cancel cover is lost.
+      - name: Mark the re-review in progress
+        if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && github.event.action != 'synchronize'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO_FULL/check-runs" \
+            -f name='cog-review' -f head_sha="$HEAD_SHA" -f status='in_progress' \
+            -f 'output[title]=cog-review: review in progress' \
+            -f 'output[summary]=A cog-review run is reviewing this head. Until it publishes a verdict, this check blocks; if the run never finishes, push a commit or edit the description to start another.' > /dev/null \
+            || echo "::warning::Could not post the in-progress cog-review check."
+
       # The default branch, never the PR or its base: a PR from any pushed
       # branch could otherwise rewrite standing-verdict.sh (run below with a
       # token that writes checks) or the rubric (the reviewer's instructions),
       # and the PR author chooses the base.
       - name: Check out trusted gate scripts (default branch)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true'
         with:
           # Fully qualified: a bare branch name can be shadowed by a tag.
@@ -356,7 +401,7 @@ jobs:
       # The PR under review, as data. persist-credentials: false keeps the
       # job's write-capable GITHUB_TOKEN out of pr/.git/config.
       - name: Check out PR (data only)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true'
         with:
           path: pr
@@ -387,13 +432,15 @@ jobs:
             # inherited errexit — that would strand the PR with NO verdict at
             # all, which is worse than the demotion this guard prevents.
             STANDING=$(bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh" "$REPO_FULL" "$HEAD_SHA" 2>/dev/null || echo 0)
-            # An edit re-review that errors must not leave an approve standing
-            # for a description it never read. On `edited`, stand down only when
-            # the latest cog-review check on this head already blocks; otherwise
-            # post the failure (EDIT_ERROR names why in the check).
+            # A re-review that errors must not leave an approve standing for a
+            # description it never read. On every event but a push (an edit,
+            # a reopen, ready-for-review after a draft edit, a new PR on an
+            # old head), stand down only when the latest cog-review check on
+            # this head already blocks; otherwise post the failure
+            # (EDIT_ERROR names why in the check).
             EDIT_ERROR=0
-            if [ "$EVENT_ACTION" = "edited" ] && [ "${STANDING:-0}" -gt 0 ]; then
-              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+            if [ "$EVENT_ACTION" != "synchronize" ] && [ "${STANDING:-0}" -gt 0 ]; then
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
               if [ "$LATEST" != "failure" ]; then
                 STANDING=0
                 EDIT_ERROR=1
@@ -406,7 +453,7 @@ jobs:
               # PASSING, so neutral here would let PRs merge with no reviewer
               # configured — fail OPEN. Only an explicit approve may pass.
               TITLE='Reviewer not configured'
-              [ "$EDIT_ERROR" = "0" ] || TITLE='Re-review after a description change did not complete: reviewer not configured'
+              [ "$EDIT_ERROR" = "0" ] || TITLE='Re-review of an already-judged head did not complete: reviewer not configured'
               gh api "repos/$REPO_FULL/check-runs" \
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
@@ -419,7 +466,10 @@ jobs:
 
       - name: Prepare diff and prompt
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true'
-        # No PR_TITLE / PR_BODY env: see where they are read below.
+        # No PR_TITLE / PR_BODY env: see where they are read below. GH_TOKEN
+        # only reads the PR (title, body, head, base) back from the API.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # /tmp/cog-review holds the prompt and the reviewer's raw output;
@@ -493,13 +543,25 @@ jobs:
           # "----- END ... -----" inside the body cannot close the data block
           # early and smuggle trailing text as instructions.
           NONCE=$(openssl rand -hex 12)
-          # Title and body come from the event file, never the step env:
-          # Linux caps one environment string at 128 KiB, so a description of
-          # about 44,000 three-byte (CJK) characters in the env would stop the
-          # runner starting this step at all, and that error would stand down
-          # in favour of the verdict already on this head.
-          PR_TITLE=$(jq -r '.pull_request.title // ""' "$GITHUB_EVENT_PATH")
-          PR_BODY=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH")
+          # Title and body come from the PR as it is NOW, read back from the
+          # API into reviewed-pr.json (its one writer), never from the step
+          # env: Linux caps one environment string at 128 KiB, so a
+          # description of about 44,000 three-byte (CJK) characters in the env
+          # would stop the runner starting this step at all. Not from the
+          # event file either: an agent sets the body seconds after `opened`,
+          # and that edit's own run stands back (#527/#528), so the opened
+          # run must review the body as it stands, not as the event froze it.
+          # The publish step reads the PR back again before it approves and
+          # refuses if head, base, title or body differ from this file. The
+          # file must be about this run's head and base, or nothing is
+          # reviewed (a push or retarget since the event: its own run judges).
+          gh api "repos/$REPO_FULL/pulls/$PR_NUMBER" > /tmp/cog-review/reviewed-pr.json
+          if ! jq -e --arg sha "$HEAD_SHA" --arg base "$BASE_REF" '.head.sha == $sha and .base.ref == $base' /tmp/cog-review/reviewed-pr.json > /dev/null; then
+            echo "::error::The PR's head or base is no longer the one this run was started for. Not reviewing."
+            exit 1
+          fi
+          PR_TITLE=$(jq -r '.title // ""' /tmp/cog-review/reviewed-pr.json)
+          PR_BODY=$(jq -r '.body // ""' /tmp/cog-review/reviewed-pr.json)
           {
             # The rubric is the reviewer's instructions, so it comes from the
             # default branch: a PR must not be able to rewrite its own review.
@@ -668,13 +730,15 @@ jobs:
             # inherited errexit — that would strand the PR with NO verdict at
             # all, which is worse than the demotion this guard prevents.
             STANDING=$(bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh" "$REPO_FULL" "$HEAD_SHA" 2>/dev/null || echo 0)
-            # An edit re-review that errors must not leave an approve standing
-            # for a description it never read. On `edited`, stand down only when
-            # the latest cog-review check on this head already blocks; otherwise
-            # post the failure (EDIT_ERROR names why in the check).
+            # A re-review that errors must not leave an approve standing for a
+            # description it never read. On every event but a push (an edit,
+            # a reopen, ready-for-review after a draft edit, a new PR on an
+            # old head), stand down only when the latest cog-review check on
+            # this head already blocks; otherwise post the failure
+            # (EDIT_ERROR names why in the check).
             EDIT_ERROR=0
-            if [ "$EVENT_ACTION" = "edited" ] && [ "${STANDING:-0}" -gt 0 ]; then
-              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+            if [ "$EVENT_ACTION" != "synchronize" ] && [ "${STANDING:-0}" -gt 0 ]; then
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
               if [ "$LATEST" != "failure" ]; then
                 STANDING=0
                 EDIT_ERROR=1
@@ -686,7 +750,7 @@ jobs:
               # failure, NOT neutral (neutral passes a required check) — an
               # unproven sandbox must block the merge, not wave it through.
               TITLE='Reviewer sandbox verification failed'
-              [ "$EDIT_ERROR" = "0" ] || TITLE='Re-review after a description change did not complete: sandbox verification failed'
+              [ "$EDIT_ERROR" = "0" ] || TITLE='Re-review of an already-judged head did not complete: sandbox verification failed'
               gh api "repos/$REPO_FULL/check-runs" \
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
@@ -819,6 +883,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_ACTION: ${{ github.event.action }}
+          # "ok" or "failed": whether the stale-edit step could read the
+          # verdicts on this head. Anything but "ok" holds the approve.
+          GATE_LOOKUP: ${{ steps.gate.outputs.lookup }}
         run: |
           set -euo pipefail
           MARKER='<!-- cog-review:v1'
@@ -903,6 +970,16 @@ jobs:
           #    the reviewer saw only part of the change.
           #  - the PR is not into the default branch (the earlier step should
           #    have stopped the run; this keeps approve impossible regardless).
+          #  - this is a re-run (GITHUB_RUN_ATTEMPT is not 1). A re-run replays
+          #    the original event, so it can bring back an approve for a head,
+          #    title or body that has since moved on.
+          #  - the stale-edit step could not read the verdicts on this head
+          #    (GATE_LOOKUP is not "ok"), so this run may be racing another.
+          #  - the PR read back from the API now (live-pr.json) is not the one
+          #    the reviewer was given (reviewed-pr.json): head, base, title or
+          #    body changed while the review ran, or either cannot be read.
+          #    An edit during the review would otherwise never be reviewed:
+          #    its own run stood back, because no verdict existed yet.
           if [ "$EVENT" = "APPROVE" ] || [ "$CONCLUSION" = "success" ]; then
             HOLD=()
             GATE_PATHS='^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$)'
@@ -930,10 +1007,20 @@ jobs:
             fi
             [ "${TRUNCATED:-unknown}" = "false" ] || HOLD+=("the diff was truncated, so the review covered only part of it")
             [ "$BASE_REF" = "$DEFAULT_BRANCH" ] || HOLD+=("it does not target the default branch")
+            [ "${GITHUB_RUN_ATTEMPT:-0}" = "1" ] || HOLD+=("this is a re-run, which replays the original event")
+            [ "${GATE_LOOKUP:-}" = "ok" ] || HOLD+=("the lookup of earlier verdicts on this head failed")
+            REVIEWED_META=$(jq -c --arg sha "$HEAD_SHA" --arg base "$BASE_REF" 'select(.head.sha == $sha and .base.ref == $base) | [.head.sha, .base.ref, .title, (.body // "")]' /tmp/cog-review/reviewed-pr.json 2>/dev/null) || REVIEWED_META=""
+            LIVE_META=""
+            if gh api "repos/$REPO_FULL/pulls/$PR_NUMBER" > /tmp/cog-review/live-pr.json 2>/dev/null; then
+              LIVE_META=$(jq -c --arg sha "$HEAD_SHA" --arg base "$BASE_REF" 'select(.head.sha == $sha and .base.ref == $base) | [.head.sha, .base.ref, .title, (.body // "")]' /tmp/cog-review/live-pr.json 2>/dev/null) || LIVE_META=""
+            fi
+            if [ -z "$REVIEWED_META" ] || [ "$LIVE_META" != "$REVIEWED_META" ]; then
+              HOLD+=("the PR's head, base, title or description changed while it was being reviewed, or could not be read back")
+            fi
             if [ "${#HOLD[@]}" -gt 0 ]; then
               VERDICT="comment"; CONCLUSION="failure"; EVENT="COMMENT"
               HOLD_TEXT=$(printf '%s; ' "${HOLD[@]}")
-              SUMMARY="cog-review will not approve this PR: ${HOLD_TEXT%; }. It needs review outside this gate. The reviewer's own verdict was approve: ${SUMMARY}"
+              SUMMARY="cog-review will not approve this PR in this run: ${HOLD_TEXT%; }. A change to the gate, CI, a symlink, a truncated diff or another base needs review outside this gate; a re-run, a failed lookup or a change during the review clears with a new push or description edit. The reviewer's own verdict was approve: ${SUMMARY}"
               echo "::warning::Approve downgraded to comment: ${HOLD_TEXT%; }"
             fi
           fi
@@ -962,13 +1049,15 @@ jobs:
           # description say, would keep an old approve alive.
           if [ "$VERDICT" = "error" ]; then
             STANDING=$(bash "$TRUSTED_DIR/scripts/ci/standing-verdict.sh" "$REPO_FULL" "$HEAD_SHA" 2>/dev/null || echo 0)
-            # An edit re-review that errors must not leave an approve standing
-            # for a description it never read. On `edited`, stand down only when
-            # the latest cog-review check on this head already blocks; otherwise
-            # post the failure (EDIT_ERROR names why in the check).
+            # A re-review that errors must not leave an approve standing for a
+            # description it never read. On every event but a push (an edit,
+            # a reopen, ready-for-review after a draft edit, a new PR on an
+            # old head), stand down only when the latest cog-review check on
+            # this head already blocks; otherwise post the failure
+            # (EDIT_ERROR names why in the check).
             EDIT_ERROR=0
-            if [ "$EVENT_ACTION" = "edited" ] && [ "${STANDING:-0}" -gt 0 ]; then
-              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
+            if [ "$EVENT_ACTION" != "synchronize" ] && [ "${STANDING:-0}" -gt 0 ]; then
+              LATEST=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" --paginate 2>/dev/null | jq -rs '[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"' 2>/dev/null || echo unknown)
               if [ "$LATEST" != "failure" ]; then
                 STANDING=0
                 EDIT_ERROR=1
@@ -980,7 +1069,7 @@ jobs:
               exit 0
             fi
             if [ "$EDIT_ERROR" = "1" ]; then
-              SUMMARY="The re-review after a description change did not complete, so the approval already on this head no longer stands for the edited description. Push a commit or edit the description again to retry. Reviewer output: ${SUMMARY}"
+              SUMMARY="The re-review of an already-judged head did not complete, so the approval already on this head no longer stands for a description it may never have read. Push a commit or edit the description again to retry. Reviewer output: ${SUMMARY}"
             fi
           fi
 
@@ -1004,21 +1093,30 @@ jobs:
             "$VERDICT" "${HEAD_SHA:0:7}" "$SUMMARY" "$TRUNC_NOTE" \
             "$FINDINGS_N" "$FINDINGS_MD" "$NOTES_MD" "$FOOTER" "$MARKER" "$MARKER_JSON")
 
-          # GitHub caps review bodies / check summaries near 65536 chars; a
-          # verbose verdict on a big diff must degrade by truncating display
-          # sections and slimming the marker — never by a failed publish call
-          # (which would strand the PR verdict-less) and never by chopping the
-          # trailing marker mid-JSON.
-          if [ "${#BODY}" -gt 60000 ]; then
-            SUMMARY="${SUMMARY:0:4000}"
-            FINDINGS_MD="${FINDINGS_MD:0:20000}
+          # GitHub caps review bodies / check summaries near 65536 characters,
+          # and Linux caps ONE argv string at 128 KiB in BYTES: a body of
+          # 50,000 three-byte characters passed as `-f body=...` would make
+          # gh fail to start (E2BIG), and on a re-review that leaves the old
+          # verdict standing. So the text never goes on argv: it is written
+          # to a file (printf is a builtin, no exec), sized in bytes, and
+          # handed to jq with --rawfile to build the request, which gh sends
+          # with --input. A verbose verdict degrades by truncating display
+          # sections and slimming the marker, never by a failed publish call
+          # and never by chopping the trailing marker mid-JSON. The cut
+          # lengths are characters; at most 4 bytes each, the cut body is
+          # well under 60000 bytes.
+          printf '%s' "$BODY" > /tmp/cog-review/review-body.md
+          if [ "$(stat -c%s /tmp/cog-review/review-body.md)" -gt 60000 ]; then
+            SUMMARY="${SUMMARY:0:3000}"
+            FINDINGS_MD="${FINDINGS_MD:0:6000}
           _(findings display truncated; full detail in the workflow run log)_"
-            NOTES_MD="${NOTES_MD:0:8000}
+            NOTES_MD="${NOTES_MD:0:2000}
           _(notes display truncated)_"
-            MARKER_JSON=$(printf '%s' "$MARKER_JSON" | jq -c '{verdict, head_sha, truncated: true, findings_count: (.findings | length)}')
+            MARKER_JSON=$(printf '%s' "$MARKER_JSON" | jq -c '{verdict, head_sha, truncated: true, findings_count: ((.findings // []) | length)}')
             BODY=$(printf '### 🤖 cog-review — `%s` (head `%s`)\n\n%s\n%s\n**Confirmed findings (%s):**\n%s\n\n**Unverified notes:**\n%s\n\n---\n%s\n\n%s %s -->' \
               "$VERDICT" "${HEAD_SHA:0:7}" "$SUMMARY" "$TRUNC_NOTE" \
               "$FINDINGS_N" "$FINDINGS_MD" "$NOTES_MD" "$FOOTER" "$MARKER" "$MARKER_JSON")
+            printf '%s' "$BODY" > /tmp/cog-review/review-body.md
           fi
 
           # Primary channel: a GitHub-native review pinned to the reviewed
@@ -1028,22 +1126,25 @@ jobs:
           # Requires the Actions setting "Allow GitHub Actions to create and
           # approve pull requests"; if that's off (403), fall back to an issue
           # comment so the verdict content is never lost, and warn loudly.
+          # review-req.json has one writer, this pinned line after the guard.
           if [ -n "$EVENT" ]; then
-            if ! gh api "repos/$REPO_FULL/pulls/$PR_NUMBER/reviews" \
-                 -f event="$EVENT" -f body="$BODY" -f commit_id="$HEAD_SHA" > /dev/null; then
+            jq -n -c --arg event "$EVENT" --arg commit_id "$HEAD_SHA" --rawfile body /tmp/cog-review/review-body.md '{event: $event, body: $body, commit_id: $commit_id}' > /tmp/cog-review/review-req.json
+            if ! gh api "repos/$REPO_FULL/pulls/$PR_NUMBER/reviews" --input /tmp/cog-review/review-req.json > /dev/null; then
               echo "::warning::Review submission failed (is 'Allow GitHub Actions to create and approve pull requests' enabled?). Falling back to issue comment (verdict content preserved; the consumer will not treat a comment as a genuine approval)."
-              gh api "repos/$REPO_FULL/issues/$PR_NUMBER/comments" -f body="$BODY" > /dev/null || true
+              jq -n -c --rawfile body /tmp/cog-review/review-body.md '{body: $body}' > /tmp/cog-review/comment-req.json
+              gh api "repos/$REPO_FULL/issues/$PR_NUMBER/comments" --input /tmp/cog-review/comment-req.json > /dev/null || true
             fi
           fi
 
           # Check-run always lands, carries the marker too (second machine
           # channel, and the only one on infra-error paths). Fail-closed:
-          # only an explicit approve reaches success.
-          CHECK_SUMMARY=$(printf '%s\n\n%s %s -->' "$SUMMARY" "$MARKER" "$MARKER_JSON")
-          gh api "repos/$REPO_FULL/check-runs" \
-            -f name='cog-review' -f head_sha="$HEAD_SHA" \
-            -f status='completed' -f conclusion="$CONCLUSION" \
-            -f "output[title]=cog-review: $VERDICT ($FINDINGS_N confirmed findings)" \
-            -f "output[summary]=$CHECK_SUMMARY" > /dev/null
+          # only an explicit approve reaches success. The summary is sized in
+          # bytes like the body; if it is still over, only the marker stays.
+          printf '%s\n\n%s %s -->' "$SUMMARY" "$MARKER" "$MARKER_JSON" > /tmp/cog-review/check-summary.md
+          if [ "$(stat -c%s /tmp/cog-review/check-summary.md)" -gt 60000 ]; then
+            printf '%s\n\n%s %s -->' "Summary too long for a check; see the review and the workflow run log." "$MARKER" "$(printf '%s' "$MARKER_JSON" | jq -c '{verdict, head_sha, truncated: true}')" > /tmp/cog-review/check-summary.md
+          fi
+          jq -n -c --arg head_sha "$HEAD_SHA" --arg conclusion "$CONCLUSION" --arg title "cog-review: $VERDICT ($FINDINGS_N confirmed findings)" --rawfile summary /tmp/cog-review/check-summary.md '{name: "cog-review", head_sha: $head_sha, status: "completed", conclusion: $conclusion, output: {title: $title, summary: $summary}}' > /tmp/cog-review/check-req.json
+          gh api "repos/$REPO_FULL/check-runs" --input /tmp/cog-review/check-req.json > /dev/null
 
           echo "cog-review verdict: $VERDICT → review ${EVENT:-none}, check-run $CONCLUSION"

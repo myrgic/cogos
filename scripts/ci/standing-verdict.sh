@@ -28,28 +28,44 @@
 #
 # Usage: standing-verdict.sh <owner/repo> <head_sha>
 #
-# errexit is safe here despite every failure path needing to yield 0: the one
-# command that can fail (gh api) is guarded by `|| COUNT=0`, which suppresses
-# errexit for that pipeline, and the `case` below normalises anything
-# non-numeric. Callers additionally wrap the invocation in `|| echo 0`.
+# errexit is safe here despite every failure path needing to yield 0: the two
+# commands that can fail (gh api, jq) are guarded by `|| RUNS=""` and
+# `|| COUNT=0`, which suppress errexit for those pipelines, and the `case`
+# below normalises anything non-numeric. Callers additionally wrap the
+# invocation in `|| echo 0`.
 set -euo pipefail
 
 REPO_FULL="${1:?usage: standing-verdict.sh <owner/repo> <head_sha>}"
 HEAD_SHA="${2:?usage: standing-verdict.sh <owner/repo> <head_sha>}"
 
-# The verdict is embedded as a marker comment in the check-run output. The
-# publish step only ever writes `output.summary` (including its oversized-body
-# truncation branch) — `output.text` is never set anywhere in this workflow —
-# but both fields are read here defensively in case a future publisher uses
-# `output.text` instead.
-COUNT=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs" \
-  --jq '[.check_runs[]
-         | select(.name == "cog-review" and .status == "completed")
-         | (.output.summary // "") + (.output.text // "")]
-        | map(select(test("cog-review:v1")))
-        | map(capture("\"verdict\":\"(?<v>[a-z_]+)\"").v)
-        | map(select(. != "error"))
-        | length' 2>/dev/null) || COUNT=0
+# The verdict is read ONLY from the marker the gate itself writes: the last
+# `<!-- cog-review:v1 {json} -->` in the check-run's output.summary, parsed as
+# strict JSON, whose head_sha is this head and whose verdict is one of the
+# three real ones. Not from any other text in the summary: the summary also
+# carries the reviewer's own prose, and a `"verdict":"approve"` written there
+# must not make an `error` check count as a standing verdict. The model's
+# strings cannot contain `<!--` (the publish step rewrites it to `&lt;!--`),
+# so the last marker is the gate's. output.text is never written by the gate
+# and is not read.
+#
+# Every page of the cog-review check-runs on this head (filtered by name, 100
+# a page), not just the first 30 check-runs of every name.
+RUNS=$(gh api "repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&per_page=100" \
+  --paginate 2>/dev/null) || RUNS=""
+COUNT=$(printf '%s' "$RUNS" | jq -s --arg sha "$HEAD_SHA" '
+  [ .[] | (.check_runs // [])[]
+    | select(.name == "cog-review" and .status == "completed")
+    | (.output.summary // "")
+    | split("<!-- cog-review:v1 ")
+    | select(length > 1)
+    | last
+    | select(test("-->\\s*$"))
+    | sub("\\s*-->\\s*$"; "")
+    | (try fromjson catch null)
+    | select(type == "object" and .head_sha == $sha)
+    | .verdict
+    | select(. == "approve" or . == "request_changes" or . == "comment") ]
+  | length' 2>/dev/null) || COUNT=0
 
 # Guard against a non-numeric result (empty output, jq error, API hiccup):
 # anything that is not a plain integer means "no evidence", which is 0.
