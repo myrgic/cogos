@@ -112,6 +112,16 @@ jobs:
           python3 -m pip install --quiet pyyaml
           python3 scripts/ci/check-workflow-shell.py
 
+      # Review-gate trust boundary: no privileged pull_request job (secrets or
+      # a write token) may run, source or load a file from the PR checkout.
+      # --self-test proves each rule still catches a known-bad mutation and
+      # runs the real credentials-gate step to show a PR's standing-verdict.sh
+      # is never executed.
+      - name: Review gate runs no PR-controlled code
+        run: |
+          python3 scripts/ci/check-review-gate-trust.py
+          python3 scripts/ci/check-review-gate-trust.py --self-test
+
       # Shell-hardening gate (ledger L15): every tracked scripts/*.sh file
       # must declare `set -euo pipefail` (or `set -eu` for POSIX sh, which
       # has no pipefail) or carry a documented `# no-pipefail: <reason>`
