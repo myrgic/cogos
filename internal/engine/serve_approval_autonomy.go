@@ -576,8 +576,9 @@ func (s *Server) approvalAutonomyViewFor(st *approvalNativeState, l *ShareLink) 
 	a.mu.Lock()
 	ended := a.pruneLocked(now)
 	v := approvalAutonomyView{Developer: a.developer, WaitSeconds: int64(st.broker.TTL() / time.Second),
-		ConfiguredWaitSeconds: int64(s.approvalWait() / time.Second), Presets: approvalPresetMinutes,
-		Grants: []approvalGrantView{}, Recent: []approvalAutoRecordView{}}
+		ConfiguredWaitSeconds: int64(s.approvalWait() / time.Second), Presets: slices.Clone(approvalPresetMinutes),
+		// Every list is empty, never null: the page iterates them.
+		Rooms: []string{}, Grants: []approvalGrantView{}, Recent: []approvalAutoRecordView{}}
 	for room, g := range a.grants {
 		if room != approvalAllRooms {
 			rooms[room] = true
