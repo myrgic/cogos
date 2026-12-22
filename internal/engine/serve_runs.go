@@ -262,6 +262,12 @@ func (s *Server) handleRunEnd(w http.ResponseWriter, r *http.Request) {
 	if run == nil {
 		return
 	}
+	if run.Stage != nil {
+		// The kernel hosts it and ends it with its session. A caller's end would
+		// tell the room it was done while it still ran; cancel stops it.
+		writeJSONError(w, http.StatusConflict, "conflict", "the kernel ends a run started from a Stage room; use cancel to stop it")
+		return
+	}
 	run, err := st.End(run.ID, end, runActorFromRequest(r))
 	if err != nil {
 		writeRunStoreError(w, err)

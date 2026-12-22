@@ -153,18 +153,32 @@ func stageWorkPrompt(r *Run) string {
 }
 
 // stageWorkFakeLabel matches the start of a line that reads as a speaker's
-// label, behind the marks stageFrontDefang looks past.
-var stageWorkFakeLabel = regexp.MustCompile(`(?i)((?:^|[\n\r\v\f\x{85}\x{2028}\x{2029}])[\s\p{Z}\p{Cf}*>#-]*)[\[［]+([\s\p{Z}\p{Cf}]*from\b)`)
+// label, whatever marks, numbers or hidden characters stand before the bracket
+// or inside it.
+var stageWorkFakeLabel = regexp.MustCompile(`(?i)((?:^|[\n\r\v\f\x{1c}-\x{1e}\x{85}\x{2028}\x{2029}])` +
+	`[^\pL]*?(?:[` + stageWorkBlank + `][^\pL]*?)*?)[\[［]+` +
+	`((?:[^\pL\[\]［］]|[` + stageWorkBlank + `])*f\p{Cf}*r\p{Cf}*o\p{Cf}*m\b)`)
 
-// stageWorkShutdownEnd is the end of a run whose turn did not finish: end, or
-// "lost" for a worker started from a Stage room when this kernel is on its way
-// down, which is what the next boot would have written of it (BootSweep). The
-// worker did not fail, and its room must not be told that it did.
-func (e *HermesRunExecutor) stageWorkShutdownEnd(ctx context.Context, r *Run, end RunEnd) RunEnd {
-	if r.Stage == nil || end.Outcome == RunOutcomeOK || (ctx.Err() == nil && !e.driver.draining.Load()) {
-		return end
+// stageWorkBlank is the letters that show as nothing (the Hangul fillers).
+const stageWorkBlank = `\x{115f}\x{1160}\x{3164}\x{ffa0}`
+
+// stageWorkEnd is the end of a run as its room should hear it: end as it is,
+// except for a worker started from a Stage room in two cases. A turn the agent
+// cut short is a failure, although it ended cleanly. And one that did not
+// finish because this kernel is on its way down is "lost", which is what the
+// next boot would have written of it (BootSweep), not a failure of the worker.
+func (e *HermesRunExecutor) stageWorkEnd(ctx context.Context, r *Run, end RunEnd) RunEnd {
+	switch {
+	case r.Stage == nil:
+	case end.Outcome == RunOutcomeOK:
+		switch end.StopReason {
+		case "max_tokens", "max_turn_requests", "refusal":
+			end.Outcome, end.Reason = RunOutcomeFail, "the agent stopped early ("+end.StopReason+")"
+		}
+	case ctx.Err() != nil || e.driver.draining.Load():
+		return RunEnd{Outcome: RunOutcomeLost, Reason: "the kernel shut down while it ran", ObservedBy: runExecObservedBy, Evidence: end.Reason}
 	}
-	return RunEnd{Outcome: RunOutcomeLost, Reason: "the kernel shut down while it ran", ObservedBy: runExecObservedBy, Evidence: end.Reason}
+	return end
 }
 
 // deliverEnded delivers every ended run not delivered yet, and reports whether

@@ -24,7 +24,8 @@
 //	anything else    → one agent_message_chunk echoing the text, stopReason "end_turn"
 //
 // A session/set_model naming a model id with the "reject" prefix is refused with
-// an error, so a caller's model-application failure path is reachable. One
+// an error, so a caller's model-application failure path is reachable. One with
+// the "hang" prefix is never answered. One
 // naming a model id with ConfigOnlyPrefix is answered method-not-found, as an
 // agent without session/set_model (opencode) answers it; such a model is set
 // through session/set_config_option {configId: "model", value}.
@@ -213,6 +214,10 @@ func (a *agent) HandleRequest(method string, params json.RawMessage) (any, error
 		if strings.HasPrefix(p.ModelID, "reject") {
 			return nil, &acprpc.Error{Code: -32602, Message: "set_model refused " + p.ModelID}
 		}
+		if strings.HasPrefix(p.ModelID, "hang") {
+			<-a.conn.Done() // never answered
+			return nil, a.conn.Err()
+		}
 		if strings.HasPrefix(p.ModelID, ConfigOnlyPrefix) {
 			return nil, &acprpc.Error{Code: acprpc.CodeMethodNotFound, Message: "acpfake: no session/set_model"}
 		}
@@ -275,7 +280,7 @@ func (a *agent) prompt(p sessionParams) (any, error) {
 		}
 		return map[string]any{"stopReason": stop}, nil
 	case strings.HasPrefix(cmd, "sleep"):
-		ms, _ := strconv.Atoi(strings.TrimPrefix(strings.Fields(text)[0], "sleep"))
+		ms, _ := strconv.Atoi(strings.TrimPrefix(strings.Fields(cmd)[0], "sleep"))
 		a.update(p.SessionID, chunk("sleeping..."))
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 		return map[string]any{"stopReason": "end_turn"}, nil
