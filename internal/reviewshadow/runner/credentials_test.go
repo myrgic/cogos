@@ -64,7 +64,7 @@ const cliOnly = `{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "m
 
 func TestConfigClaudeOAuthTokenFromEnv(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
-	c, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`)))
+	c, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`+withWorkdir(t))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestConfigClaudeOAuthTokenFromEnv(t *testing.T) {
 	if !r.PassClaudeOAuth || len(r.GuardEnv) != 1 || r.GuardEnv[0] != ClaudeOAuthEnv {
 		t.Fatalf("on: %+v", r)
 	}
-	c, err = ParseConfig([]byte(fmt.Sprintf(cliOnly, ``)))
+	c, err = ParseConfig([]byte(fmt.Sprintf(cliOnly, withWorkdir(t))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestConfigClaudeOAuthTokenFromEnv(t *testing.T) {
 		"blank": func() { os.Setenv(ClaudeOAuthEnv, "  ") },
 	} {
 		set()
-		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`)))
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`+withWorkdir(t))))
 		if err == nil || !strings.Contains(err.Error(), ClaudeOAuthEnv) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -168,7 +168,7 @@ func TestConfigGuardsEveryCredential(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
 	t.Setenv(grantVar, fakeGrant)
 	c, err := ParseConfig([]byte(`{"reviewers": {
-  "blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `], "claude_oauth_token_from_env": true},
+  "blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `], "claude_oauth_token_from_env": true` + withWorkdir(t) + `},
   "blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true}}}`))
 	if err != nil {
 		t.Fatal(err)
@@ -653,7 +653,8 @@ func TestCredentialIsTrimmed(t *testing.T) {
 func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
 	const raw = `{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": %q, "command": [%s]%s}}}`
-	on := `, "claude_oauth_token_from_env": true`
+	wd := withWorkdir(t)
+	on := `, "claude_oauth_token_from_env": true` + wd
 	// An absolute path to a checked claude: TestMain's fake, first in PATH.
 	abs, err := exec.LookPath("claude")
 	if err != nil {
@@ -727,7 +728,7 @@ func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 		// Without the option, but with the token in the runner's
 		// environment, the same argv is refused: the command could read
 		// the token from the runner's process.
-		_, err = ParseConfig([]byte(fmt.Sprintf(raw, c.model, c.argv, "")))
+		_, err = ParseConfig([]byte(fmt.Sprintf(raw, c.model, c.argv, wd)))
 		if err == nil || !strings.Contains(err.Error(), "visibly disable") || !strings.Contains(err.Error(), "runner's environment") {
 			t.Errorf("%s without the option, token in the environment: %v", name, err)
 		}
@@ -932,7 +933,7 @@ func TestLoadConfigChecksTheFile(t *testing.T) {
 		}
 	}
 	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
-	if _, err := LoadConfig(write(dir, "oauth.json", fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`), 0o660)); err == nil {
+	if _, err := LoadConfig(write(dir, "oauth.json", fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`+withWorkdir(t)), 0o660)); err == nil {
 		t.Error("oauth, group-writable: accepted")
 	}
 	// A link is refused even when its target would pass.
@@ -1034,8 +1035,8 @@ func TestOAuthRefusesEnvAllow(t *testing.T) {
 		// A reviewer not given the token, while the token is in the
 		// runner's environment, may pass only a name that changes
 		// neither what runs nor where requests go (checkStrictEnvAllow).
-		_, err = ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "env_allow": ["`+name+`"]`)))
-		if steers := name != "SHELL" && name != "EXTRA_OK"; steers != (err != nil) || (steers && !strings.Contains(err.Error(), "could change what the command runs")) {
+		_, err = ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "env_allow": ["`+name+`"]`+withWorkdir(t))))
+		if steers := name != "EXTRA_OK"; steers != (err != nil) || (steers && !strings.Contains(err.Error(), "could change what the command runs")) {
 			t.Errorf("config, token in the environment but not given: %s: %v", name, err)
 		}
 		// Without the token anywhere the same name is the operator's choice.
@@ -1045,7 +1046,7 @@ func TestOAuthRefusesEnvAllow(t *testing.T) {
 			}
 		})
 	}
-	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true, "env_allow": []`))); err != nil {
+	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true, "env_allow": []`+withWorkdir(t)))); err != nil {
 		t.Errorf("empty env_allow: %v", err)
 	}
 	marker := filepath.Join(t.TempDir(), "started")
@@ -1093,7 +1094,7 @@ func TestOAuthWorkdirIsPrivate(t *testing.T) {
 	if _, err := ParseConfig([]byte(withWorkdir(private))); err != nil {
 		t.Errorf("config: 0700 workdir: %v", err)
 	}
-	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`))); err != nil {
+	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`))); err == nil || !strings.Contains(err.Error(), "no workdir is configured") {
 		t.Errorf("config: no workdir: %v", err)
 	}
 	for name, dir := range map[string]string{"0755": open, "link": link, "missing": filepath.Join(base, "absent"), "relative": "rel/dir"} {
@@ -1132,8 +1133,8 @@ func TestOAuthWorkdirIsPrivate(t *testing.T) {
 	if err := review(private); err != nil {
 		t.Fatalf("review: 0700 workdir: %v", err)
 	}
-	if err := review(""); err != nil {
-		t.Fatalf("review: default workdir: %v", err)
+	if err := review(""); err == nil || !strings.Contains(err.Error(), "no workdir is configured") {
+		t.Errorf("review: no workdir: %v", err)
 	}
 	if err := review(open); err == nil || !strings.Contains(err.Error(), "want 0700") {
 		t.Errorf("review: 0755 workdir: %v", err)
@@ -1392,10 +1393,10 @@ func TestCLIReviewerMentionCanary(t *testing.T) {
 	}
 }
 
-// With the login token, every directory above a configured workdir, and
-// the system temp directory with every directory above it when no workdir
-// is set, must be writable by no one else unless sticky and owned by this
-// user or root.
+// With the login token, a workdir is required, and every directory above
+// it must be writable by no one else, sticky or not, and owned by this
+// user or root: in a shared sticky directory another user could add a .git
+// or an instruction file above the review folder after the last check.
 func TestOAuthAncestorsAreChecked(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("owner and mode are not checked on Windows")
@@ -1431,7 +1432,7 @@ func TestOAuthAncestorsAreChecked(t *testing.T) {
 	for name, mode := range map[string]os.FileMode{"world-writable": 0o777, "group-writable": 0o770} {
 		wd := under(name, mode)
 		for what, err := range map[string]error{"config": config(wd), "review": review(wd)} {
-			if err == nil || !strings.Contains(err.Error(), "writable by its group or by others and not sticky") {
+			if err == nil || !strings.Contains(err.Error(), "writable by its group or by others") {
 				t.Errorf("%s parent, %s: %v", name, what, err)
 			}
 			noValue(t, name, err, "FAKE-TOKEN-123")
@@ -1444,34 +1445,31 @@ func TestOAuthAncestorsAreChecked(t *testing.T) {
 		})
 	}
 	sticky := under("sticky", 0o777|os.ModeSticky)
-	if err := config(sticky); err != nil {
-		t.Errorf("sticky parent, config: %v", err)
-	}
-	if err := review(sticky); err != nil {
-		t.Errorf("sticky parent, review: %v", err)
-	}
-	// No workdir: the system temp directory is the base and is checked
-	// itself, with every directory above it.
-	open := filepath.Join(base, "open-tmp")
-	if err := os.Mkdir(open, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	os.Chmod(open, 0o777)
-	openChild := filepath.Join(open, "tmp")
-	if err := os.Mkdir(openChild, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for name, dir := range map[string]string{"temp dir writable": open, "temp dir under a writable one": openChild} {
-		t.Setenv("TMPDIR", dir)
-		for what, err := range map[string]error{"config": config(""), "review": review("")} {
-			if err == nil || !strings.Contains(err.Error(), "system temp directory") || !strings.Contains(err.Error(), "not sticky") {
-				t.Errorf("%s, %s: %v", name, what, err)
-			}
+	for what, err := range map[string]error{"config": config(sticky), "review": review(sticky)} {
+		if err == nil || !strings.Contains(err.Error(), "sticky or not") {
+			t.Errorf("sticky parent, %s: %v", what, err)
 		}
 	}
-	t.Setenv("TMPDIR", sticky)
-	if err := review(""); err != nil {
-		t.Errorf("a private temp dir: %v", err)
+	// The system temp directory, sticky and writable by all, is refused
+	// above a workdir too (the suite lets it pass, so that t.TempDir
+	// workdirs work: stickyAncestorsAllowed).
+	allowed := stickyAncestorsAllowed
+	stickyAncestorsAllowed = nil
+	wd := privateWorkdir(t)
+	for what, err := range map[string]error{"config": config(wd), "review": review(wd)} {
+		if err == nil || !strings.Contains(err.Error(), "sticky or not") {
+			t.Errorf("a workdir below the system temp directory, %s: %v", what, err)
+		}
+	}
+	stickyAncestorsAllowed = allowed
+	// No workdir: refused, whatever the system temp directory is (a
+	// private one included); the review folders are never made there.
+	t.Setenv("TMPDIR", privateWorkdir(t))
+	for what, err := range map[string]error{"config": config(""), "review": review("")} {
+		if err == nil || !strings.Contains(err.Error(), "no workdir is configured") {
+			t.Errorf("no workdir, %s: %v", what, err)
+		}
+		noValue(t, "no workdir", err, "FAKE-TOKEN-123")
 	}
 	// Owned by another user: only root can make such a directory here.
 	if os.Getuid() == 0 {

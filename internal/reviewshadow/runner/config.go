@@ -66,7 +66,9 @@ type ReviewerConfig struct {
 	// XDG_CACHE_HOME, XDG_DATA_HOME and XDG_STATE_HOME at "xdg-config",
 	// "xdg-cache", "xdg-data" and "xdg-state"), all removed after the
 	// review. It must be absolute, and neither be, hold nor lie inside the
-	// operator's home or any reviewer's Home (CheckWorkdir).
+	// operator's home or any reviewer's Home (CheckWorkdir). While the
+	// login token or a grant is in the runner's environment it is required
+	// for every cli reviewer (see ClaudeOAuthTokenFromEnv).
 	Workdir string `json:"workdir,omitempty"`
 	// Home (cli, unix only) is a dedicated login profile for this reviewer,
 	// used as HOME in place of the fresh per-review one, for a command
@@ -95,20 +97,15 @@ type ReviewerConfig struct {
 	// pass it. It is refused together with Home (one login source), with
 	// a non-empty EnvAllow (a variable such as ANTHROPIC_BASE_URL, a proxy
 	// setting or NODE_OPTIONS could redirect or capture the token), and
-	// when the variable is unset or empty. Workdir, when set, must then be
-	// a directory owned by this user with mode 0700, with no link anywhere
-	// in its path, under
-	// directories each writable by neither its group nor others unless
-	// sticky and owned by this user or root; left empty, each review's
-	// folder is a fresh private one under the system temp directory, which
-	// must have no link in its path and with every directory above it
-	// must pass the same check (checkTokenBase); a TMPDIR reached through
-	// a link (macOS's) is refused, so set a workdir there. Prefer a private Workdir below directories no one
-	// else can write: anyone who can write a shared directory above the
-	// folder (sticky or not, the system temp directory among them) can
-	// stop token reviews by putting an instruction file or a .git there
-	// (see the package doc); a workdir below /tmp is accepted but does not
-	// avoid that. The command's argv
+	// when the variable is unset or empty. Workdir is then required: a
+	// directory owned by this user with mode 0700, with no link anywhere
+	// in its path, under directories each writable by neither its group
+	// nor others (sticky or not) and owned by this user or root
+	// (checkTokenBase). With no workdir the reviewer is refused: the
+	// system temp directory is never the base, since another user can add
+	// a .git or an instruction file to a shared sticky directory such as
+	// /tmp above the review folder at any time, and a workdir below /tmp
+	// is refused for the same reason. The command's argv
 	// must be an allowlist, or the config is refused (checkCLIArgv): the
 	// program "claude", with -p (or --print), --tools followed by exactly
 	// one empty argument "", --strict-mcp-config, --setting-sources "" and
@@ -126,17 +123,23 @@ type ReviewerConfig struct {
 	// can write. Off unix it is always refused, since those owners and
 	// modes cannot be checked there.
 	//
-	// While CLAUDE_CODE_OAUTH_TOKEN (in any entry) or a configured
-	// grant_env value is set in the runner's environment, every cli
+	// While CLAUDE_CODE_OAUTH_TOKEN (in any entry, or on Linux when the
+	// runner's start-up environment cannot be read), a configured
+	// grant_env value or any other non-blank variable whose name contains
+	// GRANT is set in the runner's environment, every cli
 	// reviewer, with this option or not, must pass the same workdir, argv
 	// and program checks (home and env_allow stay allowed without it, but
 	// home may have no link in its path and env_allow may not name a
 	// variable that changes what runs or where requests go:
 	// checkStrictEnvAllow), since any program it runs could read the
 	// credential from the runner's process; a reviewer that does not is
-	// refused. A review given the token is also refused when another user
-	// could plant a file the CLI reads at a fixed path whatever HOME is
-	// (checkCLIFixedFiles).
+	// refused. While a credential is held, a cli review, given the token or
+	// not, is also refused when another user could change or create a file
+	// the CLI, or git run by it, reads at a fixed path whatever HOME is:
+	// its managed settings directory (/etc/claude-code, or
+	// /Library/Application Support/ClaudeCode on macOS) and everything in
+	// it, /etc/gitconfig, and the .claude/remote key files below the
+	// CLI's fixed home (checkCLIFixedFiles).
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
 	// GrantEnv (http) names an environment variable of the runner whose
 	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel

@@ -269,9 +269,9 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{base}/{nodeKey}/{toTier}/{metric}` | writeRows (`os.MkdirAll`) | internal/providers/vitalsretention/store.go:151 | provider:vitalsretention |
 | `<call:dayFilePath>.tmp` | writeRows (`os.Create`) | internal/providers/vitalsretention/store.go:158 | provider:vitalsretention |
 | `<call:dayFilePath>` | writeRows (`os.Rename`) | internal/providers/vitalsretention/store.go:185 | provider:vitalsretention |
-| `{base}` | (CLIReviewer).newReviewDirs (`os.MkdirTemp`) | internal/reviewshadow/runner/reviewer.go:904 | internal:reviewshadow |
-| `{d.work}/canary.txt` | (CLIReviewer).runCanary (`os.WriteFile`) | internal/reviewshadow/runner/reviewer.go:980 | internal:reviewshadow |
-| `{d.root}/mention-canary.txt` | (CLIReviewer).runCanary (`os.WriteFile`) | internal/reviewshadow/runner/reviewer.go:983 | internal:reviewshadow |
+| `{base}` | (CLIReviewer).newReviewDirs (`os.MkdirTemp`) | internal/reviewshadow/runner/reviewer.go:910 | internal:reviewshadow |
+| `{d.work}/canary.txt` | (CLIReviewer).runCanary (`os.WriteFile`) | internal/reviewshadow/runner/reviewer.go:986 | internal:reviewshadow |
+| `{d.root}/mention-canary.txt` | (CLIReviewer).runCanary (`os.WriteFile`) | internal/reviewshadow/runner/reviewer.go:989 | internal:reviewshadow |
 | `{p.TargetPath}` | (ProjectionSymlinkInjector).Inject (`os.Symlink`) | internal/testkernel/experiment/injectors.go:129 | internal:testkernel |
 | `{root}/first-instruments-runs/{runID}` | RunDir (`os.MkdirAll`) | internal/testkernel/experiment/manifest.go:41 | internal:testkernel |
 | `{root}/first-instruments-runs/{runID}/observations.jsonl` | NewObservationWriter (`os.OpenFile`) | internal/testkernel/experiment/manifest.go:103 | internal:testkernel |
@@ -445,7 +445,7 @@ Total subprocess sites: 93
 | `<TempDir>` | `exec.CommandContext(ctx, "python3", args...)` | internal/providers/site/site.go:853 | provider:site |
 | `<TempDir>` | `exec.CommandContext(ctx, "git", args...)` | internal/providers/site/site.go:929 | provider:site |
 | `{root}` | `exec.CommandContext(ctx, "python3", script, "get", item)` | internal/providers/vaultitem/vaultitem.go:68 | provider:vaultitem |
-| `{d.work}` | `exec.CommandContext(ctx, prog, args...)` | internal/reviewshadow/runner/reviewer.go:1036 | internal:reviewshadow |
+| `{d.work}` | `exec.CommandContext(ctx, prog, args...)` | internal/reviewshadow/runner/reviewer.go:1042 | internal:reviewshadow |
 | `<WorkspaceRoot>` | `exec.Command("git", args...)` | internal/testkernel/experiment/injectors.go:64 | internal:testkernel |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "claude", args...)` | pkg/cogdoc_review/abstract.go:242 | pkg:cogdoc_review |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(command, args...)` | pkg/modality/wire.go:64 | pkg:modality |

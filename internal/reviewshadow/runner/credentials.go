@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,12 +38,18 @@ func credentialFromEnv(name string) (trimmed, raw string, err error) {
 }
 
 // tokenInRunnerEnv reports whether the runner's own environment holds the
-// login token (set and not blank), in any entry (tokenEntries). While it
-// does, every program any CLI reviewer runs, as this user, can read it from
-// the runner's process (on Linux from /proc/<runner pid>/environ, which
-// os.Unsetenv does not clear), whether or not that reviewer is given it.
+// login token (set and not blank), in any entry (tokenEntries), or whether
+// that cannot be told (on Linux, procEnviron could not be read), which
+// counts as held. While it does, every program any CLI reviewer runs, as
+// this user, can read it from the runner's process (on Linux from
+// /proc/<runner pid>/environ, which os.Unsetenv does not clear), whether or
+// not that reviewer is given it.
 func tokenInRunnerEnv() bool {
-	for _, v := range tokenEntries() {
+	vals, complete := tokenEntries()
+	if !complete {
+		return true
+	}
+	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
 			return true
 		}
@@ -50,38 +57,67 @@ func tokenInRunnerEnv() bool {
 	return false
 }
 
+// procEnviron is where, on Linux, runnerEnvEntries reads the environment
+// the runner was started with. A variable so tests can make the read fail.
+var procEnviron = "/proc/self/environ"
+
+// runnerEnvEntries returns every NAME=value entry of the runner's
+// environment: os.Environ(), and also procEnviron, the environment the
+// runner was started with, which is what another process of this user
+// reads. The second matters for a variable set more than once: Go keeps
+// only the first entry of a duplicated name (and clears the rest from
+// os.Environ()), so an empty first entry would hide a real value in a
+// later one from os.Getenv.
+//
+// complete is false only on Linux, when procEnviron cannot be read: a
+// hidden later entry then cannot be ruled out, and callers fail closed.
+// Off Linux there is no procEnviron (or it is read when present, as with a
+// mounted procfs) and complete is true, but a duplicate is then
+// undetectable: Go has already cleared the later entries from os.Environ(),
+// and the start-up environment can be read back only through
+// platform-specific calls this package does not make (sysctl
+// KERN_PROCARGS2 on macOS, for one), though another process of this user
+// can still read it that way. Set each credential variable once.
+func runnerEnvEntries() (entries []string, complete bool) {
+	entries = os.Environ()
+	b, err := os.ReadFile(procEnviron)
+	if err != nil {
+		return entries, runtime.GOOS != "linux"
+	}
+	for _, kv := range strings.Split(string(b), "\x00") {
+		if kv != "" {
+			entries = append(entries, kv)
+		}
+	}
+	return entries, true
+}
+
 // tokenEntries returns the value of every CLAUDE_CODE_OAUTH_TOKEN entry in
-// the runner's environment: in os.Environ(), and on Linux also in
-// /proc/self/environ, the environment the runner was started with, which
-// is what another process of this user reads. The second matters for a
-// variable set more than once: Go keeps only the first entry of a
-// duplicated name (and clears the rest from os.Environ()), so an empty
-// first entry would hide a real token in a later one from os.Getenv.
-func tokenEntries() []string {
+// the runner's environment (runnerEnvEntries), and whether that list is
+// complete.
+func tokenEntries() (vals []string, complete bool) {
 	prefix := ClaudeOAuthEnv + "="
-	var out []string
-	for _, kv := range os.Environ() {
+	entries, complete := runnerEnvEntries()
+	for _, kv := range entries {
 		if v, ok := strings.CutPrefix(kv, prefix); ok {
-			out = append(out, v)
+			vals = append(vals, v)
 		}
 	}
-	if b, err := os.ReadFile("/proc/self/environ"); err == nil {
-		for _, kv := range strings.Split(string(b), "\x00") {
-			if v, ok := strings.CutPrefix(kv, prefix); ok {
-				out = append(out, v)
-			}
-		}
-	}
-	return out
+	return vals, complete
 }
 
 // checkTokenSetOnce refuses a runner whose environment, as it was started
 // (/proc/self/environ on Linux) or as it is now, sets the login token's
 // variable more than once with different values: the guard and the child
 // would see only the first, and any program of this user could read the
-// others.
+// others. On Linux it also refuses when /proc/self/environ cannot be read,
+// since a hidden later entry could not be ruled out; off Linux such an
+// entry cannot be seen at all (see runnerEnvEntries).
 func checkTokenSetOnce() error {
-	vals := tokenEntries()
+	vals, complete := tokenEntries()
+	if !complete {
+		return fmt.Errorf("%s could not be read, so whether %s is set more than once (a later entry Go hides) cannot be told; refusing", procEnviron, ClaudeOAuthEnv)
+	}
 	for _, v := range vals[min(1, len(vals)):] {
 		if v != vals[0] {
 			return fmt.Errorf("%s is set more than once, with different values, in the runner's environment; set it once", ClaudeOAuthEnv)
@@ -90,15 +126,43 @@ func checkTokenSetOnce() error {
 	return nil
 }
 
+// grantNamesInEnv returns, without repeats, the name of every variable in
+// the runner's environment (runnerEnvEntries, so a later duplicate entry
+// counts too) whose name contains GRANT, in any case, and whose value is
+// not blank. Every grant_env must contain GRANT (checkGrantEnv, at config
+// load and in HTTPReviewer.Review), so this finds every grant a reviewer
+// could send, whether or not the CLI reviewer was told its name (a
+// CLIReviewer built in code with no GuardEnv); an unrelated variable with
+// GRANT in its name counts as well, which only makes the checks stricter.
+func grantNamesInEnv() []string {
+	entries, _ := runnerEnvEntries()
+	var out []string
+	for _, kv := range entries {
+		n, v, ok := strings.Cut(kv, "=")
+		if !ok || n == ClaudeOAuthEnv || !strings.Contains(strings.ToUpper(n), "GRANT") || strings.TrimSpace(v) == "" {
+			continue
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // heldCredentials names the credentials the runner's environment holds
-// while it runs a CLI reviewer: the login token (tokenInRunnerEnv), and
-// each other name in guarded (the configured grant_env variables) that is
-// set and not blank. While any is held, every CLI reviewer must pass a
-// token reviewer's checks (checkStrictCLI), since any program it runs
-// could read the runner's environment.
+// while it runs a CLI reviewer: the login token (tokenInRunnerEnv; named
+// as possibly held when that cannot be told), each other name in guarded
+// (the configured grant_env variables) that is set and not blank, and
+// every other variable grantNamesInEnv finds, so a reviewer built without
+// the grant names is held to the same checks as one built from a config.
+// While any is held, every CLI reviewer must pass a token reviewer's checks
+// (checkStrictCLI), since any program it runs could read the runner's
+// environment.
 func heldCredentials(guarded []string) []string {
 	var out []string
-	if tokenInRunnerEnv() {
+	if _, complete := tokenEntries(); !complete {
+		out = append(out, ClaudeOAuthEnv+" (perhaps: "+procEnviron+" could not be read)")
+	} else if tokenInRunnerEnv() {
 		out = append(out, ClaudeOAuthEnv)
 	}
 	for _, n := range guarded {
@@ -109,6 +173,11 @@ func heldCredentials(guarded []string) []string {
 			out = append(out, n)
 		}
 	}
+	for _, n := range grantNamesInEnv() {
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
 	return out
 }
 
@@ -116,11 +185,14 @@ func heldCredentials(guarded []string) []string {
 // pass while heldCredentials names any credential, at config load and
 // again in Review: the same checks as one given the token, apart from its
 // rules on a login source (home and env_allow stay allowed, since the
-// token is not passed). The review base must pass checkTokenBase, a
-// configured home checkNoLinks, env_allow checkStrictEnvAllow, the argv
-// checkCLIArgv (tools off, --restricted; skipped when argv is false, for
-// tests), and the program planCLIExec, so that what runs, and what it runs
-// by name, cannot be another user's program. The error names the reason.
+// token is not passed). The review base must pass checkTokenBase (a
+// configured private workdir), a configured home checkNoLinks, env_allow
+// checkStrictEnvAllow, the files the CLI reads at fixed paths
+// checkCLIFixedFiles (managed settings there can run hooks, which could
+// read the runner's environment), the argv checkCLIArgv (tools off,
+// --restricted; skipped when argv is false, for tests), and the program
+// planCLIExec, so that what runs, and what it runs by name, cannot be
+// another user's program. The error names the reason.
 func checkStrictCLI(held, command []string, model, workdir, home string, envAllow []string, argv bool) error {
 	wrap := func(err error) error {
 		return fmt.Errorf("%s %s in the runner's environment, where any program a cli reviewer runs could read it (from /proc/<runner pid>/environ on Linux), so this reviewer must pass a token reviewer's checks though not given it: %w",
@@ -143,6 +215,9 @@ func checkStrictCLI(held, command []string, model, workdir, home string, envAllo
 	if err := checkStrictEnvAllow(envAllow); err != nil {
 		return wrap(err)
 	}
+	if err := checkCLIFixedFiles(); err != nil {
+		return wrap(err)
+	}
 	if argv {
 		if err := checkCLIArgv(expandCommand(command, model)); err != nil {
 			return wrap(err)
@@ -158,18 +233,31 @@ func checkStrictCLI(held, command []string, model, workdir, home string, envAllo
 // environment, an env_allow name that changes what a program runs, loads
 // or trusts, or where its requests go, so that a CLI reviewer cannot be
 // steered into starting another program or sending a request elsewhere:
-// LD_* and DYLD_* (the dynamic loader), GIT_* (git's programs, config and
-// repository), BASH_ENV and ENV (a shell's start-up file), NODE_OPTIONS,
-// NODE_PATH, PYTHON*, PERL5*, PERLLIB, RUBYOPT and RUBYLIB (interpreter
-// options and module paths), ANTHROPIC_* and CLAUDE_* (the CLI's endpoint,
-// headers and settings), HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY,
-// SSL_CERT_* and NODE_EXTRA_CA_CERTS (proxies and trusted CAs), and PATH,
-// HOME, XDG_* and TMPDIR (which the runner sets itself). Names are
+// LD_* and DYLD_* (the dynamic loader), GCONV_PATH and LOCPATH (modules
+// and locales the C library loads), GIT_* (git's programs, config and
+// repository), BASH_ENV, ENV, SHELL and ZDOTDIR (a shell and its start-up
+// files), EDITOR, VISUAL, PAGER and GIT_PAGER (programs started by name),
+// TERMINFO and TERMINFO_DIRS (terminal descriptions curses loads),
+// NODE_OPTIONS, NODE_PATH, BUN_*, npm_config_*, PYTHON*, PERL5*, PERLLIB,
+// RUBYOPT and RUBYLIB (interpreter and package manager options and module
+// paths), ANTHROPIC_* and CLAUDE_* (the CLI's endpoint, headers and
+// settings), HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY (proxies),
+// SSL_CERT_*, OPENSSL_*, NODE_EXTRA_CA_CERTS and
+// NODE_TLS_REJECT_UNAUTHORIZED (trusted CAs and certificate checks),
+// HOSTALIASES, RES_OPTIONS and LOCALDOMAIN (how host names resolve), and
+// PATH, HOME, XDG_* and TMPDIR (which the runner sets itself). Names are
 // compared without case: programs read the proxy variables in either.
+//
+// It is a denylist, so a name it does not know passes; an allowlist of
+// names known to be inert would be stricter (see the package doc).
 func checkStrictEnvAllow(names []string) error {
-	prefixes := []string{"LD_", "DYLD_", "GIT_", "PYTHON", "PERL5", "ANTHROPIC_", "CLAUDE_", "SSL_CERT_", "XDG_"}
+	prefixes := []string{"LD_", "DYLD_", "GIT_", "PYTHON", "PERL5", "ANTHROPIC_", "CLAUDE_", "SSL_CERT_", "XDG_",
+		"OPENSSL_", "BUN_", "NPM_CONFIG_"}
 	exact := []string{"BASH_ENV", "ENV", "NODE_OPTIONS", "NODE_PATH", "PERLLIB", "RUBYOPT", "RUBYLIB",
-		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "PATH", "HOME", "TMPDIR"}
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "PATH", "HOME", "TMPDIR",
+		"GCONV_PATH", "LOCPATH", "TERMINFO", "TERMINFO_DIRS", "SHELL", "ZDOTDIR", "EDITOR", "VISUAL", "PAGER",
+		"GIT_PAGER", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_TLS_REJECT_UNAUTHORIZED", "HOSTALIASES", "RES_OPTIONS",
+		"LOCALDOMAIN"}
 	var errs []error
 	for _, n := range names {
 		u := strings.ToUpper(n)
@@ -588,6 +676,39 @@ var cliFixedHome = "/home/claude"
 // checks.
 var cliFixedFiles = []string{".claude/remote/.api_key", ".claude/remote/.session_ingress_token"}
 
+// cliManagedDirs are the directories the Claude Code CLI reads its managed
+// (policy) configuration from whatever HOME and --setting-sources say:
+// managed-settings.json, managed-settings.d/*, managed-mcp.json, CLAUDE.md
+// and .claude/{rules,skills,agents,commands,output-styles}. Managed
+// settings are applied over everything else: an env block there (such as
+// ANTHROPIC_BASE_URL) sends the login token wherever it names, and hooks
+// there run commands that can read the runner's environment.
+// checkCLIFixedFiles checks each directory, everything below it and every
+// directory above it. A variable so tests can point it elsewhere.
+var cliManagedDirs = func() []string {
+	if runtime.GOOS == "darwin" {
+		return []string{"/Library/Application Support/ClaudeCode"}
+	}
+	return []string{"/etc/claude-code"}
+}()
+
+// cliSystemFiles are further files a program the CLI runs reads whatever
+// HOME is: git's system configuration (a safe.directory=* there makes git
+// trust a repository another user planted above the review folder).
+// checkCLIFixedFiles checks each one and every directory above it; what a
+// file includes (include.path) is not followed. A variable so tests can
+// point it elsewhere.
+var cliSystemFiles = []string{"/etc/gitconfig"}
+
+// stickyAncestorsAllowed lists sticky directories checkPrivateAncestors
+// lets be writable by others. Empty outside tests, which set it to the
+// system temp directory so that workdirs made with t.TempDir pass.
+var stickyAncestorsAllowed []string
+
+// maxManagedEntries bounds how many files checkCLIFixedFiles looks at below
+// one of cliManagedDirs; more is refused.
+const maxManagedEntries = 10000
+
 // checkPrivateDir refuses a directory a reviewer given the login token
 // works under unless it is an absolute path to an existing directory (not
 // a link) owned by this user with mode 0700 (unix; off unix it is always
@@ -650,43 +771,37 @@ func checkNoLinks(what, p string) (string, error) {
 // checkTokenBase refuses, for a reviewer given the login token (or any CLI
 // reviewer while a credential is in the runner's environment), a base for
 // its review folders that someone else could tamper with, and returns the
-// base to make them in. A configured workdir must pass checkNoLinks and
-// checkPrivateDir, and every directory above it checkAncestors; with no
-// workdir the base is the system temp directory (os.TempDir()), which must
-// pass checkNoLinks and, with every directory above it, checkAncestors (the
-// usual /tmp, sticky and owned by root, does; a TMPDIR reached through a
-// link, as on macOS, does not, so set a workdir there). Off unix it always
-// refuses, since owners and access cannot be checked there.
+// base to make them in. A workdir is required: it must pass checkNoLinks
+// and checkPrivateDir, and every directory above it checkPrivateAncestors
+// (writable by neither its group nor others, sticky or not, and owned by
+// this user or root). The system temp directory is not used as a base,
+// since another user can add a .git or an instruction file to a shared
+// sticky directory above the folder at any time, after the last check. Off
+// unix it always refuses, since owners and access cannot be checked there.
 func checkTokenBase(workdir string) (string, error) {
-	if workdir != "" {
-		clean, err := checkNoLinks("workdir", workdir)
-		if err != nil {
-			return "", err
-		}
-		if err := checkPrivateDir(clean); err != nil {
-			return "", err
-		}
-		if err := checkAncestors(filepath.Dir(clean)); err != nil {
-			return "", fmt.Errorf("workdir %q: %w", workdir, err)
-		}
-		return clean, nil
+	if workdir == "" {
+		return "", errors.New("no workdir is configured; while a credential is in the runner's environment, review folders are made only under a configured private workdir (0700, this user's, with no directory above it writable by its group or by others, sticky or not), not under the shared system temp directory, where another user could put a .git or an instruction file above the folder")
 	}
-	base := os.TempDir()
-	clean, err := checkNoLinks("the system temp directory (the base of the review folders with no workdir; set a workdir)", base)
+	clean, err := checkNoLinks("workdir", workdir)
 	if err != nil {
 		return "", err
 	}
-	if err := checkAncestors(clean); err != nil {
-		return "", fmt.Errorf("the system temp directory %s (the base of the review folders with no workdir): %w", base, err)
+	if err := checkPrivateDir(clean); err != nil {
+		return "", err
+	}
+	if err := checkPrivateAncestors(filepath.Dir(clean)); err != nil {
+		return "", fmt.Errorf("workdir %q: %w", workdir, err)
 	}
 	return clean, nil
 }
 
 // sharedAncestor reports whether some directory above workdir (links
-// resolved) is writable by its group or by others: checkTokenBase accepts
-// one only when sticky (as /tmp is), which stops others replacing what is
-// below it but not adding names beside it, such as an instruction file or
-// a .git above the review folder.
+// resolved) is writable by its group or by others. checkTokenBase refuses
+// such a workdir (a sticky directory, as /tmp is, stops others replacing
+// what is below it but not adding names beside it, such as an instruction
+// file or a .git above the review folder), except for the directories
+// tests let through (stickyAncestorsAllowed), where the recheck then also
+// refuses a .git above the folder.
 func sharedAncestor(workdir string) bool {
 	real, err := filepath.EvalSymlinks(workdir)
 	if err != nil {
@@ -711,19 +826,17 @@ func sharedAncestor(workdir string) bool {
 var instructionFiles = []string{"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", ".claude"}
 
 // checkNoInstructionFiles refuses a review whose folder (root) has, in any
-// directory above it, one of instructionFiles: anyone who can write such a
-// directory (the system temp directory, for one) could plant instructions
-// the CLI would read next to the pull request. By the same token, anyone
-// who can write such a directory can stop every review given the token by
-// creating one there; a configured private workdir avoids both. It is
-// checked just before each run of the command (the tool canary and the
-// review); a file planted after the check is not caught.
+// directory above it, one of instructionFiles, which the CLI would read
+// next to the pull request. checkTokenBase already requires that no one but
+// this user or root can write any directory above the folder, so this
+// catches only what they left there. It is checked just before each run of
+// the command (the tool canary and the review).
 //
-// With git set it also refuses a .git (file or directory) there: the
+// With git set (a directory above the folder is shared, which only tests
+// let through) it also refuses a .git (file or directory) there: the
 // Claude Code CLI runs git, by name, when its working directory is inside
 // a repository, and a repository planted in a shared directory above the
-// folder (the system temp directory, with no workdir) chooses that git's
-// configuration.
+// folder chooses that git's configuration.
 func checkNoInstructionFiles(root string, git bool) error {
 	real, err := filepath.EvalSymlinks(root)
 	if err != nil {

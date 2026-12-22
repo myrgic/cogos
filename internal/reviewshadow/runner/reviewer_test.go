@@ -46,6 +46,15 @@ func TestMain(m *testing.M) {
 	// this host may give another user; the suite checks a path no one has,
 	// and TestCLIFixedFilesAreChecked the check itself.
 	cliFixedHome = "/nonexistent-cog-review-shadow-fixed-home"
+	cliManagedDirs = []string{"/nonexistent-cog-review-shadow-managed"}
+	cliSystemFiles = []string{"/nonexistent-cog-review-shadow-gitconfig"}
+	// Workdirs the suite makes with t.TempDir sit below the system temp
+	// directory, which is sticky and writable by all; checkPrivateAncestors
+	// refuses that outside tests (TestOAuthAncestorsAreChecked checks
+	// it does).
+	if tmp, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
+		stickyAncestorsAllowed = []string{tmp}
+	}
 	// A config given the login token resolves a bare "claude" in PATH and
 	// checks who can write it; put a harmless fake first in PATH so those
 	// configs load without any real CLI installed.
@@ -293,7 +302,28 @@ func cli(t *testing.T, mode string, extra ...string) CLIReviewer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return CLIReviewer{Command: append([]string{exe, helperArg, mode}, extra...), ModelID: revModel, ClassTok: "sonnet", Timeout: time.Minute, allowAnyArgv: true}
+	return CLIReviewer{Command: append([]string{exe, helperArg, mode}, extra...), ModelID: revModel, ClassTok: "sonnet", Workdir: privateWorkdir(t), Timeout: time.Minute, allowAnyArgv: true}
+}
+
+// privateWorkdir returns a fresh 0700 directory for a reviewer's workdir:
+// while a credential is in the runner's environment (the token, a grant),
+// a CLI reviewer needs one (checkTokenBase).
+func privateWorkdir(t *testing.T) string {
+	t.Helper()
+	d := filepath.Join(t.TempDir(), "work")
+	if err := os.Mkdir(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// withWorkdir is a config fragment naming privateWorkdir as the workdir.
+func withWorkdir(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf(`, "workdir": %q`, privateWorkdir(t))
 }
 
 var blindIn = BlindInput{Title: goalTitle, Body: goalBody, Diff: theDiff, Nonce: testNonce}

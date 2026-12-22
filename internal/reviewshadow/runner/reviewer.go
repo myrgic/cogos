@@ -297,19 +297,20 @@ func stripFence(b []byte) []byte {
 //     or capture the token), and when the variable is unset or empty.
 //     EnvAllow cannot name it. With it, the child also gets
 //     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, DISABLE_AUTOUPDATER,
-//     DISABLE_TELEMETRY and DISABLE_ERROR_REPORTING set to 1; a set Workdir
-//     must have no link anywhere in its path (checkNoLinks) and be a
-//     directory owned by the user with mode 0700 (checkPrivateDir), and
-//     every directory above it, or with no Workdir the system temp
-//     directory (no link in its path either) and every directory above it,
-//     must pass checkAncestors (checkTokenBase), and that path is the one
-//     the review folder is made in; the review folder is checked to be the
+//     DISABLE_TELEMETRY and DISABLE_ERROR_REPORTING set to 1; a Workdir is
+//     required, must have no link anywhere in its path (checkNoLinks) and
+//     be a directory owned by the user with mode 0700 (checkPrivateDir),
+//     and every directory above it must pass checkPrivateAncestors (no
+//     group or other write, sticky or not: checkTokenBase), and that path
+//     is the one the review folder is made in; the review folder is
+//     checked to be the
 //     directory made for it, 0700 and the user's, every directory above it
 //     the same as when it was made, and no directory above it may hold an
 //     instruction file the CLI would load (checkNoInstructionFiles), just
-//     before each run of the command; no file the CLI reads at a fixed
-//     path whatever HOME is may be another user's to plant
-//     (checkCLIFixedFiles); and
+//     before each run of the command; no file the CLI (or git run by it)
+//     reads at a fixed path whatever HOME is, its managed settings
+//     directory and everything in it included, may be another user's to
+//     change or create (checkCLIFixedFiles); and
 //     the folder's path may hold no white space or quote, so the mention
 //     canary's path is one mention. At config load and again in Review the
 //     command's argv must be the Claude Code CLI with an allowlist of flags
@@ -324,14 +325,18 @@ func stripFence(b []byte) []byte {
 //     token is refused, since none of those owners and modes can be
 //     checked there.
 //   - While the runner's environment holds CLAUDE_CODE_OAUTH_TOKEN (in any
-//     entry) or a configured grant (the names in GuardEnv), a reviewer not
-//     given the token gets the same checks (checkStrictCLI, the private
-//     review folder, the recheck and planCLIExec before each run), apart
-//     from the Home and EnvAllow rules (Home must still have no link in
-//     its path, and EnvAllow may not name a variable checkStrictEnvAllow
-//     refuses), since any program it runs could read the credential from
-//     the runner's process. With no Workdir, or one below a shared
-//     directory, the recheck also refuses a .git above the review folder,
+//     entry, or on Linux whenever /proc/self/environ cannot be read), a
+//     configured grant (the names in GuardEnv) or any other non-blank
+//     variable whose name contains GRANT (so a CLIReviewer built in code
+//     without GuardEnv is held to the same checks: heldCredentials), a
+//     reviewer not given the token gets the same checks (checkStrictCLI,
+//     a required private Workdir, the files at fixed paths, the recheck
+//     and planCLIExec before each run), apart from the Home and EnvAllow
+//     rules (Home must still have no link in its path, and EnvAllow may
+//     not name a variable checkStrictEnvAllow refuses), since any program
+//     it runs could read the credential from the runner's process. Where a
+//     directory above the review folder is shared anyway (only in tests,
+//     stickyAncestorsAllowed), the recheck also refuses a .git above it,
 //     since the CLI would run git there.
 //   - Before the command starts, any variable it would inherit (base or
 //     EnvAllow) whose value contains a guarded credential's value (in any
@@ -669,14 +674,15 @@ var tokenChildEnv = map[string]string{
 // recheck refuses to run the command when the review folder is no longer
 // the directory made for it: it must still not be a link, be a directory
 // owned by this user with mode 0700, be the same file (os.SameFile) as when
-// it was made, every directory above it must still pass checkAncestors (no
-// link, owners and modes) and be the same file as when the folder was
+// it was made, every directory above it must still pass
+// checkPrivateAncestors (no link, owners, no group or other write, sticky
+// or not) and be the same file as when the folder was
 // made, and no directory above it may hold an instruction file the CLI
 // would load. It runs just before each run of a command given the login
 // token (or run while a credential is in the runner's environment), so the
 // command's working directory and HOME are, by path, what was checked.
 func (d reviewDirs) recheck() error {
-	if err := checkAncestors(filepath.Dir(d.root)); err != nil {
+	if err := checkPrivateAncestors(filepath.Dir(d.root)); err != nil {
 		return fmt.Errorf("review folder %s: %w", d.root, err)
 	}
 	i := 0
@@ -1183,8 +1189,9 @@ func (c CLIReviewer) review(ctx context.Context, in BlindInput, base, oauth stri
 		// The review's own folder must be private too (MkdirTemp makes it
 		// 0700); runOnce checks before each run that it is still the
 		// folder made here and that nothing above it holds instructions
-		// the CLI loads (nor, with no workdir or one under a shared
-		// directory, a repository whose git the CLI would run).
+		// the CLI loads (nor, where a directory above it is shared, which
+		// checkTokenBase lets through only in tests, a repository whose
+		// git the CLI would run).
 		if err := checkPrivateDir(d.root); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 		}

@@ -74,8 +74,15 @@
 //     to, a file another local user can write. Without this, another user
 //     who could write the directory argv[0] names, or any PATH entry ahead
 //     of the real CLI, could plant a "claude" that receives the token. It
-//     checks owners and modes only: a program this user or root installed
-//     is trusted as it is.
+//     checks owners and modes only, of the entry file and its chain of #!
+//     interpreters: a program this user or root installed is trusted as
+//     it is. An env #! line may name only the program (or -S and the
+//     program), with no argument after it, since one could make it load a
+//     file no check looks at (#!/usr/bin/env -S node --require ./x.js).
+//     Not checked: the arguments a #! line gives any other interpreter,
+//     and whatever the program goes on to load or start (a script's own
+//     requires and imports, node's module lookup, a program it runs by
+//     absolute path); the child's PATH bounds only what it starts by name.
 //   - The Claude Code CLI expands each @path (and @dir/) in its prompt into
 //     that file's contents (or a listing) sent to the model, so text from
 //     a pull request could make the reviewer read any file the operator
@@ -86,23 +93,25 @@
 //     a file outside the working directory and refuses the review if its
 //     contents come back.
 //   - A reviewer given the login token works under a private directory: a
-//     configured workdir must be an absolute path with no symbolic link
+//     workdir is required, an absolute path with no symbolic link
 //     anywhere in it (this user's or anyone's: filepath.EvalSymlinks must
 //     return the path unchanged, and no component may be a link), to a
 //     directory owned by this user with mode 0700, and every directory
-//     above it must be writable by neither its group nor others unless
-//     sticky, and owned by this user or root; with no workdir, the system
-//     temp directory must have no link in its path either (a TMPDIR
-//     reached through one, as macOS's under /var is, is refused: set a
-//     workdir) and, with every directory above it, pass the same check (a
-//     sticky /tmp owned by root does). That path, as checked, is the one
+//     above it must be writable by neither its group nor others, sticky or
+//     not, and owned by this user or root (checkTokenBase). With no
+//     workdir the review is refused: the system temp directory is never
+//     the base, and a workdir below it is refused too, since another user
+//     can add a .git or an instruction file to a shared sticky directory
+//     such as /tmp above the review folder at any time, after the last
+//     check. That path, as checked, is the one
 //     the review folder is made in and the command started in, so no link
 //     can be pointed elsewhere between the check and its use. Each review's
 //     folder is made 0700, and just before each run of the command (the
 //     tool canary and the review) it is checked to be the directory made
 //     for it (not a link, the same file), this user's and 0700, and every
 //     directory above it to be the same file as when the folder was made,
-//     still passing the same owner and mode checks, with no link. Its path may hold no white
+//     still passing the same owner and mode checks, with no link. Its
+//     path may hold no white
 //     space or quote, so the canary's @ mention of a file in it names that
 //     file. The command gets a fresh, empty, 0700 HOME, XDG_CONFIG_HOME,
 //     XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and TMPDIR in that
@@ -115,19 +124,32 @@
 //     working directory, so anyone who can write such a directory (the
 //     system temp directory, for one) could put instructions next to the
 //     pull request; a review is refused when one exists above its folder,
-//     checked just before each run. A file planted after that check is not
-//     caught. The same check means any local user who can write a shared
-//     directory above the folder (/tmp, with no workdir) can stop every
-//     token review by creating such a file there; configure a private
-//     workdir (its own and every parent writable by no one else) to avoid
-//     both: with no workdir, that is a denial of service any local user can
-//     cause, by creating one file in /tmp. Off unix every review given the
+//     checked just before each run. Since every directory above the
+//     folder must be writable by no one but this user or root, only they
+//     could plant one, before or after that check. Off unix every review given the
 //     token is refused, at config load and at review time: owners and
 //     modes cannot be checked there.
 //   - What the fresh HOME does not isolate: the CLI also reads its managed
-//     (policy) settings and instruction files from /etc/claude-code/ (on
-//     Linux; root-owned, so only root can plant one), whatever HOME and
-//     --setting-sources say. And when a directory above the review's
+//     (policy) settings and instruction files from /etc/claude-code (on
+//     Linux; /Library/Application Support/ClaudeCode on macOS):
+//     managed-settings.json, managed-settings.d/*, managed-mcp.json,
+//     CLAUDE.md and .claude/{rules,skills,agents,commands,output-styles},
+//     whatever HOME and --setting-sources say, and applies them over every
+//     other source, so an env block there (ANTHROPIC_BASE_URL, say) sends
+//     the login token to whatever host it names, and hooks there run
+//     commands that can read the runner's environment. Nothing makes that
+//     directory root's: while a credential is held, every CLI review,
+//     given the token or not, is refused at config load and at review time
+//     unless that directory, everything below it and every directory above
+//     it pass checkCLIFixedFiles (no link, owned by this user or root,
+//     nothing in it writable by its group or by others, sticky or not; a
+//     directory above it writable by them only if sticky and the next
+//     component exists). Absent is fine, as long as no one else could
+//     create it. The same holds for /etc/gitconfig, git's system
+//     configuration (a safe.directory=* there would make the git the CLI
+//     runs trust a repository another user planted); what it includes is
+//     not followed, and on macOS a git whose system configuration lives
+//     elsewhere is not covered. And when a directory above the review's
 //     working directory is a git repository (an operator-owned one, for
 //     example a workdir inside a checkout), the CLI runs git there and puts
 //     the repository's recent log, user.name and remote URL into its
@@ -138,8 +160,9 @@
 //     .session_ingress_token whatever HOME is; a key planted there makes it
 //     send that key instead of the login token (the token does not leak,
 //     but whoever planted it chooses the account the review runs as). A
-//     review given the token is therefore refused, at config load and at
-//     review time, when any existing component of those paths is a link,
+//     CLI review while a credential is held is therefore refused, at
+//     config load and at review time, when any existing component of those
+//     paths is a link,
 //     is owned by anyone but this user or root, or is writable by its group
 //     or others (a directory on the way only if not sticky, and not at all
 //     where the next component is missing, since another user could then
@@ -257,33 +280,43 @@
 // program a CLI reviewer starts as the operator can read (os.Unsetenv does
 // not clear /proc/<pid>/environ), every CLI reviewer is held to the token
 // reviewer's checks while the runner's environment holds the token or a
-// configured grant_env value, whether or not that reviewer is given it, at
-// config load and at review time: the argv allowlist (tools off,
-// --restricted), the checked program and the filtered child PATH, the
-// private review folder with no link in its path and its checks before
-// each run. The token counts as held when any CLAUDE_CODE_OAUTH_TOKEN
-// entry of the runner's environment, as it is now or (on Linux, from
-// /proc/self/environ) as it was started, is not blank: Go keeps only the
-// first entry of a name set twice, so an empty first entry could hide a
-// real token from os.Getenv, and a token set twice with different values
-// is refused. A reviewer that fails them is refused, naming it. Its home
-// and env_allow stay allowed, since it is not given the token, except that
-// its home may have no link in its path and its env_allow may name nothing
-// that changes what runs, what loads or where requests go (LD_*, DYLD_*,
-// GIT_*, BASH_ENV, ENV, NODE_OPTIONS, NODE_PATH, PYTHON*, PERL5*, PERLLIB,
-// RUBYOPT, RUBYLIB, ANTHROPIC_*, CLAUDE_*, HTTP_PROXY, HTTPS_PROXY,
-// ALL_PROXY, NO_PROXY in any case, SSL_CERT_*, NODE_EXTRA_CA_CERTS, PATH,
-// HOME, XDG_* and TMPDIR). The
-// child's PATH keeps only directories that no other user can write and
-// that hold no file another user owns or can write (links resolved), and
-// with no workdir, or a workdir below a shared directory (one its group or
-// others can write, sticky like /tmp), a .git above the review folder stops
-// the review, since the CLI runs git there by name. Only a workdir below
-// directories no one else can write keeps others from planting files above
-// the review folder; one below /tmp is accepted but gets no more protection
-// than no workdir. The command given the token gets no proxy or CA
-// variables (env_allow is refused with it), so behind a proxy it cannot
-// reach the API.
+// grant, whether or not that reviewer is given it, at config load and at
+// review time: the argv allowlist (tools off,
+// --restricted), the checked program and the filtered child PATH, the files
+// at fixed paths (managed settings among them), a required private workdir
+// with no link in its path and no directory above it others can write, and
+// the review folder's checks before each run. The token counts as held
+// when any CLAUDE_CODE_OAUTH_TOKEN entry of the runner's environment, as it
+// is now or (on Linux, from /proc/self/environ) as it was started, is not
+// blank: Go keeps only the first entry of a name set twice, so an empty
+// first entry could hide a real token from os.Getenv, and a token set
+// twice with different values is refused. On Linux, when
+// /proc/self/environ cannot be read, the token counts as held and every
+// CLI reviewer is refused, since a hidden entry cannot be ruled out. Off
+// Linux a later duplicate entry cannot be seen at all (Go has already
+// cleared it, and the start-up environment is read back only by
+// platform-specific calls this package does not make, though another
+// process of the user can make them), so set the variable once. A grant
+// counts as held when any variable whose name contains GRANT, in any
+// case, is not blank, configured or not (every grant_env must contain
+// GRANT, so a CLIReviewer built without the grant's name is held to the
+// same checks; an unrelated GRANT variable only makes them stricter). A
+// reviewer that fails them is refused, naming it. Its home and env_allow
+// stay allowed, since it is not given the token, except that its home may
+// have no link in its path and its env_allow may name nothing that changes
+// what runs, what loads or where requests go (LD_*, DYLD_*, GCONV_PATH,
+// LOCPATH, GIT_*, BASH_ENV, ENV, SHELL, ZDOTDIR, EDITOR, VISUAL, PAGER,
+// GIT_PAGER, TERMINFO, TERMINFO_DIRS, NODE_OPTIONS, NODE_PATH, BUN_*,
+// npm_config_*, PYTHON*, PERL5*, PERLLIB, RUBYOPT, RUBYLIB, ANTHROPIC_*,
+// CLAUDE_*, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, SSL_CERT_*,
+// OPENSSL_*, NODE_EXTRA_CA_CERTS, NODE_TLS_REJECT_UNAUTHORIZED,
+// HOSTALIASES, RES_OPTIONS, LOCALDOMAIN, PATH, HOME, XDG_* and TMPDIR, all
+// in any case). That is a denylist: a variable it does not name passes,
+// so keep env_allow to names known to be inert while a credential is held.
+// The child's PATH keeps only directories that no other user can write and
+// that hold no file another user owns or can write (links resolved). The
+// command given the token gets no proxy or CA variables (env_allow is
+// refused with it), so behind a proxy it cannot reach the API.
 //
 // The CLI reviewer is not a sandbox. It gets an allowlisted environment
 // (PATH, locale and terminal settings and the config's env_allow names,

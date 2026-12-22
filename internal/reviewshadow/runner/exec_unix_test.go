@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -157,7 +159,11 @@ func TestCLIExecIsChecked(t *testing.T) {
 	wantRefused(t, "interpreter in an unsafe directory", filepath.Join(safe, "claude-abs"), "interpreter")
 	if _, err := os.Stat("/usr/bin/env"); err == nil {
 		name := fmt.Sprintf("cog-test-interp-%d", time.Now().UnixNano())
-		writeExe(t, safe, "claude-env", "#!/usr/bin/env -S "+name+" --flag\n", 0o700)
+		writeExe(t, safe, "claude-env", "#!/usr/bin/env -S "+name+"\n", 0o700)
+		// An argument after the program could make it load a file no
+		// check looks at, so it is refused.
+		writeExe(t, safe, "claude-env-args", "#!/usr/bin/env -S "+name+" --require ./x.js\n", 0o700)
+		wantRefused(t, "env -S with arguments after the program", filepath.Join(safe, "claude-env-args"), "after the program")
 		writeExe(t, ww, name, "#!/bin/sh\n", 0o700)
 		t.Setenv("PATH", ww+string(os.PathListSeparator)+safe+string(os.PathListSeparator)+orig)
 		wantRefused(t, "env interpreter only in an unsafe PATH entry", filepath.Join(safe, "claude-env"), "found only in the PATH entry")
@@ -210,12 +216,12 @@ func TestOAuthRefusesAPlantedProgram(t *testing.T) {
 	planted := writeExe(t, gw, "claude", body, 0o700)
 	review := func(argv0 string, tail []string) error {
 		os.Remove(marker)
-		c := CLIReviewer{Command: append([]string{argv0}, tail...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Timeout: time.Minute}
+		c := CLIReviewer{Command: append([]string{argv0}, tail...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Workdir: privateWorkdir(t), Timeout: time.Minute}
 		_, err := c.Review(context.Background(), blindIn)
 		return err
 	}
 	cfg := func(argv0 string) error {
-		_, err := ParseConfig([]byte(fmt.Sprintf(`{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": [%q, `+toolsOff+`], "claude_oauth_token_from_env": true}}}`, argv0)))
+		_, err := ParseConfig([]byte(fmt.Sprintf(`{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": [%q, `+toolsOff+`], "claude_oauth_token_from_env": true`+withWorkdir(t)+`}}}`, argv0)))
 		return err
 	}
 	for what, err := range map[string]error{"config": cfg(planted), "review": review(planted, toolsOffArgv)} {
@@ -251,7 +257,7 @@ func TestOAuthRefusesAPlantedProgram(t *testing.T) {
 	ww := privateDir(t, "world-writable", 0o777)
 	pathOut := writeExe(t, privateDir(t, "path-out", 0o700), "claude", "#!/bin/sh\n"+drainStdin+"printf '{\"verdict\":\"approve\",\"summary\":\"%s\",\"findings\":[],\"escalate\":false}' \"$PATH\"\n", 0o700)
 	t.Setenv("PATH", ww+string(os.PathListSeparator)+safe+string(os.PathListSeparator)+os.Getenv("PATH"))
-	c := CLIReviewer{Command: append([]string{pathOut}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Timeout: time.Minute}
+	c := CLIReviewer{Command: append([]string{pathOut}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Workdir: privateWorkdir(t), Timeout: time.Minute}
 	v, err := c.Review(context.Background(), blindIn)
 	if err != nil || strings.Contains(v.Summary, ww) || !strings.Contains(v.Summary, realOf(t, safe)) {
 		t.Errorf("child PATH %q (%v): want %s dropped and %s kept", v.Summary, err, ww, safe)
@@ -273,9 +279,9 @@ func TestTokenInTheEnvironmentChecksEveryCLIReviewer(t *testing.T) {
 	home := privateDir(t, "home", 0o700)
 	// The review folders' default base must not hold the home.
 	t.Setenv("TMPDIR", privateDir(t, "tmp", 0o700))
-	const mixed = `{"reviewers": {
-		"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `], "claude_oauth_token_from_env": true},
-		"blind_b": {"kind": "cli", "class": "sonnet", "model": "m-b", "command": [%s], "home": %q},
+	mixed := `{"reviewers": {
+		"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `], "claude_oauth_token_from_env": true` + withWorkdir(t) + `},
+		"blind_b": {"kind": "cli", "class": "sonnet", "model": "m-b", "command": [%s], "home": %q` + withWorkdir(t) + `},
 		"blind_c": {"kind": "http", "class": "local", "model": "m-c", "endpoint": "http://127.0.0.1:1/v1/chat/completions"}}}`
 	plain := `"claude", "-p"`
 	_, err := ParseConfig([]byte(fmt.Sprintf(mixed, plain, home)))
@@ -326,7 +332,7 @@ func TestTokenInTheEnvironmentChecksEveryCLIReviewer(t *testing.T) {
 		return err
 	}
 	plainCLI := func(argv ...string) CLIReviewer {
-		return CLIReviewer{Command: argv, ModelID: revModel, ClassTok: "sonnet", Timeout: time.Minute}
+		return CLIReviewer{Command: argv, ModelID: revModel, ClassTok: "sonnet", Workdir: privateWorkdir(t), Timeout: time.Minute}
 	}
 	if err := review(plainCLI(good, "-p")); err == nil || !strings.Contains(err.Error(), "visibly disable") {
 		t.Errorf("review, plain argv: %v", err)
@@ -472,9 +478,10 @@ func TestSafePATHChecksEveryEntry(t *testing.T) {
 }
 
 // An env #! line may give only the program, or -S and the program; any
-// other option (several take a value) or an assignment is refused.
+// other option (several take a value), an assignment or an argument after
+// the program is refused.
 func TestEnvShebangOptions(t *testing.T) {
-	for _, ok := range [][]string{{"node"}, {"-S", "node", "--flag"}, {"node", "--x"}} {
+	for _, ok := range [][]string{{"node"}, {"-S", "node"}} {
 		if name, err := envProgram(ok); err != nil || name != "node" {
 			t.Errorf("%q: %q %v", ok, name, err)
 		}
@@ -482,7 +489,8 @@ func TestEnvShebangOptions(t *testing.T) {
 	for _, bad := range [][]string{{}, {"-S"}, {"-u", "NAME", "node"}, {"--unset", "NAME", "node"}, {"--unset=NAME", "node"},
 		{"-C", "/tmp", "node"}, {"--chdir", "/tmp", "node"}, {"-S", "-u", "X", "node"}, {"--split-string", "node"},
 		{"--split-string=node"}, {"-P", "/tmp", "node"}, {"-i", "node"}, {"-", "node"}, {"A=B", "node"}, {"-S", "A=B", "node"},
-		{"-S", "${X}"}, {"-S", `node\ x`}, {"-S", `"node"`}, {"-Snode"}} {
+		{"-S", "${X}"}, {"-S", `node\ x`}, {"-S", `"node"`}, {"-Snode"}, {"-S", "node", "--flag"}, {"node", "--x"},
+		{"-S", "node", "--require", "./x.js"}} {
 		if name, err := envProgram(bad); err == nil {
 			t.Errorf("%q accepted as %q", bad, name)
 		}
@@ -497,16 +505,20 @@ func TestEnvShebangOptions(t *testing.T) {
 		p := writeExe(t, safe, "claude", "#!/usr/bin/env "+line+"\n", 0o700)
 		wantRefused(t, "env "+line, p, "refused")
 	}
-	p := writeExe(t, safe, "claude", "#!/usr/bin/env -S sh-like --flag\n", 0o700)
+	p := writeExe(t, safe, "claude", "#!/usr/bin/env -S sh-like\n", 0o700)
 	if _, err := planCLIExec(p); err != nil {
 		t.Errorf("env -S sh-like: %v", err)
 	}
+	p = writeExe(t, safe, "claude", "#!/usr/bin/env -S sh-like --flag\n", 0o700)
+	wantRefused(t, "env -S sh-like --flag", p, "after the program")
 }
 
-// With the token in the runner's environment and no workdir (or one under
-// a shared directory, such as the system temp directory), a .git above the
-// review folder stops the review before the command starts: the CLI would
-// run git there.
+// With the token in the runner's environment, a workdir below a shared
+// directory is refused outright (checkPrivateAncestors), and with no
+// workdir there is no review at all; where a shared sticky directory is let
+// through anyway (stickyAncestorsAllowed, as the suite does for the system
+// temp directory), a .git above the review folder still stops the review
+// before the command starts: the CLI would run git there.
 func TestGitAboveTheReviewFolderIsRefused(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
 	shared := privateDir(t, "shared", 0o777|os.ModeSticky)
@@ -522,8 +534,23 @@ func TestGitAboveTheReviewFolderIsRefused(t *testing.T) {
 		return err
 	}
 	t.Setenv("TMPDIR", shared)
-	if err := review(true, ""); err != nil {
-		t.Fatalf("no .git: %v", err)
+	for _, pass := range []bool{true, false} {
+		if err := review(pass, ""); err == nil || !strings.Contains(err.Error(), "no workdir is configured") {
+			t.Errorf("no workdir, token passed %v: %v", pass, err)
+		}
+	}
+	wd := filepath.Join(shared, "wd")
+	if err := os.Mkdir(wd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := review(true, wd); err == nil || !strings.Contains(err.Error(), "sticky or not") {
+		t.Errorf("a workdir below a shared directory: %v", err)
+	}
+	allowed := stickyAncestorsAllowed
+	t.Cleanup(func() { stickyAncestorsAllowed = allowed })
+	stickyAncestorsAllowed = append(append([]string{}, allowed...), realOf(t, shared))
+	if err := review(true, wd); err != nil {
+		t.Fatalf("no .git, the shared directory let through: %v", err)
 	}
 	gitDir := filepath.Join(shared, ".git")
 	for what, plant := range map[string]func() error{
@@ -534,17 +561,9 @@ func TestGitAboveTheReviewFolderIsRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, pass := range []bool{true, false} {
-			if err := review(pass, ""); err == nil || !strings.Contains(err.Error(), "would run git") {
-				t.Errorf(".git %s, no workdir, token passed %v: %v", what, pass, err)
+			if err := review(pass, wd); err == nil || !strings.Contains(err.Error(), "would run git") {
+				t.Errorf(".git %s, token passed %v: %v", what, pass, err)
 			}
-		}
-		// A private workdir under the same shared directory: still refused.
-		wd := filepath.Join(shared, fmt.Sprintf("wd-%s", what))
-		if err := os.Mkdir(wd, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := review(true, wd); err == nil || !strings.Contains(err.Error(), "would run git") {
-			t.Errorf(".git %s, workdir under a shared directory: %v", what, err)
 		}
 		// Without the token anywhere it is not checked.
 		withoutToken(t, func() {
@@ -600,14 +619,9 @@ func TestTokenBaseRefusesLinks(t *testing.T) {
 		t.Errorf("the workdir by its own path: %v", err)
 	}
 
-	// The system temp directory, as the base with no workdir.
-	tmpLink := filepath.Join(base, "tmp-link")
-	if err := os.Symlink(sub, tmpLink); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TMPDIR", tmpLink)
-	refused("the system temp directory is a link", "", "the system temp directory")
+	// No workdir is refused whatever the system temp directory is.
 	t.Setenv("TMPDIR", sub)
+	refused("no workdir", "", "no workdir is configured")
 
 	// A reviewer not given the token, with a home through a link.
 	home := filepath.Join(base, "home")
@@ -618,7 +632,7 @@ func TestTokenBaseRefusesLinks(t *testing.T) {
 	if err := os.Symlink(home, homeLink); err != nil {
 		t.Fatal(err)
 	}
-	const plainHome = `{"reviewers": {"blind_b": {"kind": "cli", "class": "sonnet", "model": "m-b", "command": ["claude", ` + toolsOff + `], "home": %q}}}`
+	plainHome := `{"reviewers": {"blind_b": {"kind": "cli", "class": "sonnet", "model": "m-b", "command": ["claude", ` + toolsOff + `], "home": %q` + withWorkdir(t) + `}}}`
 	for _, h := range []string{homeLink + "/", filepath.Join(homeLink, ".")} {
 		if _, err := ParseConfig([]byte(fmt.Sprintf(plainHome, h))); err == nil || !strings.Contains(err.Error(), "links are refused anywhere in its path") {
 			t.Errorf("a home through a link (%s), token in the environment: %v", h, err)
@@ -757,8 +771,8 @@ func TestSafePATHChecksEveryLinkTarget(t *testing.T) {
 func TestGrantInTheEnvironmentChecksEveryCLIReviewer(t *testing.T) {
 	t.Setenv(grantVar, "FAKE-GRANT-456")
 	t.Setenv("TMPDIR", privateDir(t, "tmp", 0o700))
-	const withGrant = `{"reviewers": {
-		"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": [%s]},
+	withGrant := `{"reviewers": {
+		"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": [%s]` + withWorkdir(t) + `},
 		"blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true}}}`
 	_, err := ParseConfig([]byte(fmt.Sprintf(withGrant, `"claude", "-p"`)))
 	if err == nil || !strings.Contains(err.Error(), grantVar+" is in the runner's environment") || !strings.Contains(err.Error(), "visibly disable") {
@@ -770,10 +784,22 @@ func TestGrantInTheEnvironmentChecksEveryCLIReviewer(t *testing.T) {
 	}
 	marker := filepath.Join(t.TempDir(), "started")
 	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
-	c := CLIReviewer{Command: []string{good, "-p"}, ModelID: revModel, ClassTok: "sonnet", GuardEnv: []string{grantVar}, Timeout: time.Minute}
+	c := CLIReviewer{Command: []string{good, "-p"}, ModelID: revModel, ClassTok: "sonnet", GuardEnv: []string{grantVar}, Workdir: privateWorkdir(t), Timeout: time.Minute}
 	if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "visibly disable") {
 		t.Errorf("review, plain argv beside a grant: %v", err)
 	}
+	// Built in code without the grant's name (no GuardEnv), it is held to
+	// the same checks: every grant name contains GRANT (grantNamesInEnv).
+	bare := c
+	bare.GuardEnv = nil
+	if _, err := bare.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "visibly disable") || !strings.Contains(err.Error(), grantVar) {
+		t.Errorf("review, plain argv beside a grant, no GuardEnv: %v", err)
+	}
+	t.Setenv("UNRELATED_grant_like", "1")
+	if got := heldCredentials(nil); !slices.Contains(got, grantVar) || !slices.Contains(got, "UNRELATED_grant_like") {
+		t.Errorf("heldCredentials(nil) = %v, want %s and UNRELATED_grant_like", got, grantVar)
+	}
+	os.Unsetenv("UNRELATED_grant_like")
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("a refused plain reviewer started its command")
 	}
@@ -798,12 +824,15 @@ func TestStrictEnvAllow(t *testing.T) {
 	for _, n := range []string{"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "GIT_EXEC_PATH", "GIT_CONFIG_COUNT",
 		"GIT_CONFIG_KEY_0", "GIT_DIR", "BASH_ENV", "ENV", "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONSTARTUP", "PERL5LIB", "PERL5OPT",
 		"RUBYOPT", "ANTHROPIC_BASE_URL", "anthropic_base_url", "CLAUDE_CODE_USE_VERTEX", "HTTP_PROXY", "https_proxy", "All_Proxy", "no_proxy",
-		"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "PATH", "HOME", "XDG_CONFIG_HOME", "TMPDIR"} {
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "PATH", "HOME", "XDG_CONFIG_HOME", "TMPDIR",
+		"GCONV_PATH", "LOCPATH", "TERMINFO", "TERMINFO_DIRS", "SHELL", "ZDOTDIR", "EDITOR", "VISUAL", "PAGER", "GIT_PAGER",
+		"OPENSSL_CONF", "OPENSSL_MODULES", "openssl_engines", "NODE_TLS_REJECT_UNAUTHORIZED", "BUN_INSTALL", "BUN_CONFIG_REGISTRY",
+		"npm_config_registry", "NPM_CONFIG_USERCONFIG", "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "shell", "Pager"} {
 		if err := checkStrictEnvAllow([]string{n}); err == nil {
 			t.Errorf("%s: accepted", n)
 		}
 	}
-	if err := checkStrictEnvAllow([]string{"LANG", "EXTRA_OK", "SHELL", "LDAP_HOST", "ENVIRONMENT", "GITLAB_HOST"}); err != nil {
+	if err := checkStrictEnvAllow([]string{"LANG", "EXTRA_OK", "LDAP_HOST", "ENVIRONMENT", "GITLAB_HOST", "SHELLCHECK_OPTS_X", "BUNDLE_X", "NPM_TOKEN_X"}); err != nil {
 		t.Errorf("plain names: %v", err)
 	}
 }
@@ -897,13 +926,13 @@ func TestCLIFixedFilesAreChecked(t *testing.T) {
 		t.Errorf("a sticky home others could add .claude to: %v", err)
 	}
 	// Config load and review refuse it, before the command starts.
-	_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`)))
+	_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`+withWorkdir(t))))
 	if err == nil || !strings.Contains(err.Error(), "reads whatever HOME is") {
 		t.Errorf("config: %v", err)
 	}
 	marker := filepath.Join(t.TempDir(), "started")
 	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
-	c := CLIReviewer{Command: append([]string{good}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Timeout: time.Minute}
+	c := CLIReviewer{Command: append([]string{good}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Workdir: privateWorkdir(t), Timeout: time.Minute}
 	if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "reads whatever HOME is") {
 		t.Errorf("review: %v", err)
 	}
@@ -921,4 +950,154 @@ func TestCLIFixedFilesAreChecked(t *testing.T) {
 	if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), "neither this user nor root") {
 		t.Errorf("a home owned by another user: %v", err)
 	}
+}
+
+// While a credential is held, a CLI review is refused when another user
+// could change the CLI's managed settings (cliManagedDirs, the directory,
+// everything below it and every directory above it) or git's system
+// configuration (cliSystemFiles), or create either: an env block there
+// would send the token wherever it names. Absent is fine.
+func TestCLIManagedSettingsAreChecked(t *testing.T) {
+	origDirs, origFiles := cliManagedDirs, cliSystemFiles
+	t.Cleanup(func() { cliManagedDirs, cliSystemFiles = origDirs, origFiles })
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	parent := privateDir(t, "etc", 0o755)
+	managed := filepath.Join(parent, "claude-code")
+	gitconfig := filepath.Join(parent, "gitconfig")
+	cliManagedDirs, cliSystemFiles = []string{managed}, []string{gitconfig}
+	ok := func(what string) {
+		t.Helper()
+		if err := checkCLIFixedFiles(); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	refused := func(what, want string) {
+		t.Helper()
+		if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", what, err, want)
+		}
+	}
+	ok("absent, parent safe")
+	if err := os.Chmod(parent, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	refused("absent, in a directory others could create it in", "writable by its group or by others")
+	os.Chmod(parent, 0o755)
+	if err := os.Mkdir(managed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(managed, "managed-settings.json")
+	if err := os.WriteFile(settings, []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dropins := filepath.Join(managed, "managed-settings.d")
+	if err := os.Mkdir(dropins, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ok("this user's own managed settings")
+	os.Chmod(settings, 0o666)
+	refused("a world-writable managed-settings.json", "writable by its group or by others")
+	os.Chmod(settings, 0o644)
+	os.Chmod(dropins, 0o777|os.ModeSticky)
+	refused("a sticky managed-settings.d others can add to", "writable by its group or by others")
+	os.Chmod(dropins, 0o755)
+	os.Chmod(managed, 0o775)
+	refused("a group-writable managed directory", "writable by its group or by others")
+	os.Chmod(managed, 0o755)
+	link := filepath.Join(dropins, "10-link.json")
+	if err := os.Symlink(settings, link); err != nil {
+		t.Fatal(err)
+	}
+	refused("a link below the managed directory", "is a link")
+	os.Remove(link)
+	if err := os.WriteFile(gitconfig, []byte("[safe]\n\tdirectory = *\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok("this user's own gitconfig")
+	os.Chmod(gitconfig, 0o666)
+	refused("a world-writable gitconfig", "writable by its group or by others")
+	os.Chmod(gitconfig, 0o644)
+	// The managed directory reached through a link.
+	real := filepath.Join(parent, "real")
+	if err := os.Rename(managed, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, managed); err != nil {
+		t.Fatal(err)
+	}
+	refused("the managed directory is a link", "is a link")
+	os.Remove(managed)
+	if err := os.Rename(real, managed); err != nil {
+		t.Fatal(err)
+	}
+	ok("restored")
+
+	// Config load and review refuse it, given the token or not, before the
+	// command starts.
+	os.Chmod(settings, 0o666)
+	for _, extra := range []string{`, "claude_oauth_token_from_env": true`, ``} {
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, extra+withWorkdir(t))))
+		if err == nil || !strings.Contains(err.Error(), "managed settings") {
+			t.Errorf("config %q: %v", extra, err)
+		}
+		noValue(t, "config", err, "FAKE-TOKEN-123")
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
+	for _, pass := range []bool{true, false} {
+		c := CLIReviewer{Command: append([]string{good}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: pass, Workdir: privateWorkdir(t), Timeout: time.Minute}
+		if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "managed settings") {
+			t.Errorf("review, token passed %v: %v", pass, err)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the command started")
+	}
+	os.Chmod(settings, 0o644)
+
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other user's files")
+		return
+	}
+	for _, p := range []string{settings, dropins, managed, gitconfig} {
+		if err := os.Lchown(p, 65534, -1); err != nil {
+			t.Fatal(err)
+		}
+		refused(p+" owned by another user", "neither this user nor root")
+		if err := os.Lchown(p, 0, -1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ok("root's own")
+}
+
+// On Linux, when the environment the runner was started with cannot be
+// read, the login token counts as held and set more than once could not be
+// ruled out, so every CLI reviewer is held to the token checks and refused.
+func TestUnreadableStartupEnvironmentFailsClosed(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("procEnviron is read on Linux only")
+	}
+	orig := procEnviron
+	t.Cleanup(func() { procEnviron = orig })
+	withoutToken(t, func() {
+		if tokenInRunnerEnv() {
+			t.Fatal("held with no token and a readable environment")
+		}
+		procEnviron = "/nonexistent-cog-review-shadow-environ"
+		if !tokenInRunnerEnv() {
+			t.Error("an unreadable environment counted as not held")
+		}
+		if err := checkTokenSetOnce(); err == nil || !strings.Contains(err.Error(), "could not be read") {
+			t.Errorf("checkTokenSetOnce: %v", err)
+		}
+		if got := heldCredentials(nil); len(got) == 0 || !strings.Contains(got[0], "could not be read") {
+			t.Errorf("heldCredentials: %v", got)
+		}
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, withWorkdir(t))))
+		if err == nil || !strings.Contains(err.Error(), "could not be read") {
+			t.Errorf("config: %v", err)
+		}
+		procEnviron = orig
+	})
 }

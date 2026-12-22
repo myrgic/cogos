@@ -58,10 +58,19 @@ const maxInterpreterDepth = 4
 //     passes the same checks; with /usr/bin/env, the program env would run
 //     must be found in the child's PATH and pass them too. One that is found
 //     only in a PATH entry that was dropped is refused, saying why. An env
-//     line may give the program directly or after -S, nothing else: any
-//     other env option (-u, -C, -P, --unset and the rest, several of which
-//     take a value) or an assignment is refused, rather than parsed. Chains
-//     of interpreters are followed up to maxInterpreterDepth.
+//     line may give the program directly or after -S, and nothing else:
+//     any other env option (-u, -C, -P, --unset and the rest, several of
+//     which take a value), an assignment or an argument after the program
+//     is refused, rather than parsed. Chains of interpreters are followed
+//     up to maxInterpreterDepth.
+//
+// What is checked is the entry file and its chain of #! interpreters: who
+// can write each. Not checked: the arguments a #! line gives an
+// interpreter other than env (written by the same trusted owner as the
+// file), and what a program this user or root installed goes on to load or
+// run (a script's own requires and imports, node's module lookup, a
+// program it starts by absolute path). Those are trusted as the installed
+// program is; the child's PATH only bounds what it starts by name.
 //
 // The caller runs path, never argv[0] looked up again.
 func planCLIExec(argv0 string) (cliExec, error) {
@@ -467,18 +476,23 @@ func checkInterpreter(real string, safe []string, dropped []droppedEntry, depth 
 }
 
 // envProgram returns the program an env #! line runs, from the fields after
-// env: the first field, or the one after a leading -S (the kernel may hand
-// env the rest of the line as one argument, which -S splits). Any other
-// option, an option after -S, an assignment, and anything env -S would
-// expand or unquote ($, backslash, quotes) are refused, not parsed: several env
-// options take a value (-u, -C, -S, -P and their long forms), and BSD
-// env's -P changes where the program is looked up.
+// env: the only field, or the only one after a leading -S (the kernel may
+// hand env the rest of the line as one argument, which -S splits). Any
+// other option, an option after -S, an assignment, any argument after the
+// program, and anything env -S would expand or unquote ($, backslash,
+// quotes) are refused, not parsed: several env options take a value (-u,
+// -C, -S, -P and their long forms), BSD env's -P changes where the program
+// is looked up, and an argument after the program (#!/usr/bin/env -S node
+// --require ./x.js) could make it load a file this check never looks at.
 func envProgram(args []string) (string, error) {
 	if len(args) > 0 && args[0] == "-S" {
 		args = args[1:]
 	}
 	if len(args) == 0 {
 		return "", errors.New("no program this check can find")
+	}
+	if len(args) > 1 {
+		return "", fmt.Errorf("the arguments %q after the program %q are refused (only a program, or -S and a program, is accepted)", strings.Join(args[1:], " "), args[0])
 	}
 	name := args[0]
 	switch {
@@ -499,52 +513,120 @@ func isExecutableFile(p string) bool {
 	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
 }
 
-// checkCLIFixedFiles refuses a review given the login token when another
-// user could put a file the CLI reads at a fixed path (cliFixedFiles under
-// cliFixedHome), or could create one there later. Walking each path from
-// /, every component that exists must not be a link and must be owned by
-// this user or root; a directory on the way must be writable by neither its
-// group nor others unless sticky (as /tmp is), and not at all (sticky or
-// not, since others could then add the missing name) when the next
-// component is missing; the file itself, when it exists, must be writable
-// by neither.
+// checkCLIFixedFiles refuses a CLI review while a credential is held when
+// another user could put a file the CLI, or git run by it, reads at a fixed
+// path whatever HOME is, or could create one there later: cliFixedFiles
+// under cliFixedHome (a key there chooses the account), each of
+// cliManagedDirs and everything below it (managed settings, applied over
+// every other source, can redirect the token or run hooks), and
+// cliSystemFiles (git's system configuration). Each path is walked from /
+// (checkFixedPath); a managed directory that exists is then walked whole
+// (checkFixedTree). An absent path is fine as long as no one else could
+// create it.
 func checkCLIFixedFiles() error {
 	for _, f := range cliFixedFiles {
 		p := filepath.Join(cliFixedHome, f)
 		why := fmt.Sprintf("on the way to %s, which the Claude Code CLI reads whatever HOME is (a key there chooses the account the review runs as)", p)
-		comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
-		cur := "/"
-		for i := 0; ; i++ {
-			fi, err := os.Lstat(cur)
-			if err != nil {
-				return fmt.Errorf("checking %s: %w", p, err)
+		if _, err := checkFixedPath(p, why); err != nil {
+			return err
+		}
+	}
+	for _, d := range cliManagedDirs {
+		why := fmt.Sprintf("in or on the way to %s, the Claude Code CLI's managed settings, which it reads whatever HOME is (an env block or hooks there could send the token elsewhere)", d)
+		exists, err := checkFixedPath(d, why)
+		if err != nil {
+			return err
+		}
+		if exists {
+			if err := checkFixedTree(d, why); err != nil {
+				return err
 			}
-			if fi.Mode()&fs.ModeSymlink != 0 {
-				return fmt.Errorf("%s, %s, is a link", cur, why)
-			}
-			if err := ownedByUserOrRoot(fi); err != nil {
-				return fmt.Errorf("%s, %s: %w", cur, why, err)
-			}
-			if i == len(comps) {
-				if fi.Mode().Perm()&0o022 != 0 {
-					return fmt.Errorf("%s, %s, is writable by its group or by others", cur, why)
-				}
-				break
-			}
-			next := filepath.Join(cur, comps[i])
-			_, err = os.Lstat(next)
-			missing := errors.Is(err, fs.ErrNotExist)
-			if err != nil && !missing {
-				return fmt.Errorf("checking %s: %w", p, err)
-			}
-			if fi.Mode().Perm()&0o022 != 0 && (missing || fi.Mode()&fs.ModeSticky == 0) {
-				return fmt.Errorf("directory %s, %s, is writable by its group or by others", cur, why)
-			}
-			if missing {
-				break
-			}
-			cur = next
+		}
+	}
+	for _, f := range cliSystemFiles {
+		why := fmt.Sprintf("on the way to %s, which git, run by the Claude Code CLI, reads whatever HOME is", f)
+		if _, err := checkFixedPath(f, why); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// checkFixedPath walks the absolute path p from /: every component that
+// exists must not be a link and must be owned by this user or root; a
+// directory on the way must be writable by neither its group nor others
+// unless sticky (as /tmp is), and not at all (sticky or not, since others
+// could then add the missing name) when the next component is missing;
+// p itself, when it exists, must be writable by neither. It reports
+// whether p exists; why is put in every error.
+func checkFixedPath(p, why string) (bool, error) {
+	comps := strings.Split(strings.TrimPrefix(filepath.Clean(p), "/"), "/")
+	cur := "/"
+	for i := 0; ; i++ {
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return false, fmt.Errorf("checking %s: %w", p, err)
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return false, fmt.Errorf("%s, %s, is a link", cur, why)
+		}
+		if err := ownedByUserOrRoot(fi); err != nil {
+			return false, fmt.Errorf("%s, %s: %w", cur, why, err)
+		}
+		if i == len(comps) {
+			if fi.Mode().Perm()&0o022 != 0 {
+				return false, fmt.Errorf("%s, %s, is writable by its group or by others", cur, why)
+			}
+			return true, nil
+		}
+		next := filepath.Join(cur, comps[i])
+		_, err = os.Lstat(next)
+		missing := errors.Is(err, fs.ErrNotExist)
+		if err != nil && !missing {
+			return false, fmt.Errorf("checking %s: %w", p, err)
+		}
+		if fi.Mode().Perm()&0o022 != 0 && (missing || fi.Mode()&fs.ModeSticky == 0) {
+			return false, fmt.Errorf("directory %s, %s, is writable by its group or by others", cur, why)
+		}
+		if missing {
+			return false, nil
+		}
+		cur = next
+	}
+}
+
+// checkFixedTree refuses the directory root (already checked by
+// checkFixedPath) when anything below it is a link, is neither a regular
+// file nor a directory, is owned by anyone but this user or root, or is
+// writable by its group or by others (a directory too, sticky or not,
+// since others could add a file there, such as one in
+// managed-settings.d), or when it holds more than maxManagedEntries
+// entries.
+func checkFixedTree(root, why string) error {
+	n := 0
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("checking %s: %w", p, err)
+		}
+		if n++; n > maxManagedEntries {
+			return fmt.Errorf("%s holds more than %d entries; refusing to trust it unchecked", root, maxManagedEntries)
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return fmt.Errorf("checking %s: %w", p, err)
+		}
+		switch {
+		case fi.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("%s, %s, is a link", p, why)
+		case !fi.IsDir() && !fi.Mode().IsRegular():
+			return fmt.Errorf("%s, %s, is neither a regular file nor a directory", p, why)
+		}
+		if err := ownedByUserOrRoot(fi); err != nil {
+			return fmt.Errorf("%s, %s: %w", p, why, err)
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("%s, %s, is writable by its group or by others", p, why)
+		}
+		return nil
+	})
 }
