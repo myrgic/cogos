@@ -17,8 +17,9 @@ import (
 var conventionalTitle = regexp.MustCompile(`^(feat|fix|docs|ci|chore|refactor|perf|test|build|style|revert)(\([a-z0-9._/-]+\))?!?: .+`)
 
 // ciControlled are the path prefixes that hold CI behaviour gates relies
-// on: the GitHub workflows and their configuration, and the CI scripts.
-var ciControlled = []string{".github/", "scripts/ci/"}
+// on (the GitHub workflows and their configuration, and the CI scripts) and
+// the workflow declarations that decide how later pull requests are judged.
+var ciControlled = []string{".github/", "scripts/ci/", ".cog/workflows/"}
 
 // touchesCI reports whether path lies under ciControlled.
 func touchesCI(path string) bool {
@@ -115,8 +116,9 @@ func unreviewable(pr PR, in BlindInput, maxDiff int) string {
 //     finding.
 //   - A change under .github/ or scripts/ci/ changes the CI that gates
 //     judges (pull_request runs use the workflow files and scripts of the
-//     merge commit, so the pull request's own versions), so the shadow
-//     verdict cannot stand on it: a blocking finding. The paths come from
+//     merge commit, so the pull request's own versions), and a change under
+//     .cog/workflows/ changes how later pull requests are judged, so the
+//     shadow verdict cannot stand on either: a blocking finding. The paths come from
 //     the pull request files API (old and new path of a rename) and from
 //     the diff headers; a header that is quoted or cannot be parsed counts
 //     as such a change. Other files CI runs that the pull request controls
@@ -139,7 +141,7 @@ func mechanical(pr PR) []reviewshadow.Finding {
 		touches = touches || touchesCI(f.Filename) || touchesCI(f.PreviousFilename)
 	}
 	if touches {
-		out = append(out, reviewshadow.Finding{Issue: "mechanical: the change touches " + strings.Join(ciControlled, " or ") + " (or a diff header could not be read), so its own CI cannot vouch for it", Severity: "blocking"})
+		out = append(out, reviewshadow.Finding{Issue: "mechanical: the change touches " + strings.Join(ciControlled, " or ") + " (or a diff header could not be read), so the CI and rules it changes cannot vouch for it", Severity: "blocking"})
 	}
 	goSrc, goTest := false, false
 	for _, f := range pr.Files {
@@ -502,6 +504,22 @@ func ParseCIChecks(src []byte, filename string) ([]RequiredCheck, error) {
 		out = append(out, RequiredCheck{Name: name, Prefix: j.Uses != ""})
 	}
 	sort.Slice(out, func(i, k int) bool { return out[i].Name < out[k].Name })
+	// Jobs are judged one per name, so two jobs that share a name (a job's
+	// id against another's name included, in any case) would let one hide
+	// the other's failure; so would a job named under a reusable job's
+	// "<name> / " prefix.
+	for i, a := range out {
+		for _, b := range out[i+1:] {
+			if strings.EqualFold(a.Name, b.Name) {
+				return nil, fmt.Errorf("runner: %s: two jobs share the check name %q, so one could hide the other", filename, a.Name)
+			}
+		}
+		for _, b := range out {
+			if a.Prefix && b != a && len(b.Name) > len(a.Name)+3 && strings.EqualFold(b.Name[:len(a.Name)+3], a.Name+" / ") {
+				return nil, fmt.Errorf("runner: %s: job %q is named under reusable job %q, so one could hide the other", filename, b.Name, a.Name)
+			}
+		}
+	}
 	return out, nil
 }
 

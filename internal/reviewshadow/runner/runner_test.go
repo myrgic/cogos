@@ -956,19 +956,22 @@ func TestMechanical(t *testing.T) {
 		files       []PRFile
 		want        string
 	}{
-		"clean":                         {goalTitle, theDiff, []file{f("x.go"), f("x_test.go")}, ""},
-		"bad title":                     {"Add stuff", theDiff, []file{f("x.go"), f("x_test.go")}, "major"},
-		"empty diff":                    {goalTitle, "", nil, "major"},
-		"no tests":                      {goalTitle, goOnly, []file{f("x.go")}, "minor"},
-		"docs only":                     {"docs: words", "diff --git a/README.md b/README.md\n", []file{f("README.md")}, ""},
-		"scope, bang":                   {"feat(review/x)!: y", theDiff, []file{f("x.go"), f("x_test.go")}, ""},
-		"ci changed":                    {"ci: x", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n", []file{f(".github/workflows/ci.yml")}, "blocking"},
-		"ci renamed":                    {"ci: x", "diff --git a/.github/workflows/ci.yml b/ci-old.yml\n", []file{{Filename: "ci-old.yml", PreviousFilename: ".github/workflows/ci.yml", Status: "renamed"}}, "blocking"},
-		"new workflow":                  {"ci: x", "diff --git a/.github/workflows/mine.yml b/.github/workflows/mine.yml\n", []file{f(".github/workflows/mine.yml")}, "blocking"},
-		"other .github":                 {"docs: x", "diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS\n", []file{f(".github/CODEOWNERS")}, "blocking"},
-		"ci script":                     {"ci: x", "diff --git a/scripts/ci/check.sh b/scripts/ci/check.sh\n", []file{f("scripts/ci/check.sh")}, "blocking"},
-		"other script":                  {"chore: x", "diff --git a/scripts/other.sh b/scripts/other.sh\n", []file{f("scripts/other.sh")}, ""},
-		"scripts/cix is not scripts/ci": {"chore: x", "diff --git a/scripts/cix/a b/scripts/cix/a\n", []file{f("scripts/cix/a")}, ""},
+		"clean":                            {goalTitle, theDiff, []file{f("x.go"), f("x_test.go")}, ""},
+		"bad title":                        {"Add stuff", theDiff, []file{f("x.go"), f("x_test.go")}, "major"},
+		"empty diff":                       {goalTitle, "", nil, "major"},
+		"no tests":                         {goalTitle, goOnly, []file{f("x.go")}, "minor"},
+		"docs only":                        {"docs: words", "diff --git a/README.md b/README.md\n", []file{f("README.md")}, ""},
+		"scope, bang":                      {"feat(review/x)!: y", theDiff, []file{f("x.go"), f("x_test.go")}, ""},
+		"ci changed":                       {"ci: x", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n", []file{f(".github/workflows/ci.yml")}, "blocking"},
+		"ci renamed":                       {"ci: x", "diff --git a/.github/workflows/ci.yml b/ci-old.yml\n", []file{{Filename: "ci-old.yml", PreviousFilename: ".github/workflows/ci.yml", Status: "renamed"}}, "blocking"},
+		"new workflow":                     {"ci: x", "diff --git a/.github/workflows/mine.yml b/.github/workflows/mine.yml\n", []file{f(".github/workflows/mine.yml")}, "blocking"},
+		"other .github":                    {"docs: x", "diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS\n", []file{f(".github/CODEOWNERS")}, "blocking"},
+		"ci script":                        {"ci: x", "diff --git a/scripts/ci/check.sh b/scripts/ci/check.sh\n", []file{f("scripts/ci/check.sh")}, "blocking"},
+		"other script":                     {"chore: x", "diff --git a/scripts/other.sh b/scripts/other.sh\n", []file{f("scripts/other.sh")}, ""},
+		"workflow declaration":             {"chore: x", "diff --git a/.cog/workflows/blind-review.hcl b/.cog/workflows/blind-review.hcl\n", []file{f(".cog/workflows/blind-review.hcl")}, "blocking"},
+		"workflow declaration in a header": {"chore: x", "diff --git a/.cog/workflows/x.hcl b/.cog/workflows/x.hcl\n", []file{f("x.md")}, "blocking"},
+		"other .cog file":                  {"chore: x", "diff --git a/.cog/notes.md b/.cog/notes.md\n", []file{f(".cog/notes.md")}, ""},
+		"scripts/cix is not scripts/ci":    {"chore: x", "diff --git a/scripts/cix/a b/scripts/cix/a\n", []file{f("scripts/cix/a")}, ""},
 		// A plain diff header names a workflow the files list lacks (the
 		// reviewer's probe).
 		"workflow only in a plain header": {"ci: x", "diff --git a/.github/workflows/x.yml b/.github/workflows/x.yml\n", []file{f("x.md")}, "blocking"},
@@ -1409,5 +1412,27 @@ func TestParseCIChecksRefusesJobsThatNeverRunOnPullRequests(t *testing.T) {
 		if _, err := ParseCIChecks(src, "ci.yml"); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// Jobs are judged one per check name, so ci.yml may not give two jobs the
+// same name, whether by id or by name, in any case, or name a job under a
+// reusable job's prefix: a failing twin would be hidden.
+func TestParseCIChecksRefusesSharedJobNames(t *testing.T) {
+	for name, jobs := range map[string]string{
+		"two names":              "  a:\n    name: Build\n  b:\n    name: Build\n",
+		"id against name":        "  build:\n    runs-on: x\n  b:\n    name: build\n",
+		"name against id":        "  b:\n    name: lint\n  lint:\n    runs-on: x\n",
+		"case only":              "  build:\n    runs-on: x\n  b:\n    name: Build\n",
+		"under a reusable job":   "  e2e:\n    uses: o/r/.github/workflows/x.yml@main\n  b:\n    name: e2e / test\n",
+		"two reusable, one name": "  e2e:\n    uses: o/r/.github/workflows/x.yml@main\n  b:\n    name: e2e\n    uses: o/r/.github/workflows/y.yml@main\n",
+	} {
+		if got, err := ParseCIChecks([]byte("on: pull_request\njobs:\n"+jobs), "ci.yml"); err == nil {
+			t.Errorf("%s: parsed as %v", name, got)
+		}
+	}
+	got, err := ParseCIChecks([]byte("on: pull_request\njobs:\n  e2e:\n    uses: o/r/.github/workflows/x.yml@main\n  e2e-fast:\n    runs-on: x\n  b:\n    name: e2e/test\n"), "ci.yml")
+	if err != nil || fmt.Sprint(got) != "[e2e / * e2e-fast e2e/test]" {
+		t.Fatalf("distinct names: %v %v", got, err)
 	}
 }

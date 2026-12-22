@@ -36,8 +36,9 @@
 //     left out only when they come from a pr-review.yml run's check suite
 //     (or, for the API-written cog-review check, from no other workflow
 //     run's suite); a same-named check from anything else is judged.
-//   - A change under .github/ or scripts/ci/ is a blocking mechanical
-//     finding. Changed paths come from the pull request files API (old and
+//   - A change under .github/, scripts/ci/ or .cog/workflows/ (the
+//     declaration that decides how later pull requests are judged) is a
+//     blocking mechanical finding. Changed paths come from the pull request files API (old and
 //     new path of a rename), whose count must match the pull request's,
 //     and from the diff headers; a quoted or unreadable header counts as
 //     such a change. Other files CI runs that the pull request controls
@@ -49,6 +50,12 @@
 //     limit) and a diff over the size cap are never reviewed.
 //   - Each record and the comparison name the pull request, the base commit
 //     and the base branch they were judged against.
+//
+// The GitHub token is never put in a reviewer's environment, but on Linux a
+// process of the same user can read the runner's own environment through
+// /proc/<pid>/environ, so a CLI reviewer with tools on could read it. CLI
+// reviewers must therefore run with tools off, and the token should be
+// read-only (or left unset for a public repository).
 //
 // The CLI reviewer is not a sandbox. It gets an allowlisted environment
 // (PATH, locale and terminal settings and the config's env_allow names,

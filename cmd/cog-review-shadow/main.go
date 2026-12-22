@@ -20,7 +20,11 @@
 //
 // Node-local config (default ~/.cog/etc/review-shadow.json) names the
 // reviewers; see runner.Config. A GitHub token in GH_TOKEN or GITHUB_TOKEN
-// is used for reads if present, and is never passed to a reviewer.
+// is used for reads if present. It is never put in a reviewer's
+// environment, but on Linux a reviewer running as the same user with tools
+// on could read this process's environment through /proc, so CLI reviewers
+// must run with tools off and the token should be read-only (or unset for a
+// public repository).
 package main
 
 import (
