@@ -98,6 +98,24 @@ var roomIDRe = regexp.MustCompile(roomIDPattern)
 
 func validRoomID(s string) bool { return roomIDRe.MatchString(s) }
 
+// stageRoomOwnerPrefix is the owner label a Stage room's front session
+// carries ("stage:room:<room>"): stage-python creates its front sessions
+// with that owner and no room.
+const stageRoomOwnerPrefix = "stage:room:"
+
+// roomFromOwner is the room an owner label names: only the exact form
+// "stage:room:<room>" with a valid room id, else "". It is used only where
+// the same request could already name that room itself (a fresh create, or
+// a cold load of a record that has no room), so it gives a caller no room it
+// could not already declare; an explicit room always wins.
+func roomFromOwner(owner string) string {
+	r, ok := strings.CutPrefix(owner, stageRoomOwnerPrefix)
+	if !ok || !validRoomID(r) {
+		return ""
+	}
+	return r
+}
+
 // HermesACPDriverConfig tunes the driver. Zero values pick defaults.
 type HermesACPDriverConfig struct {
 	// Command builds the agent argv for a profile. Default:
@@ -1491,6 +1509,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 	}
 	if opts.Load == "" {
 		d.mu.Unlock()
+		if parent == nil && opts.Room == "" {
+			opts.Room = roomFromOwner(opts.Owner)
+		}
 		return d.create(ctx, opts, parent, nil)
 	}
 	// resume is the durable record of a cold load (the id is not resident):
@@ -1574,6 +1595,10 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 				return nil, fmt.Errorf("%w: a resume cannot change a session's room", ErrManagedSessionForbidden)
 			}
 			opts.Room = rec.Room
+		} else if opts.Room == "" {
+			// A record with no room accepts the request's room, so the
+			// owner label may name it the same way.
+			opts.Room = roomFromOwner(opts.Owner)
 		}
 		// The recorded creation shape fills what the request left out: a
 		// default-class session comes back under the profile it was created
