@@ -203,7 +203,7 @@ func latestCheck(runs []CheckRun, head string) (CheckRun, bool) {
 // dismissing the newest approval must not let an older one stand in for it,
 // and sameRun pairs no such state with a check. A tie at the newest time is
 // settled only if every tied review has the same state and the same marker
-// verdict; otherwise there is no latest review and the reader denies.
+// verdict and head; otherwise there is no latest review and the reader denies.
 func latestReview(reviews []Review, head string) (Review, bool) {
 	var tied []Review
 	for _, r := range reviews {
@@ -220,10 +220,10 @@ func latestReview(reviews []Review, head string) (Review, bool) {
 	if len(tied) == 0 {
 		return Review{}, false
 	}
-	v0, _, ok0 := markerVerdict(tied[0].Body)
+	v0, h0, ok0 := markerVerdict(tied[0].Body)
 	for _, r := range tied[1:] {
-		v, _, ok := markerVerdict(r.Body)
-		if r.State != tied[0].State || v != v0 || ok != ok0 {
+		v, h, ok := markerVerdict(r.Body)
+		if r.State != tied[0].State || v != v0 || ok != ok0 || NormalizeHead(h) != NormalizeHead(h0) {
 			return Review{}, false
 		}
 	}
@@ -295,6 +295,10 @@ func str(v any) string {
 	}
 	return ""
 }
+
+// Family names the model family of a model id, as records carry it in
+// AuthorFamily and ReviewerFamily. PROTOTYPE.
+func Family(model string) string { return family(model) }
 
 // family names the model family of a model id: claude-sonnet-5-5 is
 // "claude", a node-local model id like local-7b is "local". An empty id has no family.

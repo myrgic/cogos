@@ -72,12 +72,17 @@ type Finding struct {
 
 // Record is one verdict on one head, from one source.
 type Record struct {
-	Schema         string     `json:"schema"`
-	Status         string     `json:"status"`
-	Workflow       string     `json:"workflow"`
-	Source         Source     `json:"source"`
-	Runner         string     `json:"runner"`
-	Head           string     `json:"head"`
+	Schema   string `json:"schema"`
+	Status   string `json:"status"`
+	Workflow string `json:"workflow"`
+	Source   Source `json:"source"`
+	Runner   string `json:"runner"`
+	Head     string `json:"head"`
+	// PR, Base and BaseRef say which pull request and base the head was
+	// judged against (set by the runner; empty on older records).
+	PR             int        `json:"pr,omitempty"`
+	Base           string     `json:"base,omitempty"`
+	BaseRef        string     `json:"base_ref,omitempty"`
 	Verdict        Verdict    `json:"verdict"`
 	Evidence       []Finding  `json:"evidence"`
 	Model          string     `json:"model,omitempty"`
@@ -131,6 +136,12 @@ func (r Record) Validate() error {
 	if r.Workflow != Workflow {
 		errs = append(errs, fmt.Errorf("workflow %q, want %q", r.Workflow, Workflow))
 	}
+	if r.Base != "" && !shaRe.MatchString(r.Base) {
+		errs = append(errs, fmt.Errorf("base %q is not a full commit", r.Base))
+	}
+	if r.PR < 0 {
+		errs = append(errs, fmt.Errorf("pull request number %d", r.PR))
+	}
 	if !sources[r.Source] {
 		errs = append(errs, fmt.Errorf("unknown source %q", r.Source))
 	}
@@ -149,7 +160,7 @@ func (r Record) Validate() error {
 	if strings.TrimSpace(r.Runner) == "" {
 		errs = append(errs, errors.New("runner is empty"))
 	}
-	if r.Scope == "" {
+	if strings.TrimSpace(r.Scope) == "" {
 		errs = append(errs, errors.New("scope is empty"))
 	}
 	if r.At.IsZero() {
