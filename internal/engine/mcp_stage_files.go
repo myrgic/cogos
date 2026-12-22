@@ -21,7 +21,8 @@
 // Blobs. GET /v1/blobs/{digest} is gated by the blocks:read grant scope
 // (isBlockStoreReadRequest), not by room: any holder of that scope reads any
 // blob by digest. So list_files gives each file's content digest only, never
-// a blob path or URL, and nothing in the stage tool set fetches a blob.
+// a blob path or URL. fetch_attachment (mcp_stage_file_transfer.go) reads a
+// blob by digest for a stage seat, and only one this list shows it.
 //
 // Private files. The index has no privacy field, and the kernel has no owner
 // rule for a file. A file is hidden, from every caller, when its record's
@@ -55,8 +56,8 @@ const stageListFilesMax = stageListRoomsMax
 const stageListFilesDescription = "List the bound room's files: uploads, their renditions and artifacts, as the kernel's files index\n" +
 	"    records them. Read-only: it changes nothing (it does not even refresh the binding) and returns no file\n" +
 	"    contents. Pages in the order the files were recorded: `limit` (default 50) is capped at 50, `offset`\n" +
-	"    (default 0) skips. Each file: {id, name, kind, mime, size, digest, ts?, author?}; `digest` is the blob's\n" +
-	"    sha256 content digest. Blob contents are not fetched through this tool.\n" +
+	"    (default 0) skips. Each file: {id, name, kind, mime, size, digest, ts?, author?, origin?}; `digest` is the\n" +
+	"    sha256 of its contents, which fetch_attachment reads. upload_file adds a file.\n" +
 	"    Output JSON: {total, count, offset, more, files: [...]}."
 
 // registerStageFilesTools adds list_files. Called from registerStageTools.
@@ -123,6 +124,13 @@ func stageListFilesArgs(raw json.RawMessage) (stageListFilesIn, error) {
 // maxRoomMetaFiles, past any room's last file and any map's last room
 // (maxStageRoomMapRooms).
 func stageLaxOffset(v json.RawMessage) (int, error) {
+	n, err := stageLaxNat(v, maxRoomMetaFiles)
+	return int(n), err
+}
+
+// stageLaxNat is stageLaxOffset with the cap given (at most 2^53, up to which
+// a float64 holds every integer).
+func stageLaxNat(v json.RawMessage, most int64) (int64, error) {
 	if _, err := pyLaxInt(v); err != nil {
 		return 0, err
 	}
@@ -144,7 +152,7 @@ func stageLaxOffset(v json.RawMessage) (int, error) {
 	if err != nil || math.IsNaN(f) {
 		return 0, fmt.Errorf("Input should be a valid integer")
 	}
-	return int(max(0, min(f, maxRoomMetaFiles))), nil
+	return int64(max(0, min(f, float64(most)))), nil
 }
 
 // stageFilesUnavailable is the index of a server whose metadata log failed
@@ -284,7 +292,8 @@ func stageVisibleFiles(files []RoomFile) ([]RoomFile, []map[string]any) {
 }
 
 // stageFileObj is one listed file. ts and author come from the group's
-// Python record, only when it carries them (the index records neither).
+// record (Python's, or upload_file's), only when it carries them (the index
+// records neither), and origin from upload_file's alone.
 func stageFileObj(f RoomFile, meta map[string]any) pyObj {
 	o := pyObj{}
 	if f.ID != "" {
@@ -299,6 +308,11 @@ func stageFileObj(f RoomFile, meta map[string]any) pyObj {
 		if s, ok := meta[k].(string); ok && s != "" {
 			o = append(o, pyKV{"author", s})
 			break
+		}
+	}
+	if stageIsUploadRecord(f) {
+		if origin := stageOriginMeta(stageHistLine{body: meta}); origin != nil {
+			o = append(o, pyKV{"origin", origin})
 		}
 	}
 	return o
@@ -319,7 +333,7 @@ func (m *MCPServer) stageListFilesText(ctx context.Context, in stageListFilesIn)
 	if w.b.Files != nil {
 		var err error
 		if files, err = w.b.Files.Files(binding.RoomID); err != nil {
-			return stageErr("the room's files cannot be read right now", true)
+			return stageErr(stageFilesUnreadable, true)
 		}
 	}
 	shown, metas := stageVisibleFiles(files)

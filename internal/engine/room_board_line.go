@@ -49,6 +49,47 @@ func (st *RoomBoardStore) AppendStageLine(roomID string, body map[string]any, no
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	return st.appendStageLineLocked(roomID, body, now, caller)
+}
+
+// AppendStageFileLine is AppendStageLine for the line about one file (its id
+// in the room's files index, which body's `files` names), at most one per
+// room: when a stored line already carries the file, nothing is written and
+// that line's mid is returned. The look and the append are one step under the
+// store's lock, so two callers at once leave one line.
+func (st *RoomBoardStore) AppendStageFileLine(roomID, fileID string, body map[string]any, now time.Time, caller RoomCaller) (mid string, added bool, err error) {
+	if err := checkLineBody(body); err != nil {
+		return "", false, err
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if rec := st.rooms[roomID]; rec != nil {
+		for _, e := range rec.entries {
+			if e.Kind == room.KindLine && lineHasFile(e.Body, fileID) {
+				mid, _ = e.Body["mid"].(string)
+				return mid, false, nil
+			}
+		}
+	}
+	if _, err := st.appendStageLineLocked(roomID, body, now, caller); err != nil {
+		return "", false, err
+	}
+	mid, _ = body["mid"].(string)
+	return mid, true, nil
+}
+
+// lineHasFile reports whether a line's `files` names the file id.
+func lineHasFile(body map[string]any, fileID string) bool {
+	files, _ := body["files"].([]any)
+	for _, x := range files {
+		if f, ok := x.(map[string]any); ok && f["id"] == fileID {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *RoomBoardStore) appendStageLineLocked(roomID string, body map[string]any, now time.Time, caller RoomCaller) (RoomEntryView, error) {
 	own := make(map[string]any, len(body)+2)
 	for k, v := range body {
 		own[k] = v

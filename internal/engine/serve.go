@@ -205,9 +205,10 @@ type Server struct {
 
 	// roomFiles is the room metadata store's files index, read-only
 	// (room_meta.go), read by the Stage connector's list_files; the
-	// in-process Stage import writes through the same store
-	// (ServerStageImportMeta). Nil when the metadata log failed to replay
-	// (list_files then answers that the files cannot be read).
+	// in-process Stage import (ServerStageImportMeta) and upload_file
+	// (serverRoomFilesWriter) write through the same store. Nil when the
+	// metadata log failed to replay (list_files then answers that the files
+	// cannot be read).
 	roomFiles RoomFilesReader
 
 	// stageOwnership is the record of which side (python or kernel) writes

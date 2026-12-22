@@ -270,6 +270,14 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 		if got := f.call(sess, "list_files", map[string]any{"binding_id": id}); got != stageErr(StageUnknownBinding(id), false) {
 			t.Errorf("list_files(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
 		}
+		// fetch_attachment and upload_file are native
+		// (mcp_stage_file_transfer.go): refused at the binding too.
+		if got := f.call(sess, "fetch_attachment", map[string]any{"binding_id": id, "digest": "sha256:" + sha256Hex("x")}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Errorf("fetch_attachment(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
+		}
+		if got := f.call(sess, "upload_file", map[string]any{"binding_id": id, "name": "a.txt", "content": "x"}); got != stageErr(StageUnknownBinding(id), false) {
+			t.Errorf("upload_file(%q) on an empty Stage = %s, want the unknown-binding refusal", id, got)
+		}
 	}
 
 	// Every room-scoped call: the frozen unknown-binding answer, for a made-up

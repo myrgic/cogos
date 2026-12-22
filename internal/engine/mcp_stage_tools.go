@@ -65,6 +65,8 @@ var stageToolNames = []string{
 	"read_board",
 	"write_board",
 	"list_files",
+	"fetch_attachment",
+	"upload_file",
 	"review_sign_ins",
 	"irc_sync",
 	"irc_send",
@@ -130,6 +132,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStagePendingTools()
 	m.registerStageBoardTools()
 	m.registerStageFilesTools()
+	m.registerStageFileTransferTools()
 	m.registerStageSignInTools()
 	m.registerStageIRCTools()
 	m.registerStageKeysTools()

@@ -514,6 +514,10 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	if b.Files == nil {
 		b.Files = stageFilesUnavailable{}
 	}
+	// fetch_attachment and upload_file: the process's blob store, and the one
+	// write into that same metadata store a seat has. Both nil when absent.
+	b.Blobs = s.BlobStore()
+	b.FilesWriter = serverRoomFilesWriter(s)
 	return b
 }
 

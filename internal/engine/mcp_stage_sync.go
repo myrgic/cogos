@@ -532,6 +532,9 @@ func stageAttachmentMeta(h stageHistLine) []pyObj {
 			continue
 		}
 		o := pyObj{{"id", pyValue(d["id"])}, {"name", pyValue(d["name"])}, {"mime", pyValue(d["mime"])}, {"size", pyValue(d["size"])}}
+		if d["digest"] != nil { // upload_file's lines; Python's have none
+			o = append(o, pyKV{"digest", pyValue(d["digest"])})
+		}
 		if d["w"] != nil {
 			o = append(o, pyKV{"w", pyValue(d["w"])})
 		}
