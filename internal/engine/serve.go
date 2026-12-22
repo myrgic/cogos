@@ -1440,12 +1440,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	clientMsgs := block.Messages
 
+	// An inference-only grant gets plain inference and nothing else
+	// (serve_pure_inference.go).
+	pure := isPureInferenceRequest(r)
+
 	// Resolve any pending client-ownership tool calls whose results are
 	// arriving on this turn. Each role=tool message carries a tool_call_id
 	// that matches a previously-forwarded tool.call; emitting the paired
-	// tool.result closes the ledger pair.
+	// tool.result closes the ledger pair. Not for an inference-only grant:
+	// its tool messages are text, not results of calls the kernel forwarded.
 	for _, msg := range clientMsgs {
-		if msg.Role == "tool" && msg.ToolCallID != "" {
+		if !pure && msg.Role == "tool" && msg.ToolCallID != "" {
 			s.process.resolvePendingToolCall(msg.ToolCallID, msg.Content)
 		}
 	}
@@ -1480,6 +1485,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		Stop:            req.Stop,
 		ReasoningEffort: req.ReasoningEffort,
 		InteractionID:   block.ID,
+		PureInference:   pure,
 		Metadata: RequestMetadata{
 			RequestID:    uuid.New().String(),
 			ProcessState: "active", // chat requests are always active interactions
@@ -1544,6 +1550,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				creq.ToolChoice = tcObj.Function.Name
 			}
 		}
+	}
+	if pure {
+		dropToolsForPureInference(creq)
 	}
 
 	// Map client model names to provider routing via the shared resolver.
@@ -1644,6 +1653,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 		creq.Metadata.PreferProvider = mres.PreferProvider
 		creq.ModelOverride = mres.ModelOverride
+		if pure && mres.InjectKernelTools {
+			writePureInferenceRefusal(w, http.StatusForbidden, false, fmt.Sprintf(pureInferenceKernelToolsMessage, req.Model))
+			return
+		}
 		// kernel-agent / ollama: auto-inject the kernel's MCP tool registry when
 		// the client did not supply tools of its own. Closes myrgic/cogos#89.
 		// "kernel-agent" is the canonical alias for "the same harness the dispatch
@@ -1727,8 +1740,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if s.nucleus != nil {
 		nucleusName = s.nucleus.Name
 	}
-	useFullEmbodiment := !s.cfg.IdentityNakedDefault ||
-		(bound.Bound && bound.Subject == nucleusName)
+	// An inference-only grant always takes the clean transport path: no
+	// operator memory or nucleus card beside text an outsider may have written.
+	useFullEmbodiment := !pure && (!s.cfg.IdentityNakedDefault ||
+		(bound.Bound && bound.Subject == nucleusName))
 
 	// G3 Part A: spawn embodiment — set the claude-code working directory.
 	//
@@ -1842,6 +1857,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	provider, _, err := s.router.Route(r.Context(), creq)
+	if errors.Is(err, ErrPureInferenceProviderRefused) || (err == nil && pureInferenceProviderRefused(creq, provider)) {
+		writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceProviderMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceNoLocalProvider) {
+		writePureInferenceRefusal(w, http.StatusServiceUnavailable, false, pureInferenceNoLocalMessage)
+		return
+	}
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)

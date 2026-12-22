@@ -210,6 +210,12 @@ func (r *SimpleRouter) Route(ctx context.Context, req *CompletionRequest) (Provi
 	start := time.Now()
 	r.totalRequests.Add(1)
 
+	// An inference-only grant routes to one on-device provider or nowhere
+	// (serve_pure_inference.go): no fallback chain, no default routing.
+	if req.PureInference {
+		return r.routePureInference(ctx, req, start)
+	}
+
 	r.mu.RLock()
 	providers := make([]Provider, len(r.providers))
 	copy(providers, r.providers)
@@ -346,6 +352,52 @@ func (r *SimpleRouter) Route(ctx context.Context, req *CompletionRequest) (Provi
 		"latency_us", time.Since(start).Microseconds())
 
 	return selected, decision, nil
+}
+
+// routePureInference selects the provider for a PureInference request: the
+// provider the request names, else the node's local provider
+// (LocalProvider: routing.default_local, else the first on-device one). It
+// must be on-device (IsLocal and not an agentic CLI), allowed by policy and
+// available. There is no fallback: a CLI or remote provider is refused with
+// ErrPureInferenceProviderRefused, and a missing or unavailable on-device
+// provider is ErrPureInferenceNoLocalProvider. No other provider is tried.
+func (r *SimpleRouter) routePureInference(ctx context.Context, req *CompletionRequest, start time.Time) (Provider, *RoutingDecision, error) {
+	name := req.Metadata.PreferProvider
+	if name == "" {
+		local, ok := r.LocalProvider()
+		if !ok {
+			return nil, nil, fmt.Errorf("router: %w: none is registered", ErrPureInferenceNoLocalProvider)
+		}
+		name = local
+	}
+	r.mu.RLock()
+	p, ok := r.byName[name]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, nil, fmt.Errorf("router: %w: %q is not registered", ErrPureInferenceNoLocalProvider, name)
+	}
+	if !isOnDevice(p.Capabilities()) {
+		return nil, nil, fmt.Errorf("router: %w (provider %q)", ErrPureInferenceProviderRefused, name)
+	}
+	effectiveModel := req.ModelOverride
+	if effectiveModel == "" {
+		effectiveModel = p.Model()
+	}
+	if _, denied := DeniedByPolicy(p.Name(), effectiveModel); denied {
+		return nil, nil, fmt.Errorf("router: %w (provider %q denied by policy)", ErrPureInferenceProviderRefused, name)
+	}
+	if !r.available(ctx, p) {
+		return nil, nil, fmt.Errorf("router: %w: %q is unavailable", ErrPureInferenceNoLocalProvider, name)
+	}
+	counter, _ := r.byProvider.LoadOrStore(p.Name(), &atomic.Int64{})
+	counter.(*atomic.Int64).Add(1)
+	return p, &RoutingDecision{
+		RequestID:        req.Metadata.RequestID,
+		SelectedProvider: p.Name(),
+		Reason:           "inference-only grant: on-device provider, no fallback",
+		Timestamp:        time.Now().UTC(),
+		LatencyNs:        time.Since(start).Nanoseconds(),
+	}, nil
 }
 
 // available reports whether provider p is ready, reading the maintained
