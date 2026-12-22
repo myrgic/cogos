@@ -89,12 +89,7 @@ func writeManagedSessionError(w http.ResponseWriter, err error) {
 // need no credential: one that is presented is looked at, and a caller without
 // one sees no worker. Every other session is open as before.
 func (s *Server) managedSessionVisible(r *http.Request) func(id, owner string) bool {
-	runs := map[string]*Run{} // by session id
-	if s.runBoard != nil {
-		for _, run := range s.runBoard.StageRuns(func(run *Run) bool { return run.Executor.Ref != nil }) {
-			runs[*run.Executor.Ref] = run
-		}
-	}
+	workerOf := s.managedSessionWorkers()
 	caller, known := r, s.grantAuthDisabled()
 	if _, ok := grantFromContext(r.Context()); ok {
 		known = true
@@ -104,24 +99,51 @@ func (s *Server) managedSessionVisible(r *http.Request) func(id, owner string) b
 		}
 	}
 	return func(id, owner string) bool {
+		run := workerOf(id, owner)
+		return run == nil || (known && s.runVisible(caller, run))
+	}
+}
+
+// managedSessionWorkers returns the lookup from a session to the run started
+// from a Stage room that it belongs to, nil for every other session.
+func (s *Server) managedSessionWorkers() func(id, owner string) *Run {
+	runs := map[string]*Run{} // by session id
+	if s.runBoard != nil {
+		for _, run := range s.runBoard.StageRuns(func(run *Run) bool { return run.Executor.Ref != nil }) {
+			runs[*run.Executor.Ref] = run
+		}
+	}
+	return func(id, owner string) *Run {
 		run := runs[id]
 		if runID, ok := strings.CutPrefix(owner, stageWorkOwnerPrefix); ok && run == nil && s.runBoard != nil {
 			run, _ = s.runBoard.Get(runID) // its session was made a moment ago
 		}
-		return run == nil || run.Stage == nil || (known && s.runVisible(caller, run))
+		if run == nil || run.Stage == nil {
+			return nil
+		}
+		return run
 	}
+}
+
+// managedSessionOwner is the live session's owner, "" for a cold or unknown id.
+func (s *Server) managedSessionOwner(id string) string {
+	if s.managedSessions != nil {
+		if sess := s.managedSessions.Get(id); sess != nil {
+			return sess.Info().Owner
+		}
+	}
+	return ""
+}
+
+// managedSessionWorker reports whether the session is a Stage room's worker.
+func (s *Server) managedSessionWorker(id string) bool {
+	return id != "" && s.managedSessionWorkers()(id, s.managedSessionOwner(id)) != nil
 }
 
 // managedSessionHidden answers 404 and reports true for a session the caller
 // may not see.
 func (s *Server) managedSessionHidden(w http.ResponseWriter, r *http.Request, id string) bool {
-	owner := ""
-	if s.managedSessions != nil {
-		if sess := s.managedSessions.Get(id); sess != nil {
-			owner = sess.Info().Owner
-		}
-	}
-	if id == "" || s.managedSessionVisible(r)(id, owner) {
+	if id == "" || s.managedSessionVisible(r)(id, s.managedSessionOwner(id)) {
 		return false
 	}
 	writeJSONError(w, http.StatusNotFound, "not_found", "no managed session "+id)
@@ -215,6 +237,11 @@ func (s *Server) handleManagedSessionCreate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if s.managedSessionHidden(w, r, req.ForkOf) || s.managedSessionHidden(w, r, req.Load) {
+		return
+	}
+	if s.managedSessionWorker(req.ForkOf) {
+		// The fork would hold the room's text and answer to no room.
+		writeJSONError(w, http.StatusConflict, "conflict", "a session started from a Stage room cannot be forked")
 		return
 	}
 	req.Actor = actorFromRequest(r)

@@ -63,6 +63,10 @@ const FailLoadPrefix = "fail-load:"
 // reachable (opencode's ACP agent changes models only that way).
 const ConfigOnlyPrefix = "config-only:"
 
+// DeafMethod is a notification after which the agent reads nothing more
+// (subprocess mode only), so a caller's write to a full pipe is reachable.
+const DeafMethod = "test/deaf"
+
 // MaybeRunMain is called from a test package's TestMain. When EnvVar is set
 // it serves the fake agent over the process's stdio and exits; otherwise it
 // returns immediately.
@@ -145,6 +149,9 @@ func chunk(text string) map[string]any {
 
 func (a *agent) HandleNotification(method string, params json.RawMessage) {
 	<-a.ready
+	if method == DeafMethod && a.subprocess {
+		time.Sleep(time.Hour) // on the read loop: nothing after this is read
+	}
 	if method != "session/cancel" {
 		return
 	}

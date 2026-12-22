@@ -220,7 +220,9 @@ func (s *Server) handleRunOpen(w http.ResponseWriter, r *http.Request) {
 // handleRunCancel serves POST /v1/runs/{id}/cancel: it asks the executor to
 // stop the run's in-flight turn and returns the run once it has ended (200,
 // outcome killed). A run the executor is not hosting — already ended, or
-// opened manual — is a 409: the caller must not believe it stopped a turn.
+// opened manual — is a 409: the caller must not believe it stopped a turn. A
+// run started from a Stage room is always the kernel's to host, so one whose
+// session is still being created is stopped too, as stop_work stops it.
 func (s *Server) handleRunCancel(w http.ResponseWriter, r *http.Request) {
 	st := s.runBoardOr503(w)
 	if st == nil {
@@ -240,7 +242,24 @@ func (s *Server) handleRunCancel(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "run executor not initialised")
 		return
 	}
-	if err := exec.Cancel(id, in.Reason, runActorFromRequest(r)); err != nil {
+	actor := runActorFromRequest(r)
+	if work := s.stageWorkFor(); run.Stage != nil && run.End == nil && work != nil {
+		reason := in.Reason
+		if reason == "" {
+			reason = "cancelled"
+		}
+		if err := work.stop(id, reason, actor); err != nil {
+			writeRunStoreError(w, err)
+			return
+		}
+		if run, _ = st.Get(id); run.End.Outcome != RunOutcomeKilled {
+			writeJSONError(w, http.StatusConflict, "conflict", "run "+id+" ended "+run.End.Outcome+" before the cancel landed")
+			return
+		}
+		writeRunJSON(w, http.StatusOK, run)
+		return
+	}
+	if err := exec.Cancel(id, in.Reason, actor); err != nil {
 		writeRunStoreError(w, err)
 		return
 	}

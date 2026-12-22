@@ -317,7 +317,7 @@ func (e *HermesRunExecutor) endTurn(runID string, a *runExecSession) error {
 	}
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if err := a.sess.Cancel(); err != nil && !errors.Is(err, ErrSessionNotLive) {
+		if err := a.sess.Cancel(); err != nil && !errors.Is(err, ErrSessionNotLive) && !errors.Is(err, errAgentNotReading) {
 			if !turnRunning(a.sess) {
 				break // Start is ending the run and closed the session meanwhile
 			}

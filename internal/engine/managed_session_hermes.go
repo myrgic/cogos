@@ -1193,8 +1193,22 @@ func (s *HermesACPSession) Cancel() error {
 	}
 	s.noteActivity()
 	s.cancelAllPermissions("turn cancelled")
-	return s.proc.currentConn().Notify("session/cancel", map[string]any{"sessionId": s.id})
+	conn, sent := s.proc.currentConn(), make(chan error, 1)
+	go func() { sent <- conn.Notify("session/cancel", map[string]any{"sessionId": s.id}) }()
+	select {
+	case err := <-sent:
+		return err
+	case <-time.After(cancelWriteWait):
+		return errAgentNotReading
+	}
 }
+
+// cancelWriteWait bounds the write of a session/cancel. An agent that stopped
+// reading leaves the write waiting behind its full pipe, and whoever stops the
+// turn has to get as far as stopping the process, which also ends that write.
+const cancelWriteWait = time.Second
+
+var errAgentNotReading = errors.New("managed session: the agent is not reading its input")
 
 // permissionKeepingModes are the session modes known to keep every guarded
 // action behind session/request_permission. Hermes offers default |

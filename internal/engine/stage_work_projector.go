@@ -153,11 +153,18 @@ func stageWorkPrompt(r *Run) string {
 }
 
 // stageWorkFakeLabel matches the start of a line that reads as a speaker's
-// label, whatever marks, numbers or hidden characters stand before the bracket
-// or inside it.
+// label, "[from " and a name, whatever marks or numbers stand before the
+// bracket and whatever does not show stands inside it. Text in which the word
+// is quoted, numbered or followed by a comma is a list, not a label.
 var stageWorkFakeLabel = regexp.MustCompile(`(?i)((?:^|[\n\r\v\f\x{1c}-\x{1e}\x{85}\x{2028}\x{2029}])` +
 	`[^\pL]*?(?:[` + stageWorkBlank + `][^\pL]*?)*?)[\[［]+` +
-	`((?:[^\pL\[\]［］]|[` + stageWorkBlank + `])*f\p{Cf}*r\p{Cf}*o\p{Cf}*m\b)`)
+	`((?:\s|` + stageWorkHidden + `)*f` + stageWorkHidden + `*r` + stageWorkHidden + `*o` + stageWorkHidden + `*m` +
+	`(?:\s|` + stageWorkHidden + `))`)
+
+// stageWorkHidden is one character that shows as nothing or as a space: a
+// separator, a control or format character, a mark on the letter before, or a
+// blank letter.
+const stageWorkHidden = `[\p{Z}\p{C}\p{M}\x{2800}` + stageWorkBlank + `]`
 
 // stageWorkBlank is the letters that show as nothing (the Hangul fillers).
 const stageWorkBlank = `\x{115f}\x{1160}\x{3164}\x{ffa0}`
