@@ -915,16 +915,18 @@ func TestGrantAuth_InferenceScopedGrant_DeniedOnWriteRoute(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
+	// An inference-only grant is refused outside the model routes by the
+	// gate's allowlist (inferenceOnlyGrantRoute), ahead of the scope check.
 	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("PATCH /v1/config with an inference-scoped grant = %d; want 403 insufficient_scope", resp.StatusCode)
+		t.Fatalf("PATCH /v1/config with an inference-scoped grant = %d; want 403 inference_only_grant", resp.StatusCode)
 	}
 	var body map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
 	errObj, _ := body["error"].(map[string]any)
-	if errObj["type"] != "insufficient_scope" {
-		t.Errorf("error.type = %v; want insufficient_scope", errObj["type"])
+	if errObj["type"] != "inference_only_grant" {
+		t.Errorf("error.type = %v; want inference_only_grant", errObj["type"])
 	}
 }
 
@@ -978,7 +980,8 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 	// status-only check could not tell "the gate stopped it" from "the
 	// handler ran and declined" — which would make the matching-scope half
 	// of this matrix a false failure.
-	deniedForScope := func(t *testing.T, rc routeCase, token string) bool {
+	// denialType returns the gate's error type for a 403 ("" otherwise).
+	denialType := func(t *testing.T, rc routeCase, token string) string {
 		t.Helper()
 		req, err := http.NewRequest(rc.method, ts.URL+rc.path, bytes.NewBufferString(`{}`))
 		if err != nil {
@@ -992,24 +995,46 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusForbidden {
-			return false
+			return ""
 		}
 		var body map[string]any
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-			return false
+			return ""
 		}
 		errObj, _ := body["error"].(map[string]any)
-		return errObj["type"] == "insufficient_scope"
+		typ, _ := errObj["type"].(string)
+		return typ
+	}
+	// The scope check's own refusal. inference_only_grant also counts as a
+	// refusal of a non-matching scope: the gate's allowlist refuses an
+	// inference-only grant outside the model routes before the scope check
+	// runs (inferenceOnlyGrantRoute). For the matching scope only the scope
+	// check's own verdict is tested here; which routes an inference-only
+	// grant may reach is TestInferenceOnlyGrant_RefusedOutsideModelRoutes.
+	deniedForScope := func(t *testing.T, rc routeCase, token string) bool {
+		typ := denialType(t, rc, token)
+		return typ == "insufficient_scope" || typ == "inference_only_grant"
 	}
 
 	for _, rc := range routes {
 		for _, sc := range scopes {
-			denied := deniedForScope(t, rc, tokenForScope[sc])
 			if sc == rc.want {
-				if denied {
+				typ := denialType(t, rc, tokenForScope[sc])
+				if typ == "insufficient_scope" {
 					t.Errorf("%s with the matching %q scope was denied insufficient_scope; the gate must not reject a correctly-scoped grant", rc.name, sc)
 				}
-			} else if !denied {
+				// The model routes themselves must not refuse a
+				// correctly-scoped inference grant at the gate; the stored
+				// Responses reads (GET/DELETE /v1/responses/{id}) are
+				// deliberately off the inference-only allowlist.
+				storedResponse := strings.HasPrefix(rc.path, "/v1/responses/")
+				if storedResponse && typ != "inference_only_grant" {
+					t.Errorf("%s with an inference-only grant: denial = %q; want inference_only_grant (off the allowlist)", rc.name, typ)
+				}
+				if !storedResponse && typ == "inference_only_grant" {
+					t.Errorf("%s with the matching %q scope was denied inference_only_grant; the model routes must admit it", rc.name, sc)
+				}
+			} else if !deniedForScope(t, rc, tokenForScope[sc]) {
 				t.Errorf("%s with a %q-scoped grant was NOT denied; want 403 insufficient_scope (route requires %q)",
 					rc.name, sc, rc.want)
 			}
@@ -1062,7 +1087,9 @@ func TestGrantAuth_UnscopedRoutes_TakeAnyLiveGrant(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	token := mintScopedTestGrant(t, srv, "narrow-surface", ScopeInference)
+	// A live grant with no relevant scope. Not an inference-only grant: that
+	// one is refused outside the model routes (inferenceOnlyGrantRoute).
+	token := mintScopedTestGrant(t, srv, "narrow-surface", "test")
 
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/attention",
 		bytes.NewBufferString(`{}`))

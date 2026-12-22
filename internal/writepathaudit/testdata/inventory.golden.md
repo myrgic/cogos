@@ -57,7 +57,7 @@ Total sites: 303  (cog: 126, home: 2, elsewhere: 12, unanchored: 114, dynamic: 4
 | `{home}/.cog/bin/cogos.bak.tmp` | copyFileMode (`os.OpenFile`) | internal/engine/cli_selfupdate_unix.go:730 | internal:engine |
 | `{home}/.cog/bin/cogos.bak.tmp` | copyFileMode (`io.Copy`) | internal/engine/cli_selfupdate_unix.go:734 | internal:engine |
 | `{home}/.cog/bin/cogos.bak` | copyFileMode (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:747 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/connector-bindings/events.jsonl` | connectorBindingsCutTornTail (`os.OpenFile`) | internal/engine/connector_bindings.go:721 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/connector-bindings/events.jsonl` | connectorBindingsCutTornTail (`os.OpenFile`) | internal/engine/connector_bindings.go:745 | internal:engine |
 | `dirname(<expr>/.cog/run/cogos.log)` | detachProcess (`os.MkdirAll`) | internal/engine/daemon_detach_unix.go:36 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/run/daemon/state.yaml)` | saveDaemonState (`os.MkdirAll`) | internal/engine/daemon_lifecycle.go:126 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/daemon/state.yaml` | saveDaemonState (`os.WriteFile`) | internal/engine/daemon_lifecycle.go:133 | internal:engine |
@@ -68,8 +68,8 @@ Total sites: 303  (cog: 126, home: 2, elsewhere: 12, unanchored: 114, dynamic: 4
 | `{dir}/.cog/docs/generated/CATALOG.md` | generateSkillCatalog (`os.WriteFile`) | internal/engine/docs_generate.go:285 | internal:engine |
 | `{dir}/.cog/docs/generated/INBOX-MANIFEST.md` | generateInboxManifest (`os.WriteFile`) | internal/engine/docs_generate.go:351 | internal:engine |
 | `<WorkspaceRoot>/.cog/VERSION` | RunInit (`os.WriteFile`) | internal/engine/init.go:101 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>` | appendEventLocked (`os.MkdirAll`) | internal/engine/ledger.go:241 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>/events.jsonl` | appendEventLocked (`os.OpenFile`) | internal/engine/ledger.go:283 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>` | appendEventLocked (`os.MkdirAll`) | internal/engine/ledger.go:242 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>/events.jsonl` | appendEventLocked (`os.OpenFile`) | internal/engine/ledger.go:284 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/mem/{path})` | WriteCogDoc (`os.MkdirAll`) | internal/engine/mcp_server.go:1672 | internal:engine |
 | `<WorkspaceRoot>/.cog/mem/{path}` | WriteCogDoc (`os.WriteFile`) | internal/engine/mcp_server.go:1724 | internal:engine |
 | `{workspace}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | stageCogdocSearchable (`sql.Open(sqlite3)`) | internal/engine/mcp_stage_cogdoc.go:209 | internal:engine |
@@ -82,23 +82,23 @@ Total sites: 303  (cog: 126, home: 2, elsewhere: 12, unanchored: 114, dynamic: 4
 | `dirname(<WorkspaceRoot>/.cog/run/proprioceptive.jsonl)` | NewProprioceptiveLogger (`os.MkdirAll`) | internal/engine/proprioceptive.go:54 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/proprioceptive.jsonl` | (*ProprioceptiveLogger).Log (`os.OpenFile`) | internal/engine/proprioceptive.go:72 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/rooms/events.jsonl` | (*RoomBoardStore).appendRoomEntryLocked (`engine.AppendEvent(bucket)`) | internal/engine/room_board.go:479 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/runs/events.jsonl` | (*RunBoardStore).commitLocked (`engine.AppendEvent(bucket)`) | internal/engine/run_board.go:375 | internal:engine |
-| `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.MkdirAll`) | internal/engine/run_exec_hermes.go:601 | internal:engine |
-| `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.CreateTemp`) | internal/engine/run_exec_hermes.go:608 | internal:engine |
-| `<WorkspaceRoot>/.cog/run/runs/{runID}/report.md` | writeRunReport (`os.Rename`) | internal/engine/run_exec_hermes.go:621 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/runs/events.jsonl` | (*RunBoardStore).commitLocked (`engine.AppendEvent(bucket)`) | internal/engine/run_board.go:405 | internal:engine |
+| `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.MkdirAll`) | internal/engine/run_exec_hermes.go:635 | internal:engine |
+| `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.CreateTemp`) | internal/engine/run_exec_hermes.go:642 | internal:engine |
+| `<WorkspaceRoot>/.cog/run/runs/{runID}/report.md` | writeRunReport (`os.Rename`) | internal/engine/run_exec_hermes.go:655 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/approvals/events.jsonl` | (*Server).approvalRecordStanding (`engine.AppendEvent(bucket)`) | internal/engine/serve_approval_autonomy.go:905 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/approvals/events.jsonl` | func literal (line 165) (`engine.AppendEvent(bucket)`) | internal/engine/serve_approval_native.go:197 | internal:engine |
 | `<WorkspaceRoot>/.cog/run` | newAttentionLog (`os.MkdirAll`) | internal/engine/serve_attention.go:46 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/attention.jsonl` | (*attentionLog).append (`os.OpenFile`) | internal/engine/serve_attention.go:53 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/identity-grants/events.jsonl` | (*IdentityGrantRegistry).appendExtendEventLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_identity_grants.go:744 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/identity-grants/events.jsonl` | (*IdentityGrantRegistry).appendGrantEventLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_identity_grants.go:802 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/identity-grants/events.jsonl` | (*IdentityGrantRegistry).appendSupersessionEventLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_identity_grants.go:846 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/identity-grants/events.jsonl` | (*IdentityGrantRegistry).appendExtendEventLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_identity_grants.go:747 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/identity-grants/events.jsonl` | (*IdentityGrantRegistry).appendGrantEventLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_identity_grants.go:805 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/identity-grants/events.jsonl` | (*IdentityGrantRegistry).appendSupersessionEventLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_identity_grants.go:849 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/room-archive/events.jsonl` | AppendLedgerEnvelope (`engine.AppendEvent(bucket)`) | internal/engine/serve_ledger_append.go:201 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/identity-oauth/events.jsonl` | (*OAuthStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_oauth_store.go:858 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/identity-pairing/events.jsonl` | (*pairingStore).append (`engine.AppendEvent(bucket)`) | internal/engine/serve_pairing.go:155 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/responses/events.jsonl` | (*responseLog).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_responses_store.go:390 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:576 | internal:engine |
-| `dirname(<WorkspaceRoot>/.cog/ledger/stage-room-map/events.jsonl)` | lockStageRoomMapBucket (`os.MkdirAll`) | internal/engine/stage_room_map.go:412 | internal:engine |
+| `dirname(<WorkspaceRoot>/.cog/ledger/stage-room-map/events.jsonl)` | lockStageRoomMapBucket (`os.MkdirAll`) | internal/engine/stage_room_map.go:439 | internal:engine |
 | `<TempDir>/.cog/config` | verifyStageUICandidate (`os.MkdirAll`) | internal/engine/stage_ui_render.go:713 | internal:engine |
 | `<TempDir>/.cog/config/kernel.yaml` | verifyStageUICandidate (`os.WriteFile`) | internal/engine/stage_ui_render.go:716 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/worktree-reconciler/events.jsonl` | (*FilesystemLedgerWriter).EmitWorktreeEvent (`engine.AppendEvent(bucket)`) | internal/engine/worktree_spawn.go:273 | internal:engine |
@@ -167,7 +167,7 @@ Total sites: 303  (cog: 126, home: 2, elsewhere: 12, unanchored: 114, dynamic: 4
 | `<TempDir>` | (*modalityProxy).playAudio (`os.CreateTemp`) | internal/engine/mcp_modality_proxy.go:853 | internal:engine |
 | `<TempDir>` | streamFetch (`os.CreateTemp`) | internal/engine/remote_hydrate_spike.go:195 | internal:engine |
 | `<TempDir>` | streamFetch (`io.Copy`) | internal/engine/remote_hydrate_spike.go:204 | internal:engine |
-| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1737 | internal:engine |
+| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1768 | internal:engine |
 | `<TempDir>` | writeTempMCPConfig (`os.CreateTemp`) | internal/engine/serve_claude_code.go:460 | internal:engine |
 | `<TempDir>` | verifyStageUICandidate (`os.MkdirTemp`) | internal/engine/stage_ui_render.go:708 | internal:engine |
 | `<TempDir>` | (*ghPagesStrategy).Deploy (`os.MkdirTemp`) | internal/providers/site/site.go:741 | provider:site |
@@ -181,10 +181,10 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 
 | pattern | writer func | file:line | subsystem |
 |---|---|---|---|
-| `dirname({p.OriginalPath})` | runBlobsCmd (`os.MkdirAll`) | internal/engine/blobs_cmd.go:252 | internal:engine |
-| `{p.OriginalPath}` | runBlobsCmd (`os.WriteFile`) | internal/engine/blobs_cmd.go:256 | internal:engine |
-| `dirname({path})` | func literal (line 458) (`os.MkdirAll`) | internal/engine/blobs_cmd.go:459 | internal:engine |
-| `{path}` | func literal (line 458) (`os.WriteFile`) | internal/engine/blobs_cmd.go:462 | internal:engine |
+| `dirname({p.OriginalPath})` | runBlobsCmd (`os.MkdirAll`) | internal/engine/blobs_cmd.go:222 | internal:engine |
+| `{p.OriginalPath}` | runBlobsCmd (`os.WriteFile`) | internal/engine/blobs_cmd.go:226 | internal:engine |
+| `dirname({path})` | func literal (line 428) (`os.MkdirAll`) | internal/engine/blobs_cmd.go:429 | internal:engine |
+| `{path}` | func literal (line 428) (`os.WriteFile`) | internal/engine/blobs_cmd.go:432 | internal:engine |
 | `{path}` | (*BlobStore).WritePointer (`os.WriteFile`) | internal/engine/blobstore.go:412 | internal:engine |
 | `:memory:` | func literal (line 49) (`sql.Open(sqlite3)`) | internal/engine/build_tags.go:50 | internal:engine |
 | `dirname({eventsFile})/events.rotate.lock` | acquireRotateLock (`os.OpenFile`) | internal/engine/bus_snapshot_crash.go:44 | internal:engine |
@@ -232,7 +232,7 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `<call:DefaultSessionJournalDir>/<call:journalFileName>.jsonl` | NewSessionJournal (`os.OpenFile`) | internal/engine/session_journal.go:148 | internal:engine |
 | `dirname({e.cfg.Path})` | (*stageMCPEvents).saveLocked (`os.MkdirAll`) | internal/engine/stage_mcp_events.go:271 | internal:engine |
 | `{path}` | syncStageOwnershipFile (`os.OpenFile`) | internal/engine/stage_ownership.go:166 | internal:engine |
-| `{path}` | func literal (line 618) (`os.OpenFile`) | internal/engine/stage_room_map.go:619 | internal:engine |
+| `{path}` | func literal (line 645) (`os.OpenFile`) | internal/engine/stage_room_map.go:646 | internal:engine |
 | `dirname({e.cfg.Path})` | writeFileAtomic (`os.MkdirAll`) | internal/engine/stage_ui_render.go:850 | internal:engine |
 | `dirname({e.cfg.Path})` | writeFileAtomic (`os.CreateTemp`) | internal/engine/stage_ui_render.go:853 | internal:engine |
 | `{e.cfg.Path}` | writeFileAtomic (`os.Rename`) | internal/engine/stage_ui_render.go:869 | internal:engine |
@@ -390,7 +390,7 @@ Total subprocess sites: 93
 | _(not set — inherits the process's own working directory)_ | `exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/NH")` | internal/engine/daemon_stop_windows.go:77 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "git", append([]string{"-C", rec.Worktree}, args...)...)` | internal/engine/managed_session_drain.go:338 | internal:engine |
 | `{cwd}` | `exec.Command(argv[0], argv[1:]...)` | internal/engine/managed_session_hermes.go:357 | internal:engine |
-| `{rc.Cwd}` | `exec.Command(argv[0], argv[1:]...)` | internal/engine/managed_session_hermes.go:2164 | internal:engine |
+| `{rc.Cwd}` | `exec.Command(argv[0], argv[1:]...)` | internal/engine/managed_session_hermes.go:2178 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,ppid=,rss=")` | internal/engine/managed_session_procs.go:46 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "python3", cmdArgs...)` | internal/engine/mcp_architecture.go:156 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(player, args...)` | internal/engine/mcp_modality_proxy.go:879 | internal:engine |

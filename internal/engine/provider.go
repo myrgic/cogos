@@ -227,6 +227,14 @@ type CompletionRequest struct {
 	// (today's behavior, and the behavior when IdentityNakedDefault=false).
 	// Only ClaudeCodeProvider consults this field; other providers ignore it.
 	WorkDir string `json:"work_dir,omitempty"`
+
+	// PureInference marks a request whose only authority is an
+	// inference-scoped grant (see isPureInferenceRequest,
+	// serve_pure_inference.go). Such a request gets plain model inference:
+	// no tools, no server-side tool execution, no CLI provider (the router
+	// skips them and ClaudeOAuthProvider does not fall back to its CLI), and
+	// no context assembly. Kernel-local, never serialized upstream.
+	PureInference bool `json:"-"`
 }
 
 // ProviderMessage is a single conversation turn.

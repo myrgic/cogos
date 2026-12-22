@@ -370,6 +370,9 @@ func (r *IdentityGrantRegistry) MintOrReuseActor(surface, actor string, scope []
 	if actor != "" && !validActorID(actor) {
 		return nil, fmt.Errorf("actor must match %s", actorIDPattern)
 	}
+	if err := validateGrantScopeNames(scope); err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 
 	r.mu.Lock()
@@ -1205,6 +1208,12 @@ func (s *Server) handleIdentityGrantMint(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Actor != "" && !validActorID(req.Actor) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "actor must match "+actorIDPattern)
+		return
+	}
+	// Before attenuation: grantHasScope(presented, "") passes (an empty
+	// requirement), so an empty or malformed scope must be refused here.
+	if err := validateGrantScopeNames(req.Scope); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 	if !s.grantAuthDisabled() {

@@ -660,6 +660,13 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	shell := newResponsesShell(&req)
+	if isPureInferenceRequest(r) {
+		// The chat handler drops every tool for an inference-only grant
+		// (serve_pure_inference.go); the response object says so rather
+		// than echoing the client's tools back.
+		shell.Tools = []json.RawMessage{}
+		shell.ToolChoice = json.RawMessage(`"none"`)
+	}
 	ctx := context.WithValue(r.Context(), responsesSurfaceKey{}, true)
 	inner := r.Clone(ctx)
 	inner.Body = io.NopCloser(bytes.NewReader(chatBody))

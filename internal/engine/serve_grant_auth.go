@@ -714,7 +714,31 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// Inference-only allowlist (serve_pure_inference.go): a live grant
+		// whose every scope is "inference" is accepted on the model routes
+		// and refused with 403 everywhere else, deny by default. Checked
+		// before every exemption below, so no route without a scope
+		// requirement, no exempt GET and no handler-authenticated route can
+		// be reached with it; a route added later is refused until it is
+		// listed in inferenceOnlyGrantRoute.
+		var pureGrant *IdentityGrant
+		if tok := grantTokenFromRequest(r); tok != "" && s.identityGrants != nil {
+			if g, ok := s.identityGrants.VerifyAny(tok); ok && inferenceOnlyGrant(g) {
+				if !inferenceOnlyGrantRoute(r) {
+					writeJSONError(w, http.StatusForbidden, "inference_only_grant",
+						"an inference-only grant may call only the model routes (POST /v1/chat/completions, /v1/messages, /v1/responses; GET /v1/models)")
+					return
+				}
+				pureGrant = g
+			}
+		}
+
 		if isGrantExemptRequest(r) {
+			// GET /v1/models is exempt, but answers an inference-only grant
+			// with only the models it may use, so hand the grant down.
+			if pureGrant != nil {
+				r = r.WithContext(contextWithGrant(r.Context(), pureGrant))
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -816,6 +840,26 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// handleIdentityGrantRevoke) — see grantFromContext's doc comment.
 		next.ServeHTTP(w, r.WithContext(contextWithGrant(r.Context(), grant)))
 	})
+}
+
+// inferenceOnlyGrantRoute is the whole allowlist for an inference-only grant
+// (inferenceOnlyGrant): the model routes and the model list. Every other
+// method and path is refused for such a grant in grantAuthMiddleware.
+//
+// The mux matches the escaped path, so a request whose path carries escapes
+// (RawPath set, e.g. "/v1%2Fmodels", which decodes onto the list but routes
+// elsewhere) is never on the list.
+func inferenceOnlyGrantRoute(r *http.Request) bool {
+	if r.URL.RawPath != "" {
+		return false
+	}
+	switch r.URL.Path {
+	case "/v1/chat/completions", "/v1/messages", "/v1/responses":
+		return r.Method == http.MethodPost
+	case "/v1/models":
+		return r.Method == http.MethodGet || r.Method == http.MethodHead
+	}
+	return false
 }
 
 // isGrantExemptRequest reports whether r may bypass the grant gate

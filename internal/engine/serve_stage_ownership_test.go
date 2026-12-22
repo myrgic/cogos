@@ -93,7 +93,7 @@ func TestStageOwnershipRoutes_ReadNeedsGrant(t *testing.T) {
 		}
 	}
 	// Any live grant reads, whatever its scope.
-	reader := mintScopedTestGrant(t, srv, "test-ownership-reader", ScopeInference)
+	reader := mintScopedTestGrant(t, srv, "test-ownership-reader", "test")
 	rec := doOwnershipRequest(t, srv, "GET", "/v1/stage/ownership/room:abc", reader, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET one with a grant = %d %s; want 200", rec.Code, rec.Body.String())
@@ -130,8 +130,12 @@ func TestStageOwnershipRoutes_WriteNeedsAdmin(t *testing.T) {
 	for i, scope := range []string{ScopeWrite, ScopeRoomsWrite, ScopeStageKeys, ScopeInference} {
 		g := mintScopedTestGrant(t, srv, "test-ownership-scope-"+strconv.Itoa(i), scope)
 		rec := doOwnershipRequest(t, srv, "POST", "/v1/stage/ownership/room:abc", g, body)
-		if rec.Code != http.StatusForbidden || ownershipErrorType(t, rec) != "insufficient_scope" {
-			t.Errorf("POST with a %q grant = %d %s; want 403 insufficient_scope", scope, rec.Code, rec.Body.String())
+		want := "insufficient_scope"
+		if scope == ScopeInference {
+			want = "inference_only_grant" // refused by the gate's allowlist first
+		}
+		if rec.Code != http.StatusForbidden || ownershipErrorType(t, rec) != want {
+			t.Errorf("POST with a %q grant = %d %s; want 403 %s", scope, rec.Code, rec.Body.String(), want)
 		}
 	}
 	if srv.StageKernelMayWrite("room:abc") {
@@ -188,7 +192,7 @@ func TestStageOwnershipRoutes_ConflictAndBadInput(t *testing.T) {
 		t.Error("a refused request reached the record")
 	}
 	// The record survived all of that at fence 1.
-	reader := mintScopedTestGrant(t, srv, "test-ownership-reader", ScopeInference)
+	reader := mintScopedTestGrant(t, srv, "test-ownership-reader", "test")
 	got := decodeOwnership(t, doOwnershipRequest(t, srv, "GET", "/v1/stage/ownership/group:approvals", reader, ""))
 	if got.Owner != StageOwnerKernel || got.Fence != 1 {
 		t.Errorf("record = %+v; want kernel at fence 1", got)
@@ -201,7 +205,7 @@ func TestStageOwnershipRoutes_503AfterFailedFsync(t *testing.T) {
 	t.Parallel()
 	srv := newGrantAuthTestServer(t)
 	admin := mintScopedTestGrant(t, srv, "test-ownership-admin", ScopeAdmin)
-	reader := mintScopedTestGrant(t, srv, "test-ownership-reader", ScopeInference)
+	reader := mintScopedTestGrant(t, srv, "test-ownership-reader", "test")
 	if rec := doOwnershipRequest(t, srv, "POST", "/v1/stage/ownership/room:abc", admin,
 		`{"owner":"kernel","expected_fence":0,"reason":"flip"}`); rec.Code != http.StatusOK {
 		t.Fatalf("first flip = %d %s", rec.Code, rec.Body.String())

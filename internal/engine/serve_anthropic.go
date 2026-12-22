@@ -312,11 +312,15 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 
 	clientMsgs := block.Messages
 
+	// An inference-only grant gets plain inference and nothing else
+	// (serve_pure_inference.go). Mirrors handleChat.
+	pure := isPureInferenceRequest(r)
+
 	// Resolve any pending client-ownership tool calls whose results are
 	// arriving on this turn (tool_result blocks translated to role=tool
 	// messages by anthropicToOpenAIRequest). Mirrors handleChat.
 	for _, msg := range clientMsgs {
-		if msg.Role == "tool" && msg.ToolCallID != "" {
+		if !pure && msg.Role == "tool" && msg.ToolCallID != "" {
 			s.process.resolvePendingToolCall(msg.ToolCallID, msg.Content)
 		}
 	}
@@ -346,6 +350,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	creq := &CompletionRequest{
 		MaxTokens:     oaiReq.MaxTokens,
 		InteractionID: block.ID,
+		PureInference: pure,
 		Metadata: RequestMetadata{
 			RequestID:    uuid.New().String(),
 			ProcessState: "active",
@@ -383,6 +388,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	creq.ToolChoice = anthropicToolChoiceString(anthropicReq.ToolChoice)
+	if pure {
+		dropToolsForPureInference(creq)
+	}
 
 	// Per-provider deny policy: enforced on THIS endpoint's own model-routing
 	// decision below, not by swapping in the OpenAI-compat handler's shared
@@ -486,8 +494,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if s.nucleus != nil {
 		nucleusName = s.nucleus.Name
 	}
-	useFullEmbodiment := !s.cfg.IdentityNakedDefault ||
-		(bound.Bound && bound.Subject == nucleusName)
+	useFullEmbodiment := !pure && (!s.cfg.IdentityNakedDefault ||
+		(bound.Bound && bound.Subject == nucleusName))
 
 	// G3 Part A: spawn embodiment — mirrors handleChat exactly.
 	// flag OFF → WorkDir empty (today's behavior).
@@ -565,6 +573,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 
 	provider, _, err := s.router.Route(r.Context(), creq)
+	if errors.Is(err, ErrPureInferenceModelRefused) {
+		writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceModelMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceProviderRefused) || (err == nil && pureInferenceProviderRefused(r.Context(), creq, provider)) {
+		writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceProviderMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceNoLocalProvider) {
+		writePureInferenceRefusal(w, http.StatusServiceUnavailable, true, pureInferenceNoLocalMessage)
+		return
+	}
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
