@@ -31,47 +31,65 @@ type Result struct {
 
 // Comparison sets the sources' verdicts on one head side by side.
 type Comparison struct {
-	Schema  string   `json:"schema"`
-	Status  string   `json:"status"`
-	Head    string   `json:"head"`
+	Schema string `json:"schema"`
+	Status string `json:"status"`
+	Head   string `json:"head"`
+	// PR, Base and BaseRef say which pull request and base the head was
+	// judged against (set by the runner).
+	PR      int      `json:"pr,omitempty"`
+	Base    string   `json:"base,omitempty"`
+	BaseRef string   `json:"base_ref,omitempty"`
 	Results []Result `json:"results"`
+	// Ignored lists records that took no part in the comparison: any record
+	// that does not validate, names an unknown source or has no reviewer
+	// behind it. They are shown, never counted.
+	Ignored []Result `json:"ignored"`
 	Agree   bool     `json:"agree"`
 	// Reason says why the records could not be compared, when they could not.
 	Reason string    `json:"reason,omitempty"`
 	At     time.Time `json:"at"`
 }
 
-// Compare reports whether every record on head reaches the same pass or fail
-// decision. Records for another head, or malformed ones, are listed as not
-// passing. It claims agreement only between records that are all on head and
+// counts reports whether a record may take part in a comparison: it
+// validates, names a known source and a blind reviewer produced it.
+func counts(r Record) bool {
+	return r.Validate() == nil && sources[r.Source] && r.Provenance == FromReviewer
+}
+
+// Compare reports whether every reviewed record on head reaches the same
+// pass or fail decision. Only a record that validates, names a known source
+// and has reviewer provenance takes part; every other record (mechanical,
+// unreviewed, materialized or malformed) is listed under Ignored and plays no
+// part in the agreement, however many reviewed records sit beside it. It
+// claims agreement only between counted records that are all on head and
 // come from at least two distinct sources: one source agreeing with itself,
-// or records about different commits, prove nothing. Only a record that
-// validates, names a known source and has reviewer provenance counts as a
-// source, so a record no blind reviewer judged (mechanical, unreviewed or
-// materialized) cannot "agree" with another's verdict.
+// or records about different commits, prove nothing.
 func Compare(head string, records []Record, maxAge time.Duration, now time.Time) Comparison {
 	h := NormalizeHead(head)
-	c := Comparison{Schema: Schema, Status: Status, Head: h, Results: []Result{}, At: now.UTC()}
+	c := Comparison{Schema: Schema, Status: Status, Head: h, Results: []Result{}, Ignored: []Result{}, At: now.UTC()}
 	srcs := map[Source]bool{}
 	onHead := shaRe.MatchString(h)
 	for _, r := range records {
-		if r.Validate() == nil && sources[r.Source] && r.Provenance == FromReviewer {
-			srcs[r.Source] = true
-		}
-		if NormalizeHead(r.Head) != h {
-			onHead = false
-		}
-		c.Results = append(c.Results, Result{
+		res := Result{
 			Source:     r.Source,
 			Verdict:    r.Normalize().Verdict,
 			Provenance: r.Provenance,
 			Passes:     Passes(r, h, maxAge, now),
 			Model:      r.Model,
-		})
+		}
+		if !counts(r) {
+			c.Ignored = append(c.Ignored, res)
+			continue
+		}
+		srcs[r.Source] = true
+		if NormalizeHead(r.Head) != h {
+			onHead = false
+		}
+		c.Results = append(c.Results, res)
 	}
 	switch {
 	case len(c.Results) < 2:
-		c.Reason = "fewer than two records"
+		c.Reason = "fewer than two valid, reviewed records"
 		return c
 	case len(srcs) < 2:
 		c.Reason = "fewer than two distinct sources with a valid, reviewed record"
@@ -101,6 +119,60 @@ func WriteShadow(root string, r Record) (string, error) {
 	if err := r.Validate(); err != nil {
 		return "", fmt.Errorf("reviewshadow: refusing to write: %w", err)
 	}
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return writeStoreFile(root, r.Head+"."+string(r.Source)+".json", b)
+}
+
+// ComparisonFile is the name a comparison takes in the shadow store, next to
+// the records it compares: <head>.comparison.json.
+func ComparisonFile(head string) string { return NormalizeHead(head) + ".comparison.json" }
+
+// WriteComparison writes a comparison to
+// <root>/.cog/reviews-shadow/<head>.comparison.json, under the same rules as
+// WriteShadow: no symlinks on the way, atomic, durable. PROTOTYPE. It refuses
+// a comparison that is not this prototype's, names no full head, has no time,
+// or claims agreement it could not have reached (fewer than two counted
+// results, or a reason given alongside agreement).
+func WriteComparison(root string, c Comparison) (string, error) {
+	var errs []error
+	if c.Schema != Schema {
+		errs = append(errs, fmt.Errorf("schema %q, want %q", c.Schema, Schema))
+	}
+	if c.Status != Status {
+		errs = append(errs, fmt.Errorf("status %q, want %q", c.Status, Status))
+	}
+	if !shaRe.MatchString(c.Head) {
+		errs = append(errs, fmt.Errorf("head %q is not a full lowercase commit id", c.Head))
+	}
+	if c.At.IsZero() {
+		errs = append(errs, errors.New("at is not set"))
+	}
+	if c.Results == nil || c.Ignored == nil {
+		errs = append(errs, errors.New("results and ignored must be lists"))
+	}
+	if c.Agree && (len(c.Results) < 2 || c.Reason != "") {
+		errs = append(errs, errors.New("agreement claimed without two counted results"))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return "", fmt.Errorf("reviewshadow: refusing to write comparison: %w", err)
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return writeStoreFile(root, ComparisonFile(c.Head), b)
+}
+
+// writeStoreFile writes b and a newline to <root>/.cog/reviews-shadow/<name>
+// atomically and durably, refusing a symlink or non-directory on the way
+// and any name that is not a plain file name.
+func writeStoreFile(root, name string, b []byte) (string, error) {
+	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
+		return "", fmt.Errorf("reviewshadow: refusing to write %q: not a plain file name", name)
+	}
 	dir := filepath.Join(root, filepath.FromSlash(ShadowDir))
 	// MkdirAll follows links, so check before it as well as after.
 	if err := refuseLinks(root, ShadowDir); err != nil {
@@ -119,11 +191,7 @@ func WriteShadow(root string, r Record) (string, error) {
 			return "", err
 		}
 	}
-	b, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, r.Head+"."+string(r.Source)+".json")
+	path := filepath.Join(dir, name)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return "", err
@@ -252,19 +320,30 @@ type DeliverDecl struct {
 // in that step's needs, every reviewer is made of known tokens, and its
 // output is this schema.
 func LoadWorkflow(path string) (WorkflowDecl, error) {
-	if err := onlyWorkflowBlocks(path); err != nil {
+	src, err := os.ReadFile(path)
+	if err != nil {
 		return WorkflowDecl{}, err
 	}
-	f, err := nodedecl.Load(path)
+	return ParseWorkflow(src, path)
+}
+
+// ParseWorkflow is LoadWorkflow on source already in hand (the runner reads
+// the declaration at the pull request's base commit, not from disk).
+// filename is used only in messages.
+func ParseWorkflow(src []byte, filename string) (WorkflowDecl, error) {
+	if err := onlyWorkflowBlocks(src, filename); err != nil {
+		return WorkflowDecl{}, err
+	}
+	f, err := nodedecl.Parse(src, filename)
 	if err != nil {
 		return WorkflowDecl{}, err
 	}
 	found := f.Root().Blocks("workflow")
 	if len(found) != 1 {
-		return WorkflowDecl{}, fmt.Errorf("%s: want exactly one workflow block, found %d", path, len(found))
+		return WorkflowDecl{}, fmt.Errorf("%s: want exactly one workflow block, found %d", filename, len(found))
 	}
 	if len(found[0].Labels) != 1 || found[0].Labels[0] != Workflow {
-		return WorkflowDecl{}, fmt.Errorf("%s: workflow block labels %q, want exactly [%q]", path, found[0].Labels, Workflow)
+		return WorkflowDecl{}, fmt.Errorf("%s: workflow block labels %q, want exactly [%q]", filename, found[0].Labels, Workflow)
 	}
 	var w WorkflowDecl
 	if err := found[0].Decode(&w); err != nil {
@@ -274,13 +353,9 @@ func LoadWorkflow(path string) (WorkflowDecl, error) {
 	return w, w.check()
 }
 
-// onlyWorkflowBlocks refuses a file whose top level holds any attribute, or
+// onlyWorkflowBlocks refuses source whose top level holds any attribute, or
 // any block that is not a workflow block.
-func onlyWorkflowBlocks(path string) error {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
+func onlyWorkflowBlocks(src []byte, path string) error {
 	f, diags := hclsyntax.ParseConfig(src, path, hcl.Pos{Line: 1, Column: 1})
 	if diags.HasErrors() {
 		return fmt.Errorf("parse %s: %s", path, diags.Error())
@@ -327,6 +402,18 @@ var (
 
 // blindStep is the step a blind reviewer runs; a workflow needs two of them.
 const blindStep = "review/ai"
+
+// combineStep joins the checks and blind reviews; combineInputs are the
+// steps it must need, every one of them.
+const combineStep = "review/combine"
+
+var combineInputs = map[string]bool{mechanicalStep: true, gatesStep: true, blindStep: true}
+
+// The deterministic check steps; a workflow has exactly one of each.
+const (
+	mechanicalStep = "review/mechanical"
+	gatesStep      = "review/gates"
+)
 
 // knownReviewer reports whether v is one or more reviewer tokens joined by |.
 func knownReviewer(v string) bool {
@@ -407,6 +494,9 @@ func (w WorkflowDecl) check() error {
 			if !seen[n] {
 				errs = append(errs, fmt.Errorf("step %q needs %q, which is not declared before it", s.Name, n))
 			}
+			if needs[n] {
+				errs = append(errs, fmt.Errorf("step %q needs %q twice", s.Name, n))
+			}
 			needs[n] = true
 		}
 		if s.When != "" {
@@ -448,8 +538,37 @@ func (w WorkflowDecl) check() error {
 	if !reviewed {
 		errs = append(errs, errors.New("no step has a reviewer: a blind review needs one"))
 	}
+	// A combine step that leaves out a check or a blind review could
+	// approve on less than the workflow declares, so it must need them all.
+	for _, s := range w.Steps {
+		if s.Uses != combineStep {
+			continue
+		}
+		needs := map[string]bool{}
+		for _, n := range s.Needs {
+			needs[n] = true
+		}
+		for _, o := range w.Steps {
+			if combineInputs[o.Uses] && !needs[o.Name] {
+				errs = append(errs, fmt.Errorf("step %q (%s) does not need %q (%s); a combine step needs every check and blind review", s.Name, combineStep, o.Name, o.Uses))
+			}
+		}
+	}
 	if blind < 2 {
 		errs = append(errs, fmt.Errorf("workflow has %d %s steps, want at least two independent blind reviews", blind, blindStep))
+	}
+	// Without its checks a workflow could approve on the reviewers alone,
+	// with no CI at all.
+	for _, u := range []string{mechanicalStep, gatesStep, combineStep} {
+		n := 0
+		for _, st := range w.Steps {
+			if st.Uses == u {
+				n++
+			}
+		}
+		if n != 1 {
+			errs = append(errs, fmt.Errorf("workflow has %d %s steps, want exactly one", n, u))
+		}
 	}
 	if len(w.Outputs) != 1 {
 		errs = append(errs, fmt.Errorf("workflow has %d outputs, want exactly one", len(w.Outputs)))
