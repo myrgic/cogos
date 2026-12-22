@@ -1,6 +1,6 @@
 # Stage connector contract
 
-What a client can rely on when it takes part in a Stage room through the kernel's MCP connector, whatever interface it has of its own. It describes the code as it is (`internal/engine/mcp_stage_*.go`, `stage_empty_backend.go`). Two tests stand behind it. `stage_connector_two_clients_test.go` runs one room with two clients written to it, so it covers what those clients do and no more. `stage_connector_contract_doc_test.go` checks names only: that the table below is the kernel's tool list, that every name with an underscore still occurs in the stage code, and that the fields a client loops on are still in the answers. No test reads the sentences; where one differs from the code, the code is right.
+What a client can rely on when it takes part in a Stage room through the kernel's MCP connector, whatever interface it has of its own. It describes the code as it is (`internal/engine/mcp_stage_*.go`, `stage_empty_backend.go`). Two tests stand behind it. `stage_connector_two_clients_test.go` runs one room with two clients written to it, so it covers what those clients do and no more; it also requires the fields a client loops on in the answers it got. `stage_connector_contract_doc_test.go` checks names only: that the table below is the kernel's tool list, that every name with an underscore still occurs in the stage code, and that this page names the fields a client loops on. No test reads the sentences; where one differs from the code, the code is right.
 
 ## The whole loop
 
@@ -58,7 +58,16 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 | `/mcp-connector/<key>/mcp` | the key in the path | `link:<id>` |
 | `/mcp` | OAuth bearer token | `client:<client_id>` or `oauth:claude-web` |
 
-A bad key is 403. On `/mcp`, 401 and 403 carry a `WWW-Authenticate` challenge, and 503 with `Retry-After` means the sign-in store is not up yet. An access token lives 1 hour, a refresh token 30 days.
+**The key door.** A key is a share link the owner made for the connector: a live one, on the Stage, for the connector's own actor (`claude-web` unless configured otherwise). The owner gives it to you; no tool makes one. Any other key is 403.
+
+**The OAuth door** takes an access token from this kernel's own sign-in, for this resource, with the scope `mcp:connector`, issued to a **registered client**. Registered are claude.ai's own client and one client per named seat (the owner's agents, the Stage page). That is a fixed list in the code (`serve_stage_ui_oauth_door.go`), and there is no dynamic registration.
+
+- To get a token: the authorization code flow with PKCE (`S256`), from the metadata under `/.well-known/`. The `client_id` is the https address of the client's metadata document, on a host the node allows, and the redirect address has to be both in that document and on the node's own list. The owner approves each sign-in on a paired screen.
+- 401: no token, or one that is unknown, expired, revoked, for another resource, or approved on a screen that is no longer paired. Refresh, or sign in again.
+- 403: a good token without the scope or from a client that is not registered. The sign-in does not check the list, so it can succeed and every call still be 403. Signing in again does not help.
+- Both carry a `WWW-Authenticate` challenge. 503 with `Retry-After` means the sign-in store is not up yet.
+
+An access token lives 1 hour, a refresh token 30 days.
 
 An MCP session belongs to the credential that opened it; another credential cannot use it. It ends after 30 idle minutes (the default) and does not survive a kernel restart: the kernel answers 404 for one it does not know. One credential (a key, or one OAuth sign-in) holds at most 32 live sessions: opening another ends the oldest, which answers 404 from then on. So close a session you are done with, and do not open one per call. On a 404, initialize again and carry on with the same binding and cursor.
 
@@ -118,10 +127,20 @@ Which writes can be repeated safely:
 
 | Run | `done` | `failed` | After a restart |
 |---|---|---|---|
-| a turn, from `post_message` | the kernel has no turn left for that line. The turn may have ended in an error line | never | `unknown run` |
+| a turn, from `post_message` | the kernel has no turn left for that line. The turn may have [ended in an error](#a-turn-that-ended-in-an-error) | never | `unknown run` |
 | a worker, from `delegate_task` | it ended well and its result line is in the room | it ended any other way | still known |
 
-A finished turn may be forgotten from an hour after its post on, and is then an `unknown run`. **Do not pass on `await_run`'s `cursor`**: it is a bare revision, which `stage_sync` does not recognise and takes for a first sync. Read on from the cursor you already had.
+A finished turn is an `unknown run` once it is forgotten: from an hour after its post on, or sooner in a busy room, where each new turn past 200 drops the oldest, finished ones first. **Do not pass on `await_run`'s `cursor`**: it is a bare revision, which `stage_sync` does not recognise and takes for a first sync. Read on from the cursor you already had.
+
+### A turn that ended in an error
+
+`await_run` says `done` for it like for any other. After `done`, read the lines that came after your post:
+
+- a line from `cog` alone: the answer;
+- a line from `sys` whose text starts with `error: `: the turn failed, was cut short or had no reply. The rest of the text says which, for people. If a line from `cog` stands before it, that answer is cut short;
+- neither: the kernel could not write either line. Do not take it for an answer.
+
+No line names the post it answers. A room's turns run one at a time, so while yours is the only one waiting, the lines are yours.
 
 ## Reading
 
@@ -166,10 +185,10 @@ The first two also have `log`, `seq`, `actor` and `hlc`. A `message` is the same
 | Field | |
 |---|---|
 | `id`, `rev` | the line, and the room's revision when it was written or last edited |
-| `from` | who spoke: a seat's name, `cog` for the room's agent, `work` for a worker's report, `stage` for the Stage itself, the owner's name for the owner, `unknown` when the record does not say |
+| `from` | what kind of speaker, see [Who spoke](#who-spoke) |
 | `text` | at most 1500 characters |
 | `ts`, `thread` | Unix seconds, for show; the thread, or null |
-| `origin` | `{kind, label}`, with `actor` and `principal` for a signed-in seat. Only when recorded |
+| `origin` | the client it came through: `{kind, label}`, with `actor` (the seat's name) and `principal` for a registered OAuth client. Absent for `claude-web` |
 | `truncated` | true when `text` was cut. Absent otherwise |
 | `files` | `{id, name, mime, size}` each, with `digest` when `fetch_attachment` can read it, `w` and `h` for a picture. Absent when there are none |
 
@@ -182,6 +201,25 @@ The first two also have `log`, `seq`, `actor` and `hlc`. A `message` is the same
 
 A cursor is refused, never guessed at, when it is malformed, from another room, or ahead of the log. The error says how to start over.
 
+### Who spoke
+
+`from` does not name every seat:
+
+| `from` | Who |
+|---|---|
+| `claude-web` | a key link, or claude.ai's OAuth client |
+| `connector` | any other registered OAuth client. **Which one is only in `origin.actor`** |
+| `cog` | the room's agent |
+| `work` | a worker's report. `origin.actor`, when there, is the seat that started the worker, not the speaker |
+| `sys` | the kernel, about a turn: a text that starts with `error: ` is [a turn that ended in an error](#a-turn-that-ended-in-an-error) |
+| `stage` | the Stage itself |
+| one fixed name | the room's owner. It is a constant in the code, whatever the owner is called |
+| `unknown` | the record does not say |
+
+So show `origin.actor` when `from` is `connector`, and `from` otherwise. Imported lines may have other names.
+
+A card is the same: its `author` and its `by.role` are `claude-web` or `connector`, and the card's `origin.actor` names the seat behind `connector`. `read_board` gives `by` and `origin` only with an `item_id`; the event that created the card has them too. All three are about who added the card. Who changed it later is not shown.
+
 ### stage_sync
 
 `stage_sync(binding_id, cursor, limit, kinds)` returns `{cursor, summary, inbox, board_changed, work, front_busy, front_turn_age_s, more, older, kinds}`, and `board` when it changed since this binding last got it or when no cursor was given. `limit` is 20, at most 50. `kinds: "final"` leaves out progress lines and says how many under `filtered`.
@@ -192,9 +230,9 @@ With the cursor of your last call you get the lines that are new or edited since
 do { r = stage_sync(cursor); show(r.inbox); cursor = r.cursor } while (r.more)
 ```
 
-Without a cursor it is a first sync: the newest `limit` lines, a cursor at the end of the room, `more` false, and `older: true` when there are earlier lines. `stage_sync` cannot go back to those; `room_events` from `""` can. `older` is always false when you pass a cursor.
+Without a cursor it is a first sync: the newest `limit` lines, a cursor at the end of the room, `more` false, and `older: true` when there are earlier lines. `stage_sync` cannot go back to those; `room_events` from `""` can. `older` is always false when you pass a cursor it can read.
 
-A cursor it cannot read is **not** refused: it is a first sync, and you get the newest lines again. Pass back only `cursor` from your last `stage_sync`.
+A cursor it cannot read is **not** refused: it is a first sync, and you get the newest lines again, with `older` as in any first sync. Pass back only `cursor` from your last `stage_sync`.
 
 The board here is a summary: 20 cards, titles cut at 120 characters. `read_board` has the rest.
 
@@ -206,8 +244,8 @@ A line longer than 1500 characters is cut in `stage_sync` and `room_events` and 
 
 `read_board` takes `item_id`, or `section` with `limit` (at most 50) and `offset`.
 
-- A page is `{board_rev, counts, total, count, offset, more, items}`. Text is cut at 1500 characters, and `by` is left out.
-- With `item_id` it is `{board_rev, item}`, with every field in full, `by` included.
+- A page is `{board_rev, counts, total, count, offset, more, items}`. Text is cut at 1500 characters, and `by` and `origin` are left out.
+- With `item_id` it is `{board_rev, item}`, with every field in full, `by` and `origin` included.
 
 `write_board` changes one card, one field at a time:
 
@@ -250,7 +288,9 @@ Pass a result's `uri` or `path` to `read_cogdoc`. Any seat may read memory docum
 
 `delegate_task(binding_id, task, title, model, request_id)` starts a worker and returns `{run_id, card_id, state, title, model, created}`. `model` is `haiku` (default), `sonnet` or `opus`. Send a fresh `request_id` per task: the same one again returns the run it started, whatever its state, and with a different task, title or model it is refused and starts nothing. It counts per seat and room.
 
-The result comes to the room for everyone: a line from `work` with the state and the first 800 characters of the report, and the card's new state. It wakes nobody.
+`task` is at most 64 KiB and must not start with `/` or `!`, which read as commands. `title` is at most 120 characters with no control characters; without one, the card gets the task's first line. `request_id` is at most 200 characters, and the `reason` of `stop_work` 500. Past a limit the call is refused, not cut to fit.
+
+The result comes to the room for everyone: a line from `work` with the state and the first 800 characters of the report, and the card's new state. It wakes nobody. The card's state is not always the run's: a `failed` run's card is `blocked`, and a `lost` one's (the kernel stopped under it) is `stalled`. `done` and `killed` are the same on both.
 
 | | |
 |---|---|
@@ -270,7 +310,7 @@ Caps: 6 runs at a time in a room, 20 starts an hour per seat.
 
 ## Refusals
 
-A refusal is `{error, retryable}`, plus `rooms` or `board_rev` where they help. `retryable: true` means that the same call may work later (for `write_board`, with the new `board_rev`); `false` means change something first. The words of `error` are for people. An argument of the wrong type, or a missing required one, is an MCP error result (`validating "arguments"`), which is a mistake in the client and comes before all the checks below.
+A refusal is `{error, retryable}`, plus `rooms` or `board_rev` where they help. `retryable: true` means that the same call may work later (for `write_board`, with the new `board_rev`); `false` means change something first. The words of `error` are for people. An argument of the wrong type, or a missing required one, is an MCP error result (`validating "arguments"`), which is a mistake in the client and comes before all the checks below. One exception: `stop_work` without a `run_id` is an ordinary refusal.
 
 Checks on a write run in this order, so an early refusal says nothing about the later ones:
 
@@ -310,8 +350,8 @@ A call refused before step 8 does not count toward the rate. Neither does one an
 - **That silence means finished.** Do not infer completion from an idle room; ask `await_run`, or look for the line.
 - **An order across logs.** Within a log, `seq` is the order. Between logs, the order of events in a page is the order they were stored on this node. Fold by `(log, seq)`; use `ts` only to show lines.
 - **That a binding is an identity.** It says which room, for one seat. Who acts is decided by the credential on every call. Several clients may share a seat, and one person may have several.
-- **That a name is a client.** `claude-web` in `by`, in presence and in the rate budget may be many.
-- **That `actor` is the speaker.** It is the room member the kernel recorded the event under, for example `person:<owner>`, and that is the room's owner for whatever a client, the agent or a worker writes. A message's `from` says who spoke.
+- **That a name is a client.** `claude-web` in `from`, in `by`, in presence and in the rate budget may be many, and `connector` may be any registered client but claude.ai's.
+- **That an event's `actor` is the speaker.** It is the room member the kernel recorded the event under, for example `person:<owner>`, and that is the room's owner for whatever a client, the agent or a worker writes. [Who spoke](#who-spoke) is in the message.
 - **That your write is the next event.** Others write at the same time.
 - **That a mistake was refused.** Most tools ignore an unknown argument, and `stage_sync` takes a cursor it cannot read for a first sync.
 - **That a missing card was removed by an event.** Nothing says so; read the board.

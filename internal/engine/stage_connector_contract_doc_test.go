@@ -90,26 +90,34 @@ func TestStageContractDoc_NamesExist(t *testing.T) {
 	}
 }
 
-// contractLoopFields is what a client steers by, by the file that answers
-// with it: how it pages, resumes, folds and retries. Most are one word, which
-// the snake_case scan above cannot tell from prose.
+// contractLoopFields is what a client steers by, by the tool that answers with
+// it: how it pages, resumes, folds and retries. A field inside another has its
+// path. The two-client test requires each of them in a real answer. Left out is
+// `gaps`, which only a damaged log has (TestStageRoomEvents_SaysWhereALogIsBroken).
 var contractLoopFields = map[string][]string{
-	"mcp_stage_events.go": {"cursor", "events", "more", "gaps", "log", "seq", "kind", "actor", "hlc", "withheld",
-		"message", "item", "op", "fields", "superseded", "truncated"},
-	"mcp_stage_sync.go": {"cursor", "inbox", "more", "older", "filtered", "board_changed", "board",
-		"id", "rev", "from", "text", "ts", "thread", "origin", "truncated", "files", "digest"},
-	"mcp_stage_board.go":         {"board_rev", "items", "item", "more", "offset", "item_id", "written", "retryable"},
-	"mcp_stage_post.go":          {"error", "retryable", "message_id", "run_id", "state", "cursor"},
-	"mcp_stage_work.go":          {"runs", "more", "next_offset", "created", "report_at"},
-	"mcp_stage_file_transfer.go": {"next_offset", "more", "encoding", "content"},
-	"mcp_stage_files.go":         {"files", "offset", "more"},
-	"mcp_stage_rooms.go":         {"rooms", "offset", "more", "total"},
+	"list_rooms":  {"rooms.id", "total", "offset", "more"},
+	"attach_room": {"binding_id", "room_id", "error", "retryable", "rooms.id"},
+	"room_events": {"cursor", "more", "events.log", "events.seq", "events.kind", "events.actor", "events.hlc", "events.withheld",
+		"events.message.id", "events.message.rev", "events.message.from", "events.message.origin.actor", "events.message.text",
+		"events.message.truncated", "events.message.files.digest",
+		"events.item.id", "events.item.op", "events.item.fields", "events.item.superseded"},
+	"stage_sync": {"cursor", "more", "older", "filtered", "board_changed", "board",
+		"inbox.id", "inbox.rev", "inbox.from", "inbox.origin.actor", "inbox.text", "inbox.ts", "inbox.thread", "inbox.truncated", "inbox.files.digest"},
+	"read_board":       {"board_rev", "items.id", "offset", "more", "item.id", "item.author", "item.by.role", "item.origin.actor"},
+	"write_board":      {"item_id", "board_rev", "written", "error", "retryable"},
+	"post_message":     {"message_id", "run_id"},
+	"await_run":        {"state", "cursor"},
+	"delegate_task":    {"run_id", "card_id", "created"},
+	"list_runs":        {"runs.run_id", "runs.state", "runs.mine", "more"},
+	"read_work_brief":  {"content", "next_offset", "report_at"},
+	"upload_file":      {"digest"},
+	"fetch_attachment": {"content", "encoding", "next_offset", "more"},
+	"list_files":       {"files.digest", "offset", "more"},
+	"fetch_message":    {"text"},
 }
 
-// TestStageContractDoc_LoopFields: each field a client loops on is named in
-// the contract and is still a key of the answers written in that file
-// (`{"more", more}`), not merely a word in it. The names only: what a field
-// means is for the two-client test and the tools' own tests.
+// TestStageContractDoc_LoopFields: the contract names each field that a client
+// loops on. That the tools answer with it is the two-client test's to show.
 func TestStageContractDoc_LoopFields(t *testing.T) {
 	raw, err := os.ReadFile(stageContractDoc)
 	if err != nil {
@@ -121,17 +129,12 @@ func TestStageContractDoc_LoopFields(t *testing.T) {
 			named[word] = true
 		}
 	}
-	for _, file := range slices.Sorted(maps.Keys(contractLoopFields)) {
-		code, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, f := range contractLoopFields[file] {
-			if !strings.Contains(string(code), `{"`+f+`", `) {
-				t.Errorf("%s answers with no field `%s`, which the contract has clients loop on", file, f)
-			}
-			if !named[f] {
-				t.Errorf("the contract does not name `%s` (%s)", f, file)
+	for _, tool := range slices.Sorted(maps.Keys(contractLoopFields)) {
+		for _, path := range contractLoopFields[tool] {
+			for f := range strings.SplitSeq(path, ".") {
+				if !named[f] {
+					t.Errorf("the contract does not name `%s` (%s of %s)", f, path, tool)
+				}
 			}
 		}
 	}

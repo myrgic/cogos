@@ -5,8 +5,10 @@
 // The kernel is a real one (NewServer and Serve on an on-disk workspace, the
 // fake ACP agent as its Hermes). Client A comes in by the key door,
 // /mcp-connector/<key>/mcp; client B by the OAuth door, /mcp, with a token it
-// signed in for. Each keeps only what a client can: its credential, its
-// binding, its room_events cursor and what it folded from the events.
+// signed in for as a registered client of another name, so that every line and
+// card shows which of the two it is from. Each keeps only what a client can:
+// its credential, its binding, its room_events cursor and what it folded from
+// the events.
 //
 // The source of truth is the `rooms` ledger bucket, read here from its file
 // and not through the kernel. Nothing sleeps: a client waits in a held
@@ -41,6 +43,22 @@ import (
 
 const twoClientsKey = "tctctctctctctctctctctctctctctctc"
 
+// Who a line is from, as signature shows it. Written out here, not taken from
+// the kernel's tables: these are what the contract promises.
+const (
+	fromA      = "claude-web"
+	fromB      = "connector (cog-duet)"
+	fromAgent  = "cog"
+	fromWorker = "work (cog-duet)" // of a worker that client B started
+)
+
+// followWaitS is how long a client waits for the next event before it gives up
+// on what it is waiting for. What it waits for takes milliseconds.
+const followWaitS = 10.0
+
+// twoClientsRoom is the room that install makes and both clients work in.
+const twoClientsRoom = "aaaa01"
+
 // twoClientsKernel is one kernel process's worth of server on a workspace.
 type twoClientsKernel struct {
 	*oauthDoorEnv
@@ -69,8 +87,7 @@ func bootTwoClientsKernel(t *testing.T, root string, first bool) *twoClientsKern
 	st := s.asState()
 	st.pollWait = testPollWaitFast
 	st.notify = nil
-	k.hosts["claude.ai"] = newFakeCIMDHostNamed(t, "claude.ai", stageOAuthClaudeAIClient, doorClaudeCB)
-	k.wireHosts(st.cimd)
+	k.wireHosts(st.cimd) // none: client B's document is the kernel's own
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -92,17 +109,18 @@ func bootTwoClientsKernel(t *testing.T, root string, first bool) *twoClientsKern
 }
 
 // install is the owner's one-time set-up: the kernel owns the Stage's writes,
-// a room map exists, one screen is paired and one connector key is minted.
+// a room that every seat may see is on the map, one screen is paired and one
+// connector key is minted.
 func (k *twoClientsKernel) install(root, device string) {
 	k.t.Helper()
 	if _, err := k.s.stageOwnership.Set(StageWritesSubject, StageOwnerKernel, 0, "test", "set-up"); err != nil {
 		k.t.Fatal(err)
 	}
-	old, _, err := k.s.roomBoard.CreateRoom("aaaa01", "Older room", RoomCaller{Actor: oauthActor})
+	shared, _, err := k.s.roomBoard.CreateRoom(twoClientsRoom, "Shared room", RoomCaller{Actor: oauthActor})
 	if err != nil {
 		k.t.Fatal(err)
 	}
-	if err := k.s.StageRoomMap().WriteWithAccess(testAttemptA, map[string]string{"aaaa01": old}, map[string]StageRoomAccess{"aaaa01": {}}, "test"); err != nil {
+	if err := k.s.StageRoomMap().WriteWithAccess(testAttemptA, map[string]string{twoClientsRoom: shared}, map[string]StageRoomAccess{twoClientsRoom: {}}, "test"); err != nil {
 		k.t.Fatal(err)
 	}
 	for _, in := range []ShareLinkImport{
@@ -139,6 +157,37 @@ type roomClient struct {
 	sess               *mcp.ClientSession
 	binding, cursor    string
 	view               *roomView
+	seen               *answerFields // what the tools answered with, both clients'
+}
+
+// answerFields is the fields each tool has answered with, by path: "more",
+// "events.item.op". An element of a list has the path of the list.
+type answerFields struct {
+	mu   sync.Mutex
+	tool map[string]map[string]bool
+}
+
+func (f *answerFields) add(tool string, answer map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tool[tool] == nil {
+		f.tool[tool] = map[string]bool{}
+	}
+	var walk func(prefix string, v any)
+	walk = func(prefix string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for name, val := range v {
+				f.tool[tool][prefix+name] = true
+				walk(prefix+name+".", val)
+			}
+		case []any:
+			for _, e := range v {
+				walk(prefix, e)
+			}
+		}
+	}
+	walk("", answer)
 }
 
 // connect opens a fresh MCP session with the client's own credential.
@@ -167,6 +216,7 @@ func (c *roomClient) try(tool string, args map[string]any) (map[string]any, erro
 	if text := probeResultText(res); res.IsError || json.Unmarshal([]byte(text), &out) != nil {
 		return nil, fmt.Errorf("%s: %s = %s", c.name, tool, text)
 	}
+	c.seen.add(tool, out)
 	return out, nil
 }
 
@@ -189,29 +239,29 @@ func (c *roomClient) must(t *testing.T, tool string, args map[string]any) map[st
 }
 
 // page reads one page of events after the cursor into the view.
-func (c *roomClient) page(limit int, waitS float64) (more bool, err error) {
+func (c *roomClient) page(limit int, waitS float64) (events int, more bool, err error) {
 	out, err := c.call("room_events", map[string]any{"cursor": c.cursor, "limit": limit, "wait_s": waitS})
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if out["gaps"] != nil {
-		return false, fmt.Errorf("%s: the log has gaps: %v", c.name, out["gaps"])
+		return 0, false, fmt.Errorf("%s: the log has gaps: %v", c.name, out["gaps"])
 	}
-	stale := false
-	for _, e := range out["events"].([]any) {
+	page, stale := out["events"].([]any), false
+	for _, e := range page {
 		short, err := c.view.apply(e.(map[string]any), c.fullText)
 		if err != nil {
-			return false, fmt.Errorf("%s: %w", c.name, err)
+			return 0, false, fmt.Errorf("%s: %w", c.name, err)
 		}
 		stale = stale || short
 	}
 	c.cursor = out["cursor"].(string)
 	if stale {
 		if err := c.readBoard(); err != nil {
-			return false, err
+			return 0, false, err
 		}
 	}
-	return out["more"].(bool), nil
+	return len(page), out["more"].(bool), nil
 }
 
 // fullText reads a line whose text the event cut short.
@@ -242,6 +292,11 @@ func (c *roomClient) readBoard() error {
 			}
 			card := one["item"].(map[string]any)
 			delete(card, "id")
+			for _, name := range []string{"section", "state", "text", "author"} {
+				if onPage := it.(map[string]any)[name]; onPage != card[name] {
+					return fmt.Errorf("%s: card %s has %s %v on its page of read_board, and %v by id", c.name, id, name, onPage, card[name])
+				}
+			}
 			cards[id] = card
 		}
 		more, offset = out["more"].(bool), offset+len(items)
@@ -266,19 +321,28 @@ func (c *roomClient) board(t *testing.T) map[string]map[string]any {
 func (c *roomClient) heldPage(limit int, sent func()) error {
 	traced := *c
 	traced.ctx = httptrace.WithClientTrace(c.ctx, &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { sent() }})
-	_, err := traced.page(limit, stageEventsWaitMaxS)
+	_, _, err := traced.page(limit, stageEventsWaitMaxS)
 	c.cursor = traced.cursor
 	return err
 }
 
-// follow holds reads open until the view satisfies done.
-func (c *roomClient) follow(limit int, done func(*roomView) bool) error {
-	for !done(c.view) {
-		if _, err := c.page(limit, stageEventsWaitMaxS); err != nil {
+// follow holds reads open until the view lacks nothing. Once the room has been
+// silent for a whole wait, it gives up and says what is missing.
+func (c *roomClient) follow(limit int, lacks func(*roomView) []string) error {
+	for {
+		missing := lacks(c.view)
+		if len(missing) == 0 {
+			return nil
+		}
+		events, _, err := c.page(limit, followWaitS)
+		if err != nil {
 			return err
 		}
+		if events == 0 {
+			return fmt.Errorf("%s: nothing new for %vs, and it has no %q; it has%s",
+				c.name, followWaitS, missing, listed(c.view.transcript()))
+		}
 	}
-	return nil
 }
 
 // catchUp reads until nothing is left, without waiting.
@@ -286,10 +350,27 @@ func (c *roomClient) catchUp(t *testing.T, limit int) {
 	t.Helper()
 	for more := true; more; {
 		var err error
-		if more, err = c.page(limit, 0); err != nil {
+		if _, more, err = c.page(limit, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
+}
+
+// sync reads the room with stage_sync from cursor to the end, a page of limit
+// at a time, into a view of its own: its lines only.
+func (c *roomClient) sync(t *testing.T, cursor any, limit int) *roomView {
+	t.Helper()
+	v := newRoomView()
+	for more := true; more; {
+		out := c.must(t, "stage_sync", map[string]any{"cursor": cursor, "limit": limit})
+		for _, m := range out["inbox"].([]any) {
+			if err := v.line(m.(map[string]any), c.fullText); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cursor, more = out["cursor"], out["more"].(bool)
+	}
+	return v
 }
 
 // post posts text and returns the message id and the run id ("" for none).
@@ -305,14 +386,8 @@ func (c *roomClient) post(text, turn string) (mid, run string, err error) {
 
 func (c *roomClient) awaitDone(t *testing.T, run string) {
 	t.Helper()
-	for {
-		switch out := c.must(t, "await_run", map[string]any{"run_id": run, "timeout_s": 30}); out["state"] {
-		case "done":
-			return
-		case "running":
-		default:
-			t.Fatalf("%s: run %s = %v", c.name, run, out)
-		}
+	if out := c.must(t, "await_run", map[string]any{"run_id": run, "timeout_s": 30}); out["state"] != "done" {
+		t.Fatalf("%s: run %s = %v; the room has%s", c.name, run, out, listed(c.sync(t, "", 50).transcript()))
 	}
 }
 
@@ -343,10 +418,16 @@ type roomView struct {
 	Cards    map[string]map[string]any
 	Files    map[string]map[string]any // by digest
 	At       []string                  // every position taken, in order
+
+	// shown is what each event about a card showed of it: the names of its
+	// fields, and "superseded" if it said so. It is not the room's state: it
+	// depends on when the event was read.
+	shown map[string][]string
 }
 
 func newRoomView() *roomView {
-	return &roomView{Messages: map[string]map[string]any{}, Cards: map[string]map[string]any{}, Files: map[string]map[string]any{}}
+	return &roomView{Messages: map[string]map[string]any{}, Cards: map[string]map[string]any{}, Files: map[string]map[string]any{},
+		shown: map[string][]string{}}
 }
 
 func roomPosition(log string, seq uint64) string { return fmt.Sprintf("%s/%d", log, seq) }
@@ -363,14 +444,7 @@ func (v *roomView) apply(e map[string]any, fullText func(id string) (string, err
 		return true, nil
 	}
 	if msg, ok := e["message"].(map[string]any); ok {
-		id, text := msg["id"].(string), msg["text"].(string)
-		if msg["truncated"] == true {
-			if text, err = fullText(id); err != nil {
-				return false, err
-			}
-		}
-		v.message(id, text, msg["from"], msg["ts"], msg["rev"], msg["files"])
-		return false, nil
+		return false, v.line(msg, fullText)
 	}
 	item := e["item"].(map[string]any)
 	id, fields := item["id"].(string), item["fields"].(map[string]any)
@@ -382,19 +456,63 @@ func (v *roomView) apply(e map[string]any, fullText func(id string) (string, err
 			return false, fmt.Errorf("event %s: %w", at, err)
 		}
 	}
+	v.shown[at] = slices.Sorted(maps.Keys(fields))
+	if item["superseded"] == true {
+		v.shown[at] = append(v.shown[at], "superseded")
+	}
 	return item["op"] == "append" || item["truncated"] == true, nil
 }
 
-func (v *roomView) message(id, text string, from, ts, rev, files any) {
+// line takes one line as room_events and stage_sync show it.
+func (v *roomView) line(msg map[string]any, fullText func(id string) (string, error)) (err error) {
+	id, text := msg["id"].(string), msg["text"].(string)
+	if msg["truncated"] == true {
+		if text, err = fullText(id); err != nil {
+			return err
+		}
+	}
+	v.message(id, text, msg["from"], msg["origin"], msg["ts"], msg["rev"], msg["files"])
+	return nil
+}
+
+func (v *roomView) message(id, text string, from, origin, ts, rev, files any) {
 	if _, known := v.Messages[id]; !known {
 		v.Order = append(v.Order, id)
 	}
-	v.Messages[id] = map[string]any{"text": text, "from": from, "ts": ts, "rev": rev}
+	v.Messages[id] = map[string]any{"text": text, "from": from, "origin": origin, "ts": ts, "rev": rev}
 	list, _ := files.([]any)
 	for _, f := range list {
 		f := f.(map[string]any)
 		v.Files[f["digest"].(string)] = map[string]any{"name": f["name"], "mime": f["mime"], "size": f["size"]}
 	}
+}
+
+// transcript is the lines in order, each as "<signature>: <text>".
+func (v *roomView) transcript() []string {
+	out := make([]string, len(v.Order))
+	for i, id := range v.Order {
+		out[i] = signature(v.Messages[id]) + ": " + v.Messages[id]["text"].(string)
+	}
+	return out
+}
+
+// listed is lines for a failure message, one to a row and none of them long.
+func listed(lines []string) string {
+	var b strings.Builder
+	for _, line := range lines {
+		fmt.Fprintf(&b, "\n  %.150q", line)
+	}
+	return b.String()
+}
+
+// signature is who a line is from, by the contract: `from`, and the seat that
+// `origin` names where there is one.
+func signature(m map[string]any) string {
+	from := fmt.Sprint(m["from"])
+	if origin, _ := m["origin"].(map[string]any); origin["actor"] != nil {
+		from += fmt.Sprintf(" (%v)", origin["actor"])
+	}
+	return from
 }
 
 // field sets one field of a card; nil clears it.
@@ -411,17 +529,18 @@ func (v *roomView) field(id, name string, val any) error {
 	return nil
 }
 
-func (v *roomView) find(match func(id string, m map[string]any) bool) string {
-	for _, id := range v.Order {
-		if match(id, v.Messages[id]) {
-			return id
+// lacksLines is a follow condition: those of want, transcript lines, that the
+// view does not have.
+func lacksLines(want ...string) func(*roomView) []string {
+	return func(v *roomView) (missing []string) {
+		have := v.transcript()
+		for _, line := range want {
+			if !slices.Contains(have, line) {
+				missing = append(missing, line)
+			}
 		}
+		return missing
 	}
-	return ""
-}
-
-func (v *roomView) hasText(text string) bool {
-	return v.find(func(_ string, m map[string]any) bool { return m["text"] == text }) != ""
 }
 
 // has reports whether every message id is in the view.
@@ -441,20 +560,23 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 	defer f.Close()
 	v, kernelRoom := newRoomView(), ""
 	public := map[string]string{} // a card's id in the log: its id on the board
-	field := func(card, name string, val any) {
+	type write struct{ at, card, name string }
+	var writes []write // of a card's fields, in order
+	field := func(at, card, name string, val any) {
 		switch name {
 		case "stage_author":
 			name = "author"
-		case "by": // stored as JSON text
-			var by any
-			if err := json.Unmarshal([]byte(val.(string)), &by); err != nil {
+		case "by", "origin": // stored as JSON text
+			var obj any
+			if err := json.Unmarshal([]byte(val.(string)), &obj); err != nil {
 				t.Fatal(err)
 			}
-			val = by
+			val = obj
 		}
 		if err := v.field(public[card], name, val); err != nil {
 			t.Fatalf("the ledger sets a %v", err)
 		}
+		writes = append(writes, write{at, public[card], name})
 	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, ledgerLineMaxBytes)
@@ -482,7 +604,8 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 			continue
 		}
 		e, body := d.Entry, d.Entry.Body
-		v.At = append(v.At, roomPosition(e.Log, e.Seq))
+		at := roomPosition(e.Log, e.Seq)
+		v.At = append(v.At, at)
 		switch room.Kind(e.Kind) {
 		case room.KindLine:
 			id, ok := body["mid"].(string) // posted by a person or a seat
@@ -493,7 +616,13 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 			if from == nil {
 				from = body["by"]
 			}
-			v.message(id, body["text"].(string), from, body["ts"], body["rev"], body["files"])
+			var origin any // as the tools show it: without the client's id
+			if o, ok := body["origin"].(map[string]any); ok {
+				o = maps.Clone(o)
+				delete(o, "client_id")
+				origin = o
+			}
+			v.message(id, body["text"].(string), from, origin, body["ts"], body["rev"], body["files"])
 		case room.KindItemCreate:
 			card := body["id"].(string)
 			var ok bool
@@ -503,11 +632,11 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 			v.Cards[public[card]] = map[string]any{}
 			for name, val := range body {
 				if name != "id" && name != "stage_id" {
-					field(card, name, val)
+					field(at, card, name, val)
 				}
 			}
 		case room.KindItemSet:
-			field(body["item"].(string), body["field"].(string), body["value"])
+			field(at, body["item"].(string), body["field"].(string), body["value"])
 		case room.KindItemArchive:
 			delete(v.Cards, public[body["item"].(string)])
 		case room.KindGenesis:
@@ -518,6 +647,28 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 	if err := sc.Err(); err != nil || kernelRoom == "" {
 		t.Fatalf("room %s in the rooms ledger: found=%v err=%v", roomID, kernelRoom != "", err)
 	}
+	// What a replay from "" shows of the cards still on the board: each value
+	// where it was last written, and a flag where one was replaced later.
+	last, replaced := map[[2]string]string{}, map[string]bool{}
+	for _, w := range writes {
+		last[[2]string{w.card, w.name}] = w.at
+	}
+	for _, w := range writes {
+		if v.Cards[w.card] == nil {
+			continue
+		}
+		if last[[2]string{w.card, w.name}] == w.at {
+			v.shown[w.at] = append(v.shown[w.at], w.name)
+		} else {
+			replaced[w.at] = true
+		}
+	}
+	for _, names := range v.shown {
+		slices.Sort(names)
+	}
+	for at := range replaced {
+		v.shown[at] = append(v.shown[at], "superseded")
+	}
 	return v
 }
 
@@ -526,6 +677,9 @@ func sameView(t *testing.T, what string, got, want *roomView) {
 	t.Helper()
 	g, w := reflect.ValueOf(*got), reflect.ValueOf(*want)
 	for i := range g.NumField() {
+		if !g.Type().Field(i).IsExported() {
+			continue
+		}
 		a, _ := json.Marshal(g.Field(i).Interface())
 		b, _ := json.Marshal(w.Field(i).Interface())
 		if string(a) != string(b) {
@@ -545,17 +699,40 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	a := &roomClient{name: "client A", path: "/mcp-connector/" + twoClientsKey + "/mcp", ctx: ctx, view: newRoomView()}
-	b := &roomClient{name: "client B", path: "/mcp", ctx: ctx, view: newRoomView(),
-		bearer: k.signIn(stageOAuthClaudeAIClient, doorClaudeCB, testVerifier).AccessToken}
+	seen := &answerFields{tool: map[string]map[string]bool{}}
+	a := &roomClient{name: "client A", path: "/mcp-connector/" + twoClientsKey + "/mcp", ctx: ctx, view: newRoomView(), seen: seen}
+	b := &roomClient{name: "client B", path: "/mcp", ctx: ctx, view: newRoomView(), seen: seen,
+		bearer: k.signIn(stageOAuthDuetClient, doorClaudeCB, testVerifier).AccessToken}
 	a.connect(t, k)
 	b.connect(t, k)
 
-	// A creates the room and both attach; the bindings are two seats'.
-	roomID := a.must(t, "create_room", map[string]any{"title": "Two clients"})["room_id"].(string)
+	// A room that A creates is A's alone: B neither sees it nor gets in.
+	const roomID = twoClientsRoom
+	private := a.must(t, "create_room", map[string]any{"title": "A's own room"})["room_id"].(string)
+	for c, want := range map[*roomClient][]string{a: {roomID, private}, b: {roomID}} {
+		var got []string
+		for _, r := range c.must(t, "list_rooms", map[string]any{})["rooms"].([]any) {
+			got = append(got, r.(map[string]any)["id"].(string))
+		}
+		if slices.Sort(got); !slices.Equal(got, slices.Sorted(slices.Values(want))) {
+			t.Fatalf("%s sees the rooms %v, want %v", c.name, got, want)
+		}
+	}
+	if out, err := b.try("attach_room", map[string]any{"room": private}); err != nil || out["error"] == nil || out["binding_id"] != nil {
+		t.Fatalf("B attached to A's private room: %v, %v", out, err)
+	}
+
+	// Both attach to the shared room; the bindings are two seats'.
 	for _, c := range []*roomClient{a, b} {
 		c.binding = c.must(t, "attach_room", map[string]any{"room": roomID})["binding_id"].(string)
 		c.catchUp(t, 50)
+	}
+	var attached []string
+	for _, s := range b.must(t, "read_presence", map[string]any{})["attached"].([]any) {
+		attached = append(attached, s.(map[string]any)["seat"].(string))
+	}
+	if !slices.Equal(attached, []string{"claude-web", "cog-duet"}) {
+		t.Errorf("the attached seats are %v", attached)
 	}
 	stolen := *b
 	stolen.binding = a.binding
@@ -563,21 +740,47 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		t.Fatalf("A's binding in B's hands = %v, %v", out, err)
 	}
 
+	// said is every line the room should hold, in order and each once, as
+	// transcript shows it. says requires that of any view of the room. An answer
+	// is the agent's echo of a prompt that is not this test's to spell out: it
+	// stands as the question it holds.
+	var said []string
+	answerTo := func(question string) string { return fromAgent + ": an answer to: " + question }
+	answers := func(line, question string) bool {
+		return strings.HasPrefix(line, fromAgent+": ") && strings.Contains(line, question)
+	}
+	says := func(who string, v *roomView, want []string) {
+		t.Helper()
+		got := v.transcript()
+		for i, line := range got {
+			if i >= len(want) {
+				break
+			}
+			if question, ok := strings.CutPrefix(want[i], answerTo("")); ok && answers(line, question) {
+				got[i] = want[i]
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s has the lines%s\nwant%s", who, listed(got), listed(want))
+		}
+	}
+
 	// A posts and the agent answers. B is in a held read from before the post,
 	// and it is the post that ends it, not the end of the hold.
 	const question = "how many of us are here?"
-	answer := func(v *roomView) string {
-		return v.find(func(_ string, m map[string]any) bool {
-			return m["text"] != question && strings.Contains(m["text"].(string), question)
-		})
-	}
 	const hold = time.Duration(stageEventsWaitMaxS * float64(time.Second))
 	holding, held := make(chan struct{}), make(chan error, 1)
 	var woken time.Time
 	go func() {
 		err := b.heldPage(50, sync.OnceFunc(func() { close(holding) }))
 		if woken = time.Now(); err == nil {
-			err = b.follow(50, func(v *roomView) bool { return v.hasText(question) && answer(v) != "" })
+			err = b.follow(50, func(v *roomView) []string {
+				missing := lacksLines(fromA + ": " + question)(v)
+				if !slices.ContainsFunc(v.transcript(), func(line string) bool { return answers(line, question) }) {
+					missing = append(missing, answerTo(question))
+				}
+				return missing
+			})
 		}
 		held <- err
 	}()
@@ -598,15 +801,16 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	if took := woken.Sub(posting); took > hold/2 {
 		t.Fatalf("B's held read ended %v after the post, so the post did not wake it (it holds for %v)", took, hold)
 	}
-	a.catchUp(t, 50) // done means that the answer is in the room
-	if !a.view.has(asked) || answer(a.view) == "" || answer(a.view) != answer(b.view) {
-		t.Fatalf("after done, A has %v, B has %v", a.view.Messages, b.view.Messages)
-	}
-	// Both doors' seats are called claude-web, and the agent cog.
+	said = append(said, fromA+": "+question, answerTo(question))
 	for _, c := range []*roomClient{a, b} {
-		if q, r := c.view.Messages[asked]["from"], c.view.Messages[answer(c.view)]["from"]; q != "claude-web" || r != "cog" {
-			t.Errorf("%s has the question from %v and the answer from %v", c.name, q, r)
+		c.catchUp(t, 50) // done means that the answer is in the room
+		says(c.name, c.view, said)
+		if !c.view.has(asked) {
+			t.Errorf("%s has no line %s, which is A's post", c.name, asked)
 		}
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 
 	// Both write the board from the same revision: one is refused as stale
@@ -655,7 +859,7 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 					t.Errorf("%s: %s has the card of %s: %v, want %v", when, place, owner, ok, fields != nil)
 				} else {
 					for name, val := range fields {
-						if card[name] != val {
+						if !reflect.DeepEqual(card[name], val) {
 							t.Errorf("%s: in %s the card of %s has %s %v, want %v", when, place, owner, name, card[name], val)
 						}
 					}
@@ -682,9 +886,13 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	for _, c := range []*roomClient{a, b} {
 		c.catchUp(t, 50)
 	}
+	// A card keeps the name of whoever added it, whoever changes it. For B's
+	// that is its door, and the seat is in the card's origin.
+	byA, byB := map[string]any{"role": "claude-web"}, map[string]any{"role": "connector"}
+	originB := map[string]any{"kind": "oauth-client", "client_id": stageOAuthDuetClient, "label": doorHost, "actor": "cog-duet", "principal": oauthActor}
 	edited := map[string]map[string]any{
-		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued"},
-		b.name: {"section": "tasks", "text": "card of client B", "state": "done"},
+		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued", "author": "claude-web", "by": byA, "origin": nil},
+		b.name: {"section": "tasks", "text": "card of client B", "state": "done", "author": "connector", "by": byB, "origin": originB},
 	}
 	boardShows("after the edits", edited)
 
@@ -711,8 +919,15 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	if !strings.HasSuffix(digest, hex.EncodeToString(sum[:])) {
 		t.Fatalf("upload digest = %s", digest)
 	}
-	if err := b.follow(50, func(v *roomView) bool { return v.Files[digest] != nil }); err != nil {
+	said = append(said, fromA+": uploaded shared.bin")
+	if err := b.follow(50, lacksLines(said[len(said)-1])); err != nil {
 		t.Fatal(err)
+	}
+	if f := b.view.Files[digest]; f["name"] != "shared.bin" || f["size"] != float64(len(content)) {
+		t.Fatalf("B was told of the file as %v", b.view.Files)
+	}
+	if out := b.must(t, "list_files", map[string]any{}); len(out["files"].([]any)) != 1 || out["files"].([]any)[0].(map[string]any)["digest"] != digest {
+		t.Errorf("B lists the files %v, want one, %s", out["files"], digest)
 	}
 	var fetched []byte
 	for more := true; more; {
@@ -729,29 +944,44 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 
 	// B delegates; the report reaches A as a line, and the card is closed.
 	task := b.must(t, "delegate_task", map[string]any{"task": "count the lines", "title": "count lines"})
-	b.awaitDone(t, task["run_id"].(string))
-	report := func(v *roomView) string {
-		return v.find(func(_ string, m map[string]any) bool {
-			return strings.HasPrefix(m["text"].(string), "Worker report: run "+task["run_id"].(string))
-		})
-	}
+	taskRun := task["run_id"].(string)
+	b.awaitDone(t, taskRun)
+	cards["the worker"] = task["card_id"].(string)
+	edited["the worker"] = map[string]any{"section": "tasks", "text": "count lines", "state": "done", "author": "connector", "by": byB, "origin": originB}
+	b.catchUp(t, 50)
 	a.catchUp(t, 50)
-	if id := report(a.view); id == "" || a.view.Messages[id]["from"] != "work" || a.view.Cards[task["card_id"].(string)]["state"] != "done" {
-		t.Fatalf("after the run was done, A has lines %v and cards %v", a.view.Messages, a.view.Cards)
+	lines := a.view.transcript()
+	report := lines[len(lines)-1]
+	if !strings.HasPrefix(report, fromWorker+": Worker report: run "+taskRun+" (count lines) done.\n") || !strings.Contains(report, "count the lines") {
+		t.Fatalf("after the run was done, A's last line is %q", report)
+	}
+	said = append(said, report)
+	boardShows("after the worker's run", edited)
+	for c, mine := range map[*roomClient]bool{a: false, b: true} {
+		runs := c.must(t, "list_runs", map[string]any{})["runs"].([]any)
+		if len(runs) != 1 || runs[0].(map[string]any)["run_id"] != taskRun || runs[0].(map[string]any)["mine"] != mine {
+			t.Errorf("%s lists the runs %v, want %s with mine %v", c.name, runs, taskRun, mine)
+		}
+	}
+	if brief := a.must(t, "read_work_brief", map[string]any{"run_id": taskRun}); !strings.HasPrefix(brief["content"].(string), "count the lines\n") || brief["report_at"] == nil {
+		t.Errorf("A reads the run's brief as %v", brief)
+	}
+	if out, err := a.try("stop_work", map[string]any{"run_id": taskRun}); err != nil || out["error"] == nil {
+		t.Errorf("A stopped B's run: %v, %v", out, err)
 	}
 
 	// Both post at once, while both follow in small pages.
 	const each = 5
 	errs := make(chan error, 4)
-	var want []string
-	for _, c := range []*roomClient{a, b} {
+	var atOnce []string
+	for c, from := range map[*roomClient]string{a: fromA, b: fromB} {
+		var texts []string
 		for i := range each {
-			want = append(want, fmt.Sprintf("%s says %d", c.name, i))
+			texts = append(texts, fmt.Sprintf("%s says %d", c.name, i))
+			atOnce = append(atOnce, from+": "+texts[i])
 		}
-	}
-	for n, c := range []*roomClient{a, b} {
 		go func() {
-			for _, text := range want[n*each : (n+1)*each] {
+			for _, text := range texts {
 				if _, _, err := c.post(text, "none"); err != nil {
 					errs <- err
 					return
@@ -759,28 +989,30 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 			}
 			errs <- nil
 		}()
-		go func() {
-			errs <- c.follow(2, func(v *roomView) bool {
-				return !slices.ContainsFunc(want, func(text string) bool { return !v.hasText(text) })
-			})
-		}()
+	}
+	for _, c := range []*roomClient{a, b} {
+		go func() { errs <- c.follow(2, lacksLines(atOnce...)) }()
 	}
 	for range 4 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
 	}
-	for n, c := range []*roomClient{a, b} {
-		var own []string
-		for _, id := range a.view.Order {
-			if text := a.view.Messages[id]["text"].(string); strings.HasPrefix(text, c.name+" says ") {
-				own = append(own, text)
+	// The two seats' lines may be mixed, but each seat's stand in its order.
+	mixed := a.view.transcript()[len(said):]
+	var bySeat []string
+	for _, from := range []string{fromA, fromB} {
+		for _, line := range mixed {
+			if strings.HasPrefix(line, from+": ") {
+				bySeat = append(bySeat, line)
 			}
 		}
-		if !slices.Equal(own, want[n*each:(n+1)*each]) {
-			t.Errorf("%s's lines stand as %v", c.name, own)
-		}
 	}
+	slices.Sort(atOnce) // A's before B's, each in the order it was posted
+	if len(mixed) != len(atOnce) || !slices.Equal(bySeat, atOnce) {
+		t.Fatalf("the lines posted at once stand as%s", listed(mixed))
+	}
+	said = append(said, mixed...)
 
 	replay := func(when string) {
 		t.Helper()
@@ -791,7 +1023,17 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 			fresh.catchUp(t, limit)
 			sameView(t, when+", "+c.name+" replayed against the ledger", fresh.view, ledger)
 			sameView(t, when+", "+c.name+" as it followed against its replay", c.view, fresh.view)
+			if !reflect.DeepEqual(fresh.view.shown, ledger.shown) {
+				t.Errorf("%s, %s was shown, of the cards:\n got %v\nwant %v", when, c.name, fresh.view.shown, ledger.shown)
+			}
+			synced := c.sync(t, "", 50)
+			if !slices.Equal(synced.Order, ledger.Order) || !reflect.DeepEqual(synced.Messages, ledger.Messages) {
+				t.Errorf("%s, %s: a first stage_sync gave the lines\n got %v %v\nwant %v %v", when, c.name, synced.Order, synced.Messages, ledger.Order, ledger.Messages)
+			}
+			says(when+", "+c.name, c.view, said)
+			says(when+", "+c.name+", by stage_sync,", synced, said)
 		}
+		says(when+", the ledger", ledger, said)
 	}
 	for _, c := range []*roomClient{a, b} {
 		c.catchUp(t, 50)
@@ -816,7 +1058,7 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		missed = append(missed, mid)
+		missed, said = append(missed, mid), append(said, fromB+": "+text)
 		return run
 	}
 	say("said before the restart", "none")
@@ -828,7 +1070,8 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	say("last words", "none")
+	// A long line: the tools cut it, and a client reads the rest.
+	say("last words"+strings.Repeat(", and more", stageInboxTextCap/10), "none")
 
 	for _, c := range []*roomClient{a, b} {
 		if err := c.sess.Close(); err != nil {
@@ -841,6 +1084,7 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		c.connect(t, k) // the same credential, binding and cursor as before
 	}
 	b.awaitDone(t, say("are you back?", "reply"))
+	said = append(said, answerTo("are you back?"))
 
 	ledger := ledgerRoomView(t, root, roomID)
 	for c, limit := range map[*roomClient]int{a: 2, b: 50} {
@@ -858,14 +1102,7 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		}
 		// By stage_sync's own cursor: the lines among them, oldest first, a
 		// page at a time while there are more.
-		var got []string
-		for cur, more := left[c].sync, true; more; {
-			out := c.must(t, "stage_sync", map[string]any{"cursor": cur, "limit": 2})
-			for _, m := range out["inbox"].([]any) {
-				got = append(got, m.(map[string]any)["id"].(string))
-			}
-			cur, more = out["cursor"], out["more"].(bool)
-		}
+		got := c.sync(t, left[c].sync, 2).Order
 		if want := ledger.Order[slices.Index(ledger.Order, missed[0]):]; !slices.Equal(got, want) {
 			t.Errorf("%s: stage_sync from the old cursor = %v, want %v", c.name, got, want)
 		}
@@ -873,4 +1110,14 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	edited[a.name] = nil
 	boardShows("after the restart", edited)
 	replay("after the restart")
+
+	// Every field that the contract has a client loop on was in an answer.
+	b.must(t, "stage_sync", map[string]any{"kinds": "final"}) // no other call here has asked for `filtered`
+	for tool, fields := range contractLoopFields {
+		for _, f := range fields {
+			if !seen.tool[tool][f] {
+				t.Errorf("no answer of %s in this run had `%s`; it had %v", tool, f, slices.Sorted(maps.Keys(seen.tool[tool])))
+			}
+		}
+	}
 }
