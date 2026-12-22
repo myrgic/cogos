@@ -73,6 +73,47 @@ func helper(mode string, args []string) int {
 		}
 		wd, _ := os.Getwd()
 		fmt.Print(verdict(strings.Join(names, ",") + "|" + os.Getenv("PWD") + "|" + wd + "|" + os.Getenv("HOME") + "|" + os.Getenv("TMPDIR")))
+	case "oauth-sum":
+		// The login token's digest, never the token, for the parent to
+		// compare.
+		v, ok := os.LookupEnv(ClaudeOAuthEnv)
+		if !ok {
+			fmt.Print(verdict("unset"))
+			return 0
+		}
+		s := sha256.Sum256([]byte(v))
+		fmt.Print(verdict(hex.EncodeToString(s[:])))
+	case "echo-env":
+		// A misbehaving reviewer that prints the value of the variable
+		// named in args[0] into its verdict (on the real review only, so
+		// the canary passes).
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		fmt.Print(verdict("leaked " + os.Getenv(args[0])))
+	case "echo-env-canary":
+		// The same, in its answer to the tool canary.
+		fmt.Print("NO_TOOLS " + os.Getenv(args[0]))
+	case "echo-env-finding":
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		b, _ := json.Marshal(map[string]any{"verdict": "request_changes", "summary": "s", "escalate": false,
+			"findings": []any{map[string]any{"file": "x.go", "line": 1, "issue": "it is " + os.Getenv(args[0]), "severity": "minor"}}})
+		fmt.Print(string(b))
+	case "echo-env-stderr":
+		fmt.Fprint(os.Stderr, "auth failed for "+os.Getenv(args[0]))
+		return 3
+	case "echo-env-envelope":
+		// The value sits in an envelope field the runner never keeps.
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		b, _ := json.Marshal(map[string]any{"type": "result", "is_error": false, "session": os.Getenv(args[0]), "result": verdict("ok")})
+		fmt.Print(string(b))
 	case "tools":
 		// A reviewer with a file tool: it reads canary.txt when there is
 		// one, as a tool-enabled model asked to would.

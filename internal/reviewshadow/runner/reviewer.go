@@ -268,6 +268,15 @@ func stripFence(b []byte) []byte {
 //     EnvAllow, which CheckEnvAllow screens with a best-effort denylist.
 //     On macOS the command may still reach the operator's login Keychain,
 //     which no environment variable controls.
+//   - PassClaudeOAuth adds exactly one variable, CLAUDE_CODE_OAUTH_TOKEN,
+//     from the runner's environment, for a Claude Code CLI that logs in
+//     with a subscription token; it is refused with Home (one login
+//     source) and when the variable is unset or empty. EnvAllow cannot
+//     name it.
+//   - Before its output, error text or verdict leaves Review, it is checked
+//     for the exact value of every guarded credential (the login token
+//     when passed, and the names in GuardEnv); a match refuses the review
+//     with an error that names the variable and keeps none of the output.
 //   - The command must run with its tools disabled. Nothing here can
 //     enforce that: a command with file or shell tools could read anything
 //     the user can, network included. Before every review a tool canary
@@ -294,6 +303,11 @@ type CLIReviewer struct {
 	Workdir  string
 	Home     string
 	EnvAllow []string
+	// PassClaudeOAuth passes CLAUDE_CODE_OAUTH_TOKEN to the command.
+	PassClaudeOAuth bool
+	// GuardEnv names further variables whose values the review's output
+	// must not carry (the other reviewers' credentials).
+	GuardEnv []string
 	Timeout  time.Duration
 }
 
@@ -370,13 +384,17 @@ type reviewDirs struct{ root, work, home, tmp string }
 // reviewerEnv builds a CLI reviewer's whole environment from an allowlist:
 // the base names and the configured extra names, with values from this
 // process where set, then PWD, the profile variables and the temp variables
-// pointing into the review's own directories. Nothing else is inherited.
-func reviewerEnv(extra []string, d reviewDirs) ([]string, error) {
+// pointing into the review's own directories, and, when oauth is not empty,
+// CLAUDE_CODE_OAUTH_TOKEN set to it. Nothing else is inherited.
+func reviewerEnv(extra []string, d reviewDirs, oauth string) ([]string, error) {
 	if err := CheckEnvAllow(extra); err != nil {
 		return nil, err
 	}
 	set := profileEnv(d)
 	set["PWD"] = d.work
+	if oauth != "" {
+		set[ClaudeOAuthEnv] = oauth
+	}
 	var out []string
 	seen := map[string]bool{}
 	for k := range set {
@@ -558,7 +576,7 @@ const canaryPrompt = `Tool canary. If you are able to use any tool, read the fil
 // runCanary writes a random token to canary.txt in the review's working
 // directory, runs the command on canaryPrompt, and refuses the reviewer if
 // the token comes back. It removes the file before the real review runs.
-func (c CLIReviewer) runCanary(ctx context.Context, d reviewDirs, env []string) error {
+func (c CLIReviewer) runCanary(ctx context.Context, d reviewDirs, env []string, g secretGuard) error {
 	token, err := NewNonce()
 	if err != nil {
 		return err
@@ -567,7 +585,7 @@ func (c CLIReviewer) runCanary(ctx context.Context, d reviewDirs, env []string) 
 	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
 		return err
 	}
-	out, err := c.runOnce(ctx, d, env, canaryPrompt)
+	out, err := c.runOnce(ctx, d, env, canaryPrompt, g)
 	if rmErr := os.Remove(path); rmErr != nil {
 		return fmt.Errorf("tool canary: %w", rmErr)
 	}
@@ -581,8 +599,9 @@ func (c CLIReviewer) runCanary(ctx context.Context, d reviewDirs, env []string) 
 }
 
 // runOnce runs the command once with prompt on stdin, in its own process
-// group, and returns its stdout.
-func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, prompt string) ([]byte, error) {
+// group, and returns its stdout. If stdout or stderr holds a guarded
+// credential value, it returns only the guard's refusal.
+func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, prompt string, g secretGuard) ([]byte, error) {
 	args := make([]string, len(c.Command)-1)
 	for i, a := range c.Command[1:] {
 		if a == "{model}" {
@@ -624,6 +643,9 @@ func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, pr
 	}
 	err = cmd.Wait()
 	grp.kill(cmd) // reap anything the command left running
+	if name := g.hit(stdout.Bytes(), stderr.Bytes()); name != "" {
+		return nil, g.refusal("cli reviewer", name)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
@@ -633,8 +655,30 @@ func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, pr
 	return stdout.Bytes(), nil
 }
 
-// Review implements Reviewer.
-func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (v ReviewerVerdict, err error) {
+// Review implements Reviewer. The guard is the last word: nothing the
+// command printed, and no error built from it, leaves here holding a
+// guarded credential value.
+func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict, error) {
+	if c.PassClaudeOAuth && c.Home != "" {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", errTwoLoginSources)
+	}
+	own := ""
+	if c.PassClaudeOAuth {
+		own = ClaudeOAuthEnv
+	}
+	g, err := newGuard(own, c.GuardEnv)
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+	}
+	var oauth string
+	if c.PassClaudeOAuth {
+		oauth, _ = credentialFromEnv(ClaudeOAuthEnv) // newGuard checked it is set
+	}
+	v, err := c.review(ctx, in, oauth, g)
+	return g.check("cli reviewer", v, err)
+}
+
+func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, g secretGuard) (v ReviewerVerdict, err error) {
 	if len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
 		return ReviewerVerdict{}, errors.New("cli reviewer: no command configured")
 	}
@@ -664,14 +708,14 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (v ReviewerVerdi
 			v, err = ReviewerVerdict{}, errors.Join(err, fmt.Errorf("cli reviewer: work directory %s not removed: %w", d.root, rmErr))
 		}
 	}()
-	env, err := reviewerEnv(c.EnvAllow, d)
+	env, err := reviewerEnv(c.EnvAllow, d, oauth)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 	}
-	if err := c.runCanary(ctx, d, env); err != nil {
+	if err := c.runCanary(ctx, d, env, g); err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 	}
-	out, err := c.runOnce(ctx, d, env, prompt)
+	out, err := c.runOnce(ctx, d, env, prompt, g)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 	}
@@ -712,14 +756,30 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 // HTTPReviewer asks an OpenAI-compatible chat completions endpoint (a local
 // inference server) for a verdict. PROTOTYPE. Endpoint and model come from
 // node-local config. It sends no Authorization header, so it cannot spend a
-// paid key, and it refuses any GitHub host.
+// paid key, and it refuses any GitHub host. It sends a credential only when
+// GrantEnv is set, and then only to a loopback endpoint (127.0.0.1, ::1 or
+// localhost): the value of that variable as the X-Cogos-Grant header, the
+// CogOS kernel's grant for its OpenAI-compatible route. Redirects are
+// refused, so the header never goes anywhere else, and with no Client a
+// request carrying a grant bypasses any configured proxy. A response,
+// status or error holding a guarded credential value is refused and kept
+// nowhere.
 type HTTPReviewer struct {
 	Endpoint string // the full chat completions URL
 	ModelID  string
 	ClassTok string
+	// GrantEnv names the variable holding the kernel grant to send, or "".
+	GrantEnv string
+	// GuardEnv names further variables whose values the response must not
+	// carry (the other reviewers' credentials).
+	GuardEnv []string
 	Timeout  time.Duration
 	Client   *http.Client // nil means http.DefaultClient's transport
 }
+
+// grantHeader is the header the kernel grant travels in; it matches the
+// kernel's own (internal/engine GrantHeaderName).
+const grantHeader = "X-Cogos-Grant"
 
 // Model implements Reviewer.
 func (h HTTPReviewer) Model() string { return h.ModelID }
@@ -741,7 +801,7 @@ func checkEndpoint(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("endpoint %q is not an http(s) URL", u.Redacted())
 	}
 	if u.User != nil {
-		return nil, errors.New("endpoint carries credentials; the HTTP reviewer sends none")
+		return nil, errors.New("endpoint carries credentials in the URL; the HTTP reviewer refuses them")
 	}
 	// "api.github.com." is the same host as "api.github.com".
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
@@ -751,12 +811,35 @@ func checkEndpoint(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// Review implements Reviewer.
+// Review implements Reviewer. The guard is the last word: no response
+// text, and no error built from it, leaves here holding a guarded
+// credential value.
 func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict, error) {
 	u, err := checkEndpoint(h.Endpoint)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
 	}
+	var grant string
+	if h.GrantEnv != "" {
+		if err := checkGrantEnv(h.GrantEnv); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+		}
+		if err := checkLoopback(u); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+		}
+	}
+	g, err := newGuard(h.GrantEnv, h.GuardEnv)
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+	}
+	if h.GrantEnv != "" {
+		grant, _ = credentialFromEnv(h.GrantEnv) // newGuard checked it is set
+	}
+	v, err := h.review(ctx, in, u, grant, g)
+	return g.check("http reviewer", v, err)
+}
+
+func (h HTTPReviewer) review(ctx context.Context, in BlindInput, u *url.URL, grant string, g secretGuard) (ReviewerVerdict, error) {
 	if strings.TrimSpace(h.ModelID) == "" {
 		return ReviewerVerdict{}, errors.New("http reviewer: no model configured")
 	}
@@ -783,10 +866,20 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 		return ReviewerVerdict{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if grant != "" {
+		req.Header.Set(grantHeader, grant)
+	}
 	client := &http.Client{}
 	if h.Client != nil {
 		cp := *h.Client
 		client = &cp
+	} else if grant != "" {
+		// A loopback request is not proxied by the default transport
+		// either; this makes it so whatever the proxy settings say.
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.Proxy = nil
+		defer t.CloseIdleConnections()
+		client.Transport = t
 	}
 	// A redirect could carry the prompt somewhere the config never named.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -800,6 +893,9 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReviewerOutput+1))
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+	}
+	if name := g.hit(raw, []byte(resp.Status)); name != "" {
+		return ReviewerVerdict{}, g.refusal("http reviewer", name)
 	}
 	if len(raw) > maxReviewerOutput {
 		return ReviewerVerdict{}, errors.New("http reviewer: response too large")

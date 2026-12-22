@@ -18,8 +18,20 @@
 //   - It never reads or touches .github/workflows/pr-review.yml, branch
 //     protection or any merge path.
 //   - It holds no paid API key. The HTTP reviewer sends no Authorization
-//     header and follows no redirect. The CLI reviewer runs a configured
-//     command and relies on whatever login that command already has.
+//     header and follows no redirect; it sends a kernel grant (the
+//     X-Cogos-Grant header, from the variable grant_env names) only when
+//     configured and only to a loopback endpoint (127.0.0.1, ::1 or
+//     localhost), refused at config load otherwise. The CLI reviewer runs a
+//     configured command and relies on whatever login that command already
+//     has, or, with claude_oauth_token_from_env, on the one variable
+//     CLAUDE_CODE_OAUTH_TOKEN passed from the runner's environment (never
+//     together with a configured home, and env_allow still refuses it).
+//   - Config names credential variables, never their values. A reviewer's
+//     output, error text and verdict are checked for the exact value of
+//     every configured credential (the login token and the kernel grant)
+//     before anything leaves the reviewer; a match refuses the review with
+//     an error naming only the variable, so neither value reaches a record,
+//     a step report or an error.
 //   - It reads the workflow declaration and .github/workflows/ci.yml at the
 //     pull request's base commit through the contents API, never from a
 //     local checkout, and reviews only a pull request that targets the
@@ -56,6 +68,18 @@
 // /proc/<pid>/environ, so a CLI reviewer with tools on could read it. CLI
 // reviewers must therefore run with tools off, and the token should be
 // read-only (or left unset for a public repository).
+//
+// The same holds, more sharply, for a CLI reviewer given
+// claude_oauth_token_from_env: the login token is then in the command's own
+// environment, not only the runner's. The model behind the command never
+// sees its environment unless a tool reads it (an environment variable is
+// not part of the prompt), so with tools off the token stays with the CLI
+// that uses it to log in. With a shell or file tool on, the model could
+// print it, and any process of the same user can still read it through
+// /proc/<pid>/environ of the runner or of the command whatever the tools
+// say. Such a reviewer must run with tools off; the tool canary and the
+// output guard catch a leak only after the fact and only in what the
+// command prints, not in what it sends over the network.
 //
 // The CLI reviewer is not a sandbox. It gets an allowlisted environment
 // (PATH, locale and terminal settings and the config's env_allow names,
