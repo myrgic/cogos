@@ -51,8 +51,9 @@ check_http() {
     local name="$1"
     local expected="$2"
     local url="$3"
+    local header="${4:-}"
     local body
-    body=$(curl -sf "$url" 2>/dev/null || echo "CURL_FAILED")
+    body=$(curl -sf ${header:+-H "$header"} "$url" 2>/dev/null || echo "CURL_FAILED")
     if echo "$body" | grep -q "$expected"; then
         echo "  PASS  $name"
         pass=$((pass + 1))
@@ -241,10 +242,14 @@ echo ""
 echo "Phase 4: API endpoints"
 check_http "GET /health status"         '"status":"ok"'       "$BASE/health"
 check_http "GET /health identity"       '"identity"'          "$BASE/health"
-check_http "GET /v1/context state"      '"state"'             "$BASE/v1/context"
+# GET /v1/context needs a grant (serve_grant_auth.go); use the node-root token
+# the daemon writes to the vault at boot, as scripts/e2e-test.sh does.
+GRANT_TOKEN=$(cat "$HOME/.cog/vault/node-root-grant" 2>/dev/null | tr -d '[:space:]')
+GRANT_HEADER_ARG="${GRANT_TOKEN:+X-Cogos-Grant: ${GRANT_TOKEN}}"
+check_http "GET /v1/context state"      '"state"'             "$BASE/v1/context" "$GRANT_HEADER_ARG"
 
 # Context should now include our seed docs
-check_http "GET /v1/context has nucleus" '"nucleus"'          "$BASE/v1/context"
+check_http "GET /v1/context has nucleus" '"nucleus"'          "$BASE/v1/context" "$GRANT_HEADER_ARG"
 echo ""
 
 # ── Phase 5: Chat Completion (real inference) ────────────────────────────────

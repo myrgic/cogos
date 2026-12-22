@@ -42,6 +42,10 @@
 //     managed-session reads (scope managed-sessions, as for the writes; the
 //     event WebSocket's handshake is a GET and is refused before the
 //     upgrade), which return prompts, agent text and pending permissions.
+//     Raw workspace file reads (GET /v1/cogdoc/read, GET /memory/read: scope
+//     write, as /mcp), the pipeline snapshot (GET /v1/debug/*: scope
+//     ledger:read) and the attentional field (GET /v1/context: any live
+//     grant) are carved out too.
 //   - /v1/identity/* is gated on EVERY method, not just writes (ledger L03,
 //     audit F1 HIGH). The blanket "GET is exempt" rule above used to cover
 //     the identity read routes too, and one of them — the zero-paste
@@ -254,6 +258,8 @@ const (
 	// mutation routes and /mcp (which multiplexes cog_write_cogdoc and every
 	// other write-capable tool — see requiredScopeForRequest on why the
 	// whole multiplexer takes the write requirement rather than per-tool).
+	// The raw workspace file reads (GET /v1/cogdoc/read, GET /memory/read)
+	// take it too, as cog_read_cogdoc does through /mcp.
 	ScopeWrite = "write"
 
 	// ScopeAdmin authorizes the identity/grant surface itself: minting,
@@ -300,7 +306,8 @@ const (
 	// review (PR #761). GET /v1/conversation, which rebuilds full chat turns
 	// from the same ledger events, and GET /v1/events and /v1/events/stream,
 	// whose turn.completed events carry prompt and response previews, need it
-	// too. Its own scope rather than
+	// too, as do GET /v1/debug/last and /v1/debug/context, which carry the
+	// latest prompt and context-window previews. Its own scope rather than
 	// ScopeLedgerAppend: reading
 	// the whole ledger and appending to an allowlisted bucket are different
 	// authorities, and a grant that may append should not thereby read
@@ -502,6 +509,19 @@ func requiredScopeForRequest(r *http.Request) string {
 	}
 	if isBlockStoreReadRequest(r) {
 		return ScopeBlocksRead
+	}
+
+	// Raw workspace file reads (operator memory under cog:mem/) take the
+	// scope /mcp takes, so they give no more than cog_read_cogdoc already
+	// gives a write-scoped grant. The pipeline snapshot carries the latest
+	// prompt and context-window previews, the same content as the ledger
+	// query. The attentional field (paths and scores) needs a live grant
+	// and no scope.
+	if isMemoryContentRead(path) {
+		return ScopeWrite
+	}
+	if isDebugSnapshotRead(path) {
+		return ScopeLedgerRead
 	}
 
 	// Inference: the routes that spend provider tokens. /v1/responses/{id}
@@ -956,6 +976,13 @@ func isGrantExemptRequest(r *http.Request) bool {
 	if strings.HasPrefix(r.URL.Path, "/v1/responses/") {
 		return false
 	}
+	// Workspace memory and the live pipeline state are gated on GET too:
+	// a raw cogdoc read returns operator memory, the pipeline snapshot
+	// returns the latest prompt and context previews, and the attentional
+	// field names the documents in focus.
+	if isMemoryContentRead(r.URL.Path) || isDebugSnapshotRead(r.URL.Path) || r.URL.Path == contextFieldPath {
+		return false
+	}
 	// Every other GET (and HEAD, which ServeMux treats as GET for handler
 	// dispatch) is a read — exempt. Everything else (POST/PUT/PATCH/DELETE
 	// on any other path) falls through to the grant check.
@@ -999,6 +1026,31 @@ func isLedgerContentRead(path string) bool {
 		return true
 	}
 	return false
+}
+
+// cogdocReadPath (GET /v1/cogdoc/read, serve.go) and memoryReadPath
+// (GET /memory/read, serve_compat.go) return raw workspace file bytes.
+// contextFieldPath is GET /v1/context, the attentional field. Exact matches:
+// /v1/context/foveated and /v1/context/build are POST routes with their own
+// handling.
+const (
+	cogdocReadPath   = "/v1/cogdoc/read"
+	memoryReadPath   = "/memory/read"
+	contextFieldPath = "/v1/context"
+)
+
+// isMemoryContentRead reports whether path returns raw workspace file
+// content, operator memory included, and so needs ScopeWrite.
+func isMemoryContentRead(path string) bool {
+	return path == cogdocReadPath || path == memoryReadPath
+}
+
+// isDebugSnapshotRead reports whether path is in the /v1/debug family
+// (debug.go: the last chat request's pipeline snapshot and the context
+// window), matched on a segment boundary so a later debug route is gated
+// too. It needs ScopeLedgerRead.
+func isDebugSnapshotRead(path string) bool {
+	return matchesAnyRoutePrefix(path, "/v1/debug")
 }
 
 // isBlockStoreReadRequest reports whether r reads the content-addressed store:

@@ -37,8 +37,9 @@ check_output() {
     local name="$1"
     local expected="$2"
     local url="$3"
+    local header="${4:-}"
     local body
-    body=$(curl -sf "$url" 2>/dev/null || echo "CURL_FAILED")
+    body=$(curl -sf ${header:+-H "$header"} "$url" 2>/dev/null || echo "CURL_FAILED")
     if echo "$body" | grep -q "$expected"; then
         echo "  PASS  $name"
         pass=$((pass + 1))
@@ -122,8 +123,6 @@ echo ""
 echo "Phase 3: API"
 check_output "health returns ok"         '"status":"ok"'       "http://localhost:$PORT/health"
 check_output "health has identity"       '"identity":"CogOS"'  "http://localhost:$PORT/health"
-check_output "context returns state"     '"state":"receptive"' "http://localhost:$PORT/v1/context"
-check_output "context has nucleus"       '"nucleus":"CogOS"'   "http://localhost:$PORT/v1/context"
 
 # ── Phase 3b: MCP Transport Probe ────────────────────────────────────────────
 # Exercises the wire protocol the daemon actually serves to agents:
@@ -165,6 +164,19 @@ GRANT_HEADER_ARG=""
 if [ -n "${GRANT_TOKEN:-}" ]; then
     GRANT_HEADER_ARG="X-Cogos-Grant: ${GRANT_TOKEN}"
 fi
+
+# GET /v1/context names the documents in the attentional field, so it needs a
+# grant like the other content reads (serve_grant_auth.go).
+CTX_NOGRANT=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/v1/context")
+if [ "$CTX_NOGRANT" = "401" ]; then
+    echo "  PASS  context refused without a grant"
+    pass=$((pass + 1))
+else
+    echo "  FAIL  context refused without a grant (got $CTX_NOGRANT)"
+    fail=$((fail + 1))
+fi
+check_output "context returns state"     '"state":"receptive"' "http://localhost:$PORT/v1/context" "$GRANT_HEADER_ARG"
+check_output "context has nucleus"       '"nucleus":"CogOS"'   "http://localhost:$PORT/v1/context" "$GRANT_HEADER_ARG"
 
 MCP_SID=$(curl -s -D - -o /dev/null -m 10 -X POST "$MCP_URL" -H "$MCP_H_CT" -H "$MCP_H_ACC" ${GRANT_HEADER_ARG:+-H "$GRANT_HEADER_ARG"}     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}'     | grep -i '^mcp-session-id:' | tr -d '\r' | awk '{print $2}')
 if [ -n "${MCP_SID:-}" ]; then
