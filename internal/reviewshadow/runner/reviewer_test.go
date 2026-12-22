@@ -727,6 +727,7 @@ func TestCheckHome(t *testing.T) {
 	// The configured home is the command's HOME.
 	c := cli(t, "env")
 	c.Home = good
+	c.Workdir = t.TempDir()
 	v, err := c.Review(context.Background(), blindIn)
 	if err != nil {
 		t.Fatal(err)
@@ -735,24 +736,43 @@ func TestCheckHome(t *testing.T) {
 		t.Fatalf("HOME %q, want %q", e.home, good)
 	}
 	// Two reviewers may not share or nest a home.
+	wd := t.TempDir()
 	sub := filepath.Join(good, "nested")
 	os.Mkdir(sub, 0o700)
 	other := mk("other", 0o700)
 	for name, homes := range map[string][2]string{"shared": {good, good}, "nested": {good, sub}} {
 		cfg := Config{Repo: "a/b", GateModel: "g", Reviewers: map[string]ReviewerConfig{
-			"blind_a": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: homes[0]},
-			"blind_b": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: homes[1]},
+			"blind_a": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: homes[0], Workdir: wd},
+			"blind_b": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: homes[1], Workdir: wd},
 		}}
 		if _, err := cfg.BuildReviewers(); err == nil {
 			t.Errorf("%s homes accepted", name)
 		}
 	}
 	cfg := Config{Repo: "a/b", GateModel: "g", Reviewers: map[string]ReviewerConfig{
-		"blind_a": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: good},
-		"blind_b": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: other},
+		"blind_a": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: good, Workdir: wd},
+		"blind_b": {Kind: "cli", Class: "sonnet", Model: "m", Command: []string{"x"}, Home: other, Workdir: wd},
 	}}
 	if _, err := cfg.BuildReviewers(); err != nil {
 		t.Fatalf("distinct homes refused: %v", err)
+	}
+	// A workdir may not be, hold or lie inside the operator's home or a
+	// reviewer's home.
+	for name, w := range map[string]string{
+		"operator home": op, "inside operator home": inside, "holds operator home": filepath.Dir(op),
+		"a reviewer home": good, "inside a reviewer home": sub, "relative": "rel/wd",
+	} {
+		rc := cfg.Reviewers["blind_a"]
+		rc.Workdir = w
+		bad := Config{Repo: "a/b", GateModel: "g", Reviewers: map[string]ReviewerConfig{"blind_a": rc, "blind_b": cfg.Reviewers["blind_b"]}}
+		if _, err := bad.BuildReviewers(); err == nil {
+			t.Errorf("workdir %s: accepted", name)
+		}
+	}
+	// The system temp folder is the default workdir, so it is checked too.
+	t.Setenv("TMPDIR", inside)
+	if err := CheckWorkdir(""); err == nil {
+		t.Error("a temp folder inside the operator's home was accepted as the default workdir")
 	}
 }
 

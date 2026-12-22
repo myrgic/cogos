@@ -168,6 +168,26 @@ type WorkflowRun struct {
 	CheckSuiteID int64  `json:"check_suite_id"`
 }
 
+// PRFile is one file a pull request changes, as GET
+// /repos/{owner}/{repo}/pulls/{n}/files lists it: its path, and for a
+// rename the path it came from.
+type PRFile struct {
+	Filename         string `json:"filename"`
+	PreviousFilename string `json:"previous_filename,omitempty"`
+	Status           string `json:"status"`
+}
+
+// Job is one job of a workflow run, as GET .../actions/runs/{id}/jobs
+// lists it. A job's id is the id of its check run.
+type Job struct {
+	ID         int64  `json:"id"`
+	RunID      int64  `json:"run_id"`
+	RunAttempt int    `json:"run_attempt"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
 // The repository files the runner reads at the pull request's base commit,
 // never from a local checkout (which may be the pull request's own).
 const (
@@ -186,7 +206,11 @@ type PR struct {
 	Body    string
 	HeadSHA string
 	BaseSHA string
-	Diff    string
+	// BaseRef is the branch the pull request targets; DefaultBranch is the
+	// repository's default branch.
+	BaseRef       string
+	DefaultBranch string
+	Diff          string
 	// ChangedFiles is GitHub's count of files the pull request changes, or
 	// -1 when the response gave none.
 	ChangedFiles int
@@ -197,6 +221,16 @@ type PR struct {
 	BaseCheckRunsComplete bool
 	Reviews               []reviewshadow.Review
 	ReviewsComplete       bool
+	// Files are the changed files from the pull request files API, which
+	// (unlike diff headers) names every path plainly.
+	Files         []PRFile
+	FilesComplete bool
+	// CIRun is the CI workflow's pull_request run on the head (see ciRun),
+	// and CIJobs every job of it, across attempts; nil and false when there
+	// is no such run.
+	CIRun          *WorkflowRun
+	CIJobs         []Job
+	CIJobsComplete bool
 	// HeadWorkflowRuns are the Actions workflow runs on the head, which tie
 	// a check suite to the workflow file that produced it.
 	HeadWorkflowRuns         []WorkflowRun
@@ -217,6 +251,7 @@ type prJSON struct {
 	} `json:"head"`
 	Base struct {
 		SHA string `json:"sha"`
+		Ref string `json:"ref"`
 	} `json:"base"`
 }
 
@@ -244,7 +279,7 @@ func Fetch(ctx context.Context, api API, repo string, number int, expectHead str
 	if expectHead != "" && reviewshadow.NormalizeHead(expectHead) != first.Head.SHA {
 		return PR{}, fmt.Errorf("runner: pull request #%d is at %s, not the asked head %s", number, first.Head.SHA, expectHead)
 	}
-	pr := PR{Repo: repo, Number: number, Title: first.Title, HeadSHA: first.Head.SHA, BaseSHA: first.Base.SHA, ChangedFiles: -1}
+	pr := PR{Repo: repo, Number: number, Title: first.Title, HeadSHA: first.Head.SHA, BaseSHA: first.Base.SHA, BaseRef: first.Base.Ref, ChangedFiles: -1}
 	if first.ChangedFiles != nil {
 		pr.ChangedFiles = *first.ChangedFiles
 	}
@@ -267,8 +302,20 @@ func Fetch(ctx context.Context, api API, repo string, number int, expectHead str
 	if pr.Reviews, pr.ReviewsComplete, err = fetchReviews(ctx, api, repo, number, maxPages); err != nil {
 		return PR{}, fmt.Errorf("runner: reviews: %w", err)
 	}
+	if pr.Files, pr.FilesComplete, err = fetchFiles(ctx, api, repo, number, maxPages); err != nil {
+		return PR{}, fmt.Errorf("runner: changed files: %w", err)
+	}
 	if pr.HeadWorkflowRuns, pr.HeadWorkflowRunsComplete, err = fetchWorkflowRuns(ctx, api, repo, pr.HeadSHA, maxPages); err != nil {
 		return PR{}, fmt.Errorf("runner: workflow runs on head: %w", err)
+	}
+	if run, why := ciRun(pr); why == "" {
+		pr.CIRun = &run
+		if pr.CIJobs, pr.CIJobsComplete, err = fetchJobs(ctx, api, repo, run.ID, maxPages); err != nil {
+			return PR{}, fmt.Errorf("runner: jobs of the CI run: %w", err)
+		}
+	}
+	if pr.DefaultBranch, err = fetchDefaultBranch(ctx, api, repo); err != nil {
+		return PR{}, fmt.Errorf("runner: repository: %w", err)
 	}
 	if pr.BaseWorkflow, err = fetchContents(ctx, api, repo, WorkflowFile, pr.BaseSHA); err != nil {
 		return PR{}, fmt.Errorf("runner: %s at base: %w", WorkflowFile, err)
@@ -281,7 +328,7 @@ func Fetch(ctx context.Context, api API, repo string, number int, expectHead str
 	if err != nil {
 		return PR{}, err
 	}
-	if again.Head.SHA != pr.HeadSHA || again.Base.SHA != pr.BaseSHA {
+	if again.Head.SHA != pr.HeadSHA || again.Base.SHA != pr.BaseSHA || again.Base.Ref != pr.BaseRef {
 		return PR{}, fmt.Errorf("runner: pull request #%d moved while it was read (%s to %s); run again", number, pr.HeadSHA, again.Head.SHA)
 	}
 	return pr, nil
@@ -400,6 +447,92 @@ func fetchWorkflowRuns(ctx context.Context, api API, repo, sha string, maxPages 
 		return nil, false, err
 	}
 	return all, complete && total == len(all), nil
+}
+
+// fetchFiles reads every file the pull request changes, de-duplicated by
+// path; complete only when every page was read.
+func fetchFiles(ctx context.Context, api API, repo string, number, maxPages int) ([]PRFile, bool, error) {
+	var all []PRFile
+	seen := map[string]bool{}
+	complete, err := paginate(ctx, api, fmt.Sprintf("/repos/%s/pulls/%d/files", repo, number), maxPages, func(raw []byte) (int, error) {
+		var p []PRFile
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return 0, err
+		}
+		if p == nil {
+			return 0, errors.New("files page is not a list")
+		}
+		for _, f := range p {
+			if f.Filename == "" {
+				return 0, errors.New("files page names a file with no path")
+			}
+			if !seen[f.Filename] {
+				seen[f.Filename] = true
+				all = append(all, f)
+			}
+		}
+		return len(p), nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return all, complete, nil
+}
+
+// fetchJobs reads every job of one workflow run, across attempts
+// (filter=all), de-duplicated by id; complete only when every page was
+// read and the unique count is GitHub's total_count. All attempts are read
+// so that a check run left by an earlier attempt is still known to be a
+// real job of the run; gates judges each job name by its latest attempt.
+func fetchJobs(ctx context.Context, api API, repo string, runID int64, maxPages int) ([]Job, bool, error) {
+	var all []Job
+	seen := map[int64]bool{}
+	total := -1
+	complete, err := paginate(ctx, api, fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?filter=all", repo, runID), maxPages, func(raw []byte) (int, error) {
+		var p struct {
+			TotalCount *int  `json:"total_count"`
+			Jobs       []Job `json:"jobs"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return 0, err
+		}
+		if p.TotalCount == nil || p.Jobs == nil {
+			return 0, errors.New("jobs page has no total_count or jobs")
+		}
+		total = *p.TotalCount
+		for _, j := range p.Jobs {
+			if j.RunID != runID {
+				return 0, fmt.Errorf("job %d belongs to run %d, not %d", j.ID, j.RunID, runID)
+			}
+			if !seen[j.ID] {
+				seen[j.ID] = true
+				all = append(all, j)
+			}
+		}
+		return len(p.Jobs), nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return all, complete && total == len(all), nil
+}
+
+// fetchDefaultBranch reads the repository's default branch.
+func fetchDefaultBranch(ctx context.Context, api API, repo string) (string, error) {
+	raw, _, err := api.Get(ctx, "/repos/"+repo, acceptJSON)
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return "", err
+	}
+	if r.DefaultBranch == "" {
+		return "", errors.New("the repository names no default branch")
+	}
+	return r.DefaultBranch, nil
 }
 
 // fetchContents reads one file at one commit through the contents API.

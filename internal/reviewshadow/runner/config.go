@@ -57,7 +57,9 @@ type ReviewerConfig struct {
 	// Workdir (cli) is where each review's fresh temporary directory is
 	// made (default: the system temp directory). The command runs in a
 	// "work" directory inside it, with HOME and TMPDIR pointing at "home"
-	// and "tmp" beside it, all removed after the review.
+	// and "tmp" beside it, all removed after the review. It must be
+	// absolute, and neither be, hold nor lie inside the operator's home or
+	// any reviewer's Home (CheckWorkdir).
 	Workdir string `json:"workdir,omitempty"`
 	// Home (cli, unix only) is a dedicated login profile for this reviewer,
 	// used as HOME in place of the fresh per-review one, for a command
@@ -165,6 +167,19 @@ func (c Config) BuildReviewers() (map[string]Reviewer, error) {
 			continue
 		}
 		out[name] = r
+	}
+	// No reviewer's per-review folders may land in the operator's home or
+	// in any reviewer's login profile.
+	var homes []string
+	for _, n := range names {
+		homes = append(homes, c.Reviewers[n].Home)
+	}
+	for _, n := range names {
+		if rc := c.Reviewers[n]; rc.Kind == "cli" {
+			if err := CheckWorkdir(rc.Workdir, homes...); err != nil {
+				errs = append(errs, fmt.Errorf("runner config: reviewer %q: %w", n, err))
+			}
+		}
 	}
 	// Two reviewers sharing a login profile could read each other's
 	// sessions, which breaks the blind.

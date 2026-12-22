@@ -9,8 +9,12 @@
 //     GET and any host but the GitHub API, so it cannot post, comment,
 //     review, label or create a check run even when handed a token that
 //     could.
-//   - It writes only under <root>/.cog/reviews-shadow, through
-//     reviewshadow.WriteShadow and reviewshadow.WriteComparison.
+//   - The runner writes its records only under <root>/.cog/reviews-shadow,
+//     through reviewshadow.WriteShadow and reviewshadow.WriteComparison.
+//     The CLI reviewer also writes, for each review, a temporary folder
+//     (work, home and tmp directories and a tool canary file) under its
+//     Workdir or the system temp folder, removed afterwards, and the
+//     command itself writes whatever it writes into a configured Home.
 //   - It never reads or touches .github/workflows/pr-review.yml, branch
 //     protection or any merge path.
 //   - It holds no paid API key. The HTTP reviewer sends no Authorization
@@ -18,14 +22,23 @@
 //     command and relies on whatever login that command already has.
 //   - It reads the workflow declaration and .github/workflows/ci.yml at the
 //     pull request's base commit through the contents API, never from a
-//     local checkout, and requires every ci.yml job to succeed in the
-//     ci.yml pull_request run on the head; it never counts the live gate's
-//     own checks (cog-review, review-agent, mechanical), and a change under
-//     .github/workflows/ is a blocking mechanical finding.
+//     local checkout, and reviews only a pull request that targets the
+//     repository's default branch (otherwise the author chose those
+//     rules). Every ci.yml job must have succeeded as a job of the ci.yml
+//     pull_request run on the head, judged from that run's job list (each
+//     job at its latest attempt) and matched to its own check run by id; a
+//     required failure is never excused by a red base. It never counts the
+//     live gate's own checks (cog-review, review-agent, mechanical).
+//   - A change under .github/workflows/ is a blocking mechanical finding.
+//     Changed paths come from the pull request files API (old and new path
+//     of a rename), whose count must match the pull request's; a quoted or
+//     unreadable diff header counts as such a change.
 //   - The prompt frames the goal and the diff with markers carrying a fresh
-//     random nonce per run; input containing the nonce, a diff GitHub may
-//     have cut (file count mismatch, or at the compare file limit) and a
-//     diff over the size cap are never reviewed.
+//     random nonce per run; input containing the nonce, a diff or file
+//     list GitHub may have cut (count mismatch, or at the compare file
+//     limit) and a diff over the size cap are never reviewed.
+//   - Each record and the comparison name the pull request, the base commit
+//     and the base branch they were judged against.
 //
 // The CLI reviewer is not a sandbox. It gets an allowlisted environment
 // (PATH, locale and terminal settings and the config's env_allow names,

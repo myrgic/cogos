@@ -31,9 +31,14 @@ type Result struct {
 
 // Comparison sets the sources' verdicts on one head side by side.
 type Comparison struct {
-	Schema  string   `json:"schema"`
-	Status  string   `json:"status"`
-	Head    string   `json:"head"`
+	Schema string `json:"schema"`
+	Status string `json:"status"`
+	Head   string `json:"head"`
+	// PR, Base and BaseRef say which pull request and base the head was
+	// judged against (set by the runner).
+	PR      int      `json:"pr,omitempty"`
+	Base    string   `json:"base,omitempty"`
+	BaseRef string   `json:"base_ref,omitempty"`
 	Results []Result `json:"results"`
 	// Ignored lists records that took no part in the comparison: any record
 	// that does not validate, names an unknown source or has no reviewer

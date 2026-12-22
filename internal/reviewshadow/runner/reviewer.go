@@ -444,11 +444,39 @@ func CheckHome(path string) error {
 		}
 	}
 	for _, op := range operatorHomes() {
-		if within(real, op) || within(op, real) {
+		if overlaps(real, op) {
 			return fmt.Errorf("home %q is, holds or lies inside the operator's home %s", path, op)
 		}
-		if sameOrAncestor(real, op) || sameOrAncestor(op, real) {
-			return fmt.Errorf("home %q is, holds or lies inside the operator's home %s (by file identity)", path, op)
+	}
+	return nil
+}
+
+// overlaps reports whether a and b are the same directory or one holds the
+// other, by path or by file identity (which catches a bind mount).
+func overlaps(a, b string) bool {
+	return within(a, b) || within(b, a) || sameOrAncestor(a, b) || sameOrAncestor(b, a)
+}
+
+// CheckWorkdir refuses a reviewer's Workdir (when empty, the system temp
+// directory, where the per-review folders then go) that is not absolute,
+// or that is, holds or lies inside the operator's home or any of homes
+// (the reviewers' configured login profiles).
+func CheckWorkdir(dir string, homes ...string) error {
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("workdir %q is not an absolute path", dir)
+	}
+	real := realPath(dir)
+	for _, op := range operatorHomes() {
+		if overlaps(real, op) {
+			return fmt.Errorf("workdir %s is, holds or lies inside the operator's home %s", dir, op)
+		}
+	}
+	for _, h := range homes {
+		if h != "" && overlaps(real, realPath(h)) {
+			return fmt.Errorf("workdir %s is, holds or lies inside the reviewer home %s", dir, h)
 		}
 	}
 	return nil
@@ -617,6 +645,9 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (v ReviewerVerdi
 		if err := CheckHome(c.Home); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 		}
+	}
+	if err := CheckWorkdir(c.Workdir, c.Home); err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 	}
 	prompt, err := BuildPrompt(in)
 	if err != nil {

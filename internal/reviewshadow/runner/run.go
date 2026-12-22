@@ -295,7 +295,13 @@ func Run(ctx context.Context, api API, o Options) (Result, error) {
 	now := o.Now().UTC()
 	res.Local = local.Normalize()
 	res.GitHub = GitHubRecord(pr, o.GateModel, o.AuthorFamily)
+	// Both records, and their comparison, name the pull request and the
+	// base the head was judged against.
+	for _, r := range []*reviewshadow.Record{&res.Local, &res.GitHub} {
+		r.PR, r.Base, r.BaseRef = pr.Number, pr.BaseSHA, pr.BaseRef
+	}
 	res.Comparison = reviewshadow.Compare(pr.HeadSHA, []reviewshadow.Record{res.Local, res.GitHub}, o.MaxAge, now)
+	res.Comparison.PR, res.Comparison.Base, res.Comparison.BaseRef = pr.Number, pr.BaseSHA, pr.BaseRef
 	for _, r := range []reviewshadow.Record{res.Local, res.GitHub} {
 		if err := r.Validate(); err != nil {
 			return Result{}, fmt.Errorf("runner: built an invalid %s record: %w", r.Source, err)
