@@ -968,6 +968,12 @@ func (s *Server) handleMemoryRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "path outside memory root", http.StatusForbidden)
 		return
 	}
+	// The containment check above is lexical; a symlink under .cog/mem/ can
+	// still point at a vault. Same refusal as GET /v1/cogdoc/read.
+	if cogdocReadRefused(s.cfg.WorkspaceRoot, cleanPath) {
+		http.Error(w, cogdocReadRefusedMessage, http.StatusForbidden)
+		return
+	}
 
 	content, err := os.ReadFile(cleanPath)
 	if err != nil {

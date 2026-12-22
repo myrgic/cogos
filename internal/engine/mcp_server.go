@@ -1415,6 +1415,10 @@ func (m *MCPServer) toolReadCogdoc(ctx context.Context, req *mcp.CallToolRequest
 	if err != nil {
 		return textResult(fmt.Sprintf("resolve failed: %v", err))
 	}
+	// Same refusal as GET /v1/cogdoc/read (cogdoc_read_guard.go).
+	if cogdocReadRefused(m.cfg.WorkspaceRoot, res.Path) {
+		return textResult("read refused: " + cogdocReadRefusedMessage)
+	}
 
 	data, err := os.ReadFile(res.Path)
 	if err != nil {

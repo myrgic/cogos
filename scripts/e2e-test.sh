@@ -178,6 +178,20 @@ fi
 check_output "context returns state"     '"state":"receptive"' "http://localhost:$PORT/v1/context" "$GRANT_HEADER_ARG"
 check_output "context has nucleus"       '"nucleus":"CogOS"'   "http://localhost:$PORT/v1/context" "$GRANT_HEADER_ARG"
 
+# The other views of the attentional field and the tool-call log are gated
+# the same way.
+for route in /v1/hud/state /v1/constellation/fovea /v1/tool-calls; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT$route")
+    if [ "$code" = "401" ]; then
+        echo "  PASS  $route refused without a grant"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  $route refused without a grant (got $code)"
+        fail=$((fail + 1))
+    fi
+done
+check_output "hud state with a grant"    '"kernel"'            "http://localhost:$PORT/v1/hud/state" "$GRANT_HEADER_ARG"
+
 MCP_SID=$(curl -s -D - -o /dev/null -m 10 -X POST "$MCP_URL" -H "$MCP_H_CT" -H "$MCP_H_ACC" ${GRANT_HEADER_ARG:+-H "$GRANT_HEADER_ARG"}     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}'     | grep -i '^mcp-session-id:' | tr -d '\r' | awk '{print $2}')
 if [ -n "${MCP_SID:-}" ]; then
     echo "  PASS  mcp initialize (session $MCP_SID)"

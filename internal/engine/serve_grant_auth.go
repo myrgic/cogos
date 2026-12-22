@@ -44,8 +44,11 @@
 //     upgrade), which return prompts, agent text and pending permissions.
 //     Raw workspace file reads (GET /v1/cogdoc/read, GET /memory/read: scope
 //     write, as /mcp), the pipeline snapshot (GET /v1/debug/*: scope
-//     ledger:read) and the attentional field (GET /v1/context: any live
-//     grant) are carved out too.
+//     ledger:read), conversation transcripts and the tool-call log
+//     (GET /v1/uri/resolve, GET /v1/tool-calls: scope ledger:read) and the
+//     attentional field (GET /v1/context, /v1/constellation/*,
+//     /v1/hud/state, /v1/observer/state: any live grant) are carved out too.
+//     POST /v1/context/foveated, gated as a POST already, needs scope write.
 //   - /v1/identity/* is gated on EVERY method, not just writes (ledger L03,
 //     audit F1 HIGH). The blanket "GET is exempt" rule above used to cover
 //     the identity read routes too, and one of them — the zero-paste
@@ -259,7 +262,8 @@ const (
 	// other write-capable tool — see requiredScopeForRequest on why the
 	// whole multiplexer takes the write requirement rather than per-tool).
 	// The raw workspace file reads (GET /v1/cogdoc/read, GET /memory/read)
-	// take it too, as cog_read_cogdoc does through /mcp.
+	// take it too, as cog_read_cogdoc does through /mcp, and so does
+	// POST /v1/context/foveated, which returns memory excerpts.
 	ScopeWrite = "write"
 
 	// ScopeAdmin authorizes the identity/grant surface itself: minting,
@@ -307,7 +311,10 @@ const (
 	// from the same ledger events, and GET /v1/events and /v1/events/stream,
 	// whose turn.completed events carry prompt and response previews, need it
 	// too, as do GET /v1/debug/last and /v1/debug/context, which carry the
-	// latest prompt and context-window previews. Its own scope rather than
+	// latest prompt and context-window previews, GET /v1/uri/resolve, which
+	// returns transcript turns for cog:conversations/... URIs, and
+	// GET /v1/tool-calls, which returns logged tool-call arguments and output
+	// previews from the same ledger. Its own scope rather than
 	// ScopeLedgerAppend: reading
 	// the whole ledger and appending to an allowlisted bucket are different
 	// authorities, and a grant that may append should not thereby read
@@ -522,6 +529,23 @@ func requiredScopeForRequest(r *http.Request) string {
 	}
 	if isDebugSnapshotRead(path) {
 		return ScopeLedgerRead
+	}
+
+	// Conversation transcripts (/v1/uri/resolve answers cog:conversations/...
+	// with transcript turns) and the tool-call log (/v1/tool-calls: call
+	// arguments, so every cog_write_cogdoc body, and output previews) are
+	// ledger-class content, read from the same records /v1/ledger and
+	// /v1/conversation gate behind ledger:read. The whole route takes the
+	// scope, not only the content-bearing queries: a route-level rule cannot
+	// drift from what the handler decides to return.
+	if isLedgerClassRead(path) {
+		return ScopeLedgerRead
+	}
+
+	// Foveated context assembly returns memory descriptions and body
+	// excerpts, so it takes the scope the raw cogdoc read takes.
+	if path == foveatedContextPath {
+		return ScopeWrite
 	}
 
 	// Inference: the routes that spend provider tokens. /v1/responses/{id}
@@ -983,6 +1007,12 @@ func isGrantExemptRequest(r *http.Request) bool {
 	if isMemoryContentRead(r.URL.Path) || isDebugSnapshotRead(r.URL.Path) || r.URL.Path == contextFieldPath {
 		return false
 	}
+	// Conversation transcripts and the tool-call log (ScopeLedgerRead), and
+	// the other views of the attentional field /v1/context serves (any live
+	// grant): gating /v1/context alone hid nothing while these answered.
+	if isLedgerClassRead(r.URL.Path) || isFieldViewRead(r.URL.Path) {
+		return false
+	}
 	// Every other GET (and HEAD, which ServeMux treats as GET for handler
 	// dispatch) is a read — exempt. Everything else (POST/PUT/PATCH/DELETE
 	// on any other path) falls through to the grant check.
@@ -1030,14 +1060,41 @@ func isLedgerContentRead(path string) bool {
 
 // cogdocReadPath (GET /v1/cogdoc/read, serve.go) and memoryReadPath
 // (GET /memory/read, serve_compat.go) return raw workspace file bytes.
-// contextFieldPath is GET /v1/context, the attentional field. Exact matches:
-// /v1/context/foveated and /v1/context/build are POST routes with their own
-// handling.
+// contextFieldPath is GET /v1/context, the attentional field. Exact match:
+// POST /v1/context/foveated (foveatedContextPath) has its own scope rule.
 const (
-	cogdocReadPath   = "/v1/cogdoc/read"
-	memoryReadPath   = "/memory/read"
-	contextFieldPath = "/v1/context"
+	cogdocReadPath      = "/v1/cogdoc/read"
+	memoryReadPath      = "/memory/read"
+	contextFieldPath    = "/v1/context"
+	foveatedContextPath = "/v1/context/foveated"
 )
+
+// uriResolvePath (GET /v1/uri/resolve, serve_conv_uri.go) returns transcript
+// turns for a cog:conversations/... URI. toolCallsPath (GET /v1/tool-calls,
+// serve.go) returns logged tool-call arguments and output previews.
+const (
+	uriResolvePath = "/v1/uri/resolve"
+	toolCallsPath  = "/v1/tool-calls"
+)
+
+// isLedgerClassRead reports whether path returns conversation or tool-call
+// content from the kernel's records outside the /v1/ledger family, and so
+// needs ScopeLedgerRead. Exact matches.
+func isLedgerClassRead(path string) bool {
+	return path == uriResolvePath || path == toolCallsPath
+}
+
+// fieldViewPrefixes are the routes that serve the attentional field
+// GET /v1/context serves: the fovea and its neighbours (/v1/constellation/*),
+// the HUD snapshot (recent_uris, sessions) and the trajectory observer
+// (predicted and high-momentum documents). Matched on a segment boundary.
+var fieldViewPrefixes = []string{"/v1/constellation", "/v1/hud", "/v1/observer"}
+
+// isFieldViewRead reports whether path is one of those views. They need a
+// live grant and no scope, like /v1/context.
+func isFieldViewRead(path string) bool {
+	return matchesAnyRoutePrefix(path, fieldViewPrefixes...)
+}
 
 // isMemoryContentRead reports whether path returns raw workspace file
 // content, operator memory included, and so needs ScopeWrite.

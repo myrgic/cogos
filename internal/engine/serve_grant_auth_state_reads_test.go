@@ -33,6 +33,16 @@ var stateReadCases = []struct {
 	{"debug last", http.MethodGet, "/v1/debug/last", ScopeLedgerRead},
 	{"debug context", http.MethodGet, "/v1/debug/context", ScopeLedgerRead},
 	{"context field", http.MethodGet, "/v1/context", ""},
+	// The same field through its other views, the transcript resolver, the
+	// tool-call log and foveated assembly.
+	{"constellation fovea", http.MethodGet, "/v1/constellation/fovea", ""},
+	{"constellation adjacent", http.MethodGet, "/v1/constellation/adjacent?uri=cog:mem/semantic/probe", ""},
+	{"hud state", http.MethodGet, "/v1/hud/state", ""},
+	{"observer state", http.MethodGet, "/v1/observer/state", ""},
+	{"uri resolve", http.MethodGet, "/v1/uri/resolve?uri=cog:conversations/claude-code", ScopeLedgerRead},
+	{"tool calls", http.MethodGet, "/v1/tool-calls?include_args=true&include_output=true", ScopeLedgerRead},
+	{"tool calls head", http.MethodHead, "/v1/tool-calls", ScopeLedgerRead},
+	{"foveated context", http.MethodPost, "/v1/context/foveated", ScopeWrite},
 }
 
 func newStateReadsTestServer(t *testing.T) (*Server, *httptest.Server) {
@@ -77,16 +87,21 @@ func doStateRead(t *testing.T, ts *httptest.Server, method, path, token, origin,
 func TestGrantAuth_StateReads_NoGrant_401(t *testing.T) {
 	t.Parallel()
 	_, ts := newStateReadsTestServer(t)
-	shapes := []struct{ name, origin, host string }{
-		{"plain", "", ""},
-		{"loopback origin", "http://localhost:5173", ""},
-		{"rebound host", "", "rebind.example:6931"},
+	// A rebound Host is refused by the Host allowlist (421) before the grant
+	// gate runs; either refusal keeps the content back.
+	shapes := []struct {
+		name, origin, host string
+		want               int
+	}{
+		{"plain", "", "", http.StatusUnauthorized},
+		{"loopback origin", "http://localhost:5173", "", http.StatusUnauthorized},
+		{"rebound host", "", "rebind.example:6931", http.StatusMisdirectedRequest},
 	}
 	for _, c := range stateReadCases {
 		for _, sh := range shapes {
 			got, body := doStateRead(t, ts, c.method, c.path, "", sh.origin, sh.host)
-			if got != http.StatusUnauthorized {
-				t.Errorf("%s (%s): %s %s with no grant = %d, want 401", c.name, sh.name, c.method, c.path, got)
+			if got != sh.want {
+				t.Errorf("%s (%s): %s %s with no grant = %d, want %d", c.name, sh.name, c.method, c.path, got, sh.want)
 			}
 			if strings.Contains(body, stateReadsProbeBody) {
 				t.Errorf("%s (%s): memory content returned with no grant", c.name, sh.name)
@@ -161,9 +176,9 @@ func TestGrantAuth_StateReads_RightScopeOrNodeRoot_Pass(t *testing.T) {
 	}
 }
 
-// The neighbours stay as they were: the context routes under /v1/context/
-// are not swept in by the exact /v1/context match, and a /v1/debugger-shaped
-// path is not in the /v1/debug family.
+// The neighbours stay as they were: an exact match does not sweep in a
+// string-prefixed sibling, the field-view prefixes match on a segment
+// boundary, and the layout-only resolver stays exempt.
 func TestGrantAuth_StateReads_Matchers(t *testing.T) {
 	t.Parallel()
 	for path, want := range map[string]bool{
@@ -182,10 +197,50 @@ func TestGrantAuth_StateReads_Matchers(t *testing.T) {
 			t.Errorf("%s: gated content read = %v, want %v", path, got, want)
 		}
 	}
-	for _, path := range []string{"/v1/context/foveated", "/v1/context/build"} {
+	for path, want := range map[string]bool{
+		"/v1/uri/resolve":   true,
+		"/v1/tool-calls":    true,
+		"/v1/uri/resolvex":  false,
+		"/v1/tool-callsx":   false,
+		"/v1/resolve":       false,
+		"/v1/uri":           false,
+		"/v1/tool-calls/x":  false,
+		"/v1/conversations": false,
+	} {
+		if got := isLedgerClassRead(path); got != want {
+			t.Errorf("%s: ledger-class read = %v, want %v", path, got, want)
+		}
+	}
+	for path, want := range map[string]bool{
+		"/v1/constellation/fovea":    true,
+		"/v1/constellation/adjacent": true,
+		"/v1/constellation":          true,
+		"/v1/hud/state":              true,
+		"/v1/observer/state":         true,
+		"/v1/constellations":         false,
+		"/v1/hudx":                   false,
+		"/v1/observers":              false,
+		"/v1/context/foveated":       false,
+	} {
+		if got := isFieldViewRead(path); got != want {
+			t.Errorf("%s: field view = %v, want %v", path, got, want)
+		}
+	}
+	// Still exempt with no key: the layout-only resolver and the search route
+	// (see the PR's follow-ups for /memory/search).
+	for _, path := range []string{"/v1/resolve?uri=cog:mem/x", "/memory/search?query=x"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		if !isGrantExemptRequest(req) {
-			t.Errorf("GET %s: no longer exempt; only the exact /v1/context route was meant to move", path)
+			t.Errorf("GET %s: no longer exempt", path)
 		}
+	}
+	// POST /v1/context/foveated was never exempt (it is a POST); it now needs
+	// write rather than any live grant.
+	req := httptest.NewRequest(http.MethodPost, foveatedContextPath, nil)
+	if isGrantExemptRequest(req) {
+		t.Errorf("POST %s: exempt; it must be gated", foveatedContextPath)
+	}
+	if got := requiredScopeForRequest(req); got != ScopeWrite {
+		t.Errorf("POST %s: required scope = %q, want %q", foveatedContextPath, got, ScopeWrite)
 	}
 }

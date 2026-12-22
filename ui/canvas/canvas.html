@@ -1243,8 +1243,8 @@ body.light-cone-active .light-cone-mask { opacity: 1; }
 
 const API = window.location.origin;
 
-// Raw cogdoc reads (/v1/cogdoc/read) and the pipeline snapshot (/v1/debug/*)
-// need an identity grant. This page sends none, so a 401 or 403 from them
+// Raw cogdoc reads (/v1/cogdoc/read), the pipeline snapshot (/v1/debug/*)
+// and the attentional field (/v1/constellation/fovea) need an identity grant. This page sends none, so a 401 or 403 from them
 // means "sign in to see this", not "the kernel is broken".
 const SIGN_IN_TEXT = 'Needs sign-in: this panel reads data that requires a grant.';
 function needsSignIn(res) { return res.status === 401 || res.status === 403; }
@@ -1740,6 +1740,8 @@ let foveaNodes = {};  // id → DOM node
 async function refreshFovea() {
   try {
     const res = await fetch(API + '/v1/constellation/fovea?limit=6');
+    // Needs a grant like /v1/context; with none the canvas shows no fovea
+    // nodes rather than an error.
     if (!res.ok) return;
     const data = await res.json();
     const items = data.items || data.fovea || [];
@@ -2174,6 +2176,11 @@ async function loadCogdocBrowser() {
   try {
     // Fetch fovea (top docs by attention)
     const foveaRes = await fetch(API + '/v1/constellation/fovea?limit=30');
+    if (needsSignIn(foveaRes)) {
+      allFoveaDocs = [];
+      body.innerHTML = '<div class="ctx-empty">' + SIGN_IN_TEXT + '</div>';
+      return;
+    }
     const foveaData = foveaRes.ok ? await foveaRes.json() : {};
     allFoveaDocs = foveaData.items || foveaData.fovea || [];
 

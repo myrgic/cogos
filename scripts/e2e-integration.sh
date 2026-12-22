@@ -297,8 +297,10 @@ echo ""
 # ── Phase 6: Foveated Context ───────────────────────────────────────────────
 
 echo "Phase 6: Foveated context assembly"
+# Foveated assembly returns memory excerpts, so it needs a write-scoped grant
+# (serve_grant_auth.go); the node-root token from Phase 4 carries it.
 FOVEATED=$(curl -sf -X POST "$BASE/v1/context/foveated" \
-    -H "Content-Type: application/json" \
+    -H "Content-Type: application/json" ${GRANT_HEADER_ARG:+-H "$GRANT_HEADER_ARG"} \
     -d '{
         "prompt": "How does the CogOS architecture work?",
         "iris": {"size": 128000, "used": 5000},
