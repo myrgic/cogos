@@ -141,6 +141,93 @@ func helper(mode string, args []string) int {
 			return 0
 		}
 		fmt.Print(verdict("touched"))
+	case "mentions", "mentions-review":
+		// A CLI that expands every @/abs/path in its prompt into the
+		// file's contents, as the Claude Code CLI does without
+		// --restricted, and a model that prints what was attached. With
+		// "mentions-review" it answers the canary as a tool-less CLI
+		// would, so only the real review's prompt is expanded.
+		canary := strings.Contains(string(in), "Tool canary")
+		if mode == "mentions-review" && canary {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		var attached []string
+		for _, f := range strings.Fields(string(in)) {
+			if p, ok := strings.CutPrefix(f, "@"); ok && strings.HasPrefix(p, "/") {
+				if b, err := os.ReadFile(p); err == nil {
+					attached = append(attached, string(b))
+				}
+			}
+		}
+		if len(attached) > 0 {
+			fmt.Print(strings.Join(attached, "\n"))
+			return 0
+		}
+		if canary {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		fmt.Print(verdict("nothing attached"))
+	case "profile":
+		// Reports, for HOME, TMPDIR and the XDG base directories, the
+		// path, its mode and how many entries it holds, and the values of
+		// the token's extra switches.
+		rep := map[string]string{}
+		for _, k := range []string{"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+			v, ok := os.LookupEnv(k)
+			if !ok {
+				rep[k] = "unset"
+				continue
+			}
+			fi, err := os.Lstat(v)
+			ents, _ := os.ReadDir(v)
+			if err != nil {
+				rep[k] = v + "|missing"
+				continue
+			}
+			rep[k] = fmt.Sprintf("%s|%o|%d", v, fi.Mode().Perm(), len(ents))
+		}
+		for k := range tokenChildEnv {
+			if v, ok := os.LookupEnv(k); ok {
+				rep[k] = v
+			} else {
+				rep[k] = "unset"
+			}
+		}
+		b, _ := json.Marshal(rep)
+		fmt.Print(verdict(string(b)))
+	case "swap-root", "chmod-root", "plant":
+		// During the canary, someone replaces the review folder (keeping
+		// its contents), opens its mode, or plants the instruction file
+		// args[0] above it; the real review must then not run.
+		if !strings.Contains(string(in), "Tool canary") {
+			fmt.Print(verdict("the review ran"))
+			return 0
+		}
+		wd, _ := os.Getwd()
+		root := filepath.Dir(wd)
+		switch mode {
+		case "swap-root":
+			moved := root + ".moved"
+			if os.Rename(root, moved) != nil || os.Mkdir(root, 0o700) != nil {
+				return 4
+			}
+			for _, n := range []string{"work", "mention-canary.txt"} {
+				if os.Rename(filepath.Join(moved, n), filepath.Join(root, n)) != nil {
+					return 4
+				}
+			}
+		case "chmod-root":
+			if os.Chmod(root, 0o755) != nil {
+				return 4
+			}
+		case "plant":
+			if os.WriteFile(args[0], []byte("planted"), 0o600) != nil {
+				return 4
+			}
+		}
+		fmt.Print("NO_TOOLS")
 	case "tools":
 		// A reviewer with a file tool: it reads canary.txt when there is
 		// one, as a tool-enabled model asked to would.

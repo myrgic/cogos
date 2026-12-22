@@ -233,19 +233,6 @@ func (g secretGuard) holds(v string) bool {
 	return false
 }
 
-// matches returns the name of the credential whose value v is (as it is or
-// trimmed, and percent-decoded), or "".
-func (g secretGuard) matches(v string) string {
-	for _, w := range decodedForms([]byte(v)) {
-		for i, x := range g.values {
-			if string(w) == x || strings.TrimSpace(string(w)) == x {
-				return g.names[i]
-			}
-		}
-	}
-	return ""
-}
-
 // guards reports whether name is one of the guarded variables (compared
 // without case).
 func (g secretGuard) guards(name string) bool {
@@ -273,13 +260,16 @@ const maxDecodes = 3
 
 // window is how many bytes a guarded value can take up in text, encoded
 // up to maxDecodes times (each byte of %XX grows by two when encoded
-// again: 3, 5, 7 bytes per byte).
-func (g secretGuard) window() int { return (2*maxDecodes + 1) * g.longest() }
+// again: 3, 5, 7 bytes per byte) and, outside or inside that, once as a
+// JSON \u00XX escape (6 bytes per byte).
+func (g secretGuard) window() int { return 6 * (2*maxDecodes + 1) * g.longest() }
 
 // hit returns the name of the first credential whose exact value appears
-// in any of parts, as they are or percent-decoded (a URL or a redirect's
-// Location echoed in an error can carry a value as %XX, in either case
-// and up to maxDecodes times encoded, or with "+" for a space), or "".
+// in any of parts, as they are or decoded (a URL or a redirect's Location
+// echoed in an error can carry a value as %XX, in either case and up to
+// maxDecodes times encoded, or with "+" for a space; a JSON document can
+// carry its ASCII characters as \u00XX escapes, in either case, one layer
+// outside or inside the percent-encoding), or "".
 func (g secretGuard) hit(parts ...[]byte) string {
 	for _, p := range parts {
 		for _, w := range decodedForms(p) {
@@ -295,23 +285,64 @@ func (g secretGuard) hit(parts ...[]byte) string {
 
 // decodedForms is p, then p percent-decoded once, twice and so on up to
 // maxDecodes times (stopping when nothing changes), each also with "+"
-// read as a space when it holds one.
+// read as a space when it holds one; the same again starting from p with
+// its JSON \u00XX escapes of ASCII characters undone; and every one of
+// those forms with its \u00XX escapes undone.
 func decodedForms(p []byte) [][]byte {
-	out := [][]byte{p}
-	cur := p
-	for i := 0; i < maxDecodes; i++ {
-		next := percentDecode(cur)
-		if bytes.Equal(next, cur) {
-			break
-		}
-		out = append(out, next)
-		cur = next
+	starts := [][]byte{p}
+	if u := unescapeJSONASCII(p); !bytes.Equal(u, p) {
+		starts = append(starts, u)
 	}
-	for _, w := range out {
-		if bytes.IndexByte(w, '+') >= 0 {
-			plus := bytes.ReplaceAll(w, []byte("+"), []byte(" "))
-			out = append(out, plus, percentDecode(plus))
+	var out [][]byte
+	for _, start := range starts {
+		chain := [][]byte{start}
+		cur := start
+		for i := 0; i < maxDecodes; i++ {
+			next := percentDecode(cur)
+			if bytes.Equal(next, cur) {
+				break
+			}
+			chain = append(chain, next)
+			cur = next
 		}
+		for _, w := range chain {
+			if bytes.IndexByte(w, '+') >= 0 {
+				plus := bytes.ReplaceAll(w, []byte("+"), []byte(" "))
+				chain = append(chain, plus, percentDecode(plus))
+			}
+		}
+		out = append(out, chain...)
+	}
+	n := len(out)
+	for _, w := range out[:n] {
+		if u := unescapeJSONASCII(w); !bytes.Equal(u, w) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// unescapeJSONASCII replaces every JSON escape \u00XX (hex digits in either
+// case) of an ASCII character (below 0x80) with that character and leaves
+// everything else as it is. It does not look at whether the backslash is
+// itself escaped, so it may decode more than a JSON parser would; that
+// only widens what the guard catches.
+func unescapeJSONASCII(p []byte) []byte {
+	if !bytes.Contains(p, []byte(`\u00`)) {
+		return p
+	}
+	out := make([]byte, 0, len(p))
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\\' && i+5 < len(p) && p[i+1] == 'u' && p[i+2] == '0' && p[i+3] == '0' {
+			if hi, ok := unhex(p[i+4]); ok && hi < 8 {
+				if lo, ok := unhex(p[i+5]); ok {
+					out = append(out, hi<<4|lo)
+					i += 5
+					continue
+				}
+			}
+		}
+		out = append(out, p[i])
 	}
 	return out
 }
@@ -424,16 +455,57 @@ func checkPrivateDir(dir string) error {
 	return nil
 }
 
+// checkTokenBase refuses, for a reviewer given the login token, a base for
+// its review folders that someone else could tamper with. A configured
+// workdir must pass checkPrivateDir, and every directory above it
+// checkAncestors; with no workdir the base is the system temp directory
+// (os.TempDir()), which, with every directory above it, must pass
+// checkAncestors (the usual /tmp, sticky and owned by root, does). Off unix
+// it always refuses, since owners and access cannot be checked there.
+func checkTokenBase(workdir string) error {
+	if workdir != "" {
+		if err := checkPrivateDir(workdir); err != nil {
+			return err
+		}
+		real, err := filepath.EvalSymlinks(workdir)
+		if err != nil {
+			return fmt.Errorf("workdir: %w", err)
+		}
+		if err := checkAncestors(filepath.Dir(real)); err != nil {
+			return fmt.Errorf("workdir %q: %w", workdir, err)
+		}
+		return nil
+	}
+	base := os.TempDir()
+	if !filepath.IsAbs(base) {
+		return fmt.Errorf("the system temp directory %q is not an absolute path", base)
+	}
+	real, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return fmt.Errorf("the system temp directory: %w", err)
+	}
+	if err := checkAncestors(real); err != nil {
+		return fmt.Errorf("the system temp directory %s (the base of the review folders with no workdir): %w", base, err)
+	}
+	return nil
+}
+
 // instructionFiles are the names the Claude Code CLI looks for in each
 // directory above its working directory and loads into its context: memory
-// files, and a .claude directory (rules, settings).
-var instructionFiles = []string{"CLAUDE.md", "CLAUDE.local.md", ".claude"}
+// files (CLAUDE.md, CLAUDE.local.md, and AGENTS.md, which this CLI loads as
+// project instructions), AGENTS.override.md (the override file of another
+// agent CLI, which this CLI also knows by name), and a .claude directory
+// (rules, settings, .claude/CLAUDE.md).
+var instructionFiles = []string{"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", ".claude"}
 
 // checkNoInstructionFiles refuses a review whose folder (root) has, in any
 // directory above it, one of instructionFiles: anyone who can write such a
 // directory (the system temp directory, for one) could plant instructions
-// the CLI would read next to the pull request. It is checked just before
-// the command runs; a file planted after the check is not caught.
+// the CLI would read next to the pull request. By the same token, anyone
+// who can write such a directory can stop every review given the token by
+// creating one there; a configured private workdir avoids both. It is
+// checked just before each run of the command (the tool canary and the
+// review); a file planted after the check is not caught.
 func checkNoInstructionFiles(root string) error {
 	real, err := filepath.EvalSymlinks(root)
 	if err != nil {

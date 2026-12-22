@@ -62,9 +62,11 @@ type ReviewerConfig struct {
 	// Workdir (cli) is where each review's fresh temporary directory is
 	// made (default: the system temp directory). The command runs in a
 	// "work" directory inside it, with HOME and TMPDIR pointing at "home"
-	// and "tmp" beside it, all removed after the review. It must be
-	// absolute, and neither be, hold nor lie inside the operator's home or
-	// any reviewer's Home (CheckWorkdir).
+	// and "tmp" beside it (and, unless Home is set, XDG_CONFIG_HOME,
+	// XDG_CACHE_HOME, XDG_DATA_HOME and XDG_STATE_HOME at "xdg-config",
+	// "xdg-cache", "xdg-data" and "xdg-state"), all removed after the
+	// review. It must be absolute, and neither be, hold nor lie inside the
+	// operator's home or any reviewer's Home (CheckWorkdir).
 	Workdir string `json:"workdir,omitempty"`
 	// Home (cli, unix only) is a dedicated login profile for this reviewer,
 	// used as HOME in place of the fresh per-review one, for a command
@@ -79,7 +81,7 @@ type ReviewerConfig struct {
 	// any name containing GRANT, pointers at the operator's config, agents
 	// and sessions, and the names the runner sets); it cannot tell what an
 	// unremarkable name holds, so list only what the command needs. Before
-	// the command starts, a passed variable whose value equals a guarded
+	// the command starts, a passed variable whose value contains a guarded
 	// credential's value is refused, whatever its name.
 	//
 	// The command must run with its tools disabled (for the Claude Code
@@ -94,18 +96,24 @@ type ReviewerConfig struct {
 	// a non-empty EnvAllow (a variable such as ANTHROPIC_BASE_URL, a proxy
 	// setting or NODE_OPTIONS could redirect or capture the token), and
 	// when the variable is unset or empty. Workdir, when set, must then be
-	// a directory owned by this user with mode 0700 (not a link); left
-	// empty, each review's folder is a fresh private one under the system
-	// temp directory. The command's argv must be an allowlist, or the
-	// config is refused (checkCLIArgv): the program "claude", with -p (or
-	// --print), --tools followed by exactly one empty argument "",
-	// --strict-mcp-config and either --setting-sources "" or --restricted,
-	// and otherwise only --model, --output-format, --input-format,
+	// a directory owned by this user with mode 0700 (not a link), under
+	// directories each writable by neither its group nor others unless
+	// sticky and owned by this user or root; left empty, each review's
+	// folder is a fresh private one under the system temp directory, which
+	// with every directory above it must pass the same check
+	// (checkTokenBase). Prefer a private Workdir: anyone who can write a
+	// shared directory above the folder can stop token reviews by putting
+	// an instruction file there (see the package doc). The command's argv
+	// must be an allowlist, or the config is refused (checkCLIArgv): the
+	// program "claude", with -p (or --print), --tools followed by exactly
+	// one empty argument "", --strict-mcp-config, --setting-sources "" and
+	// --restricted, and otherwise only --model, --output-format,
 	// --no-session-persistence, --verbose, --max-turns, --effort,
 	// --system-prompt and --append-system-prompt, each once, values as the
 	// next argument (no --flag=value), no positional argument and no "--".
 	// That is a check of the Claude Code CLI's flags as written here, not a
-	// sandbox (see the package doc).
+	// sandbox (see the package doc). Off unix it is always refused, since
+	// those owners and modes cannot be checked there.
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
 	// GrantEnv (http) names an environment variable of the runner whose
 	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel
@@ -151,8 +159,10 @@ const (
 // refused if it is a symbolic link or not a regular file, and (unix) if it
 // is not owned by this user, is writable by its group or by others, or its
 // directory is writable by its group or by others (sticky or not), or a
-// directory above that is writable by others and not sticky (checkConfigFile,
-// checkConfigDir). Off unix only the link and regular-file checks apply.
+// directory above that is writable by its group or by others and not
+// sticky, or its directory or one above it is owned by anyone but this user
+// or root (checkConfigFile, checkConfigDir). Off unix only the link and
+// regular-file checks apply.
 func LoadConfig(path string) (Config, error) {
 	lfi, err := os.Lstat(path)
 	if err != nil {
@@ -349,10 +359,8 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			if len(rc.EnvAllow) != 0 {
 				return nil, errEnvAllowWithToken
 			}
-			if rc.Workdir != "" {
-				if err := checkPrivateDir(rc.Workdir); err != nil {
-					return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
-				}
+			if err := checkTokenBase(rc.Workdir); err != nil {
+				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
 			if _, _, err := credentialFromEnv(ClaudeOAuthEnv); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)

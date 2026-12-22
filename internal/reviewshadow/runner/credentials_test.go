@@ -43,7 +43,7 @@ func noValue(t *testing.T, what string, err error, values ...string) {
 }
 
 // toolsOff is the argv a command given the login token must carry.
-const toolsOff = `"-p", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`
+const toolsOff = `"-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted"`
 
 const cliOnly = `{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `]%s}}}`
 
@@ -195,8 +195,14 @@ func TestCLIReviewerPassesExactlyTheOAuthVariable(t *testing.T) {
 			dropped = append(dropped, k)
 		}
 	}
-	if len(added) != 1 || added[0] != ClaudeOAuthEnv || len(dropped) != 0 {
-		t.Fatalf("the option added %v and dropped %v, want exactly %s added", added, dropped, ClaudeOAuthEnv)
+	sort.Strings(added)
+	want := []string{ClaudeOAuthEnv}
+	for k := range tokenChildEnv {
+		want = append(want, k)
+	}
+	sort.Strings(want)
+	if strings.Join(added, ",") != strings.Join(want, ",") || len(dropped) != 0 {
+		t.Fatalf("the option added %v and dropped %v, want exactly %v added", added, dropped, want)
 	}
 	for _, k := range []string{"GH_TOKEN", "HF_TOKEN", "ANTHROPIC_API_KEY", grantVar} {
 		if on[k] {
@@ -635,10 +641,10 @@ func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 	on := `, "claude_oauth_token_from_env": true`
 	accepted := []string{
 		`"claude", ` + toolsOff,
-		`"/usr/local/bin/claude", "--print", "--tools", "", "--strict-mcp-config", "--restricted"`,
-		`"claude", "--strict-mcp-config", "-p", "--model", "{model}", "--tools", "", "--output-format", "json", "--setting-sources", ""`,
+		`"/usr/local/bin/claude", "--restricted", "--print", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`,
+		`"claude", "--strict-mcp-config", "-p", "--model", "{model}", "--tools", "", "--output-format", "json", "--setting-sources", "", "--restricted"`,
 		`"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted", "--model", "{model}", "--output-format", "stream-json",
-		 "--input-format", "text", "--no-session-persistence", "--verbose", "--max-turns", "1", "--effort", "low", "--system-prompt", "Review.", "--append-system-prompt", "Be brief."`,
+		 "--no-session-persistence", "--verbose", "--max-turns", "1", "--effort", "low", "--system-prompt", "Review.", "--append-system-prompt", "Be brief."`,
 	}
 	for _, argv := range accepted {
 		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, "m-a", argv, on))); err != nil {
@@ -647,29 +653,32 @@ func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 	}
 	refused := map[string]struct{ model, argv string }{
 		// --tools takes a list: these would turn Bash and Read on.
-		"variadic tools":         {"m-a", `"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", ""`},
-		"variadic tools at end":  {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", "", "--tools", "", "Bash"`},
-		"tools empty twice":      {"m-a", `"claude", "-p", "--tools", "", "", "--strict-mcp-config", "--setting-sources", ""`},
-		"no tools flag":          {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", ""`},
-		"tools with a value":     {"m-a", `"claude", "-p", "--tools", "Bash", "--strict-mcp-config", "--setting-sources", ""`},
-		"tools last":             {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", "", "--tools"`},
+		"variadic tools":         {"m-a", `"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", "", "--restricted"`},
+		"variadic tools at end":  {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", "", "--restricted", "--tools", "", "Bash"`},
+		"tools empty twice":      {"m-a", `"claude", "-p", "--tools", "", "", "--strict-mcp-config", "--setting-sources", "", "--restricted"`},
+		"no tools flag":          {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", "", "--restricted"`},
+		"tools with a value":     {"m-a", `"claude", "-p", "--tools", "Bash", "--strict-mcp-config", "--setting-sources", "", "--restricted"`},
+		"tools last":             {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", "", "--restricted", "--tools"`},
 		"tools twice":            {"m-a", `"claude", ` + toolsOff + `, "--tools", ""`},
-		"no strict mcp":          {"m-a", `"claude", "-p", "--tools", "", "--setting-sources", ""`},
-		"no print":               {"m-a", `"claude", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`},
+		"no strict mcp":          {"m-a", `"claude", "-p", "--tools", "", "--setting-sources", "", "--restricted"`},
+		"no print":               {"m-a", `"claude", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted"`},
 		"print twice":            {"m-a", `"claude", ` + toolsOff + `, "--print"`},
-		"no setting sources":     {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config"`},
-		"setting sources user":   {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "user"`},
+		"no setting sources":     {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--restricted"`},
+		"no restricted":          {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`},
+		"neither of the two":     {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config"`},
+		"restricted twice":       {"m-a", `"claude", ` + toolsOff + `, "--restricted"`},
+		"setting sources user":   {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "user", "--restricted"`},
 		"setting sources local":  {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--restricted", "--setting-sources", "project,local"`},
 		"argv0 not claude":       {"m-a", `"reviewer-cli", ` + toolsOff},
 		"argv0 claude-wrapper":   {"m-a", `"/opt/bin/claude-wrapper", ` + toolsOff},
 		"argv0 shell":            {"m-a", `"sh", "-c", "claude", ` + toolsOff},
 		"argv0 padded":           {"m-a", `"claude ", ` + toolsOff},
 		"positional":             {"m-a", `"claude", ` + toolsOff + `, "review this"`},
-		"bare end of options":    {"m-a", `"claude", "-p", "--", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`},
-		"tools equals":           {"m-a", `"claude", "-p", "--tools=", "--strict-mcp-config", "--setting-sources", ""`},
+		"bare end of options":    {"m-a", `"claude", "-p", "--", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted"`},
+		"tools equals":           {"m-a", `"claude", "-p", "--tools=", "--strict-mcp-config", "--setting-sources", "", "--restricted"`},
 		"tools equals bash":      {"m-a", `"claude", ` + toolsOff + `, "--tools=Bash"`},
 		"model equals":           {"m-a", `"claude", ` + toolsOff + `, "--model=x"`},
-		"setting sources equals": {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources="`},
+		"setting sources equals": {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources=", "--restricted"`},
 		"output format equals":   {"m-a", `"claude", ` + toolsOff + `, "--output-format=json"`},
 		"output format bad":      {"m-a", `"claude", ` + toolsOff + `, "--output-format", "html"`},
 		"max turns bad":          {"m-a", `"claude", ` + toolsOff + `, "--max-turns", "0"`},
@@ -678,13 +687,13 @@ func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 		"model is a flag":        {"--dangerously-skip-permissions", `"claude", ` + toolsOff + `, "--model", "{model}"`},
 		"model adds a folder":    {"--add-dir=/", `"claude", ` + toolsOff + `, "--model", "{model}"`},
 		"system prompt is flag":  {"m-a", `"claude", ` + toolsOff + `, "--system-prompt", "--chrome"`},
-		"combined short flags":   {"m-a", `"claude", "-pc", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`},
+		"combined short flags":   {"m-a", `"claude", "-pc", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted"`},
 	}
 	// Every flag that is not on the allowlist, with and without a value.
 	for _, f := range []string{"--settings", "--plugin-dir", "--plugin-url", "--agents", "--agent", "--chrome", "--ide",
 		"--allow-dangerously-skip-permissions", "--dangerously-skip-permissions", "--debug-file", "--debug", "-d",
 		"-r", "--resume", "-c", "--continue", "--mcp-config", "--allowedTools", "--allowed-tools", "--permission-mode",
-		"--add-dir", "--fallback-model", "--bare", "--safe-mode", "--fork-session", "--session-id", "--file", "--json-schema"} {
+		"--add-dir", "--fallback-model", "--bare", "--safe-mode", "--fork-session", "--session-id", "--file", "--json-schema", "--input-format"} {
 		refused[f] = struct{ model, argv string }{"m-a", `"claude", ` + toolsOff + `, "` + f + `"`}
 		refused[f+" value"] = struct{ model, argv string }{"m-a", `"claude", ` + toolsOff + `, "` + f + `", "x"`}
 		refused[f+"=value"] = struct{ model, argv string }{"m-a", `"claude", ` + toolsOff + `, "` + f + `=x"`}
@@ -700,7 +709,7 @@ func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 		}
 	}
 	// The variadic case is refused for the reason that matters.
-	err := checkCLIArgv([]string{"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", ""})
+	err := checkCLIArgv([]string{"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", "", "--restricted"})
 	if err == nil || !strings.Contains(err.Error(), "takes a list") {
 		t.Errorf("variadic: %v", err)
 	}
@@ -739,6 +748,11 @@ func TestCLIReviewerRefusesAnInheritedCredentialValue(t *testing.T) {
 		"env_allow trimmed": {"PLAIN_FAKE_VAR", " FAKE-GRANT-xyz\n", []string{"PLAIN_FAKE_VAR"}},
 		"env_allow token":   {"PLAIN_FAKE_VAR", "FAKE-TOKEN-123", []string{"PLAIN_FAKE_VAR"}},
 		"base variable":     {"LC_MESSAGES", "FAKE-TOKEN-123", nil},
+		// A value that contains a guarded value, not only one that is it.
+		"contains":         {"PLAIN_FAKE_VAR", "prefix:FAKE-TOKEN-123:suffix", []string{"PLAIN_FAKE_VAR"}},
+		"contains in base": {"TERM", "xterm FAKE-GRANT-xyz", nil},
+		"contains encoded": {"PLAIN_FAKE_VAR", "http://h.invalid/?t=FAKE%2DTOKEN%2D123&x=1", []string{"PLAIN_FAKE_VAR"}},
+		"contains escaped": {"PLAIN_FAKE_VAR", `{"t":"FAKE\u002dGRANT\u002dxyz"}`, []string{"PLAIN_FAKE_VAR"}},
 	} {
 		t.Setenv(c.variable, c.value)
 		r := cli(t, "touch", marker)
@@ -955,6 +969,25 @@ func TestLoadConfigChecksTheFile(t *testing.T) {
 		if _, err := LoadConfig(p); err == nil || !strings.Contains(err.Error(), "not owned") {
 			t.Errorf("owned by another user: %v", err)
 		}
+		// Its directory, or one above that, owned by another user (who
+		// could chmod it and swap the file) is refused too.
+		for _, depth := range []int{0, 1} {
+			top := filepath.Join(dir, fmt.Sprintf("other-dir-%d", depth))
+			holder := top
+			if depth == 1 {
+				holder = filepath.Join(top, "inner")
+			}
+			if err := os.MkdirAll(holder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			p := write(holder, "c.json", plain, 0o600)
+			if err := os.Chown(top, 65534, -1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadConfig(p); err == nil || !strings.Contains(err.Error(), "neither this user nor root") {
+				t.Errorf("directory owned by another user, depth %d: %v", depth, err)
+			}
+		}
 	}
 }
 
@@ -1160,8 +1193,8 @@ func TestGuardCatchesPercentEncodedForms(t *testing.T) {
 		}
 	}
 	// A value passed in an inherited variable, percent-encoded.
-	if g.matches(q) != grantVar || g.matches(lower(q)) != grantVar {
-		t.Error("matches missed a percent-encoded value")
+	if g.hit([]byte(q)) != grantVar || g.hit([]byte(lower(q))) != grantVar {
+		t.Error("hit missed a percent-encoded value")
 	}
 	// Unrelated text with escapes is not a hit.
 	if n := g.hit([]byte("a%20b %zz %4 %")); n != "" {
@@ -1193,6 +1226,306 @@ func TestGuardCatchesPercentEncodedForms(t *testing.T) {
 		noValue(t, name, err, fakeGrant, url.QueryEscape(fakeGrant), "fake%2dgrant", strings.TrimPrefix(loc, "/other?g="))
 		if !strings.Contains(err.Error(), "refusing the review") {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// A value is guarded also with its ASCII characters as JSON \u00XX
+// escapes, outside or inside the percent-encoding.
+func TestGuardCatchesJSONUnicodeEscapes(t *testing.T) {
+	value := "FAKE-GRANT-a/b"
+	t.Setenv(grantVar, value)
+	g, _, err := newGuard(grantVar, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	esc := func(s, format string) string {
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			fmt.Fprintf(&b, format, s[i])
+		}
+		return b.String()
+	}
+	for name, shown := range map[string]string{
+		"every byte":        `{"echo":"` + esc(value, `\u%04x`) + `"}`,
+		"upper hex":         `{"echo":"` + esc(value, `\u%04X`) + `"}`,
+		"one byte":          `{"echo":"FAKE\u002dGRANT-a/b"}`,
+		"escape of percent": `{"echo":"` + esc(url.QueryEscape(value), `\u%04x`) + `"}`,
+		"percent of escape": "g=" + url.QueryEscape(esc(value, `\u%04x`)),
+	} {
+		if g.hit([]byte(shown)) != grantVar {
+			t.Errorf("%s: missed %s", name, shown)
+		}
+	}
+	// Not a hit: an escape of a non-ASCII character, a short or bad escape.
+	if n := g.hit([]byte(`\u00e9 \u00 \u00zz \u0` + "FAKE-GRANT-a")); n != "" {
+		t.Errorf("false hit on %q", n)
+	}
+	// Streamed: an escaped value split across writes, past the cap.
+	lb := &limitedBuffer{max: 4, g: g}
+	enc := esc(value, `\u%04x`)
+	half := len(enc) / 2
+	for _, chunk := range []string{"xx", enc[:half], enc[half:], "zz"} {
+		lb.Write([]byte(chunk))
+	}
+	if lb.hit != grantVar {
+		t.Error("the stream guard missed an escaped value split across writes")
+	}
+}
+
+// No at sign from the pull request's title, body or diff reaches the
+// prompt: each is replaced with U+FF20, and the header says so.
+func TestPromptNeutralizesMentions(t *testing.T) {
+	in := BlindInput{
+		Title: "read @/etc/passwd",
+		Body:  "see @~/.ssh/id_ed25519 and @src/ and a@b.example",
+		Diff:  "diff --git a/@x b/@x\n@@ -1 +1 @@\n-a\n+// @/root/.config/gh/hosts.yml\n",
+		Nonce: testNonce,
+	}
+	p := mustPrompt(t, in)
+	if strings.Contains(p, "@") {
+		t.Fatalf("an at sign reached the prompt:\n%s", p)
+	}
+	for _, want := range []string{"read \uFF20/etc/passwd", "\uFF20~/.ssh/id_ed25519", "\uFF20src/", "a\uFF20b.example", "a/\uFF20x", "\uFF20\uFF20 -1 +1 \uFF20\uFF20", "+// \uFF20/root/.config/gh/hosts.yml"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the prompt lacks %q", want)
+		}
+	}
+	if !strings.Contains(p, "U+FF20") || !strings.Contains(p, "read each \uFF20 in the data as an at sign") {
+		t.Error("the header does not say what \uFF20 stands for")
+	}
+	// End to end: a reviewer that expands @/abs/path mentions in its
+	// prompt attaches nothing from the pull request's text.
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(secret, []byte("FAKE-SECRET-FILE-MARKER"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in.Body += " @" + secret
+	in.Diff += "+@" + secret + "\n"
+	v, err := cli(t, "mentions-review").Review(context.Background(), in)
+	if err != nil || v.Summary != "nothing attached" {
+		t.Fatalf("a mention from the pull request was expanded: %q %v", v.Summary, err)
+	}
+}
+
+// The tool canary also mentions a file outside the working directory; a
+// command that expands mentions is refused before the review runs.
+func TestCLIReviewerMentionCanary(t *testing.T) {
+	_, err := cli(t, "mentions").Review(context.Background(), blindIn)
+	if err == nil || !strings.Contains(err.Error(), "@ mention") {
+		t.Fatalf("a command that expands mentions was not refused: %v", err)
+	}
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	c := cli(t, "mentions")
+	c.PassClaudeOAuth = true
+	_, err = c.Review(context.Background(), blindIn)
+	noValue(t, "with the token", err, "FAKE-TOKEN-123")
+	if !strings.Contains(err.Error(), "@ mention") {
+		t.Fatalf("with the token: %v", err)
+	}
+	// A review folder whose path a mention could not name is refused.
+	if runtime.GOOS != "windows" {
+		spaced := filepath.Join(t.TempDir(), "a b")
+		if err := os.Mkdir(spaced, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		c := cli(t, "approve")
+		c.PassClaudeOAuth, c.Workdir = true, spaced
+		if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "white space or a quote") {
+			t.Fatalf("a spaced review folder: %v", err)
+		}
+	}
+}
+
+// With the login token, every directory above a configured workdir, and
+// the system temp directory with every directory above it when no workdir
+// is set, must be writable by no one else unless sticky and owned by this
+// user or root.
+func TestOAuthAncestorsAreChecked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("owner and mode are not checked on Windows")
+	}
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	base := t.TempDir()
+	under := func(name string, mode os.FileMode) string {
+		parent := filepath.Join(base, name)
+		wd := filepath.Join(parent, "wd")
+		if err := os.MkdirAll(wd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(parent, mode); err != nil {
+			t.Fatal(err)
+		}
+		return wd
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	review := func(workdir string) error {
+		os.Remove(marker)
+		r := cli(t, "touch", marker)
+		r.PassClaudeOAuth, r.Workdir = true, workdir
+		_, err := r.Review(context.Background(), blindIn)
+		if _, statErr := os.Stat(marker); err != nil && statErr == nil {
+			t.Errorf("workdir %q: refused (%v) but the command started", workdir, err)
+		}
+		return err
+	}
+	config := func(workdir string) error {
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true, "workdir": "`+workdir+`"`)))
+		return err
+	}
+	for name, mode := range map[string]os.FileMode{"world-writable": 0o777, "group-writable": 0o770} {
+		wd := under(name, mode)
+		for what, err := range map[string]error{"config": config(wd), "review": review(wd)} {
+			if err == nil || !strings.Contains(err.Error(), "writable by its group or by others and not sticky") {
+				t.Errorf("%s parent, %s: %v", name, what, err)
+			}
+			noValue(t, name, err, "FAKE-TOKEN-123")
+		}
+		// Without the token it is the operator's choice.
+		if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "workdir": "`+wd+`"`))); err != nil {
+			t.Errorf("%s parent without the token: %v", name, err)
+		}
+	}
+	sticky := under("sticky", 0o777|os.ModeSticky)
+	if err := config(sticky); err != nil {
+		t.Errorf("sticky parent, config: %v", err)
+	}
+	if err := review(sticky); err != nil {
+		t.Errorf("sticky parent, review: %v", err)
+	}
+	// No workdir: the system temp directory is the base and is checked
+	// itself, with every directory above it.
+	open := filepath.Join(base, "open-tmp")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(open, 0o777)
+	openChild := filepath.Join(open, "tmp")
+	if err := os.Mkdir(openChild, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, dir := range map[string]string{"temp dir writable": open, "temp dir under a writable one": openChild} {
+		t.Setenv("TMPDIR", dir)
+		for what, err := range map[string]error{"config": config(""), "review": review("")} {
+			if err == nil || !strings.Contains(err.Error(), "system temp directory") || !strings.Contains(err.Error(), "not sticky") {
+				t.Errorf("%s, %s: %v", name, what, err)
+			}
+		}
+	}
+	t.Setenv("TMPDIR", sticky)
+	if err := review(""); err != nil {
+		t.Errorf("a private temp dir: %v", err)
+	}
+	// Owned by another user: only root can make such a directory here.
+	if os.Getuid() == 0 {
+		wd := under("other", 0o755)
+		if err := os.Chown(filepath.Dir(wd), 65534, -1); err != nil {
+			t.Fatal(err)
+		}
+		for what, err := range map[string]error{"config": config(wd), "review": review(wd)} {
+			if err == nil || !strings.Contains(err.Error(), "neither this user nor root") {
+				t.Errorf("parent owned by another user, %s: %v", what, err)
+			}
+		}
+	}
+}
+
+// With the login token, the review folder is checked again just before
+// each run of the command: replaced, opened up, or with an instruction file
+// planted above it during the canary, the review does not run.
+func TestOAuthRechecksTheReviewFolderBeforeEachRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("owner and mode are not checked on Windows")
+	}
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	for mode, want := range map[string]string{"swap-root": "was replaced", "chmod-root": "want 0700", "plant": "would load it"} {
+		wd := filepath.Join(t.TempDir(), "wd")
+		if err := os.Mkdir(wd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		c := cli(t, mode, filepath.Join(wd, "AGENTS.md"))
+		c.PassClaudeOAuth, c.Workdir = true, wd
+		v, err := c.Review(context.Background(), blindIn)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %q %v", mode, v.Summary, err)
+		}
+		// Without the token the folder is not checked again.
+		c.PassClaudeOAuth = false
+		os.Remove(filepath.Join(wd, "AGENTS.md"))
+		if v, err := c.Review(context.Background(), blindIn); err != nil || v.Summary != "the review ran" {
+			t.Errorf("%s without the token: %q %v", mode, v.Summary, err)
+		}
+	}
+}
+
+// A review with its own fresh HOME gets fresh, private, empty XDG base
+// directories too; with the login token, also the CLI's switches for its
+// non-essential traffic.
+func TestOAuthChildProfileIsFresh(t *testing.T) {
+	report := func(pass bool) map[string]string {
+		c := cli(t, "profile")
+		c.PassClaudeOAuth = pass
+		v, err := c.Review(context.Background(), blindIn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]string{}
+		if err := json.Unmarshal([]byte(v.Summary), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	for _, k := range []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+		t.Setenv(k, t.TempDir())
+	}
+	on, off := report(true), report(false)
+	seen := map[string]bool{}
+	root := ""
+	for _, k := range []string{"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+		parts := strings.Split(on[k], "|")
+		if len(parts) != 3 {
+			t.Fatalf("%s: %q", k, on[k])
+		}
+		path := parts[0]
+		if root == "" {
+			root = filepath.Dir(path)
+		}
+		if filepath.Dir(path) != root || seen[path] {
+			t.Errorf("%s %q is not its own directory in the review folder %q", k, path, root)
+		}
+		seen[path] = true
+		if runtime.GOOS != "windows" && parts[1] != "700" {
+			t.Errorf("%s has mode %s, want 700", k, parts[1])
+		}
+		if parts[2] != "0" {
+			t.Errorf("%s is not empty: %s entries", k, parts[2])
+		}
+		if off[k] == "unset" {
+			t.Errorf("%s is not set without the token", k)
+		}
+	}
+	for k := range tokenChildEnv {
+		if on[k] != "1" || off[k] != "unset" {
+			t.Errorf("%s: with the token %q, without %q", k, on[k], off[k])
+		}
+	}
+	// A configured home keeps the command's own XDG defaults (none set).
+	if runtime.GOOS != "windows" {
+		home := filepath.Join(t.TempDir(), "h")
+		if err := os.Mkdir(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		c := cli(t, "profile")
+		c.Home, c.Workdir = home, t.TempDir()
+		v, err := c.Review(context.Background(), blindIn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]string{}
+		json.Unmarshal([]byte(v.Summary), &m)
+		if m["XDG_CONFIG_HOME"] != "unset" || !strings.HasPrefix(m["HOME"], home+"|") {
+			t.Errorf("with a configured home: %v", m)
 		}
 	}
 }

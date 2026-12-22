@@ -12,9 +12,9 @@
 //   - The runner writes its records only under <root>/.cog/reviews-shadow,
 //     through reviewshadow.WriteShadow and reviewshadow.WriteComparison.
 //     The CLI reviewer also writes, for each review, a temporary folder
-//     (work, home and tmp directories and a tool canary file) under its
-//     Workdir or the system temp folder, removed afterwards, and the
-//     command itself writes whatever it writes into a configured Home.
+//     (work, home, tmp and XDG base directories and two tool canary files)
+//     under its Workdir or the system temp folder, removed afterwards, and
+//     the command itself writes whatever it writes into a configured Home.
 //   - It never reads or touches .github/workflows/pr-review.yml, branch
 //     protection or any merge path.
 //   - It holds no paid API key. The HTTP reviewer sends no Authorization
@@ -31,31 +31,58 @@
 //     otherwise: the program named "claude"; -p (or --print), --tools
 //     followed by exactly one empty argument "" and then another allowed
 //     flag or the end (the CLI reads --tools as a list, so --tools "" Bash
-//     would turn Bash on), --strict-mcp-config, and --setting-sources ""
-//     or --restricted, all required; and otherwise only --model,
-//     --output-format, --input-format, --no-session-persistence,
+//     would turn Bash on), --strict-mcp-config, --setting-sources "" and
+//     --restricted, all required (--restricted also confines the CLI's
+//     file reads, @ file mentions included, to its working directory); and
+//     otherwise only --model, --output-format, --no-session-persistence,
 //     --verbose, --max-turns, --effort, --system-prompt and
 //     --append-system-prompt, each at most once, with values as the next
 //     argument and not starting with "-". The --flag=value form,
 //     positional arguments, a bare "--" and every other flag (--settings,
 //     whose hooks would run, --plugin-dir, --plugin-url, --agents,
 //     --chrome, --ide, --debug-file, --resume, --continue,
-//     --allow-dangerously-skip-permissions and the rest) are refused. That
-//     is a check of the flags written in the config, not a sandbox: a
-//     differently built or wrapped "claude" is not caught, and managed
-//     (policy) settings still load.
+//     --allow-dangerously-skip-permissions, --input-format and the rest)
+//     are refused. That is a check of the flags written in the config, not
+//     a sandbox: a differently built or wrapped "claude" is not caught,
+//     and managed (policy) settings still load.
+//   - The Claude Code CLI expands each @path (and @dir/) in its prompt into
+//     that file's contents (or a listing) sent to the model, so text from
+//     a pull request could make the reviewer read any file the operator
+//     can. BuildPrompt replaces every at sign in the title, body and diff
+//     with U+FF20 FULLWIDTH COMMERCIAL AT, and the prompt's header says
+//     that it stands for an at sign, for every reviewer; with the token,
+//     --restricted is required as well, and the tool canary also mentions
+//     a file outside the working directory and refuses the review if its
+//     contents come back.
 //   - A reviewer given the login token works under a private directory: a
 //     configured workdir must be an absolute path to a directory (not a
-//     link) owned by this user with mode 0700, and each review's folder in
-//     it (or, with no workdir, a fresh one under the system temp
-//     directory) is made 0700 and checked. The Claude Code CLI also loads
-//     a CLAUDE.md, CLAUDE.local.md or .claude it finds in any directory
-//     above its working directory, so anyone who can write such a
-//     directory (the system temp directory, for one) could put
-//     instructions next to the pull request; a review is refused when one
-//     exists above its folder just before the command runs. A file planted
-//     after that check is not caught, so prefer a workdir whose every
-//     parent no one else can write.
+//     link) owned by this user with mode 0700, and every directory above
+//     it must be writable by neither its group nor others unless sticky,
+//     and owned by this user or root; with no workdir, the system temp
+//     directory and every directory above it must pass the same check (a
+//     sticky /tmp owned by root does). Each review's folder is made 0700,
+//     and just before each run of the command (the tool canary and the
+//     review) it is checked to be the directory made for it (not a link,
+//     the same file), this user's and 0700. Its path may hold no white
+//     space or quote, so the canary's @ mention of a file in it names that
+//     file. The command gets a fresh, empty, 0700 HOME, XDG_CONFIG_HOME,
+//     XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and TMPDIR in that
+//     folder, so it reads no file of the operator's home (the CLI applies
+//     the env block of $HOME/.claude.json, which could otherwise send the
+//     token to another host), and CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,
+//     DISABLE_AUTOUPDATER, DISABLE_TELEMETRY and DISABLE_ERROR_REPORTING
+//     set to 1. The CLI also loads a CLAUDE.md, CLAUDE.local.md, AGENTS.md,
+//     AGENTS.override.md or .claude it finds in any directory above its
+//     working directory, so anyone who can write such a directory (the
+//     system temp directory, for one) could put instructions next to the
+//     pull request; a review is refused when one exists above its folder,
+//     checked just before each run. A file planted after that check is not
+//     caught. The same check means any local user who can write a shared
+//     directory above the folder (/tmp, with no workdir) can stop every
+//     token review by creating such a file there; configure a private
+//     workdir (its own and every parent writable by no one else) to avoid
+//     both. Off unix every review given the token is refused, at config
+//     load and at review time: owners and modes cannot be checked there.
 //   - The HTTP grant path must not be configured yet, and grant_env is
 //     refused unless unsafe_grant_before_kernel_fix is also true, so the
 //     warning below cannot be missed. A reviewer sending a
@@ -91,14 +118,17 @@
 //     the runner runs as the operator), must not be a symbolic link and
 //     must be a regular file; on unix it must also be owned by this user
 //     and writable by no one else, its directory must not be writable by
-//     its group or by others (sticky or not), and no directory above it
-//     may be writable by others unless sticky. Off unix only the link and
-//     regular-file checks run: a Windows operator must keep the file's and
-//     its folder's ACLs to their own account.
+//     its group or by others (sticky or not), no directory above it may be
+//     writable by its group or by others unless sticky, and its directory
+//     and every directory above it must be owned by this user or root.
+//     Off unix only the link and regular-file checks run: a Windows
+//     operator must keep the file's and its folders' ACLs to their own
+//     account.
 //   - No env_allow may name a reviewer's grant variable or any name
 //     containing GRANT, and a CLI reviewer refuses at review time any
 //     env_allow name that is a guarded credential and any variable it would
-//     pass whose value is a guarded credential's value.
+//     pass whose value contains a guarded credential's value (in any form
+//     the output guard decodes).
 //   - Config names credential variables, never their values. A reviewer's
 //     output, error text and verdict are checked for the exact value of
 //     every configured credential (the kernel grant, and the login token
@@ -106,11 +136,13 @@
 //     is and as %q and JSON would escape it, and in text that holds it
 //     percent-encoded (as a URL or a redirect's Location in an error
 //     would: hex in either case, up to three times encoded, "+" for a
-//     space), before anything leaves the reviewer; a match refuses the
-//     review with an error naming only the variable, so neither value
-//     reaches a record, a step report or an error in those forms. Other
-//     encodings (base64, or a value the reviewer alters or breaks up) are
-//     not caught.
+//     space) or with its ASCII characters as JSON \u00XX escapes (hex in
+//     either case, one layer, outside or inside the percent-encoding),
+//     before anything leaves the reviewer; a match refuses the review with
+//     an error naming only the variable, so neither value reaches a
+//     record, a step report or an error in those forms. Other encodings
+//     (base64, a \u escape of a non-ASCII character, or a value the
+//     reviewer alters or breaks up) are not caught.
 //   - It reads the workflow declaration and .github/workflows/ci.yml at the
 //     pull request's base commit through the contents API, never from a
 //     local checkout, and reviews only a pull request that targets the
@@ -164,7 +196,8 @@
 // (PATH, locale and terminal settings and the config's env_allow names,
 // which a best-effort denylist screens for credential-looking names and
 // pointers at the operator's config), a fresh working directory, HOME and
-// TMPDIR per review (or a dedicated, checked login profile as HOME), and
+// TMPDIR (and XDG base directories) per review (or a dedicated, checked
+// login profile as HOME), and
 // its own process group (unix) or Job Object (Windows), killed when the
 // review ends. That keeps the operator's own CLI config, memory and session
 // transcripts out of its view only if the command does not go and read
@@ -174,9 +207,11 @@
 // Linux Pdeathsig kills only the direct child if the runner dies. So the
 // command must run with its tools disabled. The runner cannot enforce that;
 // before each review it runs a tool canary (a request to read a random
-// token from a file in the working directory) and refuses the review if
-// the token comes back, which catches a command that will use a file tool
-// when asked and nothing more. This is weaker than the live gate's
+// token from a file in the working directory, with an @ mention of a second
+// file outside it) and refuses the review if either token comes back,
+// which catches a command that will use a file tool when asked, or that
+// attaches a mentioned file from outside its working directory, and
+// nothing more. This is weaker than the live gate's
 // pr-review.yml, which runs on a throwaway CI machine with a tool deny-list
 // and proves the deny-list with its own canary. Prefer the HTTP reviewer,
 // which has no tools.

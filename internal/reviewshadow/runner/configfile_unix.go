@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // checkConfigFile refuses a config file that is not a regular file, is not
@@ -27,9 +28,11 @@ func checkConfigFile(fi fs.FileInfo) error {
 
 // checkConfigDir refuses the directory holding the config file if its
 // group or others can write it (sticky or not: they could replace the file
-// or add a link beside it), and any directory above it that others can
-// write unless it is sticky (like /tmp), since whoever can write a parent
-// can swap the directory below it. PROTOTYPE.
+// or add a link beside it) or it is owned by anyone but this user or root,
+// and any directory above it that checkAncestors refuses (writable by its
+// group or by others and not sticky, or owned by anyone but this user or
+// root), since whoever can write or chmod a parent can swap the directory
+// below it. PROTOTYPE.
 func checkConfigDir(dir string) error {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -46,16 +49,52 @@ func checkConfigDir(dir string) error {
 	if st.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("its directory %s is writable by its group or by others", real)
 	}
-	for d := filepath.Dir(real); ; d = filepath.Dir(d) {
-		st, err := os.Stat(d)
+	if err := ownedByUserOrRoot(st); err != nil {
+		return fmt.Errorf("its directory %s: %w", real, err)
+	}
+	if next := filepath.Dir(real); next != real {
+		if err := checkAncestors(next); err != nil {
+			return fmt.Errorf("a directory above it: %w", err)
+		}
+	}
+	return nil
+}
+
+// checkAncestors refuses dir, or any directory above it, that its group or
+// others can write unless it is sticky (like /tmp), or that is owned by
+// anyone but this user or root: whoever can write a directory that is not
+// sticky, or owns it (and so can chmod it), can rename or replace what is
+// below it. dir should have its links resolved; a link met on the way is
+// refused. PROTOTYPE.
+func checkAncestors(dir string) error {
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		st, err := os.Lstat(d)
 		if err != nil {
 			return err
 		}
+		if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
+			return fmt.Errorf("%s is not a directory (links are refused)", d)
+		}
 		if st.Mode().Perm()&0o022 != 0 && st.Mode()&fs.ModeSticky == 0 {
-			return fmt.Errorf("directory %s above it is writable by others", d)
+			return fmt.Errorf("directory %s is writable by its group or by others and not sticky", d)
+		}
+		if err := ownedByUserOrRoot(st); err != nil {
+			return fmt.Errorf("directory %s: %w", d, err)
 		}
 		if next := filepath.Dir(d); next == d {
 			return nil
 		}
 	}
+}
+
+// ownedByUserOrRoot refuses a file owned by anyone but this user or root.
+func ownedByUserOrRoot(fi fs.FileInfo) error {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.New("cannot read its owner")
+	}
+	if int(st.Uid) != os.Getuid() && st.Uid != 0 {
+		return fmt.Errorf("owned by uid %d, neither this user nor root", st.Uid)
+	}
+	return nil
 }
