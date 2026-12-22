@@ -103,15 +103,10 @@ func TestApprovalPage_ScriptRendersHoldsAndYOLO(t *testing.T) {
 		Auto        string   `json:"auto"`
 		AutoButtons []string `json:"autoButtons"`
 		Dev         string   `json:"dev"`
+		Recent      string   `json:"recent"`
 	}
-	run := func(name string, mutate func(a map[string]any)) shown {
+	exec1 := func(name string, p map[string]any) shown {
 		t.Helper()
-		var p map[string]any
-		b, _ := json.Marshal(live)
-		_ = json.Unmarshal(b, &p)
-		if mutate != nil {
-			mutate(p["autonomy"].(map[string]any))
-		}
 		pb, _ := json.Marshal(p)
 		payloadPath := filepath.Join(dir, name+".json")
 		if err := os.WriteFile(payloadPath, pb, 0o600); err != nil {
@@ -125,6 +120,17 @@ func TestApprovalPage_ScriptRendersHoldsAndYOLO(t *testing.T) {
 		if err := json.Unmarshal(out, &s); err != nil {
 			t.Fatalf("%s: harness output %q: %v", name, out, err)
 		}
+		return s
+	}
+	run := func(name string, mutate func(a map[string]any)) shown {
+		t.Helper()
+		var p map[string]any
+		b, _ := json.Marshal(live)
+		_ = json.Unmarshal(b, &p)
+		if mutate != nil {
+			mutate(p["autonomy"].(map[string]any))
+		}
+		s := exec1(name, p)
 		if !strings.HasPrefix(s.Status, "Live.") || s.Holds != 1 {
 			t.Errorf("%s: hold list not live: status %q holds %d", name, s.Status, s.Holds)
 		}
@@ -151,7 +157,32 @@ func TestApprovalPage_ScriptRendersHoldsAndYOLO(t *testing.T) {
 		t.Errorf("one-room: switches = %v", s.AutoButtons)
 	}
 	// Settings that cannot be drawn at all still leave the hold list live.
-	if s := run("broken", func(a map[string]any) { a["grants"] = []any{nil} }); !strings.Contains(s.Auto, "could not be shown") {
-		t.Errorf("broken: auto = %q", s.Auto)
+	// A panel that throws late clears the developer and recent boxes rather
+	// than leaving stale controls beside the error.
+	if s := run("broken", func(a map[string]any) { a["recent"] = []any{nil} }); !strings.Contains(s.Auto, "could not be shown") || s.Dev != "" || s.Recent != "" {
+		t.Errorf("broken: auto %q dev %q recent %q", s.Auto, s.Dev, s.Recent)
+	}
+
+	// When the list itself fails, the panel says why instead of "Loading…".
+	for _, c := range []struct {
+		name    string
+		payload map[string]any
+		want    string
+	}{
+		{"signed-out", map[string]any{"__status": 401}, "isn't signed in"},
+		{"refused", map[string]any{"__status": 500}, "refused the list (500)"},
+		{"unreachable", map[string]any{"__throw": true}, "Can't reach the kernel"},
+	} {
+		s := exec1(c.name, c.payload)
+		if !strings.Contains(s.Auto, "YOLO controls not loaded") || !strings.Contains(s.Auto, c.want) {
+			t.Errorf("%s: auto = %q, want the status %q", c.name, s.Auto, c.want)
+		}
+	}
+	var noAuto map[string]any
+	b, _ := json.Marshal(live)
+	_ = json.Unmarshal(b, &noAuto)
+	delete(noAuto, "autonomy")
+	if s := exec1("no-autonomy", noAuto); !strings.HasPrefix(s.Status, "Live.") || !strings.Contains(s.Auto, "sent no YOLO settings") {
+		t.Errorf("no-autonomy: status %q auto %q", s.Status, s.Auto)
 	}
 }

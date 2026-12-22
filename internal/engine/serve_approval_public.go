@@ -329,9 +329,9 @@ async function poll(){
 async function pollOnce(){
   let r,j;
   try{ r=await fetch("/approvals",{headers:{"Accept":"application/json"},credentials:"same-origin",cache:"no-store"}); j=await r.json(); }
-  catch(e){ failures++; status.textContent="Can't reach the kernel right now. Still trying."; return; }
-  if(r.status===401||r.status===403){ stopped=true; status.textContent="This screen isn't signed in for approvals any more. Pair it again to answer here."; return; }
-  if(r.status!==200||!j||!Array.isArray(j.holds)){ failures++; status.textContent="The kernel refused the list ("+r.status+"). Still trying."; return; }
+  catch(e){ failures++; status.textContent="Can't reach the kernel right now. Still trying."; autoWait(); return; }
+  if(r.status===401||r.status===403){ stopped=true; status.textContent="This screen isn't signed in for approvals any more. Pair it again to answer here."; autoWait(); return; }
+  if(r.status!==200||!j||!Array.isArray(j.holds)){ failures++; status.textContent="The kernel refused the list ("+r.status+"). Still trying."; autoWait(); return; }
   failures=0; if(typeof j.now_unix==="number") skew=j.now_unix-Date.now()/1000;
   const seen=new Set();
   if(first){ list.replaceChildren(); }
@@ -343,6 +343,7 @@ async function pollOnce(){
   first=false; render(); tick();
   status.textContent="Live. Checked "+new Date().toLocaleTimeString([], {hour:"numeric",minute:"2-digit",second:"2-digit"})+".";
   if(j.autonomy){ autonomy=j.autonomy; renderAuto(); }
+  else if(!autonomy){ autoBox.replaceChildren(el("p","dim","This kernel sent no YOLO settings with the list, so there is nothing to switch here.")); }
 }
 function schedule(){ clearTimeout(timer); timer=setTimeout(poll, document.hidden?15000:(failures?Math.min(30000,3000*failures):3000)); }
 document.addEventListener("visibilitychange",()=>{ if(!document.hidden&&!stopped) poll(); });
@@ -350,6 +351,9 @@ if(window.Notification&&Notification.permission==="default"){ alertsBtn.hidden=f
   alertsBtn.onclick=async()=>{ try{ await Notification.requestPermission(); }catch(e){} alertsBtn.hidden=Notification.permission!=="default"; }; }
 const autoBox=document.getElementById("auto"),autoLine=document.getElementById("autoline"),devBox=document.getElementById("dev"),recentBox=document.getElementById("recent");
 let autonomy=null, autoSig="", autoTimers=[];
+// autoWait says, in place of "Loading…", why the YOLO controls have not
+// arrived yet: the status line's own words.
+function autoWait(){ if(!autonomy) autoBox.replaceChildren(el("p","dim","YOLO controls not loaded: "+status.textContent)); }
 function roomName(r){return r==="*"?"Every room":r;}
 function grantText(g){ if(!g)return "Off"; const used=(g.used?" · approved "+g.used:"")+(g.sessions<0?" · any session naming this room":(" · "+g.sessions+(g.sessions===1?" session":" sessions")));
   if(!g.until_unix)return "On until you turn it off"+used; return "On · "+fmt(Math.max(0,Math.round(g.until_unix-(Date.now()/1000+skew))))+" left"+used; }
@@ -368,7 +372,9 @@ function num(id){ const v=document.getElementById(id); return v?Number(v.value):
 // list above it from updating.
 function renderAuto(){
   try{ drawAuto(); }
-  catch(e){ autoSig=""; autoBox.replaceChildren(el("p","dim","The YOLO controls could not be shown. Approvals above still work.")); }
+  catch(e){ try{ console.error("approvals: YOLO panel", e); }catch(_){}
+    autoSig=""; devBox.replaceChildren(); recentBox.replaceChildren();
+    autoBox.replaceChildren(el("p","dim","The YOLO controls could not be shown ("+String(e&&e.message||e).slice(0,120)+"). Approvals above still work.")); }
 }
 function arr(v){ return Array.isArray(v)?v:[]; }
 function drawAuto(){

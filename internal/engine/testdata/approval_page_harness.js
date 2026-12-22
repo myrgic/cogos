@@ -46,10 +46,17 @@ const document = {
 const window = {};
 const navigator = {};
 const realTimeout = setTimeout;
-const fetch = async () => ({ status: 200, json: async () => JSON.parse(JSON.stringify(payload)) });
+// A payload may ask for a failure: {"__status": 401} answers that status with
+// an error body, {"__throw": true} fails the request like a network error.
+const fetch = async () => {
+  if (payload.__throw) throw new TypeError("network down");
+  if (payload.__status) return { status: payload.__status, json: async () => ({ error: { message: "no" } }) };
+  return { status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
+};
+const console = { error() {}, log() {} };
 
-new Function("document", "window", "navigator", "fetch", "setTimeout", "setInterval", "clearTimeout", script)(
-  document, window, navigator, fetch, () => 0, () => 0, () => {});
+new Function("document", "window", "navigator", "fetch", "setTimeout", "setInterval", "clearTimeout", "console", script)(
+  document, window, navigator, fetch, () => 0, () => 0, () => {}, console);
 
 realTimeout(() => {
   process.stdout.write(JSON.stringify({
@@ -58,5 +65,6 @@ realTimeout(() => {
     auto: ids.auto.textContent,
     autoButtons: ids.auto.querySelectorAll("button").map(b => b.textContent),
     dev: ids.dev.textContent,
+    recent: ids.recent.textContent,
   }));
 }, 50);
