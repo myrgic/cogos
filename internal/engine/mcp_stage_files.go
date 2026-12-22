@@ -290,9 +290,9 @@ func stageVisibleFiles(files []RoomFile) ([]RoomFile, []map[string]any) {
 	return out, metas
 }
 
-// stageFileObj is one listed file. ts, author and origin come from the
-// group's record (Python's, or upload_file's), only when it carries them (the
-// index records none of them).
+// stageFileObj is one listed file. ts and author come from the group's
+// record (Python's, or upload_file's), only when it carries them (the index
+// records neither), and origin from upload_file's alone.
 func stageFileObj(f RoomFile, meta map[string]any) pyObj {
 	o := pyObj{}
 	if f.ID != "" {
@@ -309,8 +309,10 @@ func stageFileObj(f RoomFile, meta map[string]any) pyObj {
 			break
 		}
 	}
-	if origin := stageOriginMeta(stageHistLine{body: meta}); origin != nil {
-		o = append(o, pyKV{"origin", origin})
+	if stageIsUploadRecord(f) {
+		if origin := stageOriginMeta(stageHistLine{body: meta}); origin != nil {
+			o = append(o, pyKV{"origin", origin})
+		}
 	}
 	return o
 }

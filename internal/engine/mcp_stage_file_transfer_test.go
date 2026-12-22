@@ -474,13 +474,18 @@ func TestStageUploadFile_RateLimitSharedWithPosts(t *testing.T) {
 	if got := post(seat("l")); !strings.Contains(got, "rate limit") {
 		t.Errorf("a post past the shared cap = %s", got)
 	}
-	// A repeat writes nothing, so it is answered at the cap.
-	if got := okObj(t, "upload_file", up(seat("l"), 0)); got["message_id"] != nil {
-		t.Errorf("a repeat at the cap = %v", got)
+	// A repeat is no way round the cap, and spends a slot under it.
+	if got := up(seat("l"), 0); !strings.Contains(got, "rate limit") {
+		t.Errorf("a repeat past the cap = %s", got)
 	}
 	okObj(t, "upload_file", up(dotSeat(), 50))
 	f.advance(stagePostRateWindow)
-	okObj(t, "upload_file", up(seat("l"), 99))
+	for range stagePostRateMax {
+		okObj(t, "upload_file", up(seat("l"), 0))
+	}
+	if got := post(seat("l")); !strings.Contains(got, "rate limit") {
+		t.Errorf("a post after a cap of repeats = %s", got)
+	}
 }
 
 // A digest that does not match, content that does not decode, and content
@@ -553,10 +558,10 @@ func TestStageUploadFile_RepeatIsHarmless(t *testing.T) {
 	f.advance(time.Hour)
 	for _, ctx := range []context.Context{seat("l"), dotSeat()} {
 		again := up(ctx, "a.txt", "one", "text/x-other")
-		if again["message_id"] != nil || !strings.Contains(again["summary"].(string), "already in the room") {
+		if !strings.Contains(again["summary"].(string), "already in the room") {
 			t.Errorf("a repeat = %v", again)
 		}
-		for _, k := range []string{"id", "name", "size", "digest", "mime"} {
+		for _, k := range []string{"id", "name", "size", "digest", "mime", "message_id"} {
 			if again[k] != first[k] {
 				t.Errorf("a repeat's %s = %v, want the first's %v", k, again[k], first[k])
 			}
@@ -571,7 +576,7 @@ func TestStageUploadFile_RepeatIsHarmless(t *testing.T) {
 		t.Errorf("other content = %v", o)
 	}
 	counts("other content", 3, 3, 2)
-	if o := up(seat("l"), "old.txt", "old", ""); o["id"] != "file:old" || o["size"] != 3.0 {
+	if o := up(seat("l"), "old.txt", "old", ""); o["id"] != "file:old" || o["size"] != 3.0 || o["message_id"] != nil {
 		t.Errorf("an imported copy = %v", o)
 	}
 	counts("imported copy", 3, 3, 2)
@@ -648,16 +653,15 @@ func TestStageUploadFile_Concurrent(t *testing.T) {
 		}
 	}
 	wg.Wait()
-	announced := 0
+	announced := map[any]bool{} // every call for the one file names its one line
 	for i, got := range out {
-		o := okObj(t, "upload_file", got)
-		if i%2 == 0 && o["message_id"] != nil {
-			announced++
+		if o := okObj(t, "upload_file", got); i%2 == 0 {
+			announced[o["message_id"]] = true
 		}
 	}
 	files, _ := st.Files(f.kroom)
-	if lines := len(f.rooms.LineBodies(f.kroom)) - base; announced != 1 || len(files) != n+1 || lines != n+1 || len(storedBlobs(t, bs)) != n+1 {
-		t.Fatalf("%d same-file uploads announced (want 1), %d records, %d lines, %d blobs (want %d each)", announced, len(files), lines, len(storedBlobs(t, bs)), n+1)
+	if lines := len(f.rooms.LineBodies(f.kroom)) - base; len(announced) != 1 || announced[nil] || len(files) != n+1 || lines != n+1 || len(storedBlobs(t, bs)) != n+1 {
+		t.Fatalf("same-file uploads named the lines %v (want 1), %d records, %d lines, %d blobs (want %d each)", announced, len(files), lines, len(storedBlobs(t, bs)), n+1)
 	}
 	for _, r := range files {
 		if data, _ := f.fetchAll("sha256:"+r.BlobHash, 4096); hashBytes(data) != r.BlobHash {
@@ -688,6 +692,164 @@ func TestStageUploadFile_StoreFailures(t *testing.T) {
 	}
 	if n := len(f.rooms.LineBodies(f.kroom)); n != base {
 		t.Errorf("a failed upload left %d room lines", n-base)
+	}
+}
+
+// The record is in and its line is not: the call that failed says so as an
+// error to retry, and the retry writes the line, once, also when many retries
+// arrive at once and when the first call stopped without answering.
+func TestStageUploadFile_MissingLineIsWrittenOnRepeat(t *testing.T) {
+	f, st, _ := newTransferFixture(t)
+	base := len(f.rooms.LineBodies(f.kroom))
+	args := map[string]any{"binding_id": syncBinding, "name": "a.txt", "content": "x", "mime": "text/x-first"}
+	works := f.rooms.appendEvent
+	f.rooms.workspaceRoot = t.TempDir()
+	f.rooms.appendEvent = func(string, string, *EventEnvelope) error { return errors.New("disk full at /somewhere") }
+	for range 2 {
+		if got := f.uploadFile(seat("l"), args); got != stageErr(stageUploadLineUnwritten, true) {
+			t.Fatalf("an upload whose line cannot be written = %s", got)
+		}
+	}
+	files, _ := st.Files(f.kroom)
+	if n := len(f.rooms.LineBodies(f.kroom)) - base; n != 0 || len(files) != 1 {
+		t.Fatalf("after the failure: %d lines, %d records; want 0 and 1", n, len(files))
+	}
+	f.rooms.workspaceRoot, f.rooms.appendEvent = "", works
+
+	args["mime"] = "text/x-second"
+	const n = 16
+	var wg sync.WaitGroup
+	out := make([]string, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i] = f.uploadFile(clientSeat(fmt.Sprintf("https://client.example/%d", i)), args)
+		}()
+	}
+	wg.Wait()
+	lines := f.rooms.LineBodies(f.kroom)[base:]
+	if len(lines) != 1 {
+		t.Fatalf("%d repeats at once wrote %d lines, want 1", n, len(lines))
+	}
+	// The line carries the file as recorded, not as the repeat described it.
+	want := fmt.Sprintf(`[{"digest":"sha256:%s","id":%q,"mime":"text/x-first","name":"a.txt","size":1}]`, sha256Hex("x"), files[0].ID)
+	if got, _ := json.Marshal(lines[0].Body["files"]); string(got) != want || lines[0].Body["text"] != "uploaded a.txt" {
+		t.Errorf("the line = %v, want files %s", lines[0].Body, want)
+	}
+	for _, got := range out {
+		if o := okObj(t, "upload_file", got); o["message_id"] != lines[0].Body["mid"] || o["id"] != files[0].ID {
+			t.Errorf("a repeat = %v, want the line %v", o, lines[0].Body["mid"])
+		}
+	}
+	if files, _ = st.Files(f.kroom); len(files) != 1 {
+		t.Errorf("the repeats left %d records", len(files))
+	}
+}
+
+// An upload hidden since is not confirmed to whoever sends it again: the
+// answer is a new file's, under an id of its own, which then repeats as any.
+func TestStageUploadFile_RepeatOfHiddenUpload(t *testing.T) {
+	f, st, _ := newTransferFixture(t)
+	args := map[string]any{"binding_id": syncBinding, "name": "a.txt", "content": "x"}
+	seen := map[any]bool{}
+	for range 3 {
+		up := okObj(t, "upload_file", f.uploadFile(seat("l"), args))
+		if seen[up["id"]] || seen[up["message_id"]] || !strings.HasPrefix(up["summary"].(string), "uploaded;") {
+			t.Fatalf("a repeat of a hidden upload = %v, after %v", up, seen)
+		}
+		seen[up["id"]], seen[up["message_id"]] = true, true
+		if again := okObj(t, "upload_file", f.uploadFile(dotSeat(), args)); again["id"] != up["id"] || again["message_id"] != up["message_id"] {
+			t.Fatalf("a repeat = %v, want %v", again, up)
+		}
+		o := okObj(t, "list_files", f.listFiles(seat("l"), map[string]any{"binding_id": syncBinding}))
+		if o["total"] != 1.0 || o["files"].([]any)[0].(map[string]any)["id"] != up["id"] {
+			t.Fatalf("list_files = %v, want %v alone", o, up["id"])
+		}
+		importFiles(t, st, f.kroom, RoomFile{ID: up["id"].(string) + "/mark", BlobHash: sha256Hex("x"), Name: "m", Kind: "rendition", Meta: []byte(`{"deleted":true}`)})
+	}
+}
+
+// upload_file slides the binding, as post_message does; fetch_attachment,
+// as its description says, does not.
+func TestStageFileTransfer_BindingRefresh(t *testing.T) {
+	f, _, _ := newTransferFixture(t)
+	lastUse := func() time.Time {
+		b, _ := f.table().Resolve(syncBinding, ConnectorBindingCaller{})
+		return b.LastUsedAt
+	}
+	before := lastUse()
+	f.advance(10 * time.Minute)
+	up := okObj(t, "upload_file", f.uploadFile(seat("l"), map[string]any{"binding_id": syncBinding, "name": "a.txt", "content": "x"}))
+	slid := lastUse()
+	if !slid.Equal(f.clock()) || slid.Equal(before) {
+		t.Errorf("upload_file left the binding's last use at %v, want %v", slid, f.clock())
+	}
+	f.advance(10 * time.Minute)
+	okObj(t, "fetch_attachment", f.fetchAttachment(seat("l"), map[string]any{"binding_id": syncBinding, "digest": up["digest"]}))
+	if got := lastUse(); !got.Equal(slid) {
+		t.Errorf("fetch_attachment moved the binding's last use from %v to %v", slid, got)
+	}
+}
+
+// Text that JSON decoding would change (half a surrogate pair, bytes that are
+// not UTF-8) is refused, over the wire too; whole pairs, a U+FFFD sent as one
+// and an escaped backslash before a u are stored as sent.
+func TestStageUploadFile_BrokenText(t *testing.T) {
+	for raw, broken := range map[string]bool{
+		`"\ud83d"`: true, `"\uDE42"`: true, `"a\ud83db"`: true, `"\ud83d\u0041"`: true, `"\ud83d\ud83d\ude42"`: true, `"\ude42\ud83d"`: true,
+		`"\ud83d\\ude42"`: true, `"\\\ud83d"`: true, "\"\xff\"": true, "\"\xed\xa0\xbd\"": true,
+		`"\ud83d\ude42"`: false, `"\uD83D\uDE42\ud83d\ude42"`: false, `"🙂"`: false, `"\ufffd"`: false, `"` + "\uFFFD" + `"`: false,
+		`"\\ud83d"`: false, `"\u0000\n\"\\"`: false, `""`: false,
+	} {
+		if got := stageJSONStringBroken([]byte(raw)); got != broken {
+			t.Errorf("%q broken = %v, want %v", raw, got, broken)
+		}
+	}
+	f := newStagePostFixture(t, true)
+	st, bs := newRoomMetaStore(""), NewBlobStore(t.TempDir())
+	b := *f.m.stageWiring().Load().b
+	b.Files, b.FilesWriter, b.Blobs = roomFilesView{st: st}, roomFilesWriterView{st: st}, bs
+	f.m.SetStageBackend(&b)
+	up := func(content, encoding string) string {
+		return probeResultText(callStageToolRaw(t, f.url, "upload_file", `{"binding_id":"CW-0001","name":"a.txt","content":`+content+`,"encoding":"`+encoding+`"}`))
+	}
+	if got := decodeObj(t, up(`"a\ud83d"`, "text")); got["retryable"] != false || !strings.Contains(fmt.Sprint(got["error"]), `encoding="base64"`) {
+		t.Errorf("half a pair = %v", got)
+	}
+	if n := len(storedBlobs(t, bs)); n != 0 || len(f.lines()) != 0 {
+		t.Errorf("refused text left %d blobs, %d lines", n, len(f.lines()))
+	}
+	for content, want := range map[string]string{`"\ud83d\ude42"`: "🙂", `"\ufffd"`: "\uFFFD", `"` + "\uFFFD!" + `"`: "\uFFFD!"} {
+		if o := okObj(t, "upload_file", up(content, "text")); o["digest"] != "sha256:"+sha256Hex(want) {
+			t.Errorf("%s = %v, want the digest of %q", content, o, want)
+		}
+	}
+}
+
+// A blob cut short on disk is not served as the file, and sending the file
+// again puts it back whole.
+func TestStageFileTransfer_TruncatedBlob(t *testing.T) {
+	f, st, bs := newTransferFixture(t)
+	args := map[string]any{"binding_id": syncBinding, "name": "a.txt", "content": "whole file"}
+	up := okObj(t, "upload_file", f.uploadFile(seat("l"), args))
+	hash := sha256Hex("whole file")
+	// Another record of the same content, with no size, does not excuse it.
+	importFiles(t, st, f.kroom, RoomFile{ID: "file:v", BlobHash: hash, Name: "v.txt", Kind: "rendition"})
+	fetch := func() string {
+		return f.fetchAttachment(seat("l"), map[string]any{"binding_id": syncBinding, "digest": up["digest"]})
+	}
+	if err := os.Truncate(bs.blobPath(hash), 5); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetch(); got != stageErr("the file is listed, but its contents cannot be read right now", true) {
+		t.Errorf("a truncated blob = %s", got)
+	}
+	if again := okObj(t, "upload_file", f.uploadFile(seat("l"), args)); again["id"] != up["id"] {
+		t.Errorf("a repeat = %v", again)
+	}
+	if o := okObj(t, "fetch_attachment", fetch()); o["content"] != "whole file" || o["more"] != false {
+		t.Errorf("after the repeat = %v", o)
 	}
 }
 

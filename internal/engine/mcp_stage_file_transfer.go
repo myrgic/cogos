@@ -30,7 +30,11 @@
 //     the room can fetch it without asking list_files.
 //
 // The same content under the same name is one file: a repeat answers with the
-// file as recorded and writes no second record or line.
+// file as recorded and its line's message_id, and writes no second record or
+// line. It does write a line that is missing, because a call can fail between
+// 2 and 3 (it then answers a retryable error). A record hidden from
+// list_files is not a file to repeat: the upload is then a new one, with an
+// id of its own.
 package engine
 
 import (
@@ -44,6 +48,7 @@ import (
 	"log/slog"
 	"mime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -76,6 +81,8 @@ const (
 
 	stageFilesUnreadable = "the room's files cannot be read right now"
 	stageFilesUnwritable = "files cannot be stored right now; nothing was recorded"
+	// An upload whose record is in and whose room line is not.
+	stageUploadLineUnwritten = "the file was stored, but the room line about it could not be written; send the same upload again to write it"
 )
 
 const stageFetchAttachmentDescription = "Read a file of the bound room by its `digest` from list_files (sha256:...), a page at a time. Serves only a\n" +
@@ -97,9 +104,9 @@ const stageUploadFileDescription = "Put a file into the bound room. Its bytes ar
 	"    `name` is a plain file name, not a path. `mime` is optional (guessed from the name). Pass the `digest` you\n" +
 	"    expect (sha256:...) and a mismatch stores nothing.\n" +
 	"    The same content under the same name again is harmless: you get the file already there.\n" +
-	"    Each upload counts toward post_message's rate limit. Not available on a guest connector.\n" +
+	"    Each upload, a repeat too, counts toward post_message's rate limit. Not available on a guest connector.\n" +
 	"    Output JSON: {id, name, size, digest, mime, message_id, summary}: `message_id` is the room line's, null when\n" +
-	"    none was written."
+	"    the file already there did not come from upload_file."
 
 // registerStageFileTransferTools adds fetch_attachment and upload_file.
 // Called from registerStageTools.
@@ -201,7 +208,7 @@ func (m *MCPServer) stageFetchAttachmentText(ctx context.Context, in stageFetchA
 	if !ok {
 		return stageErr("digest must be sha256:<64 hex characters>, as list_files gives it", false)
 	}
-	shown, err := w.visibleFiles(binding.RoomID)
+	_, shown, err := w.roomFiles(binding.RoomID)
 	if err != nil {
 		return stageErr(stageFilesUnreadable, true)
 	}
@@ -211,6 +218,9 @@ func (m *MCPServer) stageFetchAttachmentText(ctx context.Context, in stageFetchA
 	}
 	f := shown[i]
 	page, offset, size, err := stageReadPage(w.b.Blobs, hash, in.Offset, in.Limit)
+	if err == nil && stageSizeWrong(shown, hash, size) {
+		err = fmt.Errorf("the blob holds %d bytes, not the size on record", size)
+	}
 	if err != nil {
 		slog.Warn("stage: fetch_attachment could not read a listed file's blob", "digest", hash[:12], "err", err)
 		return stageErr("the file is listed, but its contents cannot be read right now", true)
@@ -229,18 +239,33 @@ func (m *MCPServer) stageFetchAttachmentText(ctx context.Context, in stageFetchA
 		pyKV{"more", next < size}, pyKV{"encoding", encoding}, pyKV{"content", content}))
 }
 
-// visibleFiles is the room's files as list_files shows them; none when the
-// backend has no index.
-func (w *stageWiring) visibleFiles(roomID string) ([]RoomFile, error) {
+// roomFiles is the room's files, all of them and those list_files shows;
+// none when the backend has no index.
+func (w *stageWiring) roomFiles(roomID string) (all, shown []RoomFile, err error) {
 	if w.b.Files == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	files, err := w.b.Files.Files(roomID)
-	if err != nil {
-		return nil, err
+	if all, err = w.b.Files.Files(roomID); err != nil {
+		return nil, nil, err
 	}
-	shown, _ := stageVisibleFiles(files)
-	return shown, nil
+	shown, _ = stageVisibleFiles(all)
+	return all, shown, nil
+}
+
+// stageSizeWrong reports whether the files with this digest have sizes on
+// record and none is size: the blob was cut short. A record with no size (an
+// imported one may have none) says nothing.
+func stageSizeWrong(files []RoomFile, hash string, size int64) bool {
+	wrong := false
+	for _, f := range files {
+		if f.BlobHash == hash && f.Size > 0 {
+			if f.Size == size {
+				return false
+			}
+			wrong = true
+		}
+	}
+	return wrong
 }
 
 // stageReadPage reads up to limit bytes of a blob at offset, and only those.
@@ -290,6 +315,9 @@ func stageCutRune(p []byte) int {
 
 type stageUploadFileIn struct {
 	BindingID, Name, Content, Encoding, Mime, Digest string
+	// ContentBroken is set when Content is not what was sent: decoding the
+	// JSON string put U+FFFD where it held no character (stageJSONStringBroken).
+	ContentBroken bool
 }
 
 // stageUploadFileArgs is FastMCP's handling of upload_file(binding_id: str,
@@ -314,7 +342,39 @@ func stageUploadFileArgs(raw json.RawMessage) (stageUploadFileIn, error) {
 			return in, err
 		}
 	}
+	in.ContentBroken = stageJSONStringBroken(args["content"])
 	return in, nil
+}
+
+// stageJSONStringBroken reports whether raw, a valid JSON string, holds what
+// encoding/json silently decodes to U+FFFD: a \u escape of half a UTF-16
+// surrogate pair, or bytes that are not UTF-8. A U+FFFD that was sent as one,
+// escaped or not, is not broken.
+func stageJSONStringBroken(raw []byte) bool {
+	unit := func(i int) uint64 { // the \uXXXX escape at i, 0 when there is none
+		if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+			return 0
+		}
+		u, _ := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		return u
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		switch u := unit(i); {
+		case u >= 0xDC00 && u <= 0xDFFF:
+			return true
+		case u >= 0xD800 && u <= 0xDBFF:
+			if low := unit(i + 6); low < 0xDC00 || low > 0xDFFF {
+				return true
+			}
+			i += 11
+		default:
+			i++ // the escaped character, which may be a backslash
+		}
+	}
+	return !utf8.Valid(raw)
 }
 
 // stageUploadNameErr is why name cannot be a file's name, "" when it can. A
@@ -354,11 +414,25 @@ func stageUploadMime(given, name, encoding string) (string, bool) {
 		!strings.ContainsFunc(given, func(r rune) bool { return r < ' ' || r > '~' })
 }
 
+// stageUploadIDPrefix starts the id of every file upload_file records.
+const stageUploadIDPrefix = "file:u-"
+
 // stageUploadID is an upload's id in the files index. It is fixed by the
 // content and the name, so two calls with the same file, at once or years
-// apart, are one record.
-func stageUploadID(hash, name string) string {
-	return "file:u-" + sha256Hex(hash + "\x00" + name)[:32]
+// apart, are one record. n is 0, or how many records of the file are hidden.
+func stageUploadID(hash, name string, n int) string {
+	key := hash + "\x00" + name
+	if n > 0 {
+		key += "\x00" + strconv.Itoa(n)
+	}
+	return stageUploadIDPrefix + sha256Hex(key)[:32]
+}
+
+// stageIsUploadRecord reports whether upload_file recorded f. The importer's
+// uploads are "file:" and the short id the Python Stage gave.
+func stageIsUploadRecord(f RoomFile) bool {
+	rest, ok := strings.CutPrefix(f.ID, stageUploadIDPrefix)
+	return ok && len(rest) == 32 && !strings.Contains(rest, "/")
 }
 
 // stageUploadFileText is upload_file's body (see the file header for the
@@ -382,6 +456,9 @@ func (m *MCPServer) stageUploadFileText(ctx context.Context, in stageUploadFileI
 	content := []byte(in.Content)
 	switch in.Encoding {
 	case stageEncodingText:
+		if in.ContentBroken {
+			return stageErr(`content holds half a surrogate pair or a byte that is not UTF-8, which text cannot carry unchanged; send the bytes with encoding="base64"; nothing was stored`, false)
+		}
 	case stageEncodingBase64:
 		var err error
 		if content, err = base64.StdEncoding.DecodeString(in.Content); err != nil {
@@ -428,15 +505,11 @@ func (m *MCPServer) stageUploadFileText(ctx context.Context, in stageUploadFileI
 	if b.Blobs == nil || b.FilesWriter == nil {
 		return stageErr(stageFilesUnwritable, true)
 	}
-	shown, err := w.visibleFiles(binding.RoomID)
+	files, shown, err := w.roomFiles(binding.RoomID)
 	if err != nil {
 		return stageErr(stageFilesUnreadable, true)
 	}
-	const already = "already in the room under this name; no new file was recorded"
-	i := slices.IndexFunc(shown, func(f RoomFile) bool { return f.BlobHash == hash && f.Name == name })
-	if i >= 0 && b.Blobs.Exists(hash) {
-		return stageUploadResult(shown[i], len(content), "", already) // wrote nothing, so spends nothing
-	}
+	// A repeat counts too, as a repeated post does.
 	if !w.posts.allow(a.stageRateKey(), a.stageRateCap()) {
 		return stageErr(fmt.Sprintf("rate limit: at most %d posts and uploads per %ds from this client; try again shortly",
 			a.stageRateCap(), int(stagePostRateWindow/time.Second)), true)
@@ -444,44 +517,63 @@ func (m *MCPServer) stageUploadFileText(ctx context.Context, in stageUploadFileI
 
 	// The blob store's own content type is what GET /v1/blobs/{digest} serves
 	// the bytes as, from the kernel's origin, so a seat does not choose it.
-	// The type given here is the files index's alone.
+	// The type given here is the files index's alone. For a file already
+	// listed this puts back a blob that was lost or cut short.
 	if _, _, err := b.Blobs.StoreReaderVerified(bytes.NewReader(content), hash, "application/octet-stream"); err != nil {
 		slog.Warn("stage: upload_file could not store a blob", "digest", hash[:12], "err", err)
 		return stageErr(stageFilesUnwritable, true)
 	}
-	if i >= 0 {
-		return stageUploadResult(shown[i], len(content), "", already) // listed, but its blob had been lost
-	}
-	id := stageUploadID(hash, name)
 	now := w.now()
-	mid := "m-" + stageRandHex(4)
-	line := a.stageLineBody(mid, "uploaded "+name, binding.Session)
-	line["files"] = []any{map[string]any{"id": id, "name": name, "mime": mimeType, "size": len(content), "digest": "sha256:" + hash}}
-	// The record the index keeps beside the file, with the keys list_files
-	// reads (ts, by, origin) as the line has them.
-	meta := map[string]any{"id": id, "name": name, "mime": mimeType, "size": len(content), "ts": now.Unix(),
-		"by": a.By, "source": a.Source}
-	if a.Origin != nil {
-		meta["origin"] = a.Origin
+	var rec RoomFile
+	added := false
+	if i := slices.IndexFunc(shown, func(f RoomFile) bool { return f.BlobHash == hash && f.Name == name }); i >= 0 {
+		rec = shown[i]
+	} else {
+		// No listed record is this file, so one with its id is hidden. It is
+		// not owned up to: the upload takes the next id, a new file like any.
+		id := stageUploadID(hash, name, 0)
+		for n := 1; slices.ContainsFunc(files, func(f RoomFile) bool { return f.ID == id }); n++ {
+			id = stageUploadID(hash, name, n)
+		}
+		// The record the index keeps beside the file, with the keys list_files
+		// reads (ts, by, origin) as the line has them.
+		meta := map[string]any{"id": id, "name": name, "mime": mimeType, "size": len(content), "ts": now.Unix(),
+			"by": a.By, "source": a.Source}
+		if a.Origin != nil {
+			meta["origin"] = a.Origin
+		}
+		metaJSON, err := json.Marshal(meta)
+		if err != nil {
+			return stageErr(stageFilesUnwritable, true)
+		}
+		rec, added, err = b.FilesWriter.AddFileOnce(binding.RoomID, RoomFile{ID: id, BlobHash: hash, Name: name, Kind: "upload",
+			ContentType: mimeType, Size: int64(len(content)), Meta: metaJSON}, a.By, "upload_file")
+		if err != nil {
+			slog.Warn("stage: upload_file could not record a file", "digest", hash[:12], "err", err)
+			return stageErr(stageFilesUnwritable, !errors.Is(err, ErrRoomMetaInvalid))
+		}
 	}
-	metaJSON, err := json.Marshal(meta)
+	const already = "already in the room under this name; no new file was recorded"
+	if !stageIsUploadRecord(rec) {
+		return stageUploadResult(rec, len(content), "", already) // imported: no line of upload_file's is owed
+	}
+
+	// The record is in; its line may not be, on a repeat too: an earlier call
+	// may have failed or stopped right here.
+	line := a.stageLineBody("m-"+stageRandHex(4), "uploaded "+rec.Name, binding.Session)
+	line["files"] = []any{map[string]any{"id": rec.ID, "name": rec.Name, "mime": rec.ContentType, "size": len(content), "digest": "sha256:" + hash}}
+	mid, wrote, err := b.Rooms.AppendStageFileLine(binding.RoomID, rec.ID, line, now, RoomCaller{Admin: true})
 	if err != nil {
-		return stageErr(stageFilesUnwritable, true)
+		slog.Warn("stage: upload_file recorded a file but not its room line", "file", rec.ID, "err", err)
+		return stageErr(stageUploadLineUnwritten, true)
 	}
-	rec, added, err := b.FilesWriter.AddFileOnce(binding.RoomID, RoomFile{ID: id, BlobHash: hash, Name: name, Kind: "upload",
-		ContentType: mimeType, Size: int64(len(content)), Meta: metaJSON}, a.By, "upload_file")
-	if err != nil {
-		slog.Warn("stage: upload_file could not record a file", "digest", hash[:12], "err", err)
-		return stageErr(stageFilesUnwritable, !errors.Is(err, ErrRoomMetaInvalid))
+	switch {
+	case added:
+		return stageUploadResult(rec, len(content), mid, "uploaded; list_files shows it, and the room has a line about it")
+	case wrote:
+		return stageUploadResult(rec, len(content), mid, already+"; the room line it lacked was written")
 	}
-	if !added {
-		return stageUploadResult(rec, len(content), "", already) // the same upload landed first
-	}
-	if _, err := b.Rooms.AppendStageLine(binding.RoomID, line, now, RoomCaller{Admin: true}); err != nil {
-		slog.Warn("stage: upload_file recorded a file but not its room line", "file", id, "err", err)
-		return stageUploadResult(rec, len(content), "", "uploaded, and list_files shows it, but the room line about it could not be written; say so with post_message")
-	}
-	return stageUploadResult(rec, len(content), mid, "uploaded; list_files shows it, and the room has a line about it")
+	return stageUploadResult(rec, len(content), mid, already)
 }
 
 // stageUploadResult is upload_file's answer about a recorded file. size is

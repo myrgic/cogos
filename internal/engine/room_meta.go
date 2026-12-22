@@ -40,8 +40,9 @@
 // connector's list_files, mcp_stage_files.go). The in-process Stage import
 // takes its view of the same instance (ServerStageImportMeta), so list_files
 // sees an import at once, and so does the connector's upload_file, whose view
-// (RoomFilesWriter) can only add a file. No route serves this store and
-// nothing else reads it.
+// (RoomFilesWriter) can only add a file. No route serves this store. Outside
+// the Server, `cogos blobs gc` replays the log read-only for the blobs it
+// names (roomFileHashes), and nothing else reads it.
 package engine
 
 import (
@@ -927,6 +928,24 @@ type roomFilesWriterView struct{ st *RoomMetaStore }
 
 func (v roomFilesWriterView) AddFileOnce(roomID string, f RoomFile, changedBy, reason string) (RoomFile, bool, error) {
 	return v.st.AddFileOnce(roomID, f, changedBy, reason)
+}
+
+// roomFileHashes is every blob a file record of any room names, hidden files
+// and archived rooms included, read from the log under workspaceRoot (none
+// when there is no log). It writes nothing. A log that does not replay is an
+// error, never a shorter list: the caller deletes what is not listed.
+func roomFileHashes(workspaceRoot string) ([]string, error) {
+	st, err := openRoomMetaStore(workspaceRoot, false)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, rec := range st.rooms {
+		for _, f := range rec.files {
+			out = append(out, f.BlobHash)
+		}
+	}
+	return out, nil
 }
 
 // serverRoomFilesWriter is RoomFilesWriter over the store s opened at boot,

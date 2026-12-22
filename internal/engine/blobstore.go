@@ -179,8 +179,8 @@ func (bs *BlobStore) ingestLock() *sync.Mutex {
 
 // StoreReader streams r into the blob store, hashing while it writes, and
 // returns the SHA-256 hex hash and the byte count. Memory use is constant in
-// the size of the content. If a blob with the same hash already exists, the
-// streamed copy is discarded and the manifest is not touched.
+// the size of the content. If a blob with the same hash and size already
+// exists, the streamed copy is discarded and the manifest is not touched.
 func (bs *BlobStore) StoreReader(r io.Reader, contentType string, refs ...string) (string, int64, error) {
 	return bs.storeStream(r, "", contentType, refs)
 }
@@ -226,7 +226,7 @@ func (bs *BlobStore) storeStream(r io.Reader, expected, contentType string, refs
 	defer lock.Unlock()
 
 	blobPath := bs.blobPath(hash)
-	if _, err := os.Stat(blobPath); err == nil {
+	if bs.holds(hash, size) {
 		return hash, size, nil // already stored
 	}
 	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
@@ -236,7 +236,7 @@ func (bs *BlobStore) storeStream(r io.Reader, expected, contentType string, refs
 		return "", 0, fmt.Errorf("chmod blob: %w", err)
 	}
 	if err := os.Rename(tmpPath, blobPath); err != nil {
-		if bs.Exists(hash) {
+		if bs.holds(hash, size) {
 			// Another process stored the same content first (on Windows
 			// a rename onto an open file fails); the bytes are identical.
 			return hash, size, nil
@@ -341,7 +341,7 @@ func (bs *BlobStore) Size() (int64, int, error) {
 	return total, len(entries), nil
 }
 
-// GC removes blobs not referenced by any CogDoc pointer in the workspace.
+// GC removes blobs not in referencedHashes (see CollectReferencedHashes).
 // Returns the number of blobs removed and total bytes freed.
 func (bs *BlobStore) GC(referencedHashes map[string]bool) (removed int, freed int64, err error) {
 	entries, err := bs.List()
@@ -436,6 +436,13 @@ func (bs *BlobStore) appendManifest(entry BlobEntry) {
 	_, _ = f.Write(append(data, '\n'))
 }
 
+// holds is Exists for content whose size is known: a stored file of another
+// size is a damaged copy, which a store of the content replaces.
+func (bs *BlobStore) holds(hash string, size int64) bool {
+	info, err := os.Stat(bs.blobPath(hash))
+	return err == nil && info.Size() == size
+}
+
 // hashBytes computes SHA-256 of content and returns the hex string.
 func hashBytes(content []byte) string {
 	h := sha256.Sum256(content)
@@ -519,7 +526,9 @@ func FindBlobPointers(workspaceRoot string) ([]BlobPointer, error) {
 	return pointers, nil
 }
 
-// CollectReferencedHashes returns all blob hashes referenced by pointer CogDocs.
+// CollectReferencedHashes returns all blob hashes referenced by pointer
+// CogDocs or by a file record of any room (room_meta.go). An error means the
+// references are not all known, so nothing may be collected on them.
 func CollectReferencedHashes(workspaceRoot string) (map[string]bool, error) {
 	pointers, err := FindBlobPointers(workspaceRoot)
 	if err != nil {
@@ -528,6 +537,13 @@ func CollectReferencedHashes(workspaceRoot string) (map[string]bool, error) {
 	refs := make(map[string]bool, len(pointers))
 	for _, p := range pointers {
 		refs[p.Hash] = true
+	}
+	files, err := roomFileHashes(workspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("room files index: %w", err)
+	}
+	for _, h := range files {
+		refs[h] = true
 	}
 	return refs, nil
 }

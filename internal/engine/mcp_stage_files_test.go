@@ -351,6 +351,27 @@ func TestStageListFiles_WritesNothing(t *testing.T) {
 	}
 }
 
+// origin is upload_file's alone: a Python record that holds one is listed as
+// it was before upload_file existed.
+func TestStageListFiles_OriginOfUploadsOnly(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	st := newRoomMetaStore("")
+	meta := []byte(`{"by":"claude-web","ts":1,"origin":{"kind":"oauth-client","label":"client.example"}}`)
+	importFiles(t, st, f.kroom,
+		RoomFile{ID: "file:0a1b2c3d", BlobHash: sha256Hex("a"), Name: "a", Kind: "upload", Meta: meta},
+		RoomFile{ID: "artifact:u-1/x", BlobHash: sha256Hex("b"), Name: "b", Kind: "artifact", Meta: meta},
+		RoomFile{ID: stageUploadID(sha256Hex("c"), "c", 0), BlobHash: sha256Hex("c"), Name: "c", Kind: "upload", Meta: meta})
+	f.setFiles(roomFilesView{st: st})
+	files := okObj(t, "list_files", f.listFiles(seat("l"), map[string]any{"binding_id": syncBinding}))["files"].([]any)
+	for i, want := range []bool{false, false, true} {
+		row := files[i].(map[string]any)
+		if _, got := row["origin"]; got != want || row["author"] != "claude-web" {
+			t.Errorf("row %d = %v, want origin %v", i, row, want)
+		}
+	}
+}
+
 // A room with no recorded files, and a backend with no index, list nothing;
 // an index that cannot be read is refused as retryable, never listed empty.
 func TestStageListFiles_EmptyAndUnreadableIndex(t *testing.T) {
