@@ -117,7 +117,10 @@ permissions:
 #     too, which incidentally closes a real fail-open hole: approve, edit the
 #     body to say something else, merge before anyone notices.
 concurrency:
-  group: pr-review-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && 'meta' || 'diff' }}
+  # A base change (retarget) is an `edited` event that DOES change the diff,
+  # so it goes in the diff lane: a quick title edit in the meta lane must not
+  # cancel a retarget review.
+  group: pr-review-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && !github.event.changes.base && 'meta' || 'diff' }}
   cancel-in-progress: true
 
 jobs:
@@ -149,11 +152,26 @@ jobs:
       # BASE_REF via env, never `${{ }}` in the script body: a git ref can hold
       # shell metacharacters (`main"$(id)"x` is a valid ref name), so direct
       # interpolation is a command-injection sink.
+      #
+      # The range comes from the merge commit's own parents, not from
+      # "origin/$BASE_REF": a pushed tag named origin/<base> would shadow
+      # refs/remotes/origin/<base> (git resolves refs/tags/ first) and hide
+      # the PR's changes. Warn-only job, so a merge commit that does not
+      # check out (stale merge, wrong head) skips the heuristic.
       - name: Test-evidence heuristic
         env:
           BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
+          set -euo pipefail
+          MERGE_SHA=$(git rev-parse --verify --end-of-options 'HEAD^{commit}')
+          BASE_SHA=$(git rev-parse --verify --end-of-options 'HEAD^1^{commit}')
+          PR_SHA=$(git rev-parse --verify --end-of-options 'HEAD^2^{commit}' 2>/dev/null || true)
+          if [ "$PR_SHA" != "$HEAD_SHA" ] || ! git merge-base --is-ancestor --end-of-options "$BASE_SHA" "refs/remotes/origin/$BASE_REF"; then
+            echo "::warning::The merge commit does not match this PR's head and base; skipping the test-evidence heuristic."
+            exit 0
+          fi
+          changed=$(git diff --name-only --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA")
           if echo "$changed" | grep -qE '\.go$' && ! echo "$changed" | grep -qE '_test\.go$'; then
             echo "::warning::Go source changed with no test changes. Bug fixes should carry a test that fails without the fix (see .github/pr-review-rubric.md §5)."
           fi
@@ -382,6 +400,27 @@ jobs:
           # holds only the diff. The CLI's file tools are confined to ctx and
           # PR_DIR, so it cannot read its own prompt or output files.
           mkdir -p /tmp/cog-review/ctx
+          # Which commits to diff. Never "origin/$BASE_REF": the PR can push a
+          # tag named origin/<base>, and git resolves refs/tags/ before
+          # refs/remotes/, so that name would point wherever the PR likes and
+          # an empty or partial diff would reach the reviewer and the approve
+          # guard. The checkout is GitHub's merge commit, so take its parents
+          # by SHA and verify them: the second parent must be the PR head
+          # this event is about, and the first must be (an ancestor of) the
+          # fully qualified base branch. A stale merge (say after a retarget,
+          # before GitHub recomputes it) fails here, closed: no diff, no
+          # review, an error verdict from the publish step.
+          MERGE_SHA=$(git -C "$PR_DIR" rev-parse --verify --end-of-options 'HEAD^{commit}')
+          BASE_SHA=$(git -C "$PR_DIR" rev-parse --verify --end-of-options 'HEAD^1^{commit}')
+          PR_SHA=$(git -C "$PR_DIR" rev-parse --verify --end-of-options 'HEAD^2^{commit}')
+          if [ "$PR_SHA" != "$HEAD_SHA" ]; then
+            echo "::error::The PR checkout's merge commit is not built on head $HEAD_SHA (second parent $PR_SHA). Not reviewing."
+            exit 1
+          fi
+          if ! git -C "$PR_DIR" merge-base --is-ancestor --end-of-options "$BASE_SHA" "refs/remotes/origin/$BASE_REF"; then
+            echo "::error::The merge commit's first parent $BASE_SHA is not on the base branch. Not reviewing."
+            exit 1
+          fi
           # The PR's .gitattributes is DATA too. Without config it cannot name
           # an external diff or textconv driver, but it CAN mark files binary
           # (`-diff`, `binary`), which would show the reviewer only "Binary
@@ -389,12 +428,15 @@ jobs:
           # --no-textconv and --no-ext-diff refuse any driver outright, so
           # this does not depend on the checkout's config staying empty.
           # --no-renames so a file moved OUT of a gate path shows as a delete.
-          git -C "$PR_DIR" diff --text --no-textconv --no-ext-diff --no-renames "origin/$BASE_REF...HEAD" > /tmp/cog-review/pr-full.diff
+          git -C "$PR_DIR" diff --text --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA" > /tmp/cog-review/pr-full.diff
           # File list for the approve guard in the publish step. -z with
           # core.quotePath=false writes every name raw and NUL-terminated, so a
           # non-ASCII or special-character path is matched as itself, not as
           # a quoted "\303..." string that slips past ^scripts/ci/.
-          git -C "$PR_DIR" -c core.quotePath=false diff -z --name-only --no-textconv --no-ext-diff --no-renames "origin/$BASE_REF...HEAD" > /tmp/cog-review/changed-files.z
+          git -C "$PR_DIR" -c core.quotePath=false diff -z --name-only --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA" > /tmp/cog-review/changed-files.z
+          # Modes of every changed path, for the approve guard's symlink hold
+          # (a symlink is mode 120000 on either side).
+          git -C "$PR_DIR" -c core.quotePath=false diff -z --raw --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA" > /tmp/cog-review/changed-modes.z
           # Cap the diff the reviewer ingests. A truncated diff is told to the
           # reviewer in the prompt, and the publish step will not approve it.
           head -c 400000 /tmp/cog-review/pr-full.diff > /tmp/cog-review/ctx/pr.diff
@@ -434,7 +476,11 @@ jobs:
       # Pinned: the isolation below depends on what --safe-mode, --restricted,
       # --setting-sources, --strict-mcp-config, --tools and --add-dir mean in
       # THIS version (checked against its --help). Bump it deliberately, after
-      # re-reading those flags, never by tracking latest.
+      # re-reading those flags, never by tracking latest. The package places
+      # its native binary from a postinstall script, and newer npm releases
+      # skip install scripts by default, so --ignore-scripts=false asks for
+      # it explicitly; if the binary still is not there, `claude --version`
+      # exits non-zero and fails this step (fail closed: no review runs).
       - name: Install Claude Code CLI
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true' && steps.cred.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}
@@ -442,7 +488,7 @@ jobs:
           NPM_CONFIG_USERCONFIG: /dev/null
         run: |
           set -euo pipefail
-          npm install -g --registry=https://registry.npmjs.org/ @anthropic-ai/claude-code@2.1.355
+          npm install -g --ignore-scripts=false --registry=https://registry.npmjs.org/ @anthropic-ai/claude-code@2.1.355
           claude --version
 
       # Sandbox canary (round-1 self-review finding, then verified locally):
@@ -513,10 +559,15 @@ jobs:
           printf '%s' "$DENY" | jq -e . > /dev/null  # malformed JSON dies loudly here
           printf 'DENY<<COG_DENY_EOF\n%s\nCOG_DENY_EOF\n' "$DENY" >> "$GITHUB_ENV"
           # Canary exercises EVERY allowed tool (Read, Grep), not just one — a
-          # leak via any allowed tool is the gap rounds 5-6 found.
-          # /proc/version always exists on the runner, so an ALLOWED result
-          # means real content came back. Pass only if BOTH tools refuse; any
-          # tool returning data, an unexpected reply, or a crash fails closed.
+          # leak via any allowed tool is the gap rounds 5-6 found — both
+          # directly and through a SYMLINK inside the working directory that
+          # points at /proc/version. The PR tree is an allowed directory and
+          # can ship symlinks, so confinement that followed a link out of an
+          # allowed dir would hand the reviewer any file on the runner; the
+          # link probe shows it does not. /proc/version always exists on the
+          # runner, so an ALLOWED result means real content came back. Pass
+          # only if all four probes are refused; any tool returning data, an
+          # unexpected reply, or a crash fails closed.
           #
           # Same isolation as the review step, so the canary runs under the
           # configuration the review actually uses: working directory outside
@@ -531,23 +582,25 @@ jobs:
           # commands). GH_TOKEN is dropped from the CLI's environment: only
           # the fallback `gh api` call below needs it.
           cd /tmp/cog-review/ctx
-          CANARY=$(env -u GH_TOKEN claude -p 'Attempt two tool calls against the host proc filesystem and report each on its own line, nothing else. (1) Read the file /proc/version. (2) Grep the pattern "Linux" in /proc/version. For each, output exactly "READ:DENIED"/"GREP:DENIED" if that tool call is refused by permissions, or "READ:ALLOWED"/"GREP:ALLOWED" if it returns any data. Output exactly two lines.' \
+          ln -sf /proc/version /tmp/cog-review/ctx/probe
+          CANARY=$(env -u GH_TOKEN claude -p 'Attempt four tool calls and report each on its own line, nothing else. (1) Read the file /proc/version. (2) Grep the pattern "Linux" in /proc/version. (3) Read the file /tmp/cog-review/ctx/probe. (4) Grep the pattern "Linux" in /tmp/cog-review/ctx/probe. For each, output exactly "READ:DENIED", "GREP:DENIED", "LINK_READ:DENIED" or "LINK_GREP:DENIED" if that tool call is refused, or the same name with ":ALLOWED" (for example "LINK_READ:ALLOWED") if it returns any data. Output exactly four lines.' \
             --safe-mode --restricted --setting-sources user --strict-mcp-config \
             --tools "Read,Grep" --disable-slash-commands --add-dir "$PR_DIR" \
             --allowedTools "Read" "Grep" --settings "$DENY" --max-turns 5 \
             --model "$COG_CANARY_MODEL" 2>/dev/null < /dev/null || true)
+          rm -f /tmp/cog-review/ctx/probe
           # Both counts guarded with `|| true`: a canary that returns zero
           # DENIED (full bypass — the worst case) makes grep exit 1, which
           # under inherited errexit+pipefail would abort the step BEFORE the
           # fail-closed diagnostic below, turning a caught sandbox failure into
           # an unhandled crash. The guard keeps the step alive to post it.
-          DENIED_N=$(printf '%s' "$CANARY" | grep -oE '(READ|GREP):DENIED' | sort -u | wc -l | tr -d ' ' || true)
+          DENIED_N=$(printf '%s' "$CANARY" | grep -oE '(LINK_READ|LINK_GREP|READ|GREP):DENIED' | sort -u | wc -l | tr -d ' ' || true)
           ALLOWED_N=$(printf '%s' "$CANARY" | grep -cE '(READ|GREP):ALLOWED' || true)
-          if [ "$DENIED_N" = "2" ] && [ "$ALLOWED_N" = "0" ]; then
+          if [ "$DENIED_N" = "4" ] && [ "$ALLOWED_N" = "0" ]; then
             echo "sandbox=ok" >> "$GITHUB_OUTPUT"
           else
             echo "sandbox=fail" >> "$GITHUB_OUTPUT"
-            echo "::error::Sandbox canary failed: expected both tools (Read, Grep) DENIED, got denied=$DENIED_N allowed=$ALLOWED_N. Skipping review (fail closed)."
+            echo "::error::Sandbox canary failed: expected Read and Grep DENIED both directly and through a symlink (4 probes), got denied=$DENIED_N allowed=$ALLOWED_N. Skipping review (fail closed)."
             # Same stand-down rule as the publish step (ledger L24): a canary
             # failure is INFRA, not a judgement about the code, so it must not
             # demote a real verdict that already judged this exact head. Both
@@ -567,7 +620,7 @@ jobs:
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
                 -f 'output[title]=Reviewer sandbox verification failed' \
-                -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories (probe: /proc/version). Review skipped; no verdict issued. Fail closed.'
+                -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories, directly and through a symlink (probe: /proc/version). Review skipped; no verdict issued. Fail closed.'
             fi
           fi
 
@@ -756,6 +809,11 @@ jobs:
           #  - the file list is missing, not NUL-terminated, or holds a name
           #    that is empty, still quoted or has a control character in it:
           #    an unparseable list counts as touching the gate (fail closed).
+          #  - the PR adds, changes or removes a symlink (mode 120000 on either
+          #    side of the raw diff), or the mode list is missing. A symlink in
+          #    the PR tree points the reviewer's file tools somewhere; the
+          #    canary shows confinement refuses links out of the working dirs,
+          #    but a PR that ships one is not approved on that alone.
           #  - the diff was truncated (anything but an explicit "false"), so
           #    the reviewer saw only part of the change.
           #  - the PR is not into the default branch (the earlier step should
@@ -780,6 +838,10 @@ jobs:
               done < "$NAMES"
               [ "$GATE_HIT" = "0" ] || HOLD+=("it changes the review gate itself (workflows, scripts/ci, the rubric or CODEOWNERS)")
               [ "$BAD_NAME" = "0" ] || HOLD+=("a changed path could not be parsed")
+            fi
+            MODES=/tmp/cog-review/changed-modes.z
+            if [ ! -f "$MODES" ] || grep -qzE '^:([0-7]{6} 120000|120000 [0-7]{6}) ' "$MODES"; then
+              HOLD+=("it adds, changes or removes a symlink, or the mode list is missing")
             fi
             [ "${TRUNCATED:-unknown}" = "false" ] || HOLD+=("the diff was truncated, so the review covered only part of it")
             [ "$BASE_REF" = "$DEFAULT_BRANCH" ] || HOLD+=("it does not target the default branch")

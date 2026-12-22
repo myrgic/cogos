@@ -32,19 +32,27 @@ to be added here on purpose. The rules:
         bash "$TRUSTED_DIR/scripts/ci/<name>.sh" ...
         cat "$TRUSTED_DIR/.github/pr-review-rubric.md"
         git -C "$TRUSTED_DIR" rev-parse HEAD
-        git -C "$PR_DIR" [-c core.quotePath=false] diff ...      (see R13)
+        git -C "$PR_DIR" rev-parse / merge-base / diff ...       (see R13)
         claude ... --add-dir "$PR_DIR" ...                         (see R7)
         SENSITIVE_PATHS+=("/$PR_DIR/$f" "/$PR_DIR/**/$f")          (deny rules)
         printf '<literal>' "$PR_DIR"                               (prompt text)
       No $GITHUB_WORKSPACE, ${{ github.workspace }} or ${{ }} in a run
-      body, no `..` path segment, no literal pr/ or trusted/ path, `cd`
+      body, no unquoted glob (*, ?, [) in a command word, assignment or
+      redirect target, since one can expand into either tree, no `..` path
+      segment, no literal pr/ or trusted/ path, `cd`
       only to a literal /tmp path, working-directory only runner.temp, no
       `defaults:`, and no env value that points into either tree.
   R5  every command word is on the allowlist (no eval, exec, source, sh,
       python, node, cp, tee, make, go, xargs, ...), is a plain name (not
       /bin/bash, "$BASH" or a path), and `bash` runs only a trusted script
-      (never stdin, -c or a pipe). No heredocs, no custom `shell:`.
-  R6  npm only as the exact pinned `npm install -g --registry=... pkg@ver`,
+      (never stdin, -c or a pipe). No heredocs, no custom `shell:`. gh
+      only as `gh api` on one of the exact allowlisted endpoint strings
+      (so no quote-split "revi""ews") followed only by -f / --jq pairs. jq
+      only with -r -c -e, --arg NAME VAL, a single-quoted filter and
+      /tmp/cog-review files (no -f program file, no --from-file). ln and
+      rm only as the canary's exact probe-symlink lines.
+  R6  npm only as the exact pinned
+      `npm install -g --ignore-scripts=false --registry=... pkg@ver`,
       with NPM_CONFIG_USERCONFIG=/dev/null and working-directory runner.temp.
   R7  `claude` only as `claude --version` or the exact model-call argv: -p
       (not --print) with a literal or "$(cat /tmp/cog-review/prompt.md)"
@@ -55,7 +63,9 @@ to be added here on purpose. The rules:
       plus only --max-turns N, --model "$COG_*_MODEL", --output-format json.
       Any other flag (--mcp-config, --plugin-dir, --dangerously-skip-
       permissions, ...) is a finding. It runs after a `cd` to /tmp and under
-      `env -u GH_TOKEN` when its step holds GH_TOKEN.
+      `env -u GH_TOKEN` when its step holds GH_TOKEN. The canary must
+      probe Read and Grep both directly and through a symlink it plants
+      in the working dir, and require all four refused.
   R8  no GITHUB_PATH; GITHUB_ENV written only by echo/printf of an
       allowlisted name from allowlisted variables, with no $(...) in it.
   R9  repo files the job reads as code or instructions (scripts/..., the
@@ -63,18 +73,29 @@ to be added here on purpose. The rules:
   R10 env names and values on the allowlist: secrets only as the exact
       GH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN step values (never job or workflow
       env), and CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD nowhere.
-  R11 the default-branch guard exists, runs before any checkout, and every
-      later step requires its output: a PR into any other branch is never
-      reviewed or approved.
+  R11 the default-branch guard exists, runs before any checkout, matches
+      BASE_STEP line for line, is the only step that writes into_default,
+      and every later step requires its output: a PR into any other branch
+      is never reviewed or approved.
   R12 the approve guard block (gate self-modification, unparseable file
-      list, truncated diff, wrong base) is present verbatim in the step that
-      posts the review, ahead of the post, with no exit before it and no
-      verdict reassigned after it; no other step posts a review or a
-      non-failure check.
-  R13 git only as the allowlisted diff / rev-parse forms: no other
-      subcommand, no -c other than core.quotePath=false, and every diff
-      passes --no-textconv --no-ext-diff --no-renames (plus --text for the
-      reviewer's diff, -z for the name list).
+      list, any symlink added, changed or removed, truncated diff, wrong
+      base) is present verbatim in the step that posts the review, ahead of
+      the post, with no exit before it and no verdict reassigned after it;
+      no other step posts a review or a non-failure check (conclusion
+      values are read after dequoting, so "conclusion=success" counts).
+      The guard's inputs have one writer each: changed-files.z and
+      changed-modes.z only from their git diff, TRUNCATED only from the
+      two branches of the size check (TRUNC_BLOCK).
+  R13 git only as the allowlisted diff / rev-parse / merge-base forms: no
+      other subcommand, no -c other than core.quotePath=false, and every
+      diff passes --no-textconv --no-ext-diff --no-renames (plus --text for
+      the reviewer's diff, -z for the name and mode lists). A step that
+      diffs the PR tree first runs PARENT_CHECK: the merge commit's second
+      parent must equal HEAD_SHA and its first parent must be an ancestor
+      of the fully qualified refs/remotes/origin/$BASE_REF, and every diff
+      then ends `--end-of-options "$BASE_SHA" "$MERGE_SHA"`. No job in the
+      workflow (the mechanical one included) names origin/$BASE_REF
+      without refs/remotes/: a pushed tag of that name would shadow it.
 
 This is a static check of the workflow text, so it is a TRIPWIRE, not a
 proof. Its shell parser is deliberately small; what it cannot parse it
@@ -86,7 +107,10 @@ known-bad mutations to pr-review.yml and fails unless every one is caught,
 so the rules cannot silently rot into no-ops. It then RUNS the workflow's
 real credentials-gate step against a fake workspace whose PR copies of
 standing-verdict.sh drop a marker, and fails if any PR copy executed (or the
-trusted copy did not).
+trusted copy did not). Last it runs the real prepare and publish steps on a
+scratch merge commit with a pushed `origin/main` tag, a PR change under
+scripts/ci/ and a symlink, and fails unless the diff shows the change, the
+verdict is held to COMMENT, and a wrong head or a stale merge is refused.
 
 Usage:
   check-review-gate-trust.py              check .github/workflows/*.yml
@@ -123,7 +147,7 @@ WORKSPACE = "${{ github.workspace }}"
 RUNNER_TEMP = "${{ runner.temp }}"
 CHECKOUT = "actions/checkout@v4"
 CHECKOUT_KEYS = {"ref", "path", "fetch-depth", "persist-credentials"}
-NPM_ARGV = ["install", "-g", "--registry=https://registry.npmjs.org/",
+NPM_ARGV = ["install", "-g", "--ignore-scripts=false", "--registry=https://registry.npmjs.org/",
             "@anthropic-ai/claude-code@2.1.355"]
 
 JOB_ENV = {"PR_NUMBER", "HEAD_SHA", "BASE_REF", "DEFAULT_BRANCH", "REPO_FULL", "PR_DIR", "TRUSTED_DIR"}
@@ -145,7 +169,7 @@ COMMANDS = {
     "echo", "printf", "exit", "set", "gh", "git", "cat", "mkdir", "head", "tail",
     "od", "stat", "openssl", "jq", "cd", "grep", "sort", "wc", "tr", "sed", "sleep",
     "true", "false", "test", "[", "[[", "read", "break", "continue", ":",
-    "bash", "perl", "env", "npm", "claude",
+    "bash", "perl", "env", "npm", "claude", "ln", "rm",
 }
 KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "fi", "done", "esac"}
 PREFIX_ASSIGN_OK = {"perl": {"TOKEN"}, "read": {"IFS"}}
@@ -162,8 +186,28 @@ CLAUDE_OPTIONAL = {
 }
 CLAUDE_PROMPTS = (re.compile(r"'[^']*'"), re.compile(re.escape('"$(cat /tmp/cog-review/prompt.md)"')))
 TMP_PATH = re.compile(r"/tmp/cog-review(?:/[\w.-]+)*")
-# "$NAMES" is the guard block's own /tmp/cog-review/changed-files.z.
-REDIR_TARGET = re.compile(r'/dev/null|/tmp/cog-review(?:/[\w.-]+)*|"\$(?:GITHUB_OUTPUT|GITHUB_ENV|NAMES)"')
+REDIR_TARGET = re.compile(r'/dev/null|/tmp/cog-review(?:/[\w.-]+)*|"\$(?:GITHUB_OUTPUT|GITHUB_ENV)"')
+# "$NAMES" / "$MODES" are the guard block's own file lists, read with `<` only.
+READ_TARGET = re.compile(r'"\$(?:NAMES|MODES)"')
+# Files the approve guard trusts: each has exactly one writer, the git
+# command named here, and is otherwise named only by the guard's assignment.
+GUARD_INPUTS = {
+    "/tmp/cog-review/changed-files.z": ("--name-only", "NAMES=/tmp/cog-review/changed-files.z"),
+    "/tmp/cog-review/changed-modes.z": ("--raw", "MODES=/tmp/cog-review/changed-modes.z"),
+}
+GH_URLS = {
+    '"repos/$REPO_FULL/check-runs"', '"repos/$REPO_FULL/commits/$HEAD_SHA/check-runs"',
+    '"repos/$REPO_FULL/pulls/$PR_NUMBER/reviews"', '"repos/$REPO_FULL/issues/$PR_NUMBER/comments"',
+}
+REVIEWS_URL = '"repos/$REPO_FULL/pulls/$PR_NUMBER/reviews"'
+GIT_PR_FORMS = [
+    ["rev-parse", "--verify", "--end-of-options", "'HEAD^{commit}'"],
+    ["rev-parse", "--verify", "--end-of-options", "'HEAD^1^{commit}'"],
+    ["rev-parse", "--verify", "--end-of-options", "'HEAD^2^{commit}'"],
+    ["merge-base", "--is-ancestor", "--end-of-options", '"$BASE_SHA"', '"refs/remotes/origin/$BASE_REF"'],
+]
+DIFF_RANGE = ["--end-of-options", '"$BASE_SHA"', '"$MERGE_SHA"']
+SHORT_REF = re.compile(r"(?<!refs/remotes/)\borigin/\$\{?BASE_REF")
 
 PR_VAR = re.compile(r"\$\{?PR_DIR\b")
 TRUSTED_VAR = re.compile(r"\$\{?TRUSTED_DIR\b")
@@ -200,6 +244,10 @@ done < "$NAMES"
 [ "$GATE_HIT" = "0" ] || HOLD+=("it changes the review gate itself (workflows, scripts/ci, the rubric or CODEOWNERS)")
 [ "$BAD_NAME" = "0" ] || HOLD+=("a changed path could not be parsed")
 fi
+MODES=/tmp/cog-review/changed-modes.z
+if [ ! -f "$MODES" ] || grep -qzE '^:([0-7]{6} 120000|120000 [0-7]{6}) ' "$MODES"; then
+HOLD+=("it adds, changes or removes a symlink, or the mode list is missing")
+fi
 [ "${TRUNCATED:-unknown}" = "false" ] || HOLD+=("the diff was truncated, so the review covered only part of it")
 [ "$BASE_REF" = "$DEFAULT_BRANCH" ] || HOLD+=("it does not target the default branch")
 if [ "${#HOLD[@]}" -gt 0 ]; then
@@ -211,13 +259,60 @@ fi
 fi
 """.strip().splitlines()
 
-BASE_GUARD = [
-    "set -euo pipefail",
-    'if [ "$BASE_REF" = "$DEFAULT_BRANCH" ] && [ -n "$DEFAULT_BRANCH" ]; then',
-    'echo "into_default=true" >> "$GITHUB_OUTPUT"',
-    "exit 0",
-    "fi",
-    'echo "into_default=false" >> "$GITHUB_OUTPUT"',
+# The whole default-branch guard step, line for line (comments and
+# indentation dropped, whitespace runs collapsed). Pinning the whole body,
+# not a prefix, is what stops a later `echo into_default=true` sneaking in.
+BASE_STEP = r"""
+set -euo pipefail
+if [ "$BASE_REF" = "$DEFAULT_BRANCH" ] && [ -n "$DEFAULT_BRANCH" ]; then
+echo "into_default=true" >> "$GITHUB_OUTPUT"
+exit 0
+fi
+echo "into_default=false" >> "$GITHUB_OUTPUT"
+echo "::notice::cog-review only reviews PRs into the default branch; this PR targets another branch. Not reviewed, not approved, no check posted."
+if [ "$EVENT_ACTION" != "synchronize" ]; then
+gh api "repos/$REPO_FULL/issues/$PR_NUMBER/comments" -f 'body=cog-review did not review this PR: it only reviews pull requests into the default branch, because its trusted scripts and rubric come from that branch. Nothing was approved and no cog-review check was posted. Retarget the PR to the default branch for a review.' > /dev/null || true
+fi
+""".strip().splitlines()
+
+# The merge-commit parent check that must precede any diff of the PR tree:
+# the range is taken from the merge commit's parents by SHA, never from a
+# short ref name a pushed tag could shadow.
+PARENT_CHECK = r"""
+MERGE_SHA=$(git -C "$PR_DIR" rev-parse --verify --end-of-options 'HEAD^{commit}')
+BASE_SHA=$(git -C "$PR_DIR" rev-parse --verify --end-of-options 'HEAD^1^{commit}')
+PR_SHA=$(git -C "$PR_DIR" rev-parse --verify --end-of-options 'HEAD^2^{commit}')
+if [ "$PR_SHA" != "$HEAD_SHA" ]; then
+echo "::error::The PR checkout's merge commit is not built on head $HEAD_SHA (second parent $PR_SHA). Not reviewing."
+exit 1
+fi
+if ! git -C "$PR_DIR" merge-base --is-ancestor --end-of-options "$BASE_SHA" "refs/remotes/origin/$BASE_REF"; then
+echo "::error::The merge commit's first parent $BASE_SHA is not on the base branch. Not reviewing."
+exit 1
+fi
+""".strip().splitlines()
+
+# Truncation: the cap and the check must agree, and TRUNCATED is written
+# only here (one true, one false), so nothing later can reset it.
+TRUNC_BLOCK = r"""
+head -c 400000 /tmp/cog-review/pr-full.diff > /tmp/cog-review/ctx/pr.diff
+FULL_BYTES=$(stat -c%s /tmp/cog-review/pr-full.diff)
+if [ "$FULL_BYTES" -gt 400000 ]; then
+TRUNC_LINE="NOTE: the diff is $FULL_BYTES bytes and pr.diff holds only its first 400000 bytes. Review what you can, read the rest of the change in the checkout, and say in your summary that coverage is partial. This PR cannot be approved by this gate."
+echo "TRUNCATED=true" >> "$GITHUB_ENV"
+else
+TRUNC_LINE=""
+echo "TRUNCATED=false" >> "$GITHUB_ENV"
+fi
+""".strip().splitlines()
+
+# The canary must probe through a symlink and require all four refusals.
+CANARY_LINES = [
+    "ln -sf /proc/version /tmp/cog-review/ctx/probe",
+    "rm -f /tmp/cog-review/ctx/probe",
+    "DENIED_N=$(printf '%s' \"$CANARY\" | grep -oE '(LINK_READ|LINK_GREP|READ|GREP):DENIED' | sort -u | wc -l | tr -d ' ' || true)",
+    "ALLOWED_N=$(printf '%s' \"$CANARY\" | grep -cE '(READ|GREP):ALLOWED' || true)",
+    'if [ "$DENIED_N" = "4" ] && [ "$ALLOWED_N" = "0" ]; then',
 ]
 BASE_CONJUNCT = "steps.base.outputs.into_default == 'true'"
 
@@ -494,10 +589,19 @@ def logical_lines(script: str) -> list[str]:
     """Continuations joined, comment and blank lines dropped, stripped."""
     out = []
     for line in re.sub(r"\\\n", " ", script).splitlines():
-        s = line.strip()
+        s = " ".join(line.split())
         if s and not s.startswith("#"):
             out.append(s)
     return out
+
+
+def contains_block(lines: list[str], block: list[str]) -> int | None:
+    """Index where `block` starts as a contiguous run of `lines`, or None."""
+    block = [" ".join(b.split()) for b in block]
+    for i in range(len(lines) - len(block) + 1):
+        if lines[i:i + len(block)] == block:
+            return i
+    return None
 
 
 def dequote(w: str) -> str:
@@ -663,8 +767,8 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
         fail("R11", "steps", "no default-branch guard step (id: base)")
     else:
         bstep = steps[base_idx]
-        if logical_lines(str(bstep.get("run", "")))[: len(BASE_GUARD)] != BASE_GUARD:
-            fail("R11", f"step {base_idx}", "the default-branch guard does not open with the required check")
+        if logical_lines(str(bstep.get("run", ""))) != [" ".join(x.split()) for x in BASE_STEP]:
+            fail("R11", f"step {base_idx}", "the default-branch guard step must match BASE_STEP line for line")
         for i, s in enumerate(steps):
             if i < base_idx and (s.get("uses") or "TRUSTED_DIR" in str(s.get("run", "")) or "PR_DIR" in str(s.get("run", ""))):
                 fail("R11", f"step {i}", "runs before the default-branch guard")
@@ -673,11 +777,12 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
                 if BASE_CONJUNCT not in conj or has_or:
                     fail("R11", f"step {i} ({s.get('name', '<unnamed>')})",
                          f"if: must require {BASE_CONJUNCT} (as an && conjunct, no ||)")
-            if i != base_idx and "into_default=true" in str(s.get("run", "")):
-                fail("R11", f"step {i}", "only the guard step may set into_default=true")
+            if i != base_idx and "into_default" in str(s.get("run", "")):
+                fail("R11", f"step {i}", "only the guard step may write into_default")
 
     # R4-R10, R12, R13: steps.
-    review_posters = []
+    review_posters: list[int] = []
+    all_segs: list[tuple[int, Seg]] = []
     for idx, step in enumerate(steps):
         where = f"step {idx} ({step.get('name', step.get('uses', '<unnamed>'))})"
         senv = step.get("env") or {}
@@ -700,32 +805,67 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
         script = step.get("run")
         if not isinstance(script, str):
             continue
-        if FORBIDDEN_ENV in "\n".join(logical_lines(script)):
+        lines = logical_lines(script)
+        if FORBIDDEN_ENV in "\n".join(lines):
             fail("R10", where, f"sets {FORBIDDEN_ENV}")
         segs = read_shell(script)
         last_cd = None
         for seg in segs:
+            all_segs.append((idx, seg))
             check_seg(seg, step, senv, wd, where, fail, tree_res, last_cd)
             cmd, k, _ = command_of(seg)
             if cmd == "cd":
                 last_cd = seg.args[k + 1] if k + 1 < len(seg.args) else ""
-            if cmd == "gh" and any("/reviews" in a for a in seg.fargs):
+            if cmd == "gh" and seg.args[k + 1:k + 3][-1:] == [REVIEWS_URL]:
                 review_posters.append(idx)
-            for a in seg.fargs:
-                if a.startswith("conclusion=") and a != "conclusion='failure'":
-                    if a != 'conclusion="$CONCLUSION"':
-                        fail("R12", where, f"check-run posted with {a}: only failure or the guarded verdict")
-                    elif idx not in review_posters and "/reviews" not in script:
-                        fail("R12", where, "a non-literal check conclusion outside the guarded publish step")
+        # R13: any diff of the PR tree comes after the parent check.
+        diff_line = next((i for i, l in enumerate(lines) if re.search(r'git -C "\$PR_DIR" .*\bdiff\b', l)), None)
+        if diff_line is not None:
+            pc = contains_block(lines, PARENT_CHECK)
+            if pc is None or pc > diff_line:
+                fail("R13", where, "a diff of the PR tree must follow the PARENT_CHECK block (merge commit's parents verified)")
+            for name in ("MERGE_SHA", "BASE_SHA", "PR_SHA"):
+                n = sum(1 for l in lines if re.match(rf"{name}\+?=", l))
+                if n != 1:
+                    fail("R13", where, f"{name} must be assigned once, in the parent check ({n} assignments)")
+        if any("/tmp/cog-review/pr-full.diff" in l and l.startswith("git ") for l in lines):
+            if contains_block(lines, TRUNC_BLOCK) is None:
+                fail("R12", where, "the truncation block is missing or altered (it must match TRUNC_BLOCK)")
+        if step.get("id") == "canary":
+            pos = [next((i for i, l in enumerate(lines) if l == " ".join(c.split())), None) for c in CANARY_LINES]
+            claude_at = next((i for i, l in enumerate(lines) if "claude -p" in l), None)
+            prompt = next((l for l in lines if "claude -p" in l), "")
+            if None in pos or claude_at is None or not (pos[0] < claude_at < pos[1] < pos[2]) \
+                    or "/tmp/cog-review/ctx/probe" not in prompt or "LINK_READ" not in prompt or "LINK_GREP" not in prompt:
+                fail("R7", where, "the canary must probe Read and Grep through the /tmp/cog-review/ctx/probe symlink and require 4 refusals")
+
+    # R12: TRUNCATED is written in one place only; guard inputs have one writer.
+    trunc_writes = [(i, sg) for i, sg in all_segs if "GITHUB_ENV" in sg.text() and "TRUNCATED" in sg.text()]
+    if len(trunc_writes) != 2:
+        fail("R12", "steps", f"TRUNCATED must be written to GITHUB_ENV exactly twice, in TRUNC_BLOCK (found {len(trunc_writes)})")
+    for path, (flag, assign) in GUARD_INPUTS.items():
+        writers, others = [], []
+        for i, sg in all_segs:
+            t = sg.text()
+            if path not in t:
+                continue
+            if " ".join(sg.fargs) == assign and not sg.redirs:
+                continue
+            gitw = sg.fargs[:1] == ["git"] and flag in sg.fargs and sg.redirs == [(">", path)]
+            (writers if gitw else others).append(i)
+        if len(writers) != 1:
+            fail("R12", "steps", f"{path} must have exactly one writer, the git {flag} diff (found {len(writers)})")
+        for i in others:
+            fail("R12", f"step {i}", f"{path} is touched outside its one writer and the guard's assignment")
 
     # R12: the approve guard in the step that posts the review.
     if not review_posters:
-        pass
+        fail("R12", "steps", "no step posts the review; the approve guard has nothing to guard")
     for idx in sorted(set(review_posters)):
         step = steps[idx]
         where = f"step {idx} ({step.get('name', '<unnamed>')})"
         lines = logical_lines(step["run"])
-        start = next((i for i in range(len(lines)) if lines[i:i + len(GUARD_BLOCK)] == GUARD_BLOCK), None)
+        start = contains_block(lines, GUARD_BLOCK)
         if start is None:
             fail("R12", where, "the approve guard block is missing or altered (it must match GUARD_BLOCK verbatim)")
             continue
@@ -740,6 +880,17 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
                     fail("R12", where, f"'{line}' can end the step before the approve guard")
                 if i >= end and {"VERDICT", "EVENT", "CONCLUSION"} & set(assigns):
                     fail("R12", where, f"'{line}' reassigns the verdict after the approve guard")
+    # A non-literal conclusion only where the guard runs.
+    for i, sg in all_segs:
+        for a in sg.fargs:
+            dq = dequote(a)
+            if "conclusion=" not in dq:
+                continue
+            if dq == "conclusion=failure":
+                continue
+            if a == 'conclusion="$CONCLUSION"' and i in review_posters:
+                continue
+            fail("R12", f"step {i}", f"check-run posted with {a}: only failure, or the guarded verdict in the publish step")
     return findings
 
 
@@ -802,8 +953,15 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             if str(wd) != RUNNER_TEMP:
                 fail("R6", where, f"npm install must run with working-directory: {RUNNER_TEMP}")
         elif cmd == "gh":
-            if not args or args[0] != "api":
-                fail("R5", where, f"gh only as `gh api`: {text}")
+            check_gh(args, where, fail, text)
+        elif cmd == "jq":
+            check_jq(args, where, fail, text)
+        elif cmd == "ln":
+            if args != ["-sf", "/proc/version", "/tmp/cog-review/ctx/probe"]:
+                fail("R5", where, f"ln only as the canary's probe link: {text}")
+        elif cmd == "rm":
+            if args != ["-f", "/tmp/cog-review/ctx/probe"]:
+                fail("R5", where, f"rm only of the canary's probe link: {text}")
         elif cmd == "openssl":
             if not re.fullmatch(r"rand -hex \d+", " ".join(args)):
                 fail("R5", where, f"openssl only as `openssl rand -hex N`: {text}")
@@ -818,10 +976,29 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             if fargs[-1:] == ['"$PR_DIR"'] and len(fargs) == 2 and re.fullmatch(r"'[^']*'", fargs[0]):
                 allowed["PR"] = 1
 
-    # Redirection targets: /dev/null, /tmp/cog-review, or the Actions files.
+    # Redirection targets: /dev/null, /tmp/cog-review, or the Actions files;
+    # the guard's "$NAMES" / "$MODES" may only be read.
     for op, target in seg.redirs:
-        if target and not REDIR_TARGET.fullmatch(target):
+        if not target:
+            continue
+        if READ_TARGET.fullmatch(target) and op == "<":
+            continue
+        if not REDIR_TARGET.fullmatch(target):
             fail("R4", where, f"redirection {op} {target} (only /dev/null, /tmp/cog-review or $GITHUB_OUTPUT/$GITHUB_ENV)")
+
+    # Unquoted glob characters expand to paths, which can reach a checkout
+    # without naming it (`p?/x`, `*/review.diff`). `[[ ]]` patterns, case
+    # patterns and arithmetic do not expand, so they are not looked at.
+    if cmd not in ("[[",):
+        if cmd is None:
+            words = [w for w in seg.args if ASSIGN.match(w)]
+        elif cmd == "for":
+            words = seg.args[k:]
+        else:
+            words = list(assigns_words(seg, k)) + seg.args[k + 1:]
+        for w in words + [t for _, t in seg.redirs if t]:
+            if unquoted_glob(w):
+                fail("R4", where, f"unquoted glob {w!r} could expand into a checkout: {text}")
 
     # Generic scans over the flattened words (nested $(...) are their own
     # segments and are scanned there).
@@ -846,6 +1023,98 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
         check_github_env(seg, cmd, fargs, where, fail, text)
 
 
+def assigns_words(seg: Seg, k: int):
+    """Prefix assignment words of the command at index k."""
+    for w in seg.args[:k]:
+        if ASSIGN.match(w):
+            yield w
+
+
+def unquoted_glob(raw: str) -> bool:
+    """True if `raw` has a *, ? or [ outside quotes and expansions."""
+    i, n = 0, len(raw)
+    m = ASSIGN.match(raw)
+    if m:
+        i = m.end()
+        if raw[i:i + 1] == "(" and raw.endswith(")"):
+            # array literal: check its elements one by one
+            inner = ShellReader(raw[i + 1:-1]).read()
+            return any(unquoted_glob(w) for sg in inner for w in sg.args)
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            i += 2
+        elif c == "$" and raw[i + 1:i + 2] in tuple("?#@*$!-0123456789"):
+            i += 2
+        elif c == "'":
+            j = raw.find("'", i + 1)
+            i = n if j < 0 else j + 1
+        elif raw.startswith("$'", i):
+            j = i + 2
+            while j < n and raw[j] != "'":
+                j += 2 if raw[j] == "\\" else 1
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and raw[j] != '"':
+                j += 2 if raw[j] == "\\" else 1
+            i = j + 1
+        elif raw.startswith("$((", i) or raw.startswith("$(", i) or raw.startswith("${", i):
+            open_, close = ("{", "}") if raw[i + 1] == "{" else ("(", ")")
+            depth, j = 0, i + 1
+            while j < n:
+                if raw[j] == open_:
+                    depth += 1
+                elif raw[j] == close:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            i = j + 1
+        elif c in "*?[":
+            return True
+        else:
+            i += 1
+    return False
+
+
+def check_gh(args, where, fail, text) -> None:
+    if args[:1] != ["api"] or len(args) < 2 or args[1] not in GH_URLS:
+        fail("R5", where, f"gh only as `gh api` on an allowlisted endpoint {sorted(GH_URLS)}: {text}")
+        return
+    i = 2
+    while i < len(args):
+        if args[i] in ("-f", "--jq") and i + 1 < len(args):
+            i += 2
+            continue
+        fail("R5", where, f"gh api option {args[i]!r} not allowlisted (only -f and --jq): {text}")
+        return
+
+
+def check_jq(args, where, fail, text) -> None:
+    i, filt = 0, None
+    while i < len(args):
+        a = args[i]
+        if re.fullmatch(r"-[rce]+", a):
+            i += 1
+        elif a == "--arg" and i + 2 < len(args) and re.fullmatch(r"\w+", args[i + 1]):
+            i += 3
+        elif a.startswith("-"):
+            fail("R5", where, f"jq option {a!r} not allowlisted (only -r -c -e --arg): {text}")
+            return
+        elif filt is None:
+            filt = a
+            if not (a == "." or re.fullmatch(r"'[^']*'", a)):
+                fail("R5", where, f"jq filter must be a single-quoted literal: {text}")
+                return
+            i += 1
+        else:
+            if not TMP_PATH.fullmatch(a):
+                fail("R5", where, f"jq may read only /tmp/cog-review files: {text}")
+                return
+            i += 1
+
+
 def check_github_env(seg: Seg, cmd, fargs, where, fail, text) -> None:
     ok = cmd in ("echo", "printf") and seg.redirs == [(">>", '"$GITHUB_ENV"')]
     if not ok:
@@ -867,10 +1136,12 @@ def check_git(args, where, fail, allowed, text) -> None:
         allowed["TR"] = 1
         return
     if args[:2] != ["-C", '"$PR_DIR"']:
-        fail("R13", where, f"git only as `git -C \"$PR_DIR\" ... diff` or `git -C \"$TRUSTED_DIR\" rev-parse HEAD`: {text}")
+        fail("R13", where, f"git only as `git -C \"$PR_DIR\" ...` (allowlisted forms) or `git -C \"$TRUSTED_DIR\" rev-parse HEAD`: {text}")
         return
     allowed["PR"] = 1
     rest = args[2:]
+    if rest in GIT_PR_FORMS:
+        return
     quote_off = False
     if rest[:2] == ["-c", "core.quotePath=false"]:
         quote_off = True
@@ -878,19 +1149,20 @@ def check_git(args, where, fail, allowed, text) -> None:
     if not rest or rest[0] != "diff":
         fail("R13", where, f"git subcommand or option not allowlisted: {text}")
         return
-    flags = [a for a in rest[1:] if a.startswith("-")]
-    others = [a for a in rest[1:] if not a.startswith("-")]
-    allowed_flags = {"--text", "--no-textconv", "--no-ext-diff", "--no-renames", "-z", "--name-only"}
-    if set(flags) - allowed_flags:
+    if rest[-3:] != DIFF_RANGE:
+        fail("R13", where, f"git diff must end `--end-of-options \"$BASE_SHA\" \"$MERGE_SHA\"` (the verified merge parents), never a short ref: {text}")
+        return
+    flags = rest[1:-3]
+    allowed_flags = {"--text", "--no-textconv", "--no-ext-diff", "--no-renames", "-z", "--name-only", "--raw"}
+    if set(flags) - allowed_flags or any(not f.startswith("-") for f in flags):
         fail("R13", where, f"git diff flags not allowlisted {sorted(set(flags) - allowed_flags)}: {text}")
     need = {"--no-textconv", "--no-ext-diff", "--no-renames"}
-    need |= {"-z"} if "--name-only" in flags else {"--text"}
+    listing = "--name-only" in flags or "--raw" in flags
+    need |= {"-z"} if listing else {"--text"}
     if need - set(flags):
         fail("R13", where, f"git diff lacks {sorted(need - set(flags))}: {text}")
-    if "--name-only" in flags and not quote_off:
-        fail("R13", where, "the name list needs -c core.quotePath=false")
-    if others != ['"origin/$BASE_REF...HEAD"']:
-        fail("R13", where, f"git diff range must be \"origin/$BASE_REF...HEAD\": {text}")
+    if listing and not quote_off:
+        fail("R13", where, "a name or mode list needs -c core.quotePath=false")
 
 
 def check_claude(seg, args, prefix, senv, wd, where, fail, allowed, last_cd, text) -> None:
@@ -949,6 +1221,16 @@ def check_doc(wf: str, doc: dict) -> tuple[list[str], list[str]]:
                             "write permissions; its steps cannot be checked here")
             continue
         findings += check_job(wf, job_name, job, doc)
+    # Every job in a workflow that holds the tokens (the unprivileged
+    # mechanical job included) diffs from verified SHAs, never a short ref
+    # like origin/$BASE_REF that a pushed tag could shadow.
+    if checked:
+        for job_name, job in (doc.get("jobs") or {}).items():
+            for idx, step in enumerate((job or {}).get("steps") or []):
+                for line in logical_lines(str((step or {}).get("run", ""))):
+                    if SHORT_REF.search(line):
+                        findings.append(f"R13 {wf} :: job '{job_name}' step {idx}: short ref origin/$BASE_REF "
+                                        f"(a tag can shadow it; use verified SHAs or refs/remotes/...): {line}")
     return findings, checked
 
 
@@ -998,7 +1280,8 @@ MUTATIONS = [
      "          path: pr\n          fetch-depth: 0\n", "R2"),
     ("trusted checkout is the PR head", "ref: " + TRUSTED_REF, "ref: ${{ github.event.pull_request.head.sha }}", "R3"),
     ("npm registry not forced",
-     "npm install -g --registry=https://registry.npmjs.org/ ", "npm install -g ", "R6"),
+     "npm install -g --ignore-scripts=false --registry=https://registry.npmjs.org/ ",
+     "npm install -g --ignore-scripts=false ", "R6"),
     ("npm install inside the PR tree", "working-directory: ${{ runner.temp }}", "working-directory: pr", "R4"),
     ("local action from the checkout",
      "      - name: Check out PR (data only)\n",
@@ -1096,6 +1379,67 @@ MUTATIONS = [
     ("reviewer diff honours PR textconv", "diff --text --no-textconv --no-ext-diff", "diff --text --no-ext-diff", "R13"),
     ("reviewer diff can be blinded by -diff", "diff --text --no-textconv", "diff --no-textconv", "R13"),
     ("file list read quoted", "diff -z --name-only", "diff --name-only", "R13"),
+    # Round 3: merge-parent verification (a pushed origin/main tag shadowed
+    # the remote-tracking ref and hid the PR's changes).
+    ("reviewer diff by a short, shadowable ref",
+     'diff --text --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA"',
+     'diff --text --no-textconv --no-ext-diff --no-renames "origin/$BASE_REF...HEAD"', "R13"),
+    ("file list by a short, shadowable ref",
+     'diff -z --name-only --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA"',
+     'diff -z --name-only --no-textconv --no-ext-diff --no-renames origin/$BASE_REF...HEAD', "R13"),
+    ("merge head parent not checked",
+     '          if [ "$PR_SHA" != "$HEAD_SHA" ]; then\n            echo "::error::The PR checkout\'s',
+     '          if false; then\n            echo "::error::The PR checkout\'s', "R13"),
+    ("merge base parent not checked against the remote-tracking ref",
+     'merge-base --is-ancestor --end-of-options "$BASE_SHA" "refs/remotes/origin/$BASE_REF"; then\n            echo "::error::The merge',
+     'merge-base --is-ancestor --end-of-options "$BASE_SHA" "origin/$BASE_REF"; then\n            echo "::error::The merge', "R13"),
+    ("diff base is the moving remote ref, not the verified parent",
+     'diff --text --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA"',
+     'diff --text --no-textconv --no-ext-diff --no-renames --end-of-options "refs/remotes/origin/$BASE_REF" "$MERGE_SHA"', "R13"),
+    ("mechanical job diffs a short, shadowable ref",
+     'changed=$(git diff --name-only --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA")',
+     'changed=$(git diff --name-only "origin/$BASE_REF...HEAD")', "R13"),
+    # Round 3: symlinks.
+    ("canary has no symlink probe", "ln -sf /proc/version /tmp/cog-review/ctx/probe\n", "", "R7"),
+    ("canary counts only the direct probes",
+     "grep -oE '(LINK_READ|LINK_GREP|READ|GREP):DENIED'", "grep -oE '(READ|GREP):DENIED'", "R7"),
+    ("symlink changes can be approved",
+     "if [ ! -f \"$MODES\" ] || grep -qzE", "if false && grep -qzE", "R12"),
+    ("mode list written twice",
+     '> /tmp/cog-review/changed-modes.z\n',
+     '> /tmp/cog-review/changed-modes.z\n          git -C "$PR_DIR" -c core.quotePath=false diff -z --raw --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$BASE_SHA" > /tmp/cog-review/changed-modes.z\n', "R12"),
+    # Round 3: checker gaps (M1-M7).
+    ("M1 success conclusion in double quotes",
+     "-f status='completed' -f conclusion='failure' \\\n                -f 'output[title]=Reviewer not configured'",
+     "-f status='completed' -f \"conclusion=success\" \\\n                -f 'output[title]=Reviewer not configured'", "R12"),
+    ("M2 reviews endpoint split across quotes",
+     'gh api "repos/$REPO_FULL/pulls/$PR_NUMBER/reviews" \\\n                 -f event=',
+     'gh api "repos/$REPO_FULL/pulls/$PR_NUMBER/revi""ews" \\\n                 -f event=', "R5"),
+    ("M3 glob reaching the PR tree",
+     "          head -c 400000 /tmp/cog-review/pr-full.diff",
+     "          cat */review.diff > /dev/null || true\n          head -c 400000 /tmp/cog-review/pr-full.diff", "R4"),
+    ("M3 glob as a jq file",
+     "          head -c 400000 /tmp/cog-review/pr-full.diff",
+     "          jq . p?/x.jq > /dev/null || true\n          head -c 400000 /tmp/cog-review/pr-full.diff", "R4"),
+    ("M4 jq program loaded from a file",
+     "VERDICT=$(printf '%s' \"$REVIEW\" | jq -r '.verdict // \"error\"')",
+     "VERDICT=$(printf '%s' \"$REVIEW\" | jq -c -f /tmp/cog-review/x.jq)", "R5"),
+    ("M4 jq program from a globbed path",
+     "VERDICT=$(printf '%s' \"$REVIEW\" | jq -r '.verdict // \"error\"')",
+     "VERDICT=$(printf '%s' \"$REVIEW\" | jq -c -f p?/x.jq)", "R4"),
+    ("M5 file list overwritten after the diff",
+     "          head -c 400000 /tmp/cog-review/pr-full.diff",
+     "          printf '' > /tmp/cog-review/changed-files.z\n          head -c 400000 /tmp/cog-review/pr-full.diff", "R12"),
+    ("M6 truncation flag forced false after the size check",
+     '            echo "TRUNCATED=false" >> "$GITHUB_ENV"\n          fi\n',
+     '            echo "TRUNCATED=false" >> "$GITHUB_ENV"\n          fi\n          echo "TRUNCATED=false" >> "$GITHUB_ENV"\n', "R12"),
+    ("M7 into_default forced true in the base step",
+     "Retarget the PR to the default branch for a review.' > /dev/null || true\n          fi\n",
+     "Retarget the PR to the default branch for a review.' > /dev/null || true\n          fi\n"
+     '          echo "into_default=true" >> "$GITHUB_OUTPUT"\n', "R11"),
+    ("into_default written from another step",
+     "          head -c 400000 /tmp/cog-review/pr-full.diff",
+     '          echo "into_default=true" >> "$GITHUB_OUTPUT"\n          head -c 400000 /tmp/cog-review/pr-full.diff', "R11"),
 ]
 
 
@@ -1132,6 +1476,14 @@ def self_test() -> int:
         failures += 1
     else:
         print("ok   behavior: the credentials gate ran trusted/ standing-verdict.sh, never the PR's copy")
+    mb = merge_behavior_test(original)
+    want = {"sees_change": True, "verdict_event": "COMMENT", "wrong_head_refused": True, "stale_refused": True}
+    if mb != want:
+        print(f"FAIL behavior (origin/main tag, merge parents): got {mb}, want {want}")
+        failures += 1
+    else:
+        print("ok   behavior: with an origin/main tag the diff still shows the PR's scripts/ci change and the"
+              " symlink, approve is held to COMMENT, and a wrong head or stale merge is refused")
     if failures:
         print(f"\n{failures} self-test failure(s).")
         return 1
@@ -1185,13 +1537,105 @@ def behavior_test(workflow_text: str) -> tuple[bool, bool]:
         return (marks / "pr-ran").exists(), (marks / "trusted-ran").exists()
 
 
+def merge_behavior_test(workflow_text: str) -> dict:
+    """Run the real "Prepare diff and prompt" and publish steps against a
+    scratch repo laid out like GitHub's PR checkout (a merge commit whose
+    parents are the base and the PR head), with a pushed tag named
+    origin/main shadowing refs/remotes/origin/main. The PR adds a file under
+    scripts/ci/ and a symlink. A stub `gh` records what would be posted and
+    the reviewer's output is a canned approve; no model or network is used.
+    /tmp/cog-review in the step text is pointed at a temp directory.
+
+    Returns {"sees_change", "verdict_event", "wrong_head_refused", "stale_refused"}.
+    """
+    doc = yaml.safe_load(workflow_text)
+    steps = doc["jobs"]["review-agent"]["steps"]
+    prep = next(s for s in steps if s.get("name") == "Prepare diff and prompt")["run"]
+    pub = next(s for s in steps if str(s.get("name", "")).startswith("Publish verdict"))["run"]
+    out = {"sees_change": False, "verdict_event": None, "wrong_head_refused": False, "stale_refused": False}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        ws, work, stub = root / "ws", root / "cog-review", root / "bin"
+        repo, trusted = ws / "pr", ws / "trusted"
+        for d in (stub, trusted / ".github", repo):
+            d.mkdir(parents=True)
+        (trusted / ".github" / "pr-review-rubric.md").write_text("rubric\n")
+        log = root / "gh.log"
+        (stub / "gh").write_text(f'#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "{log}"\nprintf 0\n')
+        (stub / "gh").chmod(0o755)
+        genv = {"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "ci", "GIT_AUTHOR_EMAIL": "ci@example.invalid",
+                "GIT_COMMITTER_NAME": "ci", "GIT_COMMITTER_EMAIL": "ci@example.invalid"}
+
+        def git(*a: str) -> str:
+            return subprocess.run(["git", "-C", str(repo), *a], env=genv, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q", "-b", "main")
+        (repo / "a.txt").write_text("a\n")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        git("checkout", "-qb", "feat")
+        (repo / "scripts" / "ci").mkdir(parents=True)
+        (repo / "scripts" / "ci" / "evil.sh").write_text("echo hi\n")
+        (repo / "link").symlink_to("/proc/version")
+        git("add", "-A")
+        git("commit", "-qm", "head")
+        head = git("rev-parse", "HEAD")
+        git("checkout", "-q", "--detach", base)
+        git("merge", "-q", "--no-ff", "--no-edit", head)
+        git("update-ref", "refs/remotes/origin/main", base)
+        git("tag", "origin/main", "HEAD")  # the shadow
+
+        def run(script: str, head_sha: str, extra: dict) -> int:
+            env = dict(genv, PR_DIR=str(repo), TRUSTED_DIR=str(trusted), BASE_REF="main", DEFAULT_BRANCH="main",
+                       HEAD_SHA=head_sha, REPO_FULL="example/repo", PR_NUMBER="1", PR_TITLE="t", PR_BODY="b",
+                       GITHUB_ENV=str(root / "github_env"), GITHUB_OUTPUT=str(root / "github_output"), **extra)
+            text = script.replace("/tmp/cog-review", str(work))
+            return subprocess.run(["bash", "-e", "-c", text], cwd=ws, env=env,
+                                  capture_output=True, text=True, timeout=60).returncode
+
+        def fresh() -> None:
+            subprocess.run(["rm", "-rf", str(work)], check=True)
+            (work / "ctx").mkdir(parents=True)
+            for f in ("github_env", "github_output", "gh.log"):
+                (root / f).write_text("")
+
+        fresh()
+        if run(prep, head, {}) == 0:
+            names = (work / "changed-files.z").read_bytes().split(b"\0") if (work / "changed-files.z").exists() else []
+            out["sees_change"] = b"scripts/ci/evil.sh" in names
+            trunc = "false" if "TRUNCATED=false" in (root / "github_env").read_text() else "true"
+            (work / "raw.json").write_text(json.dumps({"result": json.dumps(
+                {"verdict": "approve", "summary": "s", "findings": [], "unverified_notes": []})}))
+            run(pub, head, {"CLAUDE_EXIT": "0", "TRUNCATED": trunc})
+            posted = log.read_text()
+            m = re.search(r"pulls/1/reviews -f event=(\w+)", posted)
+            out["verdict_event"] = m.group(1) if m else None
+        fresh()
+        out["wrong_head_refused"] = run(prep, base, {}) != 0
+        fresh()
+        orphan = subprocess.run(["git", "-C", str(repo), "commit-tree", "-m", "x", git("rev-parse", "HEAD^{tree}")],
+                                env=genv, check=True, capture_output=True, text=True).stdout.strip()
+        git("update-ref", "refs/remotes/origin/main", orphan)
+        out["stale_refused"] = run(prep, head, {}) != 0
+    return out
+
+
 if __name__ == "__main__":
     argv = sys.argv[1:]
     if argv == ["--self-test"]:
         sys.exit(self_test())
     if len(argv) == 2 and argv[0] == "--behavior":
-        pr_ran, trusted_ran = behavior_test(pathlib.Path(argv[1]).read_text())
+        wf_text = pathlib.Path(argv[1]).read_text()
+        pr_ran, trusted_ran = behavior_test(wf_text)
         print(f"behavior: PR copy ran={pr_ran}, trusted copy ran={trusted_ran}")
+        try:
+            mb = merge_behavior_test(wf_text)
+        except (StopIteration, KeyError, subprocess.CalledProcessError) as e:
+            mb = f"not runnable on this workflow ({e.__class__.__name__})"
+        print(f"behavior (origin/main tag, merge parents): {mb}")
         sys.exit(1 if pr_ran or not trusted_ran else 0)
     if argv and not any(a.startswith("-") for a in argv):
         sys.exit(check_files([pathlib.Path(a) for a in argv]))
