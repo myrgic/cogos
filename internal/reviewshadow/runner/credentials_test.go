@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -639,9 +640,14 @@ func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
 	const raw = `{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": %q, "command": [%s]%s}}}`
 	on := `, "claude_oauth_token_from_env": true`
+	// An absolute path to a checked claude: TestMain's fake, first in PATH.
+	abs, err := exec.LookPath("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
 	accepted := []string{
 		`"claude", ` + toolsOff,
-		`"/usr/local/bin/claude", "--restricted", "--print", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`,
+		strconv.Quote(abs) + `, "--restricted", "--print", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`,
 		`"claude", "--strict-mcp-config", "-p", "--model", "{model}", "--tools", "", "--output-format", "json", "--setting-sources", "", "--restricted"`,
 		`"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted", "--model", "{model}", "--output-format", "stream-json",
 		 "--no-session-persistence", "--verbose", "--max-turns", "1", "--effort", "low", "--system-prompt", "Review.", "--append-system-prompt", "Be brief."`,
@@ -709,7 +715,7 @@ func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 		}
 	}
 	// The variadic case is refused for the reason that matters.
-	err := checkCLIArgv([]string{"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", "", "--restricted"})
+	err = checkCLIArgv([]string{"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", "", "--restricted"})
 	if err == nil || !strings.Contains(err.Error(), "takes a list") {
 		t.Errorf("variadic: %v", err)
 	}

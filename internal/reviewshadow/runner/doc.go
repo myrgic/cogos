@@ -33,7 +33,10 @@
 //     flag or the end (the CLI reads --tools as a list, so --tools "" Bash
 //     would turn Bash on), --strict-mcp-config, --setting-sources "" and
 //     --restricted, all required (--restricted also confines the CLI's
-//     file reads, @ file mentions included, to its working directory); and
+//     file reads, @ file mentions included, to its working directory; an
+//     existing CLI reviewer config, one that logs in through a home among
+//     them, that moves to the token must add --restricted, or it is
+//     refused at load); and
 //     otherwise only --model, --output-format, --no-session-persistence,
 //     --verbose, --max-turns, --effort, --system-prompt and
 //     --append-system-prompt, each at most once, with values as the next
@@ -42,9 +45,33 @@
 //     whose hooks would run, --plugin-dir, --plugin-url, --agents,
 //     --chrome, --ide, --debug-file, --resume, --continue,
 //     --allow-dangerously-skip-permissions, --input-format and the rest)
-//     are refused. That is a check of the flags written in the config, not
-//     a sandbox: a differently built or wrapped "claude" is not caught,
-//     and managed (policy) settings still load.
+//     are refused, at config load and again at review time. That is a
+//     check of the flags written in the config, not a sandbox: a
+//     differently built or wrapped "claude" is not caught, and managed
+//     (policy) settings still load.
+//   - Who can write the program the token goes to is checked too
+//     (planCLIExec), at config load and again just before each run of the
+//     command: a bare "claude" is looked up in the runner's PATH (the first
+//     match is the one checked; a match in a directory that fails is
+//     refused, not skipped), a path with a slash must be absolute, and the
+//     result, with every link on the way resolved, must be a regular,
+//     executable file owned by this user or root and writable by neither
+//     its group nor others, in a directory writable by neither (sticky or
+//     not) and owned by this user or root, with checkAncestors passing on
+//     that directory and on the directory of every link the path passes
+//     through (each link itself this user's or root's). A #! interpreter
+//     the program names must pass the same check, and for #!/usr/bin/env
+//     so must the program env would run, found in the child's PATH; one
+//     found only in an entry the child does not get is refused. The child
+//     is run by that resolved absolute path, never looked up again, and
+//     gets a PATH of only the runner's PATH entries that are absolute and
+//     pass the same directory check (links resolved, no repeats), so a
+//     program the CLI itself starts by name (git, a shell) cannot come from
+//     a directory another local user can write. Without this, another user
+//     who could write the directory argv[0] names, or any PATH entry ahead
+//     of the real CLI, could plant a "claude" that receives the token. It
+//     checks owners and modes only: a program this user or root installed
+//     is trusted as it is.
 //   - The Claude Code CLI expands each @path (and @dir/) in its prompt into
 //     that file's contents (or a listing) sent to the model, so text from
 //     a pull request could make the reviewer read any file the operator
@@ -81,8 +108,20 @@
 //     directory above the folder (/tmp, with no workdir) can stop every
 //     token review by creating such a file there; configure a private
 //     workdir (its own and every parent writable by no one else) to avoid
-//     both. Off unix every review given the token is refused, at config
-//     load and at review time: owners and modes cannot be checked there.
+//     both: with no workdir, that is a denial of service any local user can
+//     cause, by creating one file in /tmp. Off unix every review given the
+//     token is refused, at config load and at review time: owners and
+//     modes cannot be checked there.
+//   - What the fresh HOME does not isolate: the CLI also reads its managed
+//     (policy) settings and instruction files from /etc/claude-code/ (on
+//     Linux; root-owned, so only root can plant one), whatever HOME and
+//     --setting-sources say. And when a directory above the review's
+//     working directory is a git repository (an operator-owned one, for
+//     example a workdir inside a checkout), the CLI runs git there and puts
+//     the repository's recent log, user.name and remote URL into its
+//     system prompt, next to the pull request; it turns off fsmonitor and
+//     hooks for those git calls, so they run no repository code, but the
+//     text reaches the model. Keep the workdir outside any repository.
 //   - The HTTP grant path must not be configured yet, and grant_env is
 //     refused unless unsafe_grant_before_kernel_fix is also true, so the
 //     warning below cannot be missed. A reviewer sending a

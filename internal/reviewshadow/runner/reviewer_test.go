@@ -40,7 +40,36 @@ func TestMain(m *testing.M) {
 	// environment holds under the login token's name, unread, so no test
 	// can touch a real one.
 	os.Unsetenv(ClaudeOAuthEnv)
-	os.Exit(m.Run())
+	// A config given the login token resolves a bare "claude" in PATH and
+	// checks who can write it; put a harmless fake first in PATH so those
+	// configs load without any real CLI installed.
+	bin, err := fakeClaudeDir()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake claude:", err)
+		os.Exit(2)
+	}
+	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code := m.Run()
+	os.RemoveAll(bin)
+	os.Exit(code)
+}
+
+// fakeClaudeScript is a stand-in Claude Code CLI: it reads the prompt and
+// prints an approving verdict, whatever it is asked.
+const fakeClaudeScript = "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"verdict\":\"approve\",\"summary\":\"fake claude\",\"findings\":[],\"escalate\":false}'\n"
+
+// fakeClaudeDir makes a fresh 0700 directory holding an executable fake
+// "claude" (fakeClaudeScript) and returns it.
+func fakeClaudeDir() (string, error) {
+	dir, err := os.MkdirTemp("", "cog-review-shadow-test-bin-")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(fakeClaudeScript), 0o700); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
 }
 
 func helper(mode string, args []string) int {
@@ -248,7 +277,7 @@ func cli(t *testing.T, mode string, extra ...string) CLIReviewer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return CLIReviewer{Command: append([]string{exe, helperArg, mode}, extra...), ModelID: revModel, ClassTok: "sonnet", Timeout: time.Minute}
+	return CLIReviewer{Command: append([]string{exe, helperArg, mode}, extra...), ModelID: revModel, ClassTok: "sonnet", Timeout: time.Minute, allowAnyArgv: true}
 }
 
 var blindIn = BlindInput{Title: goalTitle, Body: goalBody, Diff: theDiff, Nonce: testNonce}

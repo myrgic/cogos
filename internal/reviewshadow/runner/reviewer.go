@@ -304,11 +304,17 @@ func stripFence(b []byte) []byte {
 //     above it may hold an instruction file the CLI would load
 //     (checkNoInstructionFiles), just before each run of the command; and
 //     the folder's path may hold no white space or quote, so the mention
-//     canary's path is one mention. At config load the command's argv must
-//     be the Claude Code CLI with an allowlist of flags that visibly turn
-//     its tools off (checkCLIArgv), an argv check, not a sandbox. Off unix
-//     every review given the token is refused, since none of those owners
-//     and modes can be checked there.
+//     canary's path is one mention. At config load and again in Review the
+//     command's argv must be the Claude Code CLI with an allowlist of flags
+//     that visibly turn its tools off (checkCLIArgv), an argv check, not a
+//     sandbox. At config load and again just before each run, argv[0] is
+//     resolved and checked (planCLIExec): the program, with every link on
+//     the way, must be writable by no one but this user or root, so is any
+//     #! interpreter it names, and the command is run by that resolved
+//     absolute path, never looked up again; its PATH is the runner's PATH
+//     less every entry another user could write. Off unix every review
+//     given the token is refused, since none of those owners and modes can
+//     be checked there.
 //   - Before the command starts, any variable it would inherit (base or
 //     EnvAllow) whose value contains a guarded credential's value (in any
 //     form the guard decodes) is refused.
@@ -350,6 +356,9 @@ type CLIReviewer struct {
 	// must not carry (the other reviewers' credentials).
 	GuardEnv []string
 	Timeout  time.Duration
+	// allowAnyArgv lets tests run a fake command given the login token
+	// without checkCLIArgv at review time (config load still checks it).
+	allowAnyArgv bool
 }
 
 // waitDelay bounds how long a review waits for the command's output pipes
@@ -535,6 +544,7 @@ const cliCommand = "claude"
 // This is a check of the CLI's flags as written in the config, not a
 // sandbox: it cannot tell what a differently built or wrapped "claude"
 // does with them, or what managed (policy) settings the CLI still loads.
+// Who can write the program itself is planCLIExec's check.
 func checkCLIArgv(argv []string) error {
 	if len(argv) == 0 {
 		return errors.New("no command")
@@ -692,6 +702,10 @@ func reviewerEnv(extra []string, d reviewDirs, oauth string, g secretGuard) ([]s
 	seen := map[string]bool{}
 	for k := range set {
 		seen[strings.ToUpper(k)] = true
+	}
+	if oauth != "" {
+		// runOnce sets PATH, checked, before each run (planCLIExec).
+		seen["PATH"] = true
 	}
 	for _, n := range append(append([]string{}, baseEnv...), extra...) {
 		if seen[strings.ToUpper(n)] {
@@ -942,10 +956,22 @@ func (c CLIReviewer) runCanary(ctx context.Context, d reviewDirs, env []string, 
 // group, and returns its stdout. If stdout or stderr holds a guarded
 // credential value, it returns only the guard's refusal.
 func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, prompt string, g secretGuard) ([]byte, error) {
+	prog := c.Command[0]
 	if d.private {
 		if err := d.recheck(); err != nil {
 			return nil, err
 		}
+		// Resolved and checked again before every run, and run by the
+		// absolute path checked, never looked up again.
+		x, err := planCLIExec(c.Command[0])
+		if err != nil {
+			return nil, err
+		}
+		if n := g.hit([]byte(x.envPath)); n != "" {
+			return nil, fmt.Errorf("the checked PATH holds the value of %s, a guarded credential; refusing to pass it to a reviewer", n)
+		}
+		prog = x.path
+		env = append(append([]string{}, env...), "PATH="+x.envPath)
 	}
 	args := expandCommand(c.Command, c.ModelID)[1:]
 	if c.Timeout > 0 {
@@ -958,7 +984,7 @@ func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, pr
 		return nil, err
 	}
 	defer grp.close()
-	cmd := exec.CommandContext(ctx, c.Command[0], args...)
+	cmd := exec.CommandContext(ctx, prog, args...)
 	cmd.Dir = d.work
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(prompt)
@@ -1017,6 +1043,11 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 	if c.PassClaudeOAuth {
 		if err := checkTokenBase(c.Workdir); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+		if !c.allowAnyArgv {
+			if err := checkCLIArgv(expandCommand(c.Command, c.ModelID)); err != nil {
+				return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+			}
 		}
 	}
 	own := ""

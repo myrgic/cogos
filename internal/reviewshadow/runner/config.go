@@ -112,8 +112,13 @@ type ReviewerConfig struct {
 	// --system-prompt and --append-system-prompt, each once, values as the
 	// next argument (no --flag=value), no positional argument and no "--".
 	// That is a check of the Claude Code CLI's flags as written here, not a
-	// sandbox (see the package doc). Off unix it is always refused, since
-	// those owners and modes cannot be checked there.
+	// sandbox (see the package doc). The program itself (a bare "claude"
+	// looked up in PATH, or an absolute path) must resolve, links included,
+	// to a file writable by no one but this user or root in directories
+	// the same holds for, and so must any #! interpreter it names; the
+	// child gets only the PATH entries that pass the same check
+	// (planCLIExec). Off unix it is always refused, since those owners and
+	// modes cannot be checked there.
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
 	// GrantEnv (http) names an environment variable of the runner whose
 	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel
@@ -366,6 +371,9 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
 			if err := checkCLIArgv(expandCommand(rc.Command, rc.Model)); err != nil {
+				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
+			}
+			if _, err := planCLIExec(rc.Command[0]); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
 		}
