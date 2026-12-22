@@ -2362,6 +2362,16 @@
       "raw": "path"
     },
     {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "primitive": "os.MkdirTemp",
+      "func": "(CLIReviewer).Review",
+      "pattern": "{rc.Workdir}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:reviewshadow",
+      "raw": "c.Workdir"
+    },
+    {
       "file": "internal/reviewshadow/store.go",
       "primitive": "os.CreateTemp",
       "func": "writeStoreFile",
@@ -3003,11 +3013,11 @@
     }
   ],
   "summary": {
-    "total": 300,
+    "total": 301,
     "cog": 125,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 112,
+    "unanchored": 113,
     "dynamic": 49,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 14,
@@ -3015,7 +3025,7 @@
       "os.Create": 6,
       "os.CreateTemp": 14,
       "os.MkdirAll": 94,
-      "os.MkdirTemp": 3,
+      "os.MkdirTemp": 4,
       "os.OpenFile": 37,
       "os.Rename": 46,
       "os.Symlink": 1,
@@ -3701,7 +3711,7 @@
       "func": "(CLIReviewer).Review",
       "subsystem": "internal:reviewshadow",
       "raw": "exec.CommandContext(ctx, c.Command[0], args...)",
-      "dir": "\u003cTempDir\u003e",
+      "dir": "{rc.Workdir}",
       "dir_known": true
     },
     {

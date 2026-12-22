@@ -14,9 +14,15 @@
 //   - It never reads or touches .github/workflows/pr-review.yml, branch
 //     protection or any merge path.
 //   - It holds no paid API key. The CLI reviewer runs a configured command
-//     with every *_API_KEY and GitHub token variable removed from its
-//     environment, so it relies on whatever login that command already has;
-//     the HTTP reviewer sends no Authorization header.
+//     with an allowlisted environment (PATH, HOME, locale settings and the
+//     config's env_allow names, never a token or key), in a fresh temporary
+//     directory of its own and its own process group, so it relies on
+//     whatever login that command keeps on disk; the HTTP reviewer sends no
+//     Authorization header and follows no redirect.
+//   - The prompt frames the goal and the diff with markers carrying a fresh
+//     random nonce per run; input containing the nonce, a diff GitHub may
+//     have cut (file count mismatch, or at the compare file limit) and a
+//     diff over the size cap are never reviewed.
 //
 // Each blind reviewer sees only the diff and the pull request's stated goal
 // (title and body), through BlindInput. It never sees the author's

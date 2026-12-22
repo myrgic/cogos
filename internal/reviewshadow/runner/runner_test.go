@@ -28,6 +28,9 @@ const (
 
 var clock = time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
 
+// testNonce is the nonce options() hands every run.
+const testNonce = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+
 // Sentinels: text the fetcher sees that no blind reviewer may.
 const (
 	sentAuthor    = "SENTINEL_AUTHOR_LOGIN"
@@ -95,13 +98,23 @@ func (f *fakeAPI) Get(_ context.Context, path, accept string) ([]byte, bool, err
 }
 
 func prJSONBody(head, title, body string) string {
-	b, _ := json.Marshal(map[string]any{
+	return prJSONFiles(head, title, body, 2)
+}
+
+// prJSONFiles is a pull request response claiming files changed files
+// (theDiff holds two); a negative count leaves the field out.
+func prJSONFiles(head, title, body string, files int) string {
+	m := map[string]any{
 		"number": prNum, "title": title, "body": body,
 		"user":        map[string]any{"login": sentAuthor},
 		"head":        map[string]any{"sha": head, "ref": sentBranch, "label": sentBranch},
 		"base":        map[string]any{"sha": baseSHA, "ref": "main"},
 		"commits_url": "https://example.invalid/" + sentCommitMsg,
-	})
+	}
+	if files >= 0 {
+		m["changed_files"] = files
+	}
+	b, _ := json.Marshal(m)
 	return string(b)
 }
 
@@ -178,7 +191,11 @@ func (f *fakeReviewer) Review(_ context.Context, in BlindInput) (ReviewerVerdict
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.got = append(f.got, in)
-	f.prompts = append(f.prompts, BuildPrompt(in))
+	p, err := BuildPrompt(in)
+	if err != nil {
+		return ReviewerVerdict{}, err
+	}
+	f.prompts = append(f.prompts, p)
 	return f.verdict, f.err
 }
 func (f *fakeReviewer) Model() string   { return revModel }
@@ -199,7 +216,8 @@ func options(t *testing.T, root string, a, b Reviewer) Options {
 		Root: root, Repo: repo, Number: prNum, Workflow: workflow(t),
 		Reviewers: map[string]Reviewer{"blind_a": a, "blind_b": b},
 		GateModel: gateM, MaxAge: time.Hour, MaxDiffBytes: DefaultMaxDiffBytes, MaxPages: 5,
-		Now: func() time.Time { return clock },
+		Now:   func() time.Time { return clock },
+		Nonce: func() (string, error) { return testNonce, nil },
 	}
 }
 
@@ -304,7 +322,7 @@ func TestBlindInputRule(t *testing.T) {
 	if _, err := Run(context.Background(), approvedAPI(), options(t, t.TempDir(), a, b)); err != nil {
 		t.Fatal(err)
 	}
-	want := BlindInput{Title: goalTitle, Body: goalBody, Diff: theDiff}
+	want := BlindInput{Title: goalTitle, Body: goalBody, Diff: theDiff, Nonce: testNonce}
 	for name, r := range map[string]*fakeReviewer{"blind_a": a, "blind_b": b} {
 		if len(r.got) != 1 || r.got[0] != want {
 			t.Fatalf("%s got %+v, want exactly %+v", name, r.got, want)
@@ -322,7 +340,7 @@ func TestBlindInputRule(t *testing.T) {
 		}
 		// Strip the goal and the diff: only the fixed template is left.
 		rest := strings.Replace(strings.Replace(strings.Replace(p, theDiff, "", 1), goalBody, "", 1), goalTitle, "", 1)
-		if rest != BuildPrompt(BlindInput{}) {
+		if empty, _ := BuildPrompt(BlindInput{Nonce: testNonce}); rest != empty {
 			t.Errorf("%s: the prompt holds more than the template, goal and diff", name)
 		}
 	}
@@ -627,5 +645,63 @@ func TestMechanical(t *testing.T) {
 		if got := strings.Join(sevs, ","); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
+	}
+}
+
+// Input holding the run's nonce is never reviewed.
+func TestRunRefusesInputHoldingTheNonce(t *testing.T) {
+	a, b := approving(), approving()
+	api := approvedAPI()
+	api.prBodies = []string{prJSONBody(headSHA, goalTitle, goalBody+" "+testNonce)}
+	res, err := Run(context.Background(), api, options(t, t.TempDir(), a, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.got)+len(b.got) != 0 {
+		t.Fatal("a reviewer was given input holding the nonce")
+	}
+	if res.Local.Provenance != reviewshadow.Unreviewed || !hasFinding(res.Local, "nonce") {
+		t.Fatalf("got %s/%s %+v", res.Local.Verdict, res.Local.Provenance, res.Local.Evidence)
+	}
+	// Each run draws its own nonce by default.
+	o := options(t, t.TempDir(), approving(), approving())
+	o.Nonce = nil
+	if _, err := Run(context.Background(), approvedAPI(), o); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hasFinding(r reviewshadow.Record, word string) bool {
+	for _, f := range r.Evidence {
+		if strings.Contains(f.Issue, word) && f.Severity == "blocking" {
+			return true
+		}
+	}
+	return false
+}
+
+// A diff that may have been cut by GitHub's compare is never reviewed.
+func TestRunRefusesATruncatedDiff(t *testing.T) {
+	for name, files := range map[string]int{
+		"counts differ":    3,
+		"at compare limit": CompareFileLimit,
+		"no count":         -1,
+	} {
+		a, b := approving(), approving()
+		api := approvedAPI()
+		api.prBodies = []string{prJSONFiles(headSHA, goalTitle, goalBody, files)}
+		res, err := Run(context.Background(), api, options(t, t.TempDir(), a, b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(a.got)+len(b.got) != 0 {
+			t.Errorf("%s: a reviewer was given the diff", name)
+		}
+		if res.Local.Provenance != reviewshadow.Unreviewed || !hasFinding(res.Local, "files") && !hasFinding(res.Local, "file count") {
+			t.Errorf("%s: got %s/%s %+v", name, res.Local.Verdict, res.Local.Provenance, res.Local.Evidence)
+		}
+	}
+	if n := diffFileCount(theDiff); n != 2 {
+		t.Fatalf("diffFileCount = %d", n)
 	}
 }

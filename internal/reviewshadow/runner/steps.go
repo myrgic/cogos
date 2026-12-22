@@ -29,6 +29,42 @@ func changedFiles(diff string) []string {
 	return out
 }
 
+// CompareFileLimit is the file count at which GitHub's compare API may
+// leave files out of a diff. A pull request at or above it is not reviewed.
+const CompareFileLimit = 300
+
+// diffFileCount counts the "diff --git" headers in a unified diff: one per
+// file.
+func diffFileCount(diff string) int {
+	n := 0
+	for _, line := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			n++
+		}
+	}
+	return n
+}
+
+// unreviewable says why no blind reviewer may see this input, or "" when
+// one may. Each reason means a review would claim coverage it did not
+// have, or could be steered by its own input.
+func unreviewable(pr PR, in BlindInput, maxDiff int) string {
+	switch {
+	case len(pr.Diff) > maxDiff:
+		return fmt.Sprintf("diff is %d bytes, over the %d byte cap; a blind review of part of it would claim coverage it did not have", len(pr.Diff), maxDiff)
+	case pr.ChangedFiles < 0:
+		return "GitHub gave no changed-file count, so the diff cannot be checked for truncation"
+	case pr.ChangedFiles >= CompareFileLimit:
+		return fmt.Sprintf("the pull request changes %d files, at or above GitHub's compare limit of %d, so the diff may be cut", pr.ChangedFiles, CompareFileLimit)
+	case diffFileCount(pr.Diff) != pr.ChangedFiles:
+		return fmt.Sprintf("the diff holds %d files but the pull request changes %d, so the diff is incomplete", diffFileCount(pr.Diff), pr.ChangedFiles)
+	}
+	if part := NonceClash(in); part != "" {
+		return "the " + part + " contains this run's nonce, so it could forge the end of its data block"
+	}
+	return ""
+}
+
 // mechanical runs the deterministic checks the live gate's mechanical job
 // runs, plus one it cannot need: the diff must not be empty.
 //

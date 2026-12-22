@@ -142,6 +142,9 @@ type PR struct {
 	HeadSHA string
 	BaseSHA string
 	Diff    string
+	// ChangedFiles is GitHub's count of files the pull request changes, or
+	// -1 when the response gave none.
+	ChangedFiles int
 
 	HeadCheckRuns         []CheckRun
 	HeadCheckRunsComplete bool
@@ -152,10 +155,11 @@ type PR struct {
 }
 
 type prJSON struct {
-	Number int     `json:"number"`
-	Title  string  `json:"title"`
-	Body   *string `json:"body"`
-	Head   struct {
+	Number       int     `json:"number"`
+	ChangedFiles *int    `json:"changed_files"`
+	Title        string  `json:"title"`
+	Body         *string `json:"body"`
+	Head         struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
 	Base struct {
@@ -187,7 +191,10 @@ func Fetch(ctx context.Context, api API, repo string, number int, expectHead str
 	if expectHead != "" && reviewshadow.NormalizeHead(expectHead) != first.Head.SHA {
 		return PR{}, fmt.Errorf("runner: pull request #%d is at %s, not the asked head %s", number, first.Head.SHA, expectHead)
 	}
-	pr := PR{Repo: repo, Number: number, Title: first.Title, HeadSHA: first.Head.SHA, BaseSHA: first.Base.SHA}
+	pr := PR{Repo: repo, Number: number, Title: first.Title, HeadSHA: first.Head.SHA, BaseSHA: first.Base.SHA, ChangedFiles: -1}
+	if first.ChangedFiles != nil {
+		pr.ChangedFiles = *first.ChangedFiles
+	}
 	if first.Body != nil {
 		pr.Body = *first.Body
 	}

@@ -52,8 +52,14 @@ type ReviewerConfig struct {
 	// Envelope (cli) is "" for a bare JSON verdict on stdout, or "result"
 	// for a JSON object whose result string holds it.
 	Envelope string `json:"envelope,omitempty"`
-	// Workdir (cli) is the directory the command runs in.
+	// Workdir (cli) is where each review's fresh temporary directory is
+	// made (default: the system temp directory).
 	Workdir string `json:"workdir,omitempty"`
+	// EnvAllow (cli) names extra environment variables the command gets,
+	// beyond PATH, HOME and locale settings. Names only; a name that looks
+	// like a credential (*_TOKEN, *_SECRET, *_KEY, *PASSWORD*, AWS_*, GH_*,
+	// GITHUB_*) is refused.
+	EnvAllow []string `json:"env_allow,omitempty"`
 	// Endpoint (http) is the full OpenAI-compatible chat completions URL.
 	Endpoint string `json:"endpoint,omitempty"`
 	// Timeout is how long one review may take (Go duration).
@@ -172,9 +178,12 @@ func (rc ReviewerConfig) build() (Reviewer, error) {
 		if rc.Envelope != "" && rc.Envelope != "result" {
 			return nil, fmt.Errorf("envelope %q: want \"\" or \"result\"", rc.Envelope)
 		}
-		return CLIReviewer{Command: rc.Command, ModelID: rc.Model, ClassTok: rc.Class, Envelope: rc.Envelope, Workdir: rc.Workdir, Timeout: timeout}, nil
+		if err := CheckEnvAllow(rc.EnvAllow); err != nil {
+			return nil, err
+		}
+		return CLIReviewer{Command: rc.Command, ModelID: rc.Model, ClassTok: rc.Class, Envelope: rc.Envelope, Workdir: rc.Workdir, EnvAllow: rc.EnvAllow, Timeout: timeout}, nil
 	case "http":
-		if len(rc.Command) != 0 || rc.Envelope != "" || rc.Workdir != "" {
+		if len(rc.Command) != 0 || rc.Envelope != "" || rc.Workdir != "" || len(rc.EnvAllow) != 0 {
 			return nil, errors.New("an http reviewer takes only an endpoint")
 		}
 		if _, err := checkEndpoint(rc.Endpoint); err != nil {

@@ -56,6 +56,8 @@ type Options struct {
 	MaxDiffBytes int
 	MaxPages     int
 	Now          func() time.Time
+	// Nonce draws the run's prompt nonce; nil means NewNonce.
+	Nonce func() (string, error)
 }
 
 // Result is what one run produced.
@@ -169,7 +171,17 @@ func Run(ctx context.Context, api API, o Options) (Result, error) {
 		return Result{}, err
 	}
 	res := Result{DryRun: o.DryRun, Repo: pr.Repo, Number: pr.Number, Head: pr.HeadSHA, Steps: []StepReport{}, Written: []string{}}
-	blind := BlindInput{Title: pr.Title, Body: pr.Body, Diff: pr.Diff}
+	newNonce := o.Nonce
+	if newNonce == nil {
+		newNonce = NewNonce
+	}
+	nonce, err := newNonce()
+	if err != nil {
+		return Result{}, fmt.Errorf("runner: nonce: %w", err)
+	}
+	blind := BlindInput{Title: pr.Title, Body: pr.Body, Diff: pr.Diff, Nonce: nonce}
+	// Checked once, before any reviewer: input no blind reviewer may see.
+	refusal := unreviewable(pr, blind, o.MaxDiffBytes)
 
 	outs := map[string]*stepOut{}
 	var local *reviewshadow.Record
@@ -186,9 +198,8 @@ func Run(ctx context.Context, api API, o Options) (Result, error) {
 		case usesAI:
 			r := o.Reviewers[s.Name]
 			out.model, out.harness = r.Model(), r.Harness()
-			if len(pr.Diff) > o.MaxDiffBytes {
-				out.status = StepSkipped
-				out.detail = fmt.Sprintf("diff is %d bytes, over the %d byte cap; a blind review of part of it would claim coverage it did not have", len(pr.Diff), o.MaxDiffBytes)
+			if refusal != "" {
+				out.status, out.detail = StepSkipped, refusal
 				break
 			}
 			// Each reviewer gets the same BlindInput and nothing another
