@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -232,11 +234,13 @@ func (g secretGuard) holds(v string) bool {
 }
 
 // matches returns the name of the credential whose value v is (as it is or
-// trimmed), or "".
+// trimmed, and percent-decoded), or "".
 func (g secretGuard) matches(v string) string {
-	for i, x := range g.values {
-		if v == x || strings.TrimSpace(v) == x {
-			return g.names[i]
+	for _, w := range decodedForms([]byte(v)) {
+		for i, x := range g.values {
+			if string(w) == x || strings.TrimSpace(string(w)) == x {
+				return g.names[i]
+			}
 		}
 	}
 	return ""
@@ -264,17 +268,87 @@ func (g secretGuard) longest() int {
 	return n
 }
 
+// maxDecodes is how many layers of percent-encoding the guard undoes.
+const maxDecodes = 3
+
+// window is how many bytes a guarded value can take up in text, encoded
+// up to maxDecodes times (each byte of %XX grows by two when encoded
+// again: 3, 5, 7 bytes per byte).
+func (g secretGuard) window() int { return (2*maxDecodes + 1) * g.longest() }
+
 // hit returns the name of the first credential whose exact value appears
-// in any of parts, or "".
+// in any of parts, as they are or percent-decoded (a URL or a redirect's
+// Location echoed in an error can carry a value as %XX, in either case
+// and up to maxDecodes times encoded, or with "+" for a space), or "".
 func (g secretGuard) hit(parts ...[]byte) string {
-	for i, v := range g.values {
-		for _, p := range parts {
-			if bytes.Contains(p, []byte(v)) {
-				return g.names[i]
+	for _, p := range parts {
+		for _, w := range decodedForms(p) {
+			for i, v := range g.values {
+				if bytes.Contains(w, []byte(v)) {
+					return g.names[i]
+				}
 			}
 		}
 	}
 	return ""
+}
+
+// decodedForms is p, then p percent-decoded once, twice and so on up to
+// maxDecodes times (stopping when nothing changes), each also with "+"
+// read as a space when it holds one.
+func decodedForms(p []byte) [][]byte {
+	out := [][]byte{p}
+	cur := p
+	for i := 0; i < maxDecodes; i++ {
+		next := percentDecode(cur)
+		if bytes.Equal(next, cur) {
+			break
+		}
+		out = append(out, next)
+		cur = next
+	}
+	for _, w := range out {
+		if bytes.IndexByte(w, '+') >= 0 {
+			plus := bytes.ReplaceAll(w, []byte("+"), []byte(" "))
+			out = append(out, plus, percentDecode(plus))
+		}
+	}
+	return out
+}
+
+// percentDecode replaces every %XX (hex digits in either case) with the
+// byte it encodes and leaves everything else, malformed escapes included,
+// as it is.
+func percentDecode(p []byte) []byte {
+	if bytes.IndexByte(p, '%') < 0 {
+		return p
+	}
+	out := make([]byte, 0, len(p))
+	for i := 0; i < len(p); i++ {
+		if p[i] == '%' && i+2 < len(p) {
+			if hi, ok := unhex(p[i+1]); ok {
+				if lo, ok := unhex(p[i+2]); ok {
+					out = append(out, hi<<4|lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		out = append(out, p[i])
+	}
+	return out
+}
+
+func unhex(c byte) (byte, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0', true
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10, true
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
 }
 
 // refusal is the error a review gets when its output carries a guarded
@@ -314,3 +388,68 @@ func (g secretGuard) check(who string, v ReviewerVerdict, err error) (ReviewerVe
 // errTwoLoginSources is returned when a CLI reviewer is given both a
 // login profile and the login token.
 var errTwoLoginSources = errors.New("claude_oauth_token_from_env and home are two login sources; set one")
+
+// errEnvAllowWithToken is returned when a CLI reviewer given the login
+// token also names env_allow variables: an unremarkable name such as
+// ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS, HTTPS_PROXY, NODE_OPTIONS,
+// NODE_EXTRA_CA_CERTS, LD_PRELOAD, BASH_ENV, SHELL or a CLAUDE_CODE_*
+// setting can send the token elsewhere or capture it.
+var errEnvAllowWithToken = errors.New("claude_oauth_token_from_env is refused with a non-empty env_allow: a passed variable could redirect or capture the token")
+
+// errGrantBeforeKernelFix is returned for grant_env without
+// unsafe_grant_before_kernel_fix.
+var errGrantBeforeKernelFix = errors.New("grant_env is refused unless unsafe_grant_before_kernel_fix is true: a grant reviewer is not safe until the kernel change the package doc names is live")
+
+// checkPrivateDir refuses a directory a reviewer given the login token
+// works under unless it is an absolute path to an existing directory (not
+// a link) owned by this user with mode 0700 (unix; off unix it is always
+// refused, since its owner and access cannot be checked here).
+func checkPrivateDir(dir string) error {
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("workdir %q is not an absolute path", dir)
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("workdir: %w", err)
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("workdir %q is not a directory (links are refused)", dir)
+	}
+	if err := ownedByUser(fi); err != nil {
+		return fmt.Errorf("workdir %q: %w", dir, err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		return fmt.Errorf("workdir %q has mode %o, want 0700", dir, fi.Mode().Perm())
+	}
+	return nil
+}
+
+// instructionFiles are the names the Claude Code CLI looks for in each
+// directory above its working directory and loads into its context: memory
+// files, and a .claude directory (rules, settings).
+var instructionFiles = []string{"CLAUDE.md", "CLAUDE.local.md", ".claude"}
+
+// checkNoInstructionFiles refuses a review whose folder (root) has, in any
+// directory above it, one of instructionFiles: anyone who can write such a
+// directory (the system temp directory, for one) could plant instructions
+// the CLI would read next to the pull request. It is checked just before
+// the command runs; a file planted after the check is not caught.
+func checkNoInstructionFiles(root string) error {
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	for d := filepath.Dir(real); ; d = filepath.Dir(d) {
+		for _, n := range instructionFiles {
+			p := filepath.Join(d, n)
+			if _, err := os.Lstat(p); err == nil {
+				return fmt.Errorf("%s exists above the review's working directory and the Claude Code CLI would load it; refusing to run a reviewer given %s", p, ClaudeOAuthEnv)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("checking %s: %w", p, err)
+			}
+		}
+		if next := filepath.Dir(d); next == d {
+			return nil
+		}
+	}
+}

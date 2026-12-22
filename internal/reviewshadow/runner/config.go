@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -89,33 +90,46 @@ type ReviewerConfig struct {
 	// CLAUDE_CODE_OAUTH_TOKEN, from the runner's environment into the
 	// command's, for a Claude Code CLI that logs in with a subscription
 	// token. EnvAllow still refuses that name; this is the only way to
-	// pass it. It is refused together with Home (one login source), and
-	// when the variable is unset or empty. The command's argv must visibly
-	// turn the CLI's tools off, or the config is refused: it must contain
-	// --tools immediately followed by an empty argument "", and
-	// --strict-mcp-config, and none of --mcp-config, --allowedTools,
-	// --allowed-tools, --dangerously-skip-permissions, --permission-mode
-	// (any value) or --add-dir (checkToolsOffArgv). That is a check of the
-	// Claude Code CLI's flags as written here, not a sandbox (see the
-	// package doc).
+	// pass it. It is refused together with Home (one login source), with
+	// a non-empty EnvAllow (a variable such as ANTHROPIC_BASE_URL, a proxy
+	// setting or NODE_OPTIONS could redirect or capture the token), and
+	// when the variable is unset or empty. Workdir, when set, must then be
+	// a directory owned by this user with mode 0700 (not a link); left
+	// empty, each review's folder is a fresh private one under the system
+	// temp directory. The command's argv must be an allowlist, or the
+	// config is refused (checkCLIArgv): the program "claude", with -p (or
+	// --print), --tools followed by exactly one empty argument "",
+	// --strict-mcp-config and either --setting-sources "" or --restricted,
+	// and otherwise only --model, --output-format, --input-format,
+	// --no-session-persistence, --verbose, --max-turns, --effort,
+	// --system-prompt and --append-system-prompt, each once, values as the
+	// next argument (no --flag=value), no positional argument and no "--".
+	// That is a check of the Claude Code CLI's flags as written here, not a
+	// sandbox (see the package doc).
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
 	// GrantEnv (http) names an environment variable of the runner whose
 	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel
 	// grant for the kernel's OpenAI-compatible route. Do not configure it
 	// yet: a grant reviewer is not safe until a separate kernel change is
-	// live (see the package doc). The grant must be inference-only, never
+	// live (see the package doc), and it is refused unless
+	// UnsafeGrantBeforeKernelFix is also set. The grant must be inference-only, never
 	// node-root. It is allowed only when Endpoint's host is 127.0.0.1, ::1
 	// or localhost, its path is exactly /v1/chat/completions, and Model is
 	// exactly "local", which the kernel resolves to the node's on-device
 	// provider; that provider must be an inference server, not a CLI-type
 	// provider. Every other model name reaches kernel routes that can run a
-	// tool-enabled agent CLI. A config with grant_env must be owned by this
-	// user and writable by no one else (unix). The name must
+	// tool-enabled agent CLI. The name must
 	// contain GRANT and must not be one env_allow refuses or a base
 	// environment name (PATH, locale and terminal settings); no reviewer's
 	// env_allow may name it. It is refused when the variable is unset or
 	// empty.
 	GrantEnv string `json:"grant_env,omitempty"`
+	// UnsafeGrantBeforeKernelFix (http) must be true for GrantEnv to be
+	// accepted, and is refused without GrantEnv. It states that the
+	// operator knows the kernel change the package doc names is not live,
+	// so a grant reviewer can drive the kernel's own tools and reach other
+	// providers; it exists so that warning cannot be missed.
+	UnsafeGrantBeforeKernelFix bool `json:"unsafe_grant_before_kernel_fix,omitempty"`
 	// Endpoint (http) is the full OpenAI-compatible chat completions URL.
 	Endpoint string `json:"endpoint,omitempty"`
 	// Timeout is how long one review may take (Go duration).
@@ -131,47 +145,50 @@ const (
 )
 
 // LoadConfig reads a Config strictly: unknown keys (an api_key among them)
-// and trailing data are errors. When any reviewer is configured with a
-// credential option (claude_oauth_token_from_env or grant_env), the file
-// must be owned by this user and writable by no one else (unix; see
-// checkConfigFile), since whoever can edit it decides where the credential
-// goes.
+// and trailing data are errors. Every config names a command the runner
+// runs as the operator (and may name a credential option), so whoever can
+// edit it decides what runs and where a credential goes: the file is
+// refused if it is a symbolic link or not a regular file, and (unix) if it
+// is not owned by this user, is writable by its group or by others, or its
+// directory is writable by its group or by others (sticky or not), or a
+// directory above that is writable by others and not sticky (checkConfigFile,
+// checkConfigDir). Off unix only the link and regular-file checks apply.
 func LoadConfig(path string) (Config, error) {
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if lfi.Mode()&fs.ModeSymlink != 0 {
+		return Config{}, fmt.Errorf("runner config %s: is a symbolic link; refusing it", path)
+	}
+	if !lfi.Mode().IsRegular() {
+		return Config{}, fmt.Errorf("runner config %s: not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return Config{}, err
 	}
 	defer f.Close()
-	// The file checked is the file read: Stat on the open descriptor.
+	// The file checked is the file read: Stat on the open descriptor, and
+	// it must be the file Lstat saw (not swapped for a link in between).
 	fi, err := f.Stat()
 	if err != nil {
 		return Config{}, err
+	}
+	if !os.SameFile(lfi, fi) {
+		return Config{}, fmt.Errorf("runner config %s: changed while it was opened", path)
+	}
+	if err := checkConfigFile(fi); err != nil {
+		return Config{}, fmt.Errorf("runner config %s: %w; it must be owned by this user and writable by no one else", path, err)
+	}
+	if err := checkConfigDir(filepath.Dir(path)); err != nil {
+		return Config{}, fmt.Errorf("runner config %s: %w", path, err)
 	}
 	raw, err := io.ReadAll(f)
 	if err != nil {
 		return Config{}, err
 	}
-	c, err := ParseConfig(raw)
-	if err != nil {
-		return Config{}, err
-	}
-	if c.hasCredentialOption() {
-		if err := checkConfigFile(fi); err != nil {
-			return Config{}, fmt.Errorf("runner config %s: %w; a config with a credential option must be owned by this user and writable by no one else", path, err)
-		}
-	}
-	return c, nil
-}
-
-// hasCredentialOption reports whether any reviewer passes or sends a
-// credential.
-func (c Config) hasCredentialOption() bool {
-	for _, rc := range c.Reviewers {
-		if rc.ClaudeOAuthTokenFromEnv || rc.GrantEnv != "" {
-			return true
-		}
-	}
-	return false
+	return ParseConfig(raw)
 }
 
 // ParseConfig decodes and checks a Config.
@@ -319,7 +336,7 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 		if rc.Envelope != "" && rc.Envelope != "result" {
 			return nil, fmt.Errorf("envelope %q: want \"\" or \"result\"", rc.Envelope)
 		}
-		if rc.GrantEnv != "" {
+		if rc.GrantEnv != "" || rc.UnsafeGrantBeforeKernelFix {
 			return nil, errors.New("a cli reviewer takes no grant_env")
 		}
 		if err := CheckEnvAllow(rc.EnvAllow); err != nil {
@@ -329,10 +346,18 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 			if rc.Home != "" {
 				return nil, errTwoLoginSources
 			}
+			if len(rc.EnvAllow) != 0 {
+				return nil, errEnvAllowWithToken
+			}
+			if rc.Workdir != "" {
+				if err := checkPrivateDir(rc.Workdir); err != nil {
+					return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
+				}
+			}
 			if _, _, err := credentialFromEnv(ClaudeOAuthEnv); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
-			if err := checkToolsOffArgv(expandCommand(rc.Command, rc.Model)); err != nil {
+			if err := checkCLIArgv(expandCommand(rc.Command, rc.Model)); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
 		}
@@ -351,7 +376,13 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 		if err != nil {
 			return nil, err
 		}
+		if rc.UnsafeGrantBeforeKernelFix && rc.GrantEnv == "" {
+			return nil, errors.New("unsafe_grant_before_kernel_fix is set without grant_env")
+		}
 		if rc.GrantEnv != "" {
+			if !rc.UnsafeGrantBeforeKernelFix {
+				return nil, errGrantBeforeKernelFix
+			}
 			if err := checkGrantEnv(rc.GrantEnv); err != nil {
 				return nil, err
 			}
@@ -365,7 +396,8 @@ func (rc ReviewerConfig) build(guard []string) (Reviewer, error) {
 				return nil, fmt.Errorf("grant_env: %w", err)
 			}
 		}
-		return HTTPReviewer{Endpoint: rc.Endpoint, ModelID: rc.Model, ClassTok: rc.Class, GrantEnv: rc.GrantEnv, GuardEnv: guard, Timeout: timeout}, nil
+		return HTTPReviewer{Endpoint: rc.Endpoint, ModelID: rc.Model, ClassTok: rc.Class, GrantEnv: rc.GrantEnv,
+			UnsafeGrantBeforeKernelFix: rc.UnsafeGrantBeforeKernelFix, GuardEnv: guard, Timeout: timeout}, nil
 	}
 	return nil, fmt.Errorf("kind %q: want cli or http", rc.Kind)
 }

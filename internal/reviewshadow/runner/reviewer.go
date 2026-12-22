@@ -271,9 +271,15 @@ func stripFence(b []byte) []byte {
 //   - PassClaudeOAuth adds exactly one variable, CLAUDE_CODE_OAUTH_TOKEN,
 //     from the runner's environment, for a Claude Code CLI that logs in
 //     with a subscription token; it is refused with Home (one login
-//     source) and when the variable is unset or empty. EnvAllow cannot
-//     name it. At config load the command's argv must visibly turn the
-//     CLI's tools off (checkToolsOffArgv), an argv check, not a sandbox.
+//     source), with a non-empty EnvAllow (a passed variable could redirect
+//     or capture the token), and when the variable is unset or empty.
+//     EnvAllow cannot name it. With it, a set Workdir must be a directory
+//     owned by the user with mode 0700 (checkPrivateDir), and a review is
+//     refused when a directory above its folder holds a CLAUDE.md,
+//     CLAUDE.local.md or .claude the CLI would load
+//     (checkNoInstructionFiles). At config load the command's argv must be
+//     the Claude Code CLI with an allowlist of flags that visibly turn its
+//     tools off (checkCLIArgv), an argv check, not a sandbox.
 //   - Before the command starts, any variable it would inherit (base or
 //     EnvAllow) whose value is a guarded credential's value is refused.
 //   - Before its output, error text or verdict leaves Review, it is checked
@@ -404,58 +410,163 @@ func expandCommand(command []string, model string) []string {
 	return out
 }
 
-// toolFlagsRefused are the Claude Code CLI flags that add tools, MCP
-// servers, directories or permissions, refused in the argv of a command
-// given the login token.
-var toolFlagsRefused = []string{"--mcp-config", "--allowedTools", "--allowed-tools", "--dangerously-skip-permissions", "--permission-mode", "--add-dir"}
+// cliFlag is one flag allowed in the argv of a command given the login
+// token. A flag either takes no value or takes exactly the next argument as
+// its value, which must then pass check.
+type cliFlag struct {
+	key   string // flags with the same key are the same flag (-p, --print)
+	value bool
+	check func(v string) error
+}
 
-// checkToolsOffArgv refuses the argv of a command given the login token
-// (claude_oauth_token_from_env) unless it visibly turns the Claude Code
-// CLI's tools off: exactly one --tools, immediately followed by an empty
-// argument "", and --strict-mcp-config; and none of toolFlagsRefused, in
-// either the "--flag value" or the "--flag=value" form, no "--tools=..."
-// and no "--" (after which flags would be read as arguments). This is a
-// check of the CLI's flags as written in the config, not a sandbox and not
-// a parser: it cannot tell what a differently built or wrapped command
-// does with them, or read settings files the CLI loads on its own.
-func checkToolsOffArgv(argv []string) error {
+func oneOf(choices ...string) func(string) error {
+	return func(v string) error {
+		for _, c := range choices {
+			if v == c {
+				return nil
+			}
+		}
+		return fmt.Errorf("want one of %q", choices)
+	}
+}
+
+func exactlyEmpty(v string) error {
+	if v != "" {
+		return errors.New(`want exactly the empty argument ""`)
+	}
+	return nil
+}
+
+func nonEmpty(v string) error {
+	if v == "" {
+		return errors.New("want a non-empty value")
+	}
+	return nil
+}
+
+func positiveInt(v string) error {
+	if n, err := strconv.Atoi(v); err != nil || n <= 0 || strconv.Itoa(n) != v {
+		return errors.New("want a positive whole number")
+	}
+	return nil
+}
+
+// cliFlags is the whole allowlist of Claude Code CLI flags a command given
+// the login token may carry. Every other flag (among them --settings,
+// --setting-sources with any other value, --plugin-dir, --plugin-url,
+// --agents, --mcp-config, --allowedTools, --add-dir, --permission-mode,
+// --dangerously-skip-permissions, --allow-dangerously-skip-permissions,
+// --chrome, --ide, --debug, --debug-file, -r/--resume, -c/--continue) is
+// refused.
+var cliFlags = map[string]cliFlag{
+	"-p":                       {key: "--print"},
+	"--print":                  {key: "--print"},
+	"--model":                  {value: true, check: nonEmpty},
+	"--output-format":          {value: true, check: oneOf("text", "json", "stream-json")},
+	"--input-format":           {value: true, check: oneOf("text", "stream-json")},
+	"--tools":                  {value: true, check: exactlyEmpty},
+	"--strict-mcp-config":      {},
+	"--no-session-persistence": {},
+	"--verbose":                {},
+	"--restricted":             {},
+	"--setting-sources":        {value: true, check: exactlyEmpty},
+	"--max-turns":              {value: true, check: positiveInt},
+	"--effort":                 {value: true, check: oneOf("low", "medium", "high", "xhigh", "max")},
+	"--system-prompt":          {value: true, check: nonEmpty},
+	"--append-system-prompt":   {value: true, check: nonEmpty},
+}
+
+// cliCommand is the only program a command given the login token may run.
+const cliCommand = "claude"
+
+// checkCLIArgv refuses the argv of a command given the login token
+// (claude_oauth_token_from_env) unless it is the Claude Code CLI with only
+// allowlisted flags that visibly turn its tools off. PROTOTYPE.
+//
+//   - argv[0]'s base name must be exactly "claude".
+//   - Every other argument must be a flag in cliFlags, each at most once (-p
+//     and --print count as one), given as "--flag value" with the value as
+//     the next argument; the "--flag=value" form is refused, as are
+//     positional arguments, a bare "--" and any flag not on the list.
+//   - A value may not start with "-", so no flag's value can be read as
+//     another flag.
+//   - -p (or --print), --tools "" and --strict-mcp-config are required, and
+//     so is --setting-sources "" or --restricted, so the CLI loads no user,
+//     project or local settings file (whose hooks would run).
+//   - --tools takes a list of values in the CLI, so the argument after its
+//     empty value must be another allowed flag or the end of argv: in
+//     --tools "" Bash Read, the CLI would turn Bash and Read on.
+//
+// This is a check of the CLI's flags as written in the config, not a
+// sandbox: it cannot tell what a differently built or wrapped "claude"
+// does with them, or what managed (policy) settings the CLI still loads.
+func checkCLIArgv(argv []string) error {
 	if len(argv) == 0 {
 		return errors.New("no command")
 	}
-	tools, strict := 0, false
 	var errs []error
+	if filepath.Base(argv[0]) != cliCommand || strings.TrimSpace(argv[0]) != argv[0] {
+		errs = append(errs, fmt.Errorf("the program %q is not %s", argv[0], cliCommand))
+	}
+	seen := map[string]bool{}
 	for i := 1; i < len(argv); i++ {
 		a := argv[i]
+		f, ok := cliFlags[a]
 		switch {
+		case ok:
 		case a == "--":
 			errs = append(errs, errors.New(`the command has "--", after which flags are read as arguments`))
-		case a == "--tools":
-			tools++
-			if i+1 >= len(argv) || argv[i+1] != "" {
-				errs = append(errs, errors.New(`--tools must be followed immediately by an empty argument ""`))
-			} else {
-				i++ // the empty value
-			}
-		case strings.HasPrefix(a, "--tools="):
-			errs = append(errs, errors.New(`--tools must be given as "--tools" followed by an empty argument "", not --tools=...`))
-		case a == "--strict-mcp-config":
-			strict = true
+			continue
+		case strings.HasPrefix(a, "-") && strings.Contains(a, "="):
+			errs = append(errs, fmt.Errorf("argument %d %q: the --flag=value form is refused; give the value as the next argument", i, a))
+			continue
+		case strings.HasPrefix(a, "-"):
+			errs = append(errs, fmt.Errorf("argument %d %q is not an allowed flag", i, a))
+			continue
 		default:
-			for _, f := range toolFlagsRefused {
-				if a == f || strings.HasPrefix(a, f+"=") {
-					errs = append(errs, fmt.Errorf("the command has %s, which gives the CLI tools, MCP servers, directories or permissions", f))
-				}
-			}
+			errs = append(errs, fmt.Errorf("argument %d %q is a positional argument; none is allowed", i, a))
+			continue
+		}
+		key := a
+		if f.key != "" {
+			key = f.key
+		}
+		if seen[key] {
+			errs = append(errs, fmt.Errorf("argument %d: %s is given more than once", i, key))
+		}
+		seen[key] = true
+		if !f.value {
+			continue
+		}
+		if i+1 >= len(argv) {
+			errs = append(errs, fmt.Errorf("argument %d: %s needs a value", i, a))
+			continue
+		}
+		i++
+		v := argv[i]
+		if strings.HasPrefix(v, "-") {
+			errs = append(errs, fmt.Errorf("argument %d: the value of %s starts with \"-\"", i, a))
+			continue
+		}
+		if err := f.check(v); err != nil {
+			errs = append(errs, fmt.Errorf("argument %d: %s: %w", i, a, err))
+			continue
+		}
+		if a == "--tools" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
+			errs = append(errs, fmt.Errorf(`argument %d %q: --tools takes a list in the CLI, so --tools "" must be followed by another allowed flag or the end of argv`, i+1, argv[i+1]))
+			i++ // reported here, not again as a positional argument
 		}
 	}
-	if tools != 1 {
-		errs = append(errs, fmt.Errorf(`the command must have --tools followed by an empty argument "" exactly once (found %d)`, tools))
+	for _, req := range []string{"--print", "--tools", "--strict-mcp-config"} {
+		if !seen[req] {
+			errs = append(errs, fmt.Errorf("the command must have %s", map[string]string{"--print": "-p (or --print)", "--tools": `--tools ""`, "--strict-mcp-config": "--strict-mcp-config"}[req]))
+		}
 	}
-	if !strict {
-		errs = append(errs, errors.New("the command must have --strict-mcp-config"))
+	if !seen["--setting-sources"] && !seen["--restricted"] {
+		errs = append(errs, errors.New(`the command must have --setting-sources "" or --restricted, so no user, project or local settings file (or its hooks) loads`))
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("a command given %s must visibly disable the Claude Code CLI's tools: %w", ClaudeOAuthEnv, errors.Join(errs...))
+		return fmt.Errorf("a command given %s must be the Claude Code CLI with only allowlisted flags that visibly disable its tools: %w", ClaudeOAuthEnv, errors.Join(errs...))
 	}
 	return nil
 }
@@ -760,6 +871,14 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 	if c.PassClaudeOAuth && c.Home != "" {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", errTwoLoginSources)
 	}
+	if c.PassClaudeOAuth && len(c.EnvAllow) != 0 {
+		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", errEnvAllowWithToken)
+	}
+	if c.PassClaudeOAuth && c.Workdir != "" {
+		if err := checkPrivateDir(c.Workdir); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+	}
 	own := ""
 	if c.PassClaudeOAuth {
 		own = ClaudeOAuthEnv
@@ -803,6 +922,16 @@ func (c CLIReviewer) review(ctx context.Context, in BlindInput, oauth string, g 
 			v, err = ReviewerVerdict{}, errors.Join(err, fmt.Errorf("cli reviewer: work directory %s not removed: %w", d.root, rmErr))
 		}
 	}()
+	if oauth != "" {
+		// The review's own folder must be private too (MkdirTemp makes it
+		// 0700), and nothing above it may hold instructions the CLI loads.
+		if err := checkPrivateDir(d.root); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+		if err := checkNoInstructionFiles(d.root); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
+		}
+	}
 	env, err := reviewerEnv(c.EnvAllow, d, oauth, g)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
@@ -843,7 +972,7 @@ type limitedBuffer struct {
 	max  int
 	over bool
 	g    secretGuard
-	tail []byte // the last longest-1 bytes seen, for a value split across writes
+	tail []byte // the last window-1 bytes seen, for a value split across writes
 	hit  string
 }
 
@@ -852,7 +981,7 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 		w := make([]byte, 0, len(l.tail)+len(p))
 		w = append(append(w, l.tail...), p...)
 		l.hit = l.g.hit(w)
-		keep := l.g.longest() - 1
+		keep := l.g.window() - 1
 		if keep > len(w) {
 			keep = len(w)
 		}
@@ -886,7 +1015,8 @@ func (l *limitedBuffer) String() string { return l.buf.String() }
 // addresses only (after resolution). A Client may not be set together with
 // a grant, so a caller cannot replace that transport. With a grant the
 // model must be exactly "local" and the endpoint path exactly
-// /v1/chat/completions (checkGrantTarget). That is not enough to make a
+// /v1/chat/completions (checkGrantTarget), and UnsafeGrantBeforeKernelFix
+// must be set. That is not enough to make a
 // grant reviewer safe; see the package doc, and do not configure a grant
 // until the kernel change it names is live. A response, status or error
 // holding a guarded credential value is refused and kept nowhere.
@@ -896,6 +1026,9 @@ type HTTPReviewer struct {
 	ClassTok string
 	// GrantEnv names the variable holding the kernel grant to send, or "".
 	GrantEnv string
+	// UnsafeGrantBeforeKernelFix must be true for GrantEnv to be used (see
+	// Config's unsafe_grant_before_kernel_fix).
+	UnsafeGrantBeforeKernelFix bool
 	// GuardEnv names further variables whose values the response must not
 	// carry (the other reviewers' credentials).
 	GuardEnv []string
@@ -951,6 +1084,9 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
 	}
 	if h.GrantEnv != "" {
+		if !h.UnsafeGrantBeforeKernelFix {
+			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", errGrantBeforeKernelFix)
+		}
 		if err := checkGrantEnv(h.GrantEnv); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
 		}

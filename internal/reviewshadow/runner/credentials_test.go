@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,9 +43,9 @@ func noValue(t *testing.T, what string, err error, values ...string) {
 }
 
 // toolsOff is the argv a command given the login token must carry.
-const toolsOff = `"-p", "--tools", "", "--strict-mcp-config"`
+const toolsOff = `"-p", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`
 
-const cliOnly = `{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["reviewer-cli", ` + toolsOff + `]%s}}}`
+const cliOnly = `{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `]%s}}}`
 
 func TestConfigClaudeOAuthTokenFromEnv(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
@@ -104,7 +105,7 @@ const httpOnly = `{"reviewers": {"blind_b": {"kind": "http", "class": "local", "
 
 func TestConfigGrantEnv(t *testing.T) {
 	t.Setenv(grantVar, fakeGrant)
-	withGrant := `, "grant_env": "` + grantVar + `"`
+	withGrant := `, "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true`
 	for _, ep := range []string{"http://127.0.0.1:6931/v1/chat/completions", "http://[::1]:6931/v1/chat/completions", "http://localhost:6931/v1/chat/completions", "http://LOCALHOST.:6931/v1/chat/completions", "https://127.0.0.1/v1/chat/completions"} {
 		c, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, withGrant)))
 		if err != nil {
@@ -127,7 +128,7 @@ func TestConfigGrantEnv(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "gh_token", ClaudeOAuthEnv, "A=B", "x y"} {
-		raw := fmt.Sprintf(httpOnly, "http://127.0.0.1:6931/v1", `, "grant_env": "`+name+`"`)
+		raw := fmt.Sprintf(httpOnly, "http://127.0.0.1:6931/v1", `, "grant_env": "`+name+`", "unsafe_grant_before_kernel_fix": true`)
 		if _, err := ParseConfig([]byte(raw)); err == nil {
 			t.Errorf("grant_env %q accepted", name)
 		}
@@ -152,8 +153,8 @@ func TestConfigGuardsEveryCredential(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
 	t.Setenv(grantVar, fakeGrant)
 	c, err := ParseConfig([]byte(`{"reviewers": {
-  "blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["reviewer-cli", ` + toolsOff + `], "claude_oauth_token_from_env": true},
-  "blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `"}}}`))
+  "blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `], "claude_oauth_token_from_env": true},
+  "blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +261,7 @@ func TestHTTPReviewerSendsTheGrantOnlyWhenConfigured(t *testing.T) {
 	ep := gs.URL + "/v1/chat/completions"
 	// With and without a given client (no client takes the no-proxy path).
 	for _, client := range []*http.Client{nil, gs.Client()} {
-		h := HTTPReviewer{Endpoint: ep, ModelID: grantModel, ClassTok: "local", GrantEnv: grantVar, Timeout: 10 * time.Second, Client: client, allowClientWithGrant: client != nil}
+		h := HTTPReviewer{Endpoint: ep, ModelID: grantModel, ClassTok: "local", GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Timeout: 10 * time.Second, Client: client, allowClientWithGrant: client != nil}
 		if _, err := h.Review(context.Background(), blindIn); err != nil {
 			t.Fatal(err)
 		}
@@ -288,7 +289,7 @@ func TestHTTPReviewerSendsTheGrantOnlyWhenConfigured(t *testing.T) {
 func TestHTTPReviewerRefusesAGrantOffLoopback(t *testing.T) {
 	t.Setenv(grantVar, fakeGrant)
 	ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
-	h := HTTPReviewer{Endpoint: "http://inference.invalid:8080/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
+	h := HTTPReviewer{Endpoint: "http://inference.invalid:8080/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
 	_, err := h.Review(context.Background(), blindIn)
 	noValue(t, "off loopback", err, fakeGrant)
 	if len(ft.reqs) != 0 {
@@ -319,7 +320,7 @@ func TestHTTPReviewerWithAGrantRefusesRedirects(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	h := HTTPReviewer{Endpoint: srv.URL + "/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, Timeout: 10 * time.Second}
+	h := HTTPReviewer{Endpoint: srv.URL + "/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Timeout: 10 * time.Second}
 	_, err := h.Review(context.Background(), blindIn)
 	noValue(t, "redirect", err, fakeGrant)
 	mu.Lock()
@@ -389,7 +390,7 @@ func TestHTTPReviewerGuardRefusesTheGrantInItsResponse(t *testing.T) {
 		"error":     {500, `{"error":"bad grant ` + fakeGrant + `"}`, nil, fakeGrant},
 		"cli token": {200, chatReply(`{"verdict":"approve","summary":"` + fakeOAuth + `","findings":[],"escalate":false}`), []string{ClaudeOAuthEnv}, fakeOAuth},
 	} {
-		h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, GuardEnv: c.guard, Client: fakeHTTP(c.status, c.body), allowClientWithGrant: true}
+		h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, GuardEnv: c.guard, Client: fakeHTTP(c.status, c.body), allowClientWithGrant: true}
 		v, err := h.Review(context.Background(), blindIn)
 		noValue(t, name, err, fakeGrant, fakeOAuth)
 		if !strings.Contains(err.Error(), "refusing the review") || v.Summary != "" {
@@ -403,7 +404,7 @@ func TestHTTPReviewerGuardRefusesTheGrantInItsResponse(t *testing.T) {
 func TestRunKeepsNoGuardedValue(t *testing.T) {
 	t.Setenv(grantVar, fakeGrant)
 	root := t.TempDir()
-	h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, ClassTok: "local", GrantEnv: grantVar, Timeout: time.Minute, allowClientWithGrant: true,
+	h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, ClassTok: "local", GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Timeout: time.Minute, allowClientWithGrant: true,
 		Client: fakeHTTP(200, chatReply(`{"verdict":"approve","summary":"`+fakeGrant+`","findings":[{"file":"x","line":1,"issue":"`+fakeGrant+`","severity":"nit"}],"escalate":false}`))}
 	res, err := Run(context.Background(), approvedAPI(), options(t, root, approving(), h))
 	if err != nil {
@@ -442,7 +443,7 @@ func TestEnvAllowCannotNameAGrant(t *testing.T) {
 	for _, name := range []string{grantVar, strings.ToLower(grantVar)} {
 		_, err := ParseConfig([]byte(`{"reviewers": {
   "blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["reviewer-cli"], "env_allow": ["` + name + `"]},
-  "blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `"}}}`))
+  "blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true}}}`))
 		if err == nil || !strings.Contains(err.Error(), "credential variable") {
 			t.Errorf("config: env_allow %q: %v", name, err)
 		}
@@ -476,10 +477,10 @@ func TestGrantAllowsOnlyTheLocalModelAndChatPath(t *testing.T) {
 	t.Setenv(grantVar, fakeGrant)
 	const ep = "http://127.0.0.1:6931/v1/chat/completions"
 	const raw = `{"reviewers": {"b": {"kind": "http", "class": "local", "model": %q, "endpoint": %q%s}}}`
-	withGrant := `, "grant_env": "` + grantVar + `"`
+	withGrant := `, "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true`
 	review := func(model, endpoint string) (int, error) {
 		ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
-		h := HTTPReviewer{Endpoint: endpoint, ModelID: model, GrantEnv: grantVar, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
+		h := HTTPReviewer{Endpoint: endpoint, ModelID: model, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
 		_, err := h.Review(context.Background(), blindIn)
 		return len(ft.reqs), err
 	}
@@ -614,7 +615,7 @@ func TestCredentialIsTrimmed(t *testing.T) {
 	}
 	t.Setenv(grantVar, fakeGrant+"\n")
 	gs := newGrantServer(t, okVerdict)
-	h := HTTPReviewer{Endpoint: gs.URL + "/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, Timeout: 10 * time.Second}
+	h := HTTPReviewer{Endpoint: gs.URL + "/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Timeout: 10 * time.Second}
 	if _, err := h.Review(context.Background(), blindIn); err != nil {
 		t.Fatal(err)
 	}
@@ -625,40 +626,70 @@ func TestCredentialIsTrimmed(t *testing.T) {
 	}
 }
 
-// With claude_oauth_token_from_env the command's argv must visibly turn
-// the CLI's tools off; without the option it is not checked.
-func TestOAuthCommandMustDisableTools(t *testing.T) {
+// With claude_oauth_token_from_env the command's argv must be the Claude
+// Code CLI with only allowlisted flags; without the option it is not
+// checked.
+func TestOAuthCommandArgvIsAnAllowlist(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
 	const raw = `{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": %q, "command": [%s]%s}}}`
 	on := `, "claude_oauth_token_from_env": true`
-	for _, argv := range []string{
+	accepted := []string{
 		`"claude", ` + toolsOff,
-		`"claude", "--strict-mcp-config", "-p", "--model", "{model}", "--tools", "", "--output-format", "json"`,
-	} {
+		`"/usr/local/bin/claude", "--print", "--tools", "", "--strict-mcp-config", "--restricted"`,
+		`"claude", "--strict-mcp-config", "-p", "--model", "{model}", "--tools", "", "--output-format", "json", "--setting-sources", ""`,
+		`"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted", "--model", "{model}", "--output-format", "stream-json",
+		 "--input-format", "text", "--no-session-persistence", "--verbose", "--max-turns", "1", "--effort", "low", "--system-prompt", "Review.", "--append-system-prompt", "Be brief."`,
+	}
+	for _, argv := range accepted {
 		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, "m-a", argv, on))); err != nil {
 			t.Errorf("accepted argv %s refused: %v", argv, err)
 		}
 	}
-	for name, c := range map[string]struct{ model, argv string }{
-		"no tools flag":       {"m-a", `"claude", "-p", "--strict-mcp-config"`},
-		"tools with a value":  {"m-a", `"claude", "-p", "--tools", "Bash", "--strict-mcp-config"`},
-		"tools last":          {"m-a", `"claude", "-p", "--strict-mcp-config", "--tools"`},
-		"tools equals":        {"m-a", `"claude", "-p", "--tools=", "--strict-mcp-config"`},
-		"tools twice":         {"m-a", `"claude", ` + toolsOff + `, "--tools", ""`},
-		"tools then bash":     {"m-a", `"claude", ` + toolsOff + `, "--tools=Bash"`},
-		"no strict mcp":       {"m-a", `"claude", "-p", "--tools", ""`},
-		"mcp config":          {"m-a", `"claude", ` + toolsOff + `, "--mcp-config", "x.json"`},
-		"mcp config equals":   {"m-a", `"claude", ` + toolsOff + `, "--mcp-config=x.json"`},
-		"allowedTools":        {"m-a", `"claude", ` + toolsOff + `, "--allowedTools", "Bash"`},
-		"allowed-tools":       {"m-a", `"claude", ` + toolsOff + `, "--allowed-tools=Read"`},
-		"skip permissions":    {"m-a", `"claude", ` + toolsOff + `, "--dangerously-skip-permissions"`},
-		"permission mode":     {"m-a", `"claude", ` + toolsOff + `, "--permission-mode", "plan"`},
-		"permission mode eq":  {"m-a", `"claude", ` + toolsOff + `, "--permission-mode=default"`},
-		"add dir":             {"m-a", `"claude", ` + toolsOff + `, "--add-dir", "/"`},
-		"end of options":      {"m-a", `"claude", "-p", "--", "--tools", "", "--strict-mcp-config"`},
-		"model is a flag":     {"--dangerously-skip-permissions", `"claude", ` + toolsOff + `, "--model", "{model}"`},
-		"model adds a folder": {"--add-dir=/", `"claude", ` + toolsOff + `, "--model", "{model}"`},
-	} {
+	refused := map[string]struct{ model, argv string }{
+		// --tools takes a list: these would turn Bash and Read on.
+		"variadic tools":         {"m-a", `"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", ""`},
+		"variadic tools at end":  {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", "", "--tools", "", "Bash"`},
+		"tools empty twice":      {"m-a", `"claude", "-p", "--tools", "", "", "--strict-mcp-config", "--setting-sources", ""`},
+		"no tools flag":          {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", ""`},
+		"tools with a value":     {"m-a", `"claude", "-p", "--tools", "Bash", "--strict-mcp-config", "--setting-sources", ""`},
+		"tools last":             {"m-a", `"claude", "-p", "--strict-mcp-config", "--setting-sources", "", "--tools"`},
+		"tools twice":            {"m-a", `"claude", ` + toolsOff + `, "--tools", ""`},
+		"no strict mcp":          {"m-a", `"claude", "-p", "--tools", "", "--setting-sources", ""`},
+		"no print":               {"m-a", `"claude", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`},
+		"print twice":            {"m-a", `"claude", ` + toolsOff + `, "--print"`},
+		"no setting sources":     {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config"`},
+		"setting sources user":   {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "user"`},
+		"setting sources local":  {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--restricted", "--setting-sources", "project,local"`},
+		"argv0 not claude":       {"m-a", `"reviewer-cli", ` + toolsOff},
+		"argv0 claude-wrapper":   {"m-a", `"/opt/bin/claude-wrapper", ` + toolsOff},
+		"argv0 shell":            {"m-a", `"sh", "-c", "claude", ` + toolsOff},
+		"argv0 padded":           {"m-a", `"claude ", ` + toolsOff},
+		"positional":             {"m-a", `"claude", ` + toolsOff + `, "review this"`},
+		"bare end of options":    {"m-a", `"claude", "-p", "--", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`},
+		"tools equals":           {"m-a", `"claude", "-p", "--tools=", "--strict-mcp-config", "--setting-sources", ""`},
+		"tools equals bash":      {"m-a", `"claude", ` + toolsOff + `, "--tools=Bash"`},
+		"model equals":           {"m-a", `"claude", ` + toolsOff + `, "--model=x"`},
+		"setting sources equals": {"m-a", `"claude", "-p", "--tools", "", "--strict-mcp-config", "--setting-sources="`},
+		"output format equals":   {"m-a", `"claude", ` + toolsOff + `, "--output-format=json"`},
+		"output format bad":      {"m-a", `"claude", ` + toolsOff + `, "--output-format", "html"`},
+		"max turns bad":          {"m-a", `"claude", ` + toolsOff + `, "--max-turns", "0"`},
+		"effort bad":             {"m-a", `"claude", ` + toolsOff + `, "--effort", "huge"`},
+		"model missing value":    {"m-a", `"claude", ` + toolsOff + `, "--model"`},
+		"model is a flag":        {"--dangerously-skip-permissions", `"claude", ` + toolsOff + `, "--model", "{model}"`},
+		"model adds a folder":    {"--add-dir=/", `"claude", ` + toolsOff + `, "--model", "{model}"`},
+		"system prompt is flag":  {"m-a", `"claude", ` + toolsOff + `, "--system-prompt", "--chrome"`},
+		"combined short flags":   {"m-a", `"claude", "-pc", "--tools", "", "--strict-mcp-config", "--setting-sources", ""`},
+	}
+	// Every flag that is not on the allowlist, with and without a value.
+	for _, f := range []string{"--settings", "--plugin-dir", "--plugin-url", "--agents", "--agent", "--chrome", "--ide",
+		"--allow-dangerously-skip-permissions", "--dangerously-skip-permissions", "--debug-file", "--debug", "-d",
+		"-r", "--resume", "-c", "--continue", "--mcp-config", "--allowedTools", "--allowed-tools", "--permission-mode",
+		"--add-dir", "--fallback-model", "--bare", "--safe-mode", "--fork-session", "--session-id", "--file", "--json-schema"} {
+		refused[f] = struct{ model, argv string }{"m-a", `"claude", ` + toolsOff + `, "` + f + `"`}
+		refused[f+" value"] = struct{ model, argv string }{"m-a", `"claude", ` + toolsOff + `, "` + f + `", "x"`}
+		refused[f+"=value"] = struct{ model, argv string }{"m-a", `"claude", ` + toolsOff + `, "` + f + `=x"`}
+	}
+	for name, c := range refused {
 		_, err := ParseConfig([]byte(fmt.Sprintf(raw, c.model, c.argv, on)))
 		if err == nil || !strings.Contains(err.Error(), "visibly disable") {
 			t.Errorf("%s: %v", name, err)
@@ -667,6 +698,11 @@ func TestOAuthCommandMustDisableTools(t *testing.T) {
 		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, c.model, c.argv, ""))); err != nil {
 			t.Errorf("%s without the option: %v", name, err)
 		}
+	}
+	// The variadic case is refused for the reason that matters.
+	err := checkCLIArgv([]string{"claude", "-p", "--tools", "", "Bash", "Read", "--strict-mcp-config", "--setting-sources", ""})
+	if err == nil || !strings.Contains(err.Error(), "takes a list") {
+		t.Errorf("variadic: %v", err)
 	}
 }
 
@@ -784,7 +820,7 @@ func TestGuardCatchesEscapedForms(t *testing.T) {
 	// End to end: a verdict word holding the value comes back through
 	// ParseVerdict's %q error, and the review is refused.
 	content, _ := json.Marshal(map[string]any{"verdict": value, "findings": []any{}, "escalate": false})
-	h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar,
+	h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true,
 		Client: fakeHTTP(200, chatReply(string(content))), allowClientWithGrant: true}
 	_, err = h.Review(context.Background(), blindIn)
 	noValue(t, "verdict word", err, value, q[1:len(q)-1], a[1:len(a)-1], string(j[1:len(j)-1]))
@@ -807,7 +843,7 @@ func TestHTTPReviewerPrefixesVerdictErrors(t *testing.T) {
 func TestHTTPReviewerRefusesAClientWithAGrant(t *testing.T) {
 	t.Setenv(grantVar, "FAKE-GRANT-xyz")
 	ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
-	h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, Client: &http.Client{Transport: ft}}
+	h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Client: &http.Client{Transport: ft}}
 	_, err := h.Review(context.Background(), blindIn)
 	noValue(t, "client", err, "FAKE-GRANT-xyz")
 	if !strings.Contains(err.Error(), "Client") || len(ft.reqs) != 0 {
@@ -820,15 +856,16 @@ func TestHTTPReviewerRefusesAClientWithAGrant(t *testing.T) {
 	}
 }
 
-// A config with a credential option must be this user's and writable by
-// no one else; without one, the file's mode is not checked.
-func TestLoadConfigChecksTheFileWithACredential(t *testing.T) {
+// Every config must be this user's, writable by no one else, not a link,
+// and in a directory only this user can write (unix), credential option
+// or not.
+func TestLoadConfigChecksTheFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("not checked on Windows")
+		t.Skip("owner and mode are not checked on Windows")
 	}
 	t.Setenv(grantVar, "FAKE-GRANT-xyz")
 	dir := t.TempDir()
-	write := func(name, body string, mode os.FileMode) string {
+	write := func(dir, name, body string, mode os.FileMode) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -838,32 +875,324 @@ func TestLoadConfigChecksTheFileWithACredential(t *testing.T) {
 		}
 		return p
 	}
-	withGrant := fmt.Sprintf(httpOnly, "http://127.0.0.1:6931/v1/chat/completions", `, "grant_env": "`+grantVar+`"`)
+	withGrant := fmt.Sprintf(httpOnly, "http://127.0.0.1:6931/v1/chat/completions", `, "grant_env": "`+grantVar+`", "unsafe_grant_before_kernel_fix": true`)
 	plain := fmt.Sprintf(httpOnly, "http://127.0.0.1:6931/v1/chat/completions", "")
 	for mode, ok := range map[os.FileMode]bool{0o600: true, 0o644: true, 0o400: true, 0o620: false, 0o602: false, 0o666: false} {
-		_, err := LoadConfig(write(fmt.Sprintf("grant-%o.json", mode), withGrant, mode))
-		if (err == nil) != ok {
-			t.Errorf("grant, mode %o: %v", mode, err)
-		}
-		if err != nil {
-			noValue(t, "mode", err, "FAKE-GRANT-xyz")
-		}
-		if _, err := LoadConfig(write(fmt.Sprintf("plain-%o.json", mode), plain, mode)); err != nil {
-			t.Errorf("no credential, mode %o: %v", mode, err)
+		for kind, body := range map[string]string{"grant": withGrant, "plain": plain} {
+			_, err := LoadConfig(write(dir, fmt.Sprintf("%s-%o.json", kind, mode), body, mode))
+			if (err == nil) != ok {
+				t.Errorf("%s, mode %o: %v", kind, mode, err)
+			}
+			if err != nil {
+				noValue(t, "mode", err, "FAKE-GRANT-xyz")
+			}
 		}
 	}
 	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
-	if _, err := LoadConfig(write("oauth.json", fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`), 0o660)); err == nil {
+	if _, err := LoadConfig(write(dir, "oauth.json", fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`), 0o660)); err == nil {
 		t.Error("oauth, group-writable: accepted")
+	}
+	// A link is refused even when its target would pass.
+	target := write(dir, "target.json", plain, 0o600)
+	if _, err := LoadConfig(target); err != nil {
+		t.Fatalf("target: %v", err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(link); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Errorf("link: %v", err)
+	}
+	// Not a regular file.
+	if _, err := LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("directory: %v", err)
+	}
+	// The directory holding it: group- or world-writable is refused, sticky
+	// or not; 0755 and 0700 are fine.
+	for mode, ok := range map[os.FileMode]bool{0o700: true, 0o755: true, 0o770: false, 0o757: false, 0o777 | os.ModeSticky: false} {
+		sub := filepath.Join(dir, fmt.Sprintf("d%o", mode))
+		if err := os.Mkdir(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := write(sub, "c.json", plain, 0o600)
+		if err := os.Chmod(sub, mode); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadConfig(p)
+		if (err == nil) != ok {
+			t.Errorf("directory mode %v: %v", mode, err)
+		}
+		if !ok && err != nil && !strings.Contains(err.Error(), "directory") {
+			t.Errorf("directory mode %v: %v", mode, err)
+		}
+	}
+	// A directory above that others can write, not sticky, is refused.
+	open := filepath.Join(dir, "open")
+	inner := filepath.Join(open, "inner")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := write(inner, "c.json", plain, 0o600)
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(p); err == nil || !strings.Contains(err.Error(), "above it") {
+		t.Errorf("writable ancestor: %v", err)
+	}
+	if err := os.Chmod(open, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(p); err != nil {
+		t.Errorf("sticky ancestor: %v", err)
 	}
 	// Owned by someone else: only root can make such a file here.
 	if os.Getuid() == 0 {
-		p := write("other.json", withGrant, 0o600)
+		p := write(dir, "other.json", plain, 0o600)
 		if err := os.Chown(p, 65534, -1); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := LoadConfig(p); err == nil || !strings.Contains(err.Error(), "not owned") {
 			t.Errorf("owned by another user: %v", err)
+		}
+	}
+}
+
+// With the login token, env_allow must be empty: at config load and at
+// review time, before the command starts.
+func TestOAuthRefusesEnvAllow(t *testing.T) {
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	for _, name := range []string{"ANTHROPIC_BASE_URL", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+		"LD_PRELOAD", "BASH_ENV", "SHELL", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "EXTRA_OK"} {
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true, "env_allow": ["`+name+`"]`)))
+		if err == nil || !strings.Contains(err.Error(), "non-empty env_allow") {
+			t.Errorf("config: %s: %v", name, err)
+		}
+		noValue(t, name, err, "FAKE-TOKEN-123")
+		// Without the token the same name is the operator's choice.
+		if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "env_allow": ["`+name+`"]`))); err != nil {
+			t.Errorf("config without the token: %s: %v", name, err)
+		}
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true, "env_allow": []`))); err != nil {
+		t.Errorf("empty env_allow: %v", err)
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	t.Setenv("EXTRA_OK", "fake")
+	r := cli(t, "touch", marker)
+	r.PassClaudeOAuth, r.EnvAllow = true, []string{"EXTRA_OK"}
+	_, err := r.Review(context.Background(), blindIn)
+	noValue(t, "review", err, "FAKE-TOKEN-123")
+	if !strings.Contains(err.Error(), "non-empty env_allow") {
+		t.Errorf("review: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the command started")
+	}
+}
+
+// With the login token, a set workdir must be this user's with mode 0700
+// (not a link), the review folder is private, and a CLAUDE.md, a
+// CLAUDE.local.md or a .claude above it stops the review before the command
+// starts.
+func TestOAuthWorkdirIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("owner and mode are not checked on Windows")
+	}
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	base := t.TempDir()
+	mk := func(name string, mode os.FileMode) string {
+		p := filepath.Join(base, name)
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	private, open := mk("private", 0o700), mk("open", 0o755)
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(private, link); err != nil {
+		t.Fatal(err)
+	}
+	withWorkdir := func(dir string) string {
+		return fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true, "workdir": "`+dir+`"`)
+	}
+	if _, err := ParseConfig([]byte(withWorkdir(private))); err != nil {
+		t.Errorf("config: 0700 workdir: %v", err)
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`))); err != nil {
+		t.Errorf("config: no workdir: %v", err)
+	}
+	for name, dir := range map[string]string{"0755": open, "link": link, "missing": filepath.Join(base, "absent"), "relative": "rel/dir"} {
+		_, err := ParseConfig([]byte(withWorkdir(dir)))
+		if err == nil || !strings.Contains(err.Error(), "workdir") {
+			t.Errorf("config: %s workdir: %v", name, err)
+		}
+		if name != "relative" {
+			if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "workdir": "`+dir+`"`))); err != nil && name != "missing" {
+				t.Errorf("config: %s workdir without the token: %v", name, err)
+			}
+		}
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	review := func(workdir string) error {
+		os.Remove(marker)
+		r := cli(t, "touch", marker)
+		r.PassClaudeOAuth, r.Workdir = true, workdir
+		_, err := r.Review(context.Background(), blindIn)
+		if err != nil {
+			noValue(t, "review", err, "FAKE-TOKEN-123")
+		}
+		_, statErr := os.Stat(marker)
+		if err != nil && statErr == nil {
+			t.Errorf("workdir %s: refused (%v) but the command started", workdir, err)
+		}
+		return err
+	}
+	if err := review(private); err != nil {
+		t.Fatalf("review: 0700 workdir: %v", err)
+	}
+	if err := review(""); err != nil {
+		t.Fatalf("review: default workdir: %v", err)
+	}
+	if err := review(open); err == nil || !strings.Contains(err.Error(), "want 0700") {
+		t.Errorf("review: 0755 workdir: %v", err)
+	}
+	if err := review(link); err == nil || !strings.Contains(err.Error(), "links are refused") {
+		t.Errorf("review: link workdir: %v", err)
+	}
+	// Instruction files above the review's folder.
+	for _, n := range instructionFiles {
+		p := filepath.Join(base, n)
+		if err := os.WriteFile(p, []byte("planted"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := review(private); err == nil || !strings.Contains(err.Error(), n) || !strings.Contains(err.Error(), "would load it") {
+			t.Errorf("review: %s above: %v", n, err)
+		}
+		os.Remove(p)
+	}
+	// Without the token the same is not checked.
+	if err := os.WriteFile(filepath.Join(base, "CLAUDE.md"), []byte("planted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := cli(t, "approve")
+	r.Workdir = open
+	if _, err := r.Review(context.Background(), blindIn); err != nil {
+		t.Errorf("without the token: %v", err)
+	}
+}
+
+// grant_env needs unsafe_grant_before_kernel_fix, at config load and at
+// review time; the option alone, or on a cli reviewer, is refused.
+func TestGrantNeedsTheUnsafeOption(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	const ep = "http://127.0.0.1:6931/v1/chat/completions"
+	_, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, `, "grant_env": "`+grantVar+`"`)))
+	if err == nil || !strings.Contains(err.Error(), "unsafe_grant_before_kernel_fix") {
+		t.Errorf("grant without the option: %v", err)
+	}
+	noValue(t, "grant without the option", err, fakeGrant)
+	if _, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, `, "grant_env": "`+grantVar+`", "unsafe_grant_before_kernel_fix": true`))); err != nil {
+		t.Errorf("grant with the option: %v", err)
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, `, "unsafe_grant_before_kernel_fix": true`))); err == nil || !strings.Contains(err.Error(), "without grant_env") {
+		t.Errorf("option without a grant: %v", err)
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "unsafe_grant_before_kernel_fix": true`))); err == nil {
+		t.Error("a cli reviewer took unsafe_grant_before_kernel_fix")
+	}
+	ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
+	h := HTTPReviewer{Endpoint: ep, ModelID: grantModel, GrantEnv: grantVar, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
+	_, err = h.Review(context.Background(), blindIn)
+	noValue(t, "review", err, fakeGrant)
+	if !strings.Contains(err.Error(), "unsafe_grant_before_kernel_fix") || len(ft.reqs) != 0 {
+		t.Errorf("review without the option: %v (%d requests)", err, len(ft.reqs))
+	}
+	h.UnsafeGrantBeforeKernelFix = true
+	if _, err := h.Review(context.Background(), blindIn); err != nil || len(ft.reqs) != 1 {
+		t.Errorf("review with the option: %v (%d requests)", err, len(ft.reqs))
+	}
+}
+
+// A value is guarded also percent-encoded, as a URL or a redirect's
+// Location in an error would show it.
+func TestGuardCatchesPercentEncodedForms(t *testing.T) {
+	value := "FAKE-GRANT a/b+c&d=e?f#g%h"
+	t.Setenv(grantVar, value)
+	g, _, err := newGuard(grantVar, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lower := func(s string) string {
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			if s[i] == '%' && i+2 < len(s) {
+				b.WriteString("%" + strings.ToLower(s[i+1:i+3]))
+				i += 2
+				continue
+			}
+			b.WriteByte(s[i])
+		}
+		return b.String()
+	}
+	all := func(s string) string {
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			fmt.Fprintf(&b, "%%%02X", s[i])
+		}
+		return b.String()
+	}
+	q, pe := url.QueryEscape(value), url.PathEscape(value)
+	for name, shown := range map[string]string{
+		"query":        `Post "http://127.0.0.1:1/other?g=` + q + `": redirected`,
+		"path":         "http://127.0.0.1:1/" + pe,
+		"lower hex":    "Location: /x?g=" + lower(q),
+		"every byte":   "g=" + all(value),
+		"twice":        "g=" + url.QueryEscape(q),
+		"three times":  "g=" + url.QueryEscape(url.QueryEscape(q)),
+		"quoted query": fmt.Sprintf("%q", "/x?g="+q),
+	} {
+		if g.hit([]byte(shown)) != grantVar {
+			t.Errorf("%s: missed %s", name, shown)
+		}
+	}
+	// A value passed in an inherited variable, percent-encoded.
+	if g.matches(q) != grantVar || g.matches(lower(q)) != grantVar {
+		t.Error("matches missed a percent-encoded value")
+	}
+	// Unrelated text with escapes is not a hit.
+	if n := g.hit([]byte("a%20b %zz %4 %")); n != "" {
+		t.Errorf("false hit on %q", n)
+	}
+	// Streamed: a percent-encoded value split across writes.
+	lb := &limitedBuffer{max: 8, g: g}
+	enc := all(value)
+	half := len(enc) / 2
+	for _, chunk := range []string{"xx", enc[:half], enc[half:], "zz"} {
+		lb.Write([]byte(chunk))
+	}
+	if lb.hit != grantVar {
+		t.Error("the stream guard missed a percent-encoded value split across writes")
+	}
+	// End to end: a redirect whose Location carries the grant, encoded.
+	t.Setenv(grantVar, fakeGrant+"/x y")
+	for name, loc := range map[string]string{
+		"upper": "/other?g=" + url.QueryEscape(fakeGrant+"/x y"),
+		"lower": "/other?g=" + lower(url.QueryEscape(fakeGrant+"/x y")),
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusFound)
+		}))
+		h := HTTPReviewer{Endpoint: srv.URL + "/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Timeout: 10 * time.Second}
+		_, err := h.Review(context.Background(), blindIn)
+		srv.Close()
+		noValue(t, name, err, fakeGrant, url.QueryEscape(fakeGrant), "fake%2dgrant", strings.TrimPrefix(loc, "/other?g="))
+		if !strings.Contains(err.Error(), "refusing the review") {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

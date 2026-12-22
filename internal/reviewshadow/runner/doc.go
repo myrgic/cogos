@@ -25,14 +25,40 @@
 //     configured command and relies on whatever login that command already
 //     has, or, with claude_oauth_token_from_env, on the one variable
 //     CLAUDE_CODE_OAUTH_TOKEN passed from the runner's environment (never
-//     together with a configured home, and env_allow still refuses it).
-//     With that option the command's argv must visibly turn the Claude
-//     Code CLI's tools off (--tools followed by an empty argument "", and
-//     --strict-mcp-config, with none of --mcp-config, --allowedTools,
-//     --allowed-tools, --dangerously-skip-permissions, --permission-mode or
-//     --add-dir), refused at config load otherwise. That is a check of the
-//     flags written in the config, not a sandbox.
-//   - The HTTP grant path must not be configured yet. A reviewer sending a
+//     together with a configured home or a non-empty env_allow, and
+//     env_allow still refuses the name). With that option the command's
+//     argv must be an allowlist (checkCLIArgv), refused at config load
+//     otherwise: the program named "claude"; -p (or --print), --tools
+//     followed by exactly one empty argument "" and then another allowed
+//     flag or the end (the CLI reads --tools as a list, so --tools "" Bash
+//     would turn Bash on), --strict-mcp-config, and --setting-sources ""
+//     or --restricted, all required; and otherwise only --model,
+//     --output-format, --input-format, --no-session-persistence,
+//     --verbose, --max-turns, --effort, --system-prompt and
+//     --append-system-prompt, each at most once, with values as the next
+//     argument and not starting with "-". The --flag=value form,
+//     positional arguments, a bare "--" and every other flag (--settings,
+//     whose hooks would run, --plugin-dir, --plugin-url, --agents,
+//     --chrome, --ide, --debug-file, --resume, --continue,
+//     --allow-dangerously-skip-permissions and the rest) are refused. That
+//     is a check of the flags written in the config, not a sandbox: a
+//     differently built or wrapped "claude" is not caught, and managed
+//     (policy) settings still load.
+//   - A reviewer given the login token works under a private directory: a
+//     configured workdir must be an absolute path to a directory (not a
+//     link) owned by this user with mode 0700, and each review's folder in
+//     it (or, with no workdir, a fresh one under the system temp
+//     directory) is made 0700 and checked. The Claude Code CLI also loads
+//     a CLAUDE.md, CLAUDE.local.md or .claude it finds in any directory
+//     above its working directory, so anyone who can write such a
+//     directory (the system temp directory, for one) could put
+//     instructions next to the pull request; a review is refused when one
+//     exists above its folder just before the command runs. A file planted
+//     after that check is not caught, so prefer a workdir whose every
+//     parent no one else can write.
+//   - The HTTP grant path must not be configured yet, and grant_env is
+//     refused unless unsafe_grant_before_kernel_fix is also true, so the
+//     warning below cannot be missed. A reviewer sending a
 //     grant must name exactly the model "local" and the endpoint path
 //     exactly /v1/chat/completions, refused at config load and again at
 //     review time: every other model name reaches kernel routes that can
@@ -46,15 +72,29 @@
 //     output names (server-side execution of internal tools on the chat
 //     route), so a prompt injection in the diff could drive them, and with
 //     its default configuration it adds operator memory to the prompt next
-//     to the pull request's text, so the reviewer is not fully blind. A
-//     separate kernel change is needed before a grant reviewer is safe;
-//     until it is live, leave grant_env unset. The grant must never be a
+//     to the pull request's text, so the reviewer is not fully blind. And
+//     the kernel's router does not stop at "local": when no provider
+//     "local" is registered, or it is unavailable, the router falls over
+//     to its fallback chain and then to every remaining provider,
+//     including the claude-code CLI provider, so a grant reviewer naming
+//     "local" can still end up running a tool-enabled agent CLI. A
+//     separate kernel change is needed before a grant reviewer is safe: it
+//     must stop the kernel's own tool execution on this route, stop memory
+//     injection into the prompt, and stop the router falling back to any
+//     other provider when "local" is unregistered or unavailable (the
+//     request must fail instead). Until it is live, leave grant_env (and
+//     unsafe_grant_before_kernel_fix) unset. The grant must never be a
 //     node-root one. Requests carrying a grant dial loopback addresses
 //     only, after name resolution, use no proxy, and cannot be given a
 //     caller's own HTTP client. Records stay local.
-//   - A config file with a credential option (claude_oauth_token_from_env
-//     or grant_env) must be owned by this user and writable by no one else
-//     (unix; Windows is not checked).
+//   - Every config file, credential option or not (each names a command
+//     the runner runs as the operator), must not be a symbolic link and
+//     must be a regular file; on unix it must also be owned by this user
+//     and writable by no one else, its directory must not be writable by
+//     its group or by others (sticky or not), and no directory above it
+//     may be writable by others unless sticky. Off unix only the link and
+//     regular-file checks run: a Windows operator must keep the file's and
+//     its folder's ACLs to their own account.
 //   - No env_allow may name a reviewer's grant variable or any name
 //     containing GRANT, and a CLI reviewer refuses at review time any
 //     env_allow name that is a guarded credential and any variable it would
@@ -63,11 +103,14 @@
 //     output, error text and verdict are checked for the exact value of
 //     every configured credential (the kernel grant, and the login token
 //     whenever the runner's environment holds it, configured or not), as it
-//     is and as %q and JSON would escape it, before anything leaves the
-//     reviewer; a match refuses the review with an error naming only the
-//     variable, so neither value reaches a record, a step report or an
-//     error in those forms. Other encodings (base64, or a value the
-//     reviewer alters or breaks up) are not caught.
+//     is and as %q and JSON would escape it, and in text that holds it
+//     percent-encoded (as a URL or a redirect's Location in an error
+//     would: hex in either case, up to three times encoded, "+" for a
+//     space), before anything leaves the reviewer; a match refuses the
+//     review with an error naming only the variable, so neither value
+//     reaches a record, a step report or an error in those forms. Other
+//     encodings (base64, or a value the reviewer alters or breaks up) are
+//     not caught.
 //   - It reads the workflow declaration and .github/workflows/ci.yml at the
 //     pull request's base commit through the contents API, never from a
 //     local checkout, and reviews only a pull request that targets the
