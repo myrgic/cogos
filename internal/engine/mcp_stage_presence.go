@@ -145,7 +145,7 @@ func (s *Server) stageLiveSeats() map[string]bool {
 	}
 	if s.oauth != nil {
 		for _, g := range s.oauth.Snapshot() {
-			if p, ok := stageOAuthPrincipalOf(g); ok && g.ApproverDeviceLive(s.shareLinks) {
+			if p, ok := stageOAuthPrincipalOf(g, s.oauthSettings().PersonalGemini); ok && g.ApproverDeviceLive(s.shareLinks) {
 				out[stageSeatOf(withStageAttribution(context.Background(), stageOAuthAttribution(p)))] = true
 			}
 		}

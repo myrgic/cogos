@@ -115,7 +115,7 @@ func newOAuthDoorEnv(t *testing.T, tune func(*Config)) *oauthDoorEnv {
 // wireHosts points the CIMD fetcher at the fake hosts: each host name resolves
 // to its own public address, and the dial goes to that host's test server.
 func (e *oauthDoorEnv) wireHosts(fe *oauthClientMetadataFetcher) {
-	ips := map[string]string{"claude.ai": "93.184.216.34", "chatgpt.com": "93.184.216.35"}
+	ips := map[string]string{"claude.ai": "93.184.216.34", "chatgpt.com": "93.184.216.35", oauthGeminiMetadataHost: "93.184.216.36"}
 	byIP := map[string]*fakeCIMDHost{}
 	pool := x509.NewCertPool()
 	for h, f := range e.hosts {
@@ -193,10 +193,18 @@ func (e *oauthDoorEnv) kernelTotal() int64 {
 // the listener and returns the token response.
 func (e *oauthDoorEnv) signIn(clientID, redirectURI, verifier string) oauthTokenBody {
 	e.t.Helper()
+	return e.signInWithState(clientID, redirectURI, verifier, "st-"+verifier[:6], OAuthScopeMCPConnector)
+}
+
+func (e *oauthDoorEnv) signInWithState(clientID, redirectURI, verifier, state, scope string) oauthTokenBody {
+	e.t.Helper()
 	q := url.Values{
 		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirectURI},
 		"code_challenge": {OAuthPKCEChallengeS256(verifier)}, "code_challenge_method": {"S256"},
-		"resource": {doorResource}, "scope": {OAuthScopeMCPConnector}, "state": {"st-" + verifier[:6]},
+		"resource": {doorResource}, "state": {state},
+	}
+	if scope != "" {
+		q.Set("scope", scope)
 	}
 	code, body, _ := e.do("GET", oauthAuthorizePath+"?"+q.Encode(), map[string]string{"Accept": "application/json"}, "")
 	if code != 200 {

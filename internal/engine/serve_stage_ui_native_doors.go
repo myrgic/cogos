@@ -59,9 +59,10 @@ import (
 
 // stageNativeDoors serves the native connector doors for one listener.
 type stageNativeDoors struct {
-	actor string // the principal the key door admits
-	links func() *ShareLinkStore
-	mcp   func() *MCPServer
+	actor  string // the principal the key door admits
+	links  func() *ShareLinkStore
+	mcp    func() *MCPServer
+	gemini func() OAuthGeminiConfig
 	// events answers MCP Events on the OAuth door (nil: none).
 	events func() *stageMCPEvents
 	// challenge builds the /mcp 401. It is a connectorAuth used only for its
@@ -87,6 +88,7 @@ func newStageNativeDoors(c StageUIConfig, tally *stageUITally) *stageNativeDoors
 		actor:    strings.TrimSpace(c.ConnectorActor),
 		links:    links,
 		mcp:      c.nativeMCP,
+		gemini:   c.oauthGemini,
 		events:   c.mcpEvents,
 		tally:    tally,
 		sessions: newStageSessionTable(stageDoorSessionCap),

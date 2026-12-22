@@ -56,6 +56,8 @@ const (
 // OAuthConfig is the resolved `oauth:` block of kernel.yaml. The zero value is
 // "off".
 type OAuthConfig struct {
+	// PersonalGemini opts in one operator-pinned Google CIMD client and callback.
+	PersonalGemini OAuthGeminiConfig
 	// Enabled turns the whole AS surface on. Default off.
 	Enabled bool
 	// Issuer is the public base URL of the AS, e.g. https://stage.myrgic.com.
@@ -102,13 +104,14 @@ type OAuthConfig struct {
 
 // oauthConfigSection is the `oauth:` block as written in kernel.yaml.
 type oauthConfigSection struct {
-	Enabled            bool     `yaml:"enabled"`
-	Issuer             string   `yaml:"issuer"`
-	Resource           string   `yaml:"resource"`
-	AllowedClientHosts []string `yaml:"allowed_client_hosts"`
-	RedirectURIs       []string `yaml:"redirect_uris"`
-	StageNotifyURL     string   `yaml:"stage_notify_url"`
-	NativeConsent      bool     `yaml:"native_consent"`
+	PersonalGemini     OAuthGeminiConfig `yaml:"personal_gemini"`
+	Enabled            bool              `yaml:"enabled"`
+	Issuer             string            `yaml:"issuer"`
+	Resource           string            `yaml:"resource"`
+	AllowedClientHosts []string          `yaml:"allowed_client_hosts"`
+	RedirectURIs       []string          `yaml:"redirect_uris"`
+	StageNotifyURL     string            `yaml:"stage_notify_url"`
+	NativeConsent      bool              `yaml:"native_consent"`
 	// ElicitationConsent, ElicitationClients: see OAuthConfig.
 	ElicitationConsent bool     `yaml:"elicitation_consent"`
 	ElicitationClients []string `yaml:"elicitation_clients"`
@@ -122,6 +125,10 @@ func applyOAuthSection(cfg *Config, s *oauthConfigSection) {
 		return
 	}
 	cfg.OAuth.Enabled = s.Enabled
+	cfg.OAuth.PersonalGemini = s.PersonalGemini
+	if s.PersonalGemini != (OAuthGeminiConfig{}) && !s.PersonalGemini.valid() {
+		slog.Warn("oauth: invalid personal_gemini pair; Gemini enrollment disabled")
+	}
 	if s.Issuer != "" {
 		cfg.OAuth.Issuer = s.Issuer
 	}
@@ -157,6 +164,7 @@ func applyOAuthSection(cfg *Config, s *oauthConfigSection) {
 
 // oauthSettings is OAuthConfig with every default filled in.
 type oauthSettings struct {
+	PersonalGemini     OAuthGeminiConfig
 	Issuer             string
 	Resource           string
 	AllowedClientHosts []string
@@ -173,6 +181,7 @@ func (s *Server) oauthSettings() oauthSettings {
 		c = s.cfg.OAuth
 	}
 	out := oauthSettings{
+		PersonalGemini:     c.PersonalGemini,
 		Issuer:             strings.TrimRight(strings.TrimSpace(c.Issuer), "/"),
 		Resource:           strings.TrimRight(strings.TrimSpace(c.Resource), "/"),
 		AllowedClientHosts: c.AllowedClientHosts,
