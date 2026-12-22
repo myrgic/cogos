@@ -213,6 +213,9 @@ type StageBackend struct {
 	// Wake nudges the seats a post_message names in `to`
 	// (stage_relay_wake.go); nil wakes nobody.
 	Wake StageSeatWaker
+	// Keys is the share-link store revoke_keys plans and revokes through
+	// (mcp_stage_keys.go); nil revokes nothing.
+	Keys StageKeyStore
 	Now  func() time.Time
 }
 

@@ -2372,9 +2372,29 @@
       "raw": "path"
     },
     {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "primitive": "os.MkdirTemp",
+      "func": "(CLIReviewer).newReviewDirs",
+      "pattern": "{rc.Workdir}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:reviewshadow",
+      "raw": "c.Workdir"
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "primitive": "os.WriteFile",
+      "func": "(CLIReviewer).runCanary",
+      "pattern": "{d.work}/canary.txt",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:reviewshadow",
+      "raw": "path"
+    },
+    {
       "file": "internal/reviewshadow/store.go",
       "primitive": "os.CreateTemp",
-      "func": "WriteShadow",
+      "func": "writeStoreFile",
       "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e",
       "category": "dynamic",
       "resolved": false,
@@ -2384,7 +2404,7 @@
     {
       "file": "internal/reviewshadow/store.go",
       "primitive": "os.MkdirAll",
-      "func": "WriteShadow",
+      "func": "writeStoreFile",
       "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e",
       "category": "dynamic",
       "resolved": false,
@@ -2394,8 +2414,8 @@
     {
       "file": "internal/reviewshadow/store.go",
       "primitive": "os.Rename",
-      "func": "WriteShadow",
-      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e/{r.Head}.\u003ccall:string\u003e.json",
+      "func": "writeStoreFile",
+      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e/\u003ccall:NormalizeHead\u003e.comparison.json",
       "category": "dynamic",
       "resolved": false,
       "subsystem": "internal:reviewshadow",
@@ -3013,11 +3033,11 @@
     }
   ],
   "summary": {
-    "total": 301,
+    "total": 303,
     "cog": 126,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 112,
+    "unanchored": 114,
     "dynamic": 49,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 14,
@@ -3025,11 +3045,11 @@
       "os.Create": 6,
       "os.CreateTemp": 14,
       "os.MkdirAll": 94,
-      "os.MkdirTemp": 3,
+      "os.MkdirTemp": 4,
       "os.OpenFile": 37,
       "os.Rename": 46,
       "os.Symlink": 1,
-      "os.WriteFile": 70,
+      "os.WriteFile": 71,
       "sql.Open(sqlite3)": 9
     }
   },
@@ -3704,6 +3724,14 @@
       "subsystem": "provider:vaultitem",
       "raw": "exec.CommandContext(ctx, \"python3\", script, \"get\", item)",
       "dir": "{root}",
+      "dir_known": true
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "func": "(CLIReviewer).runOnce",
+      "subsystem": "internal:reviewshadow",
+      "raw": "exec.CommandContext(ctx, c.Command[0], args...)",
+      "dir": "{d.work}",
       "dir_known": true
     },
     {

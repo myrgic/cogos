@@ -65,8 +65,14 @@ jobs:
       - name: Install ripgrep
         run: timeout 120 sudo apt-get install -y ripgrep
 
+      # go test's default per-package limit is 10 minutes. On hosted
+      # runners internal/engine takes about 410-440 s on a fast runner and
+      # 520-590 s on a slow one, for the same code, so a slow runner can
+      # pass the 600 s limit with no test failing (main at 9db31a9). 20
+      # minutes keeps the guard against a real hang. Splitting the engine
+      # package is the lasting fix.
       - name: Unit tests
-        run: go test -tags fts5 -race -count=1 ./...
+        run: go test -tags fts5 -race -count=1 -timeout 20m ./...
 
       # Root `./...` only expands the root module's own packages (verified:
       # `go list ./...` from repo root returns 35 packages, none under

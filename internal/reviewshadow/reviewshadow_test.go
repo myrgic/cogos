@@ -78,6 +78,7 @@ func TestValidateRefusesMalformed(t *testing.T) {
 		"no runner":        func(r *Record) { r.Runner = "" },
 		"blank runner":     func(r *Record) { r.Runner = "  " },
 		"no scope":         func(r *Record) { r.Scope = "" },
+		"blank scope":      func(r *Record) { r.Scope = " \t\n" },
 		"no time":          func(r *Record) { r.At = time.Time{} },
 		"unnamed reviewer": func(r *Record) { r.Model = " " },
 		"nil evidence":     func(r *Record) { r.Evidence = nil },
@@ -676,11 +677,28 @@ func TestWorkflowRefusesLiveDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutants := map[string]string{
-		"live status":        strings.Replace(string(src), `status  = "prototype"`, `status  = "live"`, 1),
-		"github delivery":    strings.Replace(string(src), `deliver "local" {`, `deliver "github" {`, 1),
-		"live store":         strings.Replace(string(src), `path = ".cog/reviews-shadow"`, `path = ".cog/reviews"`, 1),
-		"unknown attr":       strings.Replace(string(src), `version = 1`, "version = 1\n  required = true", 1),
-		"bad needs":          strings.Replace(string(src), `needs = ["mechanical",`, `needs = ["later",`, 1),
+		"live status":       strings.Replace(string(src), `status  = "prototype"`, `status  = "live"`, 1),
+		"github delivery":   strings.Replace(string(src), `deliver "local" {`, `deliver "github" {`, 1),
+		"live store":        strings.Replace(string(src), `path = ".cog/reviews-shadow"`, `path = ".cog/reviews"`, 1),
+		"unknown attr":      strings.Replace(string(src), `version = 1`, "version = 1\n  required = true", 1),
+		"bad needs":         strings.Replace(string(src), `needs = ["mechanical",`, `needs = ["later",`, 1),
+		"duplicate needs":   strings.Replace(string(src), `needs = ["mechanical", "gates", "blind_a", "blind_b"]`, `needs = ["mechanical", "gates", "blind_a", "blind_b", "blind_a"]`, 1),
+		"one blind twice":   strings.Replace(string(src), `needs = ["mechanical", "gates", "blind_a", "blind_b"]`, `needs = ["blind_a", "blind_a"]`, 1),
+		"combine no gates":  strings.Replace(string(src), `needs = ["mechanical", "gates", "blind_a", "blind_b"]`, `needs = ["mechanical", "blind_a", "blind_b"]`, 1),
+		"combine no mech":   strings.Replace(string(src), `needs = ["mechanical", "gates", "blind_a", "blind_b"]`, `needs = ["gates", "blind_a", "blind_b"]`, 1),
+		"combine one blind": strings.Replace(string(src), `needs = ["mechanical", "gates", "blind_a", "blind_b"]`, `needs = ["mechanical", "gates", "blind_a"]`, 1),
+		// The reviewer's probe: drop both checks and the combine's need of
+		// them, and the workflow could approve with no CI at all.
+		"no checks": strings.Replace(strings.Replace(strings.Replace(string(src),
+			"  step \"mechanical\" {\n    uses = \"review/mechanical\"\n  }\n", "", 1),
+			"  step \"gates\" {\n    uses     = \"review/gates\"\n    baseline = true\n  }\n", "", 1),
+			`needs = ["mechanical", "gates", "blind_a", "blind_b"]`, `needs = ["blind_a", "blind_b"]`, 1),
+		"no gates": strings.Replace(strings.Replace(string(src),
+			"  step \"gates\" {\n    uses     = \"review/gates\"\n    baseline = true\n  }\n", "", 1),
+			`needs = ["mechanical", "gates", "blind_a", "blind_b"]`, `needs = ["mechanical", "blind_a", "blind_b"]`, 1),
+		"two gates": strings.Replace(string(src),
+			"  step \"gates\" {\n    uses     = \"review/gates\"\n    baseline = true\n  }\n",
+			"  step \"gates\" {\n    uses     = \"review/gates\"\n    baseline = true\n  }\n  step \"gates2\" {\n    uses     = \"review/gates\"\n  }\n", 1),
 		"string version":     strings.Replace(string(src), `version = 1`, `version = "1"`, 1),
 		"when without needs": strings.Replace(string(src), "    needs    = [\"combine\"]\n", "", 1),
 		"when names other":   strings.Replace(string(src), `when     = "combine.flagged"`, `when     = "mechanical.flagged"`, 1),
@@ -727,10 +745,21 @@ func TestWorkflowRefusesLiveDelivery(t *testing.T) {
 }
 
 // TestNothingImportsReviewShadow keeps the prototype out of every live path:
-// no other package may import it, and no GitHub workflow may name it.
+// the only package that may import it is its runner, the only package that
+// may import the runner is the cog-review-shadow tool, and no GitHub
+// workflow may name any of them.
 func TestNothingImportsReviewShadow(t *testing.T) {
 	root := repoRoot(t)
-	const self = "github.com/myrgic/cogos/internal/reviewshadow"
+	const (
+		self       = "github.com/myrgic/cogos/internal/reviewshadow"
+		runnerPkg  = self + "/runner"
+		runnerDir  = "internal/reviewshadow/runner"
+		toolDir    = "cmd/cog-review-shadow"
+		toolName   = "cog-review-shadow"
+		sawRunner  = "runner-imports-prototype"
+		sawToolUse = "tool-imports-runner"
+	)
+	seen := map[string]bool{}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -741,28 +770,45 @@ func TestNothingImportsReviewShadow(t *testing.T) {
 			case ".git", "node_modules", "_legacy", "vendor":
 				return filepath.SkipDir
 			}
-			if p == filepath.Join(root, "internal", "reviewshadow") {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		if !strings.HasSuffix(p, ".go") {
 			return nil
 		}
+		rel, err := filepath.Rel(root, filepath.Dir(p))
+		if err != nil {
+			return err
+		}
+		dir := filepath.ToSlash(rel)
 		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
 		if err != nil {
 			t.Errorf("%s: cannot parse, so cannot prove it does not import the prototype: %v", p, err)
 			return nil
 		}
 		for _, im := range f.Imports {
-			if strings.Trim(im.Path.Value, `"`) == self {
-				t.Errorf("%s imports the shadow-only prototype", p)
+			switch strings.Trim(im.Path.Value, `"`) {
+			case self:
+				if dir != runnerDir {
+					t.Errorf("%s imports the shadow-only prototype; only %s may", p, runnerDir)
+				}
+				seen[sawRunner] = true
+			case runnerPkg:
+				if dir != toolDir {
+					t.Errorf("%s imports the shadow-only runner; only %s may", p, toolDir)
+				}
+				seen[sawToolUse] = true
 			}
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The walk must have reached the allowed importers, or it proved nothing.
+	for _, k := range []string{sawRunner, sawToolUse} {
+		if !seen[k] {
+			t.Errorf("walk never saw the %s case; the guard is not looking where it should", k)
+		}
 	}
 	wf, _ := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
 	if len(wf) == 0 {
@@ -774,8 +820,176 @@ func TestNothingImportsReviewShadow(t *testing.T) {
 			t.Errorf("%s: %v", p, err)
 			continue
 		}
-		if strings.Contains(string(b), "reviewshadow") || strings.Contains(string(b), "reviews-shadow") {
-			t.Errorf("%s names the shadow-only prototype", p)
+		for _, name := range []string{"reviewshadow", "reviews-shadow", toolName} {
+			if strings.Contains(string(b), name) {
+				t.Errorf("%s names the shadow-only prototype (%s)", p, name)
+			}
+		}
+	}
+}
+
+// latestCheck must skip a check that is not completed even when everything
+// else about it (name, app, head, a success conclusion, a completion time)
+// says it is the gate's: removing the Status guard lets it approve.
+func TestLatestCheckRequiresCompletedStatus(t *testing.T) {
+	at := now.Add(-10 * time.Minute)
+	appr := review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))
+	running := check("success", headA, at)
+	running.Status = "in_progress"
+	if r := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{running}, Reviews: []Review{appr}, Model: model})); r.Verdict == Approve || r.Provenance != Unreviewed {
+		t.Fatalf("an in-progress check approved: %s/%s", r.Verdict, r.Provenance)
+	}
+	// A newer in-progress success must not displace a completed failure.
+	fail := check("failure", headA, at)
+	running.CompletedAt = at.Add(time.Minute)
+	r := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{fail, running},
+		Reviews: []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))}, Model: model}))
+	if r.Verdict != RequestChanges {
+		t.Fatalf("an in-progress check displaced the completed one: %s", r.Verdict)
+	}
+	if _, ok := latestCheck([]CheckRun{running}, headA); ok {
+		t.Fatal("latestCheck picked an in-progress check")
+	}
+}
+
+// Two tied newest reviews with the same state and marker verdict but
+// different marker heads are no settled latest review, in either order.
+func TestLatestReviewTieComparesMarkerHead(t *testing.T) {
+	at := now.Add(-10 * time.Minute)
+	onA := review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))
+	onB := review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headB))
+	for name, rs := range map[string][]Review{"A,B": {onA, onB}, "B,A": {onB, onA}} {
+		if _, ok := latestReview(rs, headA); ok {
+			t.Errorf("%s: a tie with different marker heads settled", name)
+		}
+		r := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("success", headA, at)}, Reviews: rs, Model: model}))
+		if r.Verdict != Comment || r.Provenance != Unreviewed {
+			t.Errorf("%s: got %s/%s", name, r.Verdict, r.Provenance)
+		}
+	}
+	// Marker heads that differ only in case are the same head.
+	upper := review("APPROVED", headA, CogReviewAuthor, at, marker("approve", strings.ToUpper(headA)))
+	if _, ok := latestReview([]Review{onA, upper}, headA); !ok {
+		t.Fatal("control: a tie whose marker heads normalize equal did not settle")
+	}
+}
+
+// A record that names a known source and reviewer provenance but does not
+// validate must not count: removing Compare's Validate guard makes this pair
+// agree.
+func TestCompareRequiresValidRecords(t *testing.T) {
+	at := now.Add(-10 * time.Minute)
+	ghDenial := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("failure", headA, at)},
+		Reviews: []Review{review("CHANGES_REQUESTED", headA, CogReviewAuthor, at, marker("request_changes", headA))}, Model: model}))
+	for name, mut := range map[string]func(*Record){
+		"live status":  func(r *Record) { r.Status = "live" },
+		"no model":     func(r *Record) { r.Model = "" },
+		"blank scope":  func(r *Record) { r.Scope = "  " },
+		"nil evidence": func(r *Record) { r.Evidence = nil },
+	} {
+		bad := localRecord()
+		bad.Verdict = RequestChanges
+		mut(&bad)
+		if bad.Validate() == nil || bad.Provenance != FromReviewer || !sources[bad.Source] {
+			t.Fatalf("%s: fixture must fail Validate alone", name)
+		}
+		c := Compare(headA, []Record{bad, ghDenial}, time.Hour, now)
+		if c.Agree || c.Reason == "" || len(c.Ignored) != 1 || len(c.Results) != 1 {
+			t.Errorf("%s: an invalid record took part: %+v", name, c)
+		}
+	}
+}
+
+// Once two reviewed sources exist, an unreviewed or mechanical record beside
+// them takes no part: it neither breaks their agreement nor its head check.
+func TestCompareIgnoresNonReviewerRecords(t *testing.T) {
+	at := now.Add(-10 * time.Minute)
+	gh := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("success", headA, at)},
+		Reviews: []Review{review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))}, Model: model}))
+	unreviewed := FromGitHub(complete(GitHubInput{Head: headA, Model: model}))
+	mech := localRecord()
+	mech.Provenance, mech.Model, mech.Reviewers = FromMechanical, "", nil
+	elsewhere := FromGitHub(complete(GitHubInput{Head: headB, Model: model}))
+	c := Compare(headA, []Record{localRecord(), gh, unreviewed, mech, elsewhere}, time.Hour, now)
+	if !c.Agree || c.Reason != "" || len(c.Results) != 2 || len(c.Ignored) != 3 {
+		t.Fatalf("non-reviewer records took part: %+v", c)
+	}
+	for _, r := range c.Ignored {
+		if r.Provenance == FromReviewer {
+			t.Fatalf("a reviewer record was ignored: %+v", r)
+		}
+	}
+	denial := localRecord()
+	denial.Verdict = RequestChanges
+	if c := Compare(headA, []Record{denial, gh, unreviewed}, time.Hour, now); c.Agree {
+		t.Fatal("control: a reviewed disagreement agreed")
+	}
+}
+
+func TestWriteComparison(t *testing.T) {
+	root := t.TempDir()
+	at := now.Add(-10 * time.Minute)
+	gh := FromGitHub(complete(GitHubInput{Head: headA, CheckRuns: []CheckRun{check("success", headA, at)},
+		Reviews: []Review{review("APPROVED", headA, CogReviewAuthor, at, marker("approve", headA))}, Model: model}))
+	c := Compare(headA, []Record{localRecord(), gh}, time.Hour, now)
+	path, err := WriteComparison(root, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(root, ".cog", "reviews-shadow", headA+".comparison.json"); path != want {
+		t.Fatalf("wrote %s, want %s", path, want)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Comparison
+	if err := json.Unmarshal(raw, &back); err != nil || !back.Agree || back.Head != headA || len(back.Results) != 2 {
+		t.Fatalf("read back %+v (%v)", back, err)
+	}
+	for name, mut := range map[string]func(*Comparison){
+		"live status":       func(c *Comparison) { c.Status = "live" },
+		"schema":            func(c *Comparison) { c.Schema = "x" },
+		"short head":        func(c *Comparison) { c.Head = "abc" },
+		"no time":           func(c *Comparison) { c.At = time.Time{} },
+		"nil results":       func(c *Comparison) { c.Results = nil },
+		"agree alone":       func(c *Comparison) { c.Results = c.Results[:1] },
+		"agree with reason": func(c *Comparison) { c.Reason = "x" },
+	} {
+		x := c
+		x.Results = append([]Result{}, c.Results...)
+		mut(&x)
+		if _, err := WriteComparison(t.TempDir(), x); err == nil {
+			t.Errorf("%s: written", name)
+		}
+	}
+	entries, _ := os.ReadDir(filepath.Join(root, ".cog", "reviews-shadow"))
+	if len(entries) != 1 {
+		t.Fatalf("store holds %d entries, want 1", len(entries))
+	}
+}
+
+func TestWriteComparisonRefusesSymlinks(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".cog"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, ".cog", "reviews-shadow")); err != nil {
+		t.Fatal(err)
+	}
+	c := Compare(headA, nil, time.Hour, now)
+	if _, err := WriteComparison(root, c); err == nil {
+		t.Fatal("wrote through a symlink")
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("%d entries written outside the store", len(entries))
+	}
+}
+
+func TestWriteStoreFileRefusesPaths(t *testing.T) {
+	for _, name := range []string{"", "../x.json", "a/b.json", ".hidden", "."} {
+		if _, err := writeStoreFile(t.TempDir(), name, []byte("{}")); err == nil {
+			t.Errorf("%q: written", name)
 		}
 	}
 }
