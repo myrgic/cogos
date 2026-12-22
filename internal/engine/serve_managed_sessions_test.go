@@ -290,7 +290,7 @@ func TestManagedSessionHTTP_Validation(t *testing.T) {
 	}
 }
 
-func TestManagedSessionHTTP_WritesNeedGrant(t *testing.T) {
+func TestManagedSessionHTTP_NeedsGrant(t *testing.T) {
 	srv := newTestServer(t)
 	srv.cfg.WriteRouteGrantAuthDisabled = false
 	ts := httptest.NewServer(srv.Handler())
@@ -298,8 +298,12 @@ func TestManagedSessionHTTP_WritesNeedGrant(t *testing.T) {
 	if code := msDo(t, ts, "POST", "/v1/managed-sessions", map[string]any{}, nil); code != http.StatusUnauthorized {
 		t.Fatalf("ungranted create = %d, want 401", code)
 	}
-	if code := msDo(t, ts, "GET", "/v1/managed-sessions", nil, nil); code != http.StatusOK {
-		t.Fatalf("list = %d, want 200", code)
+	if code := msDo(t, ts, "GET", "/v1/managed-sessions", nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("ungranted list = %d, want 401", code)
+	}
+	tok := mintScopedTestGrant(t, srv, "sessions", ScopeManagedSessions)
+	if code := g0Do(t, ts, tok, "GET", "/v1/managed-sessions", nil, nil); code != http.StatusOK {
+		t.Fatalf("granted list = %d, want 200", code)
 	}
 }
 
