@@ -504,7 +504,7 @@ func requiredScopeForRequest(r *http.Request) string {
 	// append this grant made, so gating only the POST would let an
 	// unrelated caller read any bucket's content back once another grant
 	// has written it.
-	if path == "/v1/ledger/append" || path == "/v1/ledger/entry" {
+	if path == "/v1/ledger/append" || path == "/v1/ledger/entry" || path == "/v1/ledger/entries" {
 		return ScopeLedgerAppend
 	}
 
@@ -988,7 +988,7 @@ func isGrantExemptRequest(r *http.Request) bool {
 	// scope check never ran, so any unauthenticated caller could read back
 	// another grant's appended content (source_uri, room_id, content,
 	// metadata) -- exactly what gating both methods was meant to prevent.
-	if r.URL.Path == "/v1/ledger/entry" {
+	if r.URL.Path == "/v1/ledger/entry" || r.URL.Path == "/v1/ledger/entries" {
 		return false
 	}
 	// The ledger query and the content-addressed store reads are gated on GET
@@ -1036,7 +1036,7 @@ func isIdentityRoutePath(path string) bool {
 }
 
 // ledgerQueryPath is GET /v1/ledger, the kernel-wide event query (serve.go).
-// Exact match: /v1/ledger/append and /v1/ledger/entry have their own scope.
+// Exact match: /v1/ledger/append, /entry and /entries have their own scope.
 const ledgerQueryPath = "/v1/ledger"
 
 // conversationReadPath is GET /v1/conversation: full untruncated chat turns,
