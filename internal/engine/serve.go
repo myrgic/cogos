@@ -84,6 +84,7 @@ type Server struct {
 	// Stage UI listener (serve_stage_ui.go); nil unless stage_ui.addr is set.
 	stageUIMu    sync.Mutex
 	stageUISrv   *http.Server
+	stageRelay   stageRelay
 	stageUIGuard *stageGuard
 	stageUIAddr  string
 	// stageUIOwned is the running listener's reloadable owned-prefix list and
@@ -516,6 +517,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.registerRunRoutes(mux)
 	s.registerRoomRoutes(mux)
 	s.registerStageUIRoutes(mux)
+	s.registerStageRelayRoutes(mux)
 	s.registerStageAppShellRoutes()
 	s.registerStageBoardJSONRoutes()
 	s.registerStageOwnershipRoutes(mux)
@@ -789,6 +791,7 @@ func (s *Server) Start() error {
 func (s *Server) Serve(ln net.Listener) error {
 	s.startBackground()
 	s.startStageUI()
+	s.startStageRelay()
 	return s.srv.Serve(ln)
 }
 
@@ -805,6 +808,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.stopBackground()
 	s.stopStageUI()
+	s.stopStageRelay()
 	// The front turner holds managed sessions: stop its room loops (no
 	// listener can queue a turn any more) before the driver closes them.
 	s.closeStageFrontTurner()

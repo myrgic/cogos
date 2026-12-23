@@ -330,6 +330,11 @@ type Config struct {
 	// (`stage_ui_listeners:`, serve_stage_ui_listeners.go). Empty (the
 	// default) means only the primary StageUI listener, exactly as before.
 	StageUIListeners []StageUIListenerConfig
+
+	// StageRelay is the opt-in relay to another node's Stage connector
+	// (`stage_relay:`, serve_stage_relay.go). Zero value means no listener.
+	StageRelay StageRelayConfig
+
 	// UIRoots is the optional `ui.roots:` list of artifact directories
 	// (serve_ui_artifacts.go). Empty means the single root $WORKSPACE/ui.
 	UIRoots []UIRootConfig
@@ -445,6 +450,9 @@ type kernelConfigSection struct {
 	// Held as a raw node and decoded entry by entry, so a malformed entry is
 	// refused alone instead of making LoadConfig drop the whole file.
 	StageUIListeners yaml.Node `yaml:"stage_ui_listeners"`
+
+	// StageRelay is the optional `stage_relay:` block (serve_stage_relay.go).
+	StageRelay *StageRelayConfig `yaml:"stage_relay"`
 
 	// UI is the optional `ui:` block (serve_ui_artifacts.go).
 	UI *uiConfigSection `yaml:"ui"`
@@ -647,6 +655,9 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	}
 	applyStageUISection(cfg, s.StageUI)
 	applyStageUIListenersSection(cfg, s.StageUIListeners)
+	if s.StageRelay != nil {
+		cfg.StageRelay = *s.StageRelay
+	}
 	applyUISection(cfg, s.UI)
 	applyOAuthSection(cfg, s.OAuth)
 	applyApprovalSection(cfg, s.Approval)
