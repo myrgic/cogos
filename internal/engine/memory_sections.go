@@ -262,7 +262,7 @@ func readCogDocContentV3(cogRoot, path string) (string, error) {
 	if perr != nil {
 		return "", perr
 	}
-	data, err := readGuardedContent(cogRoot, fullPath, false) // no secrets, no ledger-class (cogdoc_read_guard.go)
+	data, err := readGuardedContent(cogRoot, fullPath, contentReadAuth{}) // no secrets, ledger or blocks (cogdoc_read_guard.go)
 	if err != nil {
 		return "", contentReadPathError(err, path)
 	}

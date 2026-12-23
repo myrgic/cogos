@@ -65,9 +65,48 @@ var homeLayoutSecrets = []string{
 	"project/deploy.p12",
 	"project/store.kdbx",
 	"project/tls/server.key",
-	"project/ſecrets/note.md", // U+017F folds to "s"
-	"project/vauLT/note.md",
-	"project/vault./note.md", // a trailing dot Windows drops
+	".config/ſecrets/note.md", // U+017F folds to "s"
+	".cog/vauLT/note.md",
+	".local/vault./note.md", // a trailing dot Windows drops
+	// Deny-list additions: anywhere in a workspace.
+	".git/config",
+	"project/.git/config",
+	".mcp.json",
+	".claude/settings.local.json",
+	"project/.envrc",
+	"project/terraform.tfstate",
+	"project/terraform.tfstate.backup",
+	"project/svc/api_key",
+	".cog/config/mail-relay.yaml",
+	".cog/config/slack-relay.yaml",
+	".cog/config/discord/server.yaml",
+	".cog/config/slack/tokens.json",
+	// Deny-list additions: a home-rooted workspace's dotfiles.
+	".vault-token",
+	".cache/huggingface/token",
+	".codex/auth.json",
+	".gemini/oauth_creds.json",
+	".hermes/profiles/default/config.yaml",
+	".terraform.d/credentials.tfrc.json",
+	".cargo/credentials.toml",
+	".config/rclone/rclone.conf",
+	".config/github-copilot/apps.json",
+	".config/gh/hosts.yaml",
+	".claude.json",
+	".bash_history",
+	".zsh_history",
+	".local/share/fish/fish_history",
+	".python_history",
+	".s3cfg",
+	".boto",
+	".oci/config",
+	".kube/config-prod",
+	".mozilla/firefox/abc.default/logins.json",
+	".mozilla/firefox/abc.default/key4.db",
+	".local/share/keyrings/login.keyring",
+	".config/app/credentials/db.yaml",
+	"project/tls/private.pem",
+	"project/tls/server-key.pem",
 }
 
 // newHomeLayoutWorkspace builds a workspace whose root stands in for the home
@@ -119,29 +158,29 @@ func TestContentPathClass_GenericSecretsAndFolding(t *testing.T) {
 		}
 	}
 	for rel, want := range map[string]contentClass{
-		".cog/ledger/sess-a/events.jsonl":  contentLedger,
-		".cog/run/turns/t1.json":           contentLedger,
-		".cog/RUN/turns/t1.json":           contentLedger,
-		".cog/mem/run/x.cog.md":            contentOrdinary,
-		".ssh/id_ed25519.pub":              contentSecret, // under .ssh
-		"docs/id_ed25519.pub":              contentOrdinary,
-		"docs/auth.md":                     contentOrdinary, // auth.* only under .cog/config
-		".cog/config/auth.yaml":            contentSecret,
-		".cog/config/discord/server.yaml":  contentOrdinary,
-		".cog/config/kernel.yaml":          contentOrdinary,
-		"docs/kube/config":                 contentOrdinary,
-		"src/main.go":                      contentOrdinary,
-		"project/\u212Aeys.md":             contentOrdinary, // Kelvin sign folds to "keys.md": not a rule
-		".cog/\u212Aeys/private.pem":       contentSecret,
-		".cog/vau\u0131t/x":                contentOrdinary, // "vauit" is not "vault"
-		"project/cred\u0131ntials/x":       contentOrdinary,
-		"project/credent\u0131als/x":       contentSecret, // dotless i upcases to I
-		"project/CREDENTIALS":              contentSecret,
-		"project/.ENV":                     contentSecret,
-		"project/Node-Root-Grant":          contentSecret,
-		"project/node-root-grant. ":        contentSecret,
-		".cog/config/Discord/AUTH.yaml":    contentSecret,
-		".cog/config/discord/ToKen-bot.md": contentSecret,
+		".cog/ledger/sess-a/events.jsonl": contentLedger,
+		".cog/run/turns/t1.json":          contentLedger,
+		".cog/RUN/turns/t1.json":          contentLedger,
+		".cog/mem/run/x.cog.md":           contentOrdinary,
+		".ssh/id_ed25519.pub":             contentSecret, // under .ssh
+		"docs/id_ed25519.pub":             contentOrdinary,
+		"docs/auth.md":                    contentOrdinary, // auth.* only under .cog/config
+		".cog/config/auth.yaml":           contentSecret,
+		".cog/config/discord/server.yaml": contentSecret,
+		".cog/config/kernel.yaml":         contentOrdinary,
+		"docs/kube/config":                contentOrdinary,
+		"src/main.go":                     contentOrdinary,
+		"project/\u212Aeys.md":            contentOrdinary, // Kelvin sign folds to "keys.md": not a rule
+		".cog/\u212Aeys/private.pem":      contentSecret,
+		".cog/vau\u0131t/x":               contentOrdinary, // "vauit" is not "vault"
+		"project/cred\u0131ntials/x":      contentOrdinary,
+		".config/credent\u0131als/x":      contentSecret, // dotless i upcases to I
+		"project/CREDENTIALS":             contentSecret,
+		"project/.ENV":                    contentSecret,
+		"project/Node-Root-Grant":         contentSecret,
+		"project/node-root-grant. ":       contentSecret,
+		".cog/config/Discord/AUTH.yaml":   contentSecret,
+		".cog/config/discord/ToKen.json":  contentSecret,
 	} {
 		if got := contentPathClass(rel, false); got != want {
 			t.Errorf("%s: class %v, want %v", rel, got, want)
@@ -248,7 +287,7 @@ func TestToolGrepFiles_FiltersSecretsOnBothPaths(t *testing.T) {
 			}
 		}
 		// Secret and ledger search roots are refused outright.
-		for _, p := range []string{".cog/vault", ".ssh", ".aws", ".cog/keys", ".cog/ledger", ".cog/run", ".cog/vault/node-root-grant", "project/ſecrets"} {
+		for _, p := range []string{".cog/vault", ".ssh", ".aws", ".cog/keys", ".cog/ledger", ".cog/run", ".cog/vault/node-root-grant", ".config/ſecrets", ".cog/blobs"} {
 			text := toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite), grepFilesInput{Pattern: ".", Path: p, Res: "full"}))
 			if !strings.Contains(text, "search refused") || strings.Contains(text, guardSecretMarker) || strings.Contains(text, guardLedgerMarker) {
 				t.Errorf("noRG=%v search root %s: %q, want a refusal", noRG, p, text)
@@ -431,7 +470,7 @@ func TestContentReads_SymlinkSwapRaceNeverLeaks(t *testing.T) {
 	var leaks atomic.Int64
 	for i := 0; i < tries; i++ {
 		for _, p := range []string{link, filepath.Join(dirLink, "node-root-grant.md")} {
-			if data, err := readGuardedContent(root, p, true); err == nil && strings.Contains(string(data), guardSecretMarker) {
+			if data, err := readGuardedContent(root, p, contentReadAuth{Ledger: true}); err == nil && strings.Contains(string(data), guardSecretMarker) {
 				leaks.Add(1)
 			}
 		}
@@ -513,7 +552,7 @@ func TestContentReads_ExternalMemLinkRefused(t *testing.T) {
 	ext := t.TempDir()
 	writeProbeFile(t, filepath.Join(ext, "semantic", "n.cog.md"), "external note")
 	mustSymlink(t, ext, filepath.Join(root, ".cog", "mem"))
-	if _, err := readGuardedContent(root, filepath.Join(root, ".cog", "mem", "semantic", "n.cog.md"), true); !errors.Is(err, errContentReadRefused) {
+	if _, err := readGuardedContent(root, filepath.Join(root, ".cog", "mem", "semantic", "n.cog.md"), contentReadAuth{Ledger: true}); !errors.Is(err, errContentReadRefused) {
 		t.Fatalf("external .cog/mem: err %v, want the refusal", err)
 	}
 }
@@ -564,7 +603,7 @@ func TestBlockGet_RefusesNonHexHash(t *testing.T) {
 func TestOpenGuardedContent_MissingIsNotExist(t *testing.T) {
 	t.Parallel()
 	root := makeWorkspace(t)
-	_, err := openGuardedContent(root, filepath.Join(root, ".cog", "mem", "semantic", "nope.md"), false)
+	_, err := openGuardedContent(root, filepath.Join(root, ".cog", "mem", "semantic", "nope.md"), contentReadAuth{})
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("err = %v, want not-exist", err)
 	}

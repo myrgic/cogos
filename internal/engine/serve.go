@@ -1157,7 +1157,7 @@ func (s *Server) handleCogDocRead(w http.ResponseWriter, r *http.Request) {
 	// bytes live outside every registered workspace, and ledger-class content
 	// without ledger:read are refused, judged on the file as opened
 	// (cogdoc_read_guard.go).
-	content, readErr := readGuardedContent(s.cfg.WorkspaceRoot, res.Path, s.httpLedgerReadAuthorized(r))
+	content, readErr := readGuardedContent(s.cfg.WorkspaceRoot, res.Path, s.httpContentReadAuth(r))
 	if msg, refused := contentReadRefusal(readErr); refused {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)

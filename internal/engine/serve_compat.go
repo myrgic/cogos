@@ -972,7 +972,7 @@ func (s *Server) handleMemoryRead(w http.ResponseWriter, r *http.Request) {
 	// The containment check above is lexical; a symlink under .cog/mem/ can
 	// still point at a vault or at ledger-class content. Same refusal as
 	// GET /v1/cogdoc/read, judged on the file as opened.
-	content, err := readGuardedContent(s.cfg.WorkspaceRoot, cleanPath, s.httpLedgerReadAuthorized(r))
+	content, err := readGuardedContent(s.cfg.WorkspaceRoot, cleanPath, s.httpContentReadAuth(r))
 	if msg, refused := contentReadRefusal(err); refused {
 		http.Error(w, msg, http.StatusForbidden)
 		return

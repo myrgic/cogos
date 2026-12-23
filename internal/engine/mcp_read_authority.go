@@ -1,6 +1,9 @@
 // mcp_read_authority.go — what an MCP tool call may read beyond the path
-// rules: ledger-class content (.cog/ledger, .cog/run) needs ledger:read, the
-// scope GET /v1/ledger, /v1/uri/resolve and /v1/tool-calls take.
+// rules: ledger-class content (.cog/ledger, .cog/run, and the tools that
+// return the ledger, events, tool calls, conversations, run logs and traces)
+// needs ledger:read, the scope GET /v1/ledger, /v1/uri/resolve and
+// /v1/tool-calls take; the block store (.cog/blobs, and the asset listing)
+// needs blocks:read, the scope GET /v1/blobs, /v1/blocks and /v1/assets take.
 //
 // /mcp takes a write-scoped grant (serve_grant_auth.go), and the SDK hands a
 // tool handler the HTTP headers of the request that carried the call
@@ -23,6 +26,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -52,9 +56,11 @@ func stampMCPCallerScopes(r *http.Request) *http.Request {
 	return r2
 }
 
-// mcpLedgerReadAuthorized reports whether this tool call may read
-// ledger-class content.
-func (m *MCPServer) mcpLedgerReadAuthorized(_ context.Context, req *mcp.CallToolRequest) bool {
+// mcpCallerHasScope reports whether this tool call carries scope: the
+// stdio operator and a gate turned off carry every scope; an in-process or
+// unstamped call carries none; otherwise the verified grant's own scopes
+// (node-root carries every scope).
+func (m *MCPServer) mcpCallerHasScope(req *mcp.CallToolRequest, scope string) bool {
 	if m == nil {
 		return false
 	}
@@ -70,24 +76,73 @@ func (m *MCPServer) mcpLedgerReadAuthorized(_ context.Context, req *mcp.CallTool
 	}
 	if m.cfg != nil && m.cfg.WriteRouteGrantAuthDisabled {
 		// The operator turned the grant gate off: the HTTP routes that need
-		// ledger:read answer everyone, so the tools do too.
+		// these scopes answer everyone, so the tools do too.
 		return true
 	}
 	for _, s := range strings.Fields(stamp) {
-		if s == ScopeLedgerRead || s == nodeRootScope {
+		if s == scope || s == nodeRootScope {
 			return true
 		}
 	}
 	return false
 }
 
-// httpLedgerReadAuthorized is the same question for an HTTP handler: the
-// presented grant carries ledger:read (node-root carries every scope), or
-// the grant gate is off.
-func (s *Server) httpLedgerReadAuthorized(r *http.Request) bool {
+// mcpLedgerReadAuthorized reports whether this tool call may read
+// ledger-class content: the ledger, events, tool calls, conversations, run
+// logs and traces.
+func (m *MCPServer) mcpLedgerReadAuthorized(_ context.Context, req *mcp.CallToolRequest) bool {
+	return m.mcpCallerHasScope(req, ScopeLedgerRead)
+}
+
+// mcpBlocksReadAuthorized reports whether this tool call may read the block
+// store or list what it holds.
+func (m *MCPServer) mcpBlocksReadAuthorized(_ context.Context, req *mcp.CallToolRequest) bool {
+	return m.mcpCallerHasScope(req, ScopeBlocksRead)
+}
+
+// mcpContentReadAuth is what a raw content read in this tool call may reach.
+func (m *MCPServer) mcpContentReadAuth(ctx context.Context, req *mcp.CallToolRequest) contentReadAuth {
+	return contentReadAuth{Ledger: m.mcpLedgerReadAuthorized(ctx, req), Blocks: m.mcpBlocksReadAuthorized(ctx, req)}
+}
+
+// requireToolScope wraps a tool handler so a call whose grant lacks scope is
+// refused before the handler runs. It gates the tools that return the same
+// content an HTTP route gates behind that scope: ledger:read for the ledger,
+// events, tool calls, conversations, the kernel log and the run traces;
+// blocks:read for the asset listing. It is applied where the tool is
+// registered, so a direct call and a cog_tool_invoke dispatch are both
+// gated.
+func requireToolScope[In any](m *MCPServer, tool, scope string, h mcp.ToolHandlerFor[In, any]) mcp.ToolHandlerFor[In, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+		if !m.mcpCallerHasScope(req, scope) {
+			return mcpScopeRefusal(tool, scope)
+		}
+		return h(ctx, req, in)
+	}
+}
+
+// mcpScopeRefusal is the tool text for a call refused for want of scope.
+func mcpScopeRefusal(tool, scope string) (*mcp.CallToolResult, any, error) {
+	return textResult(fmt.Sprintf("%s refused: it returns %s content; the calling grant needs %s", tool, scopeContentKind(scope), scope))
+}
+
+func scopeContentKind(scope string) string {
+	if scope == ScopeBlocksRead {
+		return "block-store"
+	}
+	return "ledger-class"
+}
+
+// httpContentReadAuth is the same question for an HTTP handler: what the
+// presented grant's scopes reach (node-root carries every scope), or
+// everything when the grant gate is off.
+func (s *Server) httpContentReadAuth(r *http.Request) contentReadAuth {
 	if s.grantAuthDisabled() {
-		return true
+		return contentReadAuth{Ledger: true, Blocks: true}
 	}
 	g, ok := grantFromContext(r.Context())
-	return ok && grantHasScope(g, ScopeLedgerRead)
+	return contentReadAuth{
+		Ledger: ok && grantHasScope(g, ScopeLedgerRead),
+		Blocks: ok && grantHasScope(g, ScopeBlocksRead),
+	}
 }

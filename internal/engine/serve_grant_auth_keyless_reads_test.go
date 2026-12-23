@@ -364,7 +364,7 @@ func TestCogdocReadRefused_Rules(t *testing.T) {
 			t.Errorf("%s: class = %v, want %v", rel, got, want)
 		}
 	}
-	if _, err := openGuardedContent(t.TempDir(), "", true); err == nil {
+	if _, err := openGuardedContent(t.TempDir(), "", contentReadAuth{Ledger: true}); err == nil {
 		t.Error("empty path: not refused")
 	}
 }

@@ -394,7 +394,7 @@ Total subprocess sites: 93
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,ppid=,rss=")` | internal/engine/managed_session_procs.go:46 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "python3", cmdArgs...)` | internal/engine/mcp_architecture.go:156 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(player, args...)` | internal/engine/mcp_modality_proxy.go:879 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, rgPath, "--files-with-matches", "--null", "--color=never", "-e", input.Pattern, "--", realSearch)` | internal/engine/mcp_server.go:3396 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, rgPath, "--no-config", "--files-with-matches", "--null", "--color=never", "-e", input.Pattern, "--", realSearch)` | internal/engine/mcp_server.go:3401 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(cogScript, "memory", "search", query)` | internal/engine/memory.go:21 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("lsof", "-ti", fmt.Sprintf(":%d", port))` | internal/engine/node_cmd.go:129 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("ps", "-o", "etime=", "-p", pid)` | internal/engine/node_cmd.go:141 | internal:engine |

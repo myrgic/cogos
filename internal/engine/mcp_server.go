@@ -432,17 +432,17 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_ledger",
 		Description: "Read the hash-chained event ledger. Filter by session_id, event_type (exact or 'prefix.*' wildcard), after_seq (requires session_id), since_timestamp (RFC3339), or limit (default 100, max 1000). Set verify_chain=true to recompute hashes and validate prior_hash links. Fallback: cat .cog/ledger/<session_id>/events.jsonl",
-	}, m.toolReadLedger)
+	}, requireToolScope(m, "cog_read_ledger", ScopeLedgerRead, m.toolReadLedger))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_events",
 		Description: "Query recent kernel events for observability. Returns historical events from the ledger without chain verification (use cog_read_ledger for audit). Filters: session_id, event_type (exact or 'attention.*' wildcard), source ('kernel-v3' / 'mcp-client'), since/until (RFC3339 or duration shorthand like '5m'), limit (default 100, max 1000), order ('desc' newest-first default, 'asc' oldest-first). Fallback: ls .cog/ledger/ && cat .cog/ledger/*/events.jsonl",
-	}, m.toolReadEvents)
+	}, requireToolScope(m, "cog_read_events", ScopeLedgerRead, m.toolReadEvents))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_events",
 		Description: "Tail kernel events as they are appended to the ledger, like 'tail -f'. Blocks until max_events or max_duration reached. Same filters as cog_read_events plus since= for replay before going live. Bounded by max_events (default 100, max 1000) and max_duration (default 60s, max 10m). Fallback: kernel API streaming endpoint /v1/events/stream (local port 6931; needs a grant with ledger:read)",
-	}, m.toolTailEvents)
+	}, requireToolScope(m, "cog_tail_events", ScopeLedgerRead, m.toolTailEvents))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_vitals_window",
@@ -452,12 +452,12 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_assets_list",
 		Description: "List what this node's content-addressed blob store holds, from the asset observatory: one row per content hash with size, content type, whether the payload is present, its verify state (ok, mismatch, unverified, missing) and store drift (no-payload, no-manifest-line, hash-mismatch), plus totals. Read-only; never returns blob bytes. Filters: drift (a kind or 'any'), verify, present ('true'/'false'), limit (default 200). Fallback: GET /v1/assets (local port 6931; needs a grant with blocks:read)",
-	}, m.toolAssetsList)
+	}, requireToolScope(m, "cog_assets_list", ScopeBlocksRead, m.toolAssetsList))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_assets_get",
 		Description: "One asset from the asset observatory by content hash (bare hex or sha256:<hex>): size, content type, refs, presence, verify state and drift on this node. Read-only; never returns blob bytes. Fallback: GET /v1/assets/{hash} (local port 6931; needs a grant with blocks:read)",
-	}, m.toolAssetsGet)
+	}, requireToolScope(m, "cog_assets_get", ScopeBlocksRead, m.toolAssetsGet))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_ingest",
@@ -470,12 +470,12 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_tool_calls",
 		Description: "Query recent tool invocations and their outcomes. Returns call+result pairs from the ledger, filterable by tool_name, status (pending/success/error/rejected/timeout), source, ownership, call_id, or time window. Default limit 100, max 500. Arguments and output are opt-in via include_args/include_output. Fallback: grep '\"type\":\"tool\\.' .cog/ledger/<sid>/events.jsonl",
-	}, withToolObserver(m, "cog_read_tool_calls", m.toolReadToolCalls))
+	}, withToolObserver(m, "cog_read_tool_calls", requireToolScope(m, "cog_read_tool_calls", ScopeLedgerRead, m.toolReadToolCalls)))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_tool_calls",
 		Description: "Tail tool-call events live. Replays recent tool.call / tool.result events (up to max_events, default 50), applying the same filters as cog_read_tool_calls. When Agent N's event bus lands, this will stream new events live; until then it returns a snapshot of the latest matching rows. Fallback: tail -f .cog/ledger/<sid>/events.jsonl | grep '\"type\":\"tool\\.'",
-	}, withToolObserver(m, "cog_tail_tool_calls", m.toolTailToolCalls))
+	}, withToolObserver(m, "cog_tail_tool_calls", requireToolScope(m, "cog_tail_tool_calls", ScopeLedgerRead, m.toolTailToolCalls)))
 
 	// Agent state / loop control — closes Agent F gap #8 per Agent T's design.
 	trackToolDeferred(m, &mcp.Tool{
@@ -501,7 +501,7 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_kernel_log",
 		Description: "Read recent entries from the kernel's own diagnostic log (slog JSON at .cog/run/kernel.log.jsonl). Returns newest-first, optionally filtered by level, substring, and time range. This is the OPERATOR/DEBUG surface — for hash-chained event history use cog_read_ledger (when available); for client metabolites (turn metrics, attention, proprioceptive) use cog_search_traces. Fallback: tail -n 100 .cog/run/kernel.log.jsonl | jq -c .",
-	}, m.toolTailKernelLog)
+	}, requireToolScope(m, "cog_tail_kernel_log", ScopeLedgerRead, m.toolTailKernelLog))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name: "cog_read_conversation",
@@ -510,7 +510,7 @@ func (m *MCPServer) registerTools() {
 			"Backed by the turn.completed ledger event + per-session sidecar (.cog/run/turns/<sid>.jsonl). " +
 			"Use after_turn / before_turn for pagination. Default: current process session, 20 turns, ascending. " +
 			"Fallback (kernel unavailable): jq -c . .cog/run/turns/<sid>.jsonl",
-	}, m.toolReadConversation)
+	}, requireToolScope(m, "cog_read_conversation", ScopeLedgerRead, m.toolReadConversation))
 
 	// Config mutation API (Agent O design — closes Agent F gaps #5 + #19).
 	trackToolDeferred(m, &mcp.Tool{
@@ -531,7 +531,7 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_search_traces",
 		Description: "Search kernel trace JSONL streams in .cog/run/ (attention, proprioceptive, internal_requests). Filter by source, session_id, level, case-insensitive substring, and time range (since/until accept RFC3339 or duration like 5m/1h). Returns unified chronological results with per-source scan diagnostics. Fallback: ls .cog/run/*.jsonl && jq -c . .cog/run/<name>.jsonl | head",
-	}, m.toolSearchTraces)
+	}, requireToolScope(m, "cog_search_traces", ScopeLedgerRead, m.toolSearchTraces))
 
 	// Memory section-index ops (RFC-017 Phase B). Port of the legacy
 	// `cog memory toc` / `cog memory index` verbs from the 2.5.0 monolith
@@ -1426,7 +1426,7 @@ func (m *MCPServer) toolReadCogdoc(ctx context.Context, req *mcp.CallToolRequest
 	}
 	// Same refusal as GET /v1/cogdoc/read (cogdoc_read_guard.go), judged on
 	// the file as opened.
-	data, err := readGuardedContent(m.cfg.WorkspaceRoot, res.Path, m.mcpLedgerReadAuthorized(ctx, req))
+	data, err := readGuardedContent(m.cfg.WorkspaceRoot, res.Path, m.mcpContentReadAuth(ctx, req))
 	if err != nil {
 		return textResult(contentReadDescribe(err))
 	}
@@ -1481,7 +1481,7 @@ func (m *MCPServer) toolPatchFrontmatter(ctx context.Context, req *mcp.CallToolR
 	// Read back the patched frontmatter for the response, through the same
 	// guard as cog_read_cogdoc: the frontmatter is file content.
 	var fm cogdocFrontmatter
-	if data, readErr := readGuardedContent(m.cfg.WorkspaceRoot, result.Path, m.mcpLedgerReadAuthorized(ctx, req)); readErr == nil {
+	if data, readErr := readGuardedContent(m.cfg.WorkspaceRoot, result.Path, m.mcpContentReadAuth(ctx, req)); readErr == nil {
 		fm, _ = parseCogdocFrontmatter(string(data))
 	}
 
@@ -3108,12 +3108,13 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 		return textResult(fmt.Sprintf("invalid path: %v", err))
 	}
 
-	// Workspace jail, secret paths and ledger-class content, judged on the
-	// file as opened (cogdoc_read_guard.go): the bytes must live inside a
-	// registered workspace, outside every vault, key, env and credential
-	// location, and under .cog/ledger or .cog/run only for a caller with
-	// ledger:read. Both res forms read through this one open.
-	f, err := openGuardedContent(workspaceRoot, abs, m.mcpLedgerReadAuthorized(ctx, req))
+	// Workspace jail, secret paths, ledger-class content and the block
+	// store, judged on the file as opened (cogdoc_read_guard.go): the bytes
+	// must live inside a registered workspace, outside every vault, key, env
+	// and credential location, under .cog/ledger or .cog/run only for a
+	// caller with ledger:read and under .cog/blobs only for one with
+	// blocks:read. Both res forms read through this one open.
+	f, err := openGuardedContent(workspaceRoot, abs, m.mcpContentReadAuth(ctx, req))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return textResult(fmt.Sprintf("stat failed: %v", err))
@@ -3300,8 +3301,10 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 	// refused file is skipped silently, so neither its lines nor the fact
 	// that it matched come back: a matched-file list is an oracle on a
 	// token's characters.
-	ledgerRead := m.mcpLedgerReadAuthorized(ctx, req)
-	realSearch, err := guardedSearchRoot(workspaceRoot, absSearch, ledgerRead)
+	// The roots are read once per search (global.yaml), not once per file.
+	auth := m.mcpContentReadAuth(ctx, req)
+	roots := contentReadRoots(workspaceRoot)
+	realSearch, err := guardedSearchRoot(roots, absSearch, auth)
 	if err != nil {
 		if msg, refused := contentReadRefusal(err); refused {
 			return textResult("search refused: " + msg)
@@ -3350,7 +3353,7 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 	// scanFile greps one file read through the guard; it reports true once
 	// the result cap is reached.
 	scanFile := func(p string) bool {
-		f, ferr := openGuardedContent(workspaceRoot, p, ledgerRead)
+		f, ferr := openGuardedContentIn(roots, p, auth)
 		if ferr != nil {
 			return false
 		}
@@ -3393,7 +3396,9 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 		// pattern goes in with -e and the path after --, so a pattern that
 		// starts with a dash (-L, --pre=..., --follow) is a pattern, never a
 		// flag, and cannot move the search path out of its slot.
-		cmd := exec.CommandContext(ctx, rgPath,
+		// --no-config: RIPGREP_CONFIG_PATH in the kernel's environment must
+		// not add flags (--follow, --pre) behind the arguments chosen here.
+		cmd := exec.CommandContext(ctx, rgPath, "--no-config",
 			"--files-with-matches", "--null", "--color=never",
 			"-e", input.Pattern, "--", realSearch)
 		out, _ := cmd.Output() // exit 1 means no match, not an error we care about
@@ -3407,10 +3412,11 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 		}
 	} else {
 		// Pure-Go fallback: walk the tree (WalkDir never follows a directory
-		// symlink), skip refused directories, and read each file through the
-		// guard, which judges where a file symlink actually points.
+		// symlink), skip refused directories and anything that is neither a
+		// regular file nor a symlink (a FIFO would block the open), and read
+		// each file through the guard, which judges where a file symlink
+		// actually points and opens only regular files.
 		slog.Debug("cog_grep_files: rg not found, using Go fallback", "path", realSearch)
-		roots := contentReadRoots(workspaceRoot)
 		err = filepath.WalkDir(realSearch, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if d != nil && d.IsDir() && p != realSearch {
@@ -3419,9 +3425,12 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 				return nil
 			}
 			if d.IsDir() {
-				if p != realSearch && guardedSearchSkipsDir(roots, p, ledgerRead) {
+				if p != realSearch && guardedSearchSkipsDir(roots, p, auth) {
 					return fs.SkipDir
 				}
+				return nil
+			}
+			if t := d.Type(); !t.IsRegular() && t&fs.ModeSymlink == 0 {
 				return nil
 			}
 			if scanFile(p) {
