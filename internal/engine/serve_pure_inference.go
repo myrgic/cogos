@@ -50,6 +50,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -152,10 +153,110 @@ func validateGrantScopeNames(scope []string) error {
 // isPureInferenceRequest reports whether r's only authority is an
 // inference-only grant, as verified by grantAuthMiddleware. A request with no
 // verified grant in its context (gate disabled, or a test calling a handler
-// directly) is not pure: it keeps today's behaviour.
+// directly) is not pure: it keeps today's behaviour. Nor is a request whose
+// grant the middleware marked as a listed seat grant (seat_grant_ids): the
+// kernel's own front seat gets what an inference-only grant had before the
+// rule, on the model routes only.
 func isPureInferenceRequest(r *http.Request) bool {
 	g, ok := grantFromContext(r.Context())
-	return ok && inferenceOnlyGrant(g)
+	return ok && inferenceOnlyGrant(g) && !seatGrantFromContext(r.Context())
+}
+
+// seatGrantContextKey marks a request whose verified grant is an
+// inference-only grant listed in seat_grant_ids. Set only by
+// grantAuthMiddleware, after VerifyAny, on a model route.
+type seatGrantContextKey struct{}
+
+func contextWithSeatGrant(ctx context.Context) context.Context {
+	return context.WithValue(ctx, seatGrantContextKey{}, true)
+}
+
+func seatGrantFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(seatGrantContextKey{}).(bool)
+	return v
+}
+
+// seatGrantListed reports whether grantID is listed in seat_grant_ids. An
+// empty id is never listed. Only the id is compared: the caller has already
+// verified the token that names it.
+func (s *Server) seatGrantListed(grantID string) bool {
+	if grantID == "" || s.cfg == nil {
+		return false
+	}
+	for _, id := range s.cfg.SeatGrantIDs {
+		if id == grantID {
+			return true
+		}
+	}
+	return false
+}
+
+// withVerifiedGrant hands a verified grant down to handlers, marking it as a
+// seat grant when it is inference-only and listed in seat_grant_ids.
+func (s *Server) withVerifiedGrant(ctx context.Context, g *IdentityGrant) context.Context {
+	ctx = contextWithGrant(ctx, g)
+	if inferenceOnlyGrant(g) && s.seatGrantListed(g.GrantID) {
+		ctx = contextWithSeatGrant(ctx)
+	}
+	return ctx
+}
+
+// SeatGrantStatus counts seat_grant_ids for the boot log and /health: how
+// many ids are listed, how many name a live, unexpired grant, and how many
+// of those are inference-only (the only ones a listing changes). Ids and
+// tokens are never returned.
+type SeatGrantStatus struct {
+	Listed        int `json:"listed"`
+	Live          int `json:"live"`
+	InferenceOnly int `json:"inference_only"`
+}
+
+// seatGrantStatus checks every listed id against the live registry. missing
+// holds the listed ids that name no live grant (for the boot warning only:
+// grant ids are not secrets, but /health reports counts alone).
+func (s *Server) seatGrantStatus() (st SeatGrantStatus, missing []string) {
+	if s.cfg == nil {
+		return st, nil
+	}
+	now := time.Now().UTC()
+	for _, id := range s.cfg.SeatGrantIDs {
+		st.Listed++
+		var g *IdentityGrant
+		ok := false
+		if s.identityGrants != nil {
+			g, ok = s.identityGrants.GrantByID(id)
+		}
+		if !ok || g == nil || g.expired(now) {
+			missing = append(missing, id)
+			continue
+		}
+		st.Live++
+		if inferenceOnlyGrant(g) {
+			st.InferenceOnly++
+		}
+	}
+	return st, missing
+}
+
+// warnSeatGrants logs, once at boot, every listed seat grant id that does not
+// name a live grant, and every listed id whose grant is broader than
+// inference-only (the listing then changes nothing). Silent when the list is
+// empty.
+func (s *Server) warnSeatGrants() { s.warnSeatGrantsTo(slog.Default()) }
+
+func (s *Server) warnSeatGrantsTo(log *slog.Logger) {
+	st, missing := s.seatGrantStatus()
+	if st.Listed == 0 {
+		return
+	}
+	for _, id := range missing {
+		log.Warn("seat_grant_ids: listed grant is not live (unknown, revoked, expired, or re-minted under a new id); its seat will be refused off-device models",
+			"grant_id", id)
+	}
+	if n := st.Live - st.InferenceOnly; n > 0 {
+		log.Warn("seat_grant_ids: some listed grants are broader than inference-only; listing them changes nothing", "count", n)
+	}
+	log.Info("seat_grant_ids", "listed", st.Listed, "live", st.Live, "inference_only", st.InferenceOnly)
 }
 
 // dropToolsForPureInference removes every tool from a PureInference request,
