@@ -109,6 +109,49 @@ func TestSeatGrant_DelegateWorkerTurn(t *testing.T) {
 	}
 }
 
+// The model list and the Responses route treat a listed seat like any other
+// caller: GET /v1/models offers the CLI and remote models (the exempt branch
+// of the gate marks the seat too), and POST /v1/responses reaches the CLI.
+func TestSeatGrant_ModelsListAndResponses(t *testing.T) {
+	t.Parallel()
+	srv, cli, _ := seatServer(t)
+	g, tok := mintHermesSeatGrant(t, srv)
+
+	models := func(tok string) map[string]bool {
+		w := sendWithGrant(srv, http.MethodGet, "/v1/models", tok, ``)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /v1/models: status = %d body=%s", w.Code, w.Body.String())
+		}
+		var body compatModelsResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		out := map[string]bool{}
+		for _, m := range body.Data {
+			out[m.ID] = true
+		}
+		return out
+	}
+	full := models(mintScopedTestGrant(t, srv, nodeRootSurface, nodeRootScope))
+	pure := models(tok)
+	if len(pure) >= len(full) {
+		t.Fatalf("unlisted seat list %v is not narrower than the full list %v; the test no longer separates the two", pure, full)
+	}
+	srv.cfg.SeatGrantIDs = []string{g.GrantID}
+	got := models(tok)
+	for id := range full {
+		if !got[id] {
+			t.Errorf("listed seat: model list missing %q (full list %v, got %v)", id, full, got)
+		}
+	}
+
+	w := sendWithGrant(srv, http.MethodPost, "/v1/responses", tok, `{"model":"claude-code","input":"hi"}`)
+	if w.Code != http.StatusOK || cli.lastRequest == nil || cli.lastRequest.PureInference {
+		t.Errorf("listed seat POST /v1/responses: status = %d, CLI called = %v; want 200 via claude-code, not pure; body=%s",
+			w.Code, cli.lastRequest != nil, w.Body.String())
+	}
+}
+
 // A listed grant is held to the same route allowlist: every registered route
 // outside the model routes is still refused with 403 inference_only_grant.
 func TestSeatGrant_OtherRoutesStillRefused(t *testing.T) {
@@ -292,20 +335,19 @@ func TestSeatGrant_HealthCountsOnly(t *testing.T) {
 // The boot warning names each listed id that is not live, and is silent for
 // an empty list.
 func TestSeatGrant_BootWarning(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := seatServer(t)
 	g, _ := mintHermesSeatGrant(t, srv)
 
 	var buf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-	defer slog.SetDefault(prev)
+	log := slog.New(slog.NewTextHandler(&buf, nil))
 
-	srv.warnSeatGrants()
+	srv.warnSeatGrantsTo(log)
 	if buf.Len() != 0 {
 		t.Errorf("empty list logged: %s", buf.String())
 	}
 	srv.cfg.SeatGrantIDs = []string{g.GrantID, "grant-000000000000"}
-	srv.warnSeatGrants()
+	srv.warnSeatGrantsTo(log)
 	out := buf.String()
 	if !strings.Contains(out, "grant-000000000000") || !strings.Contains(out, "not live") {
 		t.Errorf("missing id not warned: %s", out)

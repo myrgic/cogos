@@ -66,21 +66,26 @@ umask 077
 printf 'Authorization: Bearer %s\n' "$token" >"$workdir/headers"
 unset token
 
-body="$(printf '{"model":"%s","messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":16,"stream":false}' "$SEAT_MODEL")"
+body="$(python3 -c 'import json,sys
+print(json.dumps({"model": sys.argv[1], "max_tokens": 16, "stream": False,
+    "messages": [{"role": "user", "content": "Reply with the single word OK."}]}))' "$SEAT_MODEL")"
 
 status="$(curl -sS -o "$workdir/resp" -w '%{http_code}' \
 	--max-time "$SEAT_TIMEOUT" \
 	-H @"$workdir/headers" \
 	-H 'Content-Type: application/json' \
 	--data-binary "$body" \
-	"$KERNEL_URL/v1/chat/completions" || echo 000)"
+	"$KERNEL_URL/v1/chat/completions")" || true
+[[ "$status" =~ ^[0-9]{3}$ ]] || status=000
 
-seat_counts="$(curl -sS --max-time 10 "$KERNEL_URL/health" 2>/dev/null |
-	python3 -c 'import json,sys
+seat_counts=unreadable
+if curl -sS --max-time 10 -o "$workdir/health" "$KERNEL_URL/health" 2>/dev/null; then
+	seat_counts="$(python3 -c 'import json,sys
 try:
-    print(json.dumps(json.load(sys.stdin).get("seat_grants")))
+    print(json.dumps(json.load(open(sys.argv[1])).get("seat_grants")))
 except Exception:
-    print("unreadable")' 2>/dev/null || echo unreadable)"
+    print("unreadable")' "$workdir/health" 2>/dev/null)" || seat_counts=unreadable
+fi
 
 if [[ "$status" != "200" ]]; then
 	errtype="$(python3 -c 'import json,sys

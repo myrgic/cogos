@@ -242,19 +242,21 @@ func (s *Server) seatGrantStatus() (st SeatGrantStatus, missing []string) {
 // name a live grant, and every listed id whose grant is broader than
 // inference-only (the listing then changes nothing). Silent when the list is
 // empty.
-func (s *Server) warnSeatGrants() {
+func (s *Server) warnSeatGrants() { s.warnSeatGrantsTo(slog.Default()) }
+
+func (s *Server) warnSeatGrantsTo(log *slog.Logger) {
 	st, missing := s.seatGrantStatus()
 	if st.Listed == 0 {
 		return
 	}
 	for _, id := range missing {
-		slog.Warn("seat_grant_ids: listed grant is not live (unknown, revoked, expired, or re-minted under a new id); its seat will be refused off-device models",
+		log.Warn("seat_grant_ids: listed grant is not live (unknown, revoked, expired, or re-minted under a new id); its seat will be refused off-device models",
 			"grant_id", id)
 	}
 	if n := st.Live - st.InferenceOnly; n > 0 {
-		slog.Warn("seat_grant_ids: some listed grants are broader than inference-only; listing them changes nothing", "count", n)
+		log.Warn("seat_grant_ids: some listed grants are broader than inference-only; listing them changes nothing", "count", n)
 	}
-	slog.Info("seat_grant_ids", "listed", st.Listed, "live", st.Live, "inference_only", st.InferenceOnly)
+	log.Info("seat_grant_ids", "listed", st.Listed, "live", st.Live, "inference_only", st.InferenceOnly)
 }
 
 // dropToolsForPureInference removes every tool from a PureInference request,
