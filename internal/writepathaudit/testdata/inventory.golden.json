@@ -3330,7 +3330,7 @@
       "file": "internal/engine/mcp_server.go",
       "func": "(*MCPServer).toolGrepFiles",
       "subsystem": "internal:engine",
-      "raw": "exec.CommandContext(ctx, rgPath, \"--no-config\", \"--files-with-matches\", \"--null\", \"--color=never\", \"-e\", input.Pattern, \"--\", realSearch)",
+      "raw": "exec.CommandContext(rgCtx, rgPath, \"--no-config\", \"--files-with-matches\", \"--null\", \"--color=never\", \"-e\", input.Pattern, \"--\", realSearch)",
       "dir": "",
       "dir_known": false
     },

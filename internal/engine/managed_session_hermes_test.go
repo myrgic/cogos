@@ -18,7 +18,7 @@ import (
 // HermesACPDriver tests spawn os.Args[0] with ACPFAKE_AGENT=1.
 func TestMain(m *testing.M) {
 	acpfake.MaybeRunMain()
-	os.Exit(m.Run())
+	os.Exit(runWithHermeticNodeDir(m))
 }
 
 func fakeHermesDriver(t *testing.T, mut func(*HermesACPDriverConfig)) *HermesACPDriver {

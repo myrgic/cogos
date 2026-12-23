@@ -978,9 +978,12 @@ func (s *Server) handleMemoryRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			http.Error(w, "not found", http.StatusNotFound)
-		} else {
+		case errors.Is(err, errContentReadTooLarge):
+			http.Error(w, contentReadTooLargeMessage, http.StatusRequestEntityTooLarge)
+		default:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 		return

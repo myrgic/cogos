@@ -56,3 +56,34 @@ func TestContentReads_FIFONeverBlocks(t *testing.T) {
 		}
 	}
 }
+
+// A FIFO as the search root itself, or a symlink to one: ripgrep opens an
+// explicit path whatever its type, so the root must be a directory or a
+// regular file. Not parallel: shortens the ripgrep deadline so a regression
+// fails fast instead of hanging.
+func TestToolGrepFiles_FIFOSearchRootRefused(t *testing.T) {
+	root := makeWorkspace(t)
+	fifo := filepath.Join(root, "docs", "pipe")
+	writeProbeFile(t, filepath.Join(root, "docs", "a.md"), "needle\n")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	mustSymlink(t, fifo, filepath.Join(root, "pipe-link"))
+	prev := grepRipgrepTimeout
+	grepRipgrepTimeout = 3 * time.Second
+	t.Cleanup(func() { grepRipgrepTimeout = prev })
+	for _, rg := range []bool{true, false} {
+		m := guardTestServer(t, root)
+		m.grepWithoutRipgrep = !rg
+		for _, p := range []string{"docs/pipe", "pipe-link"} {
+			start := time.Now()
+			text := toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite), grepFilesInput{Pattern: "needle", Path: p, Res: "full"}))
+			if !strings.Contains(text, "not a regular file") {
+				t.Errorf("grep rg=%v root %s: %.200q, want not a regular file", rg, p, text)
+			}
+			if d := time.Since(start); d > 2*time.Second {
+				t.Errorf("grep rg=%v root %s took %v", rg, p, d)
+			}
+		}
+	}
+}

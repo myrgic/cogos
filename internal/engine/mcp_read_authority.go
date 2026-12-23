@@ -28,6 +28,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -48,12 +49,46 @@ const mcpNoGrantScopes = "-"
 func stampMCPCallerScopes(r *http.Request) *http.Request {
 	r2 := r.Clone(r.Context())
 	r2.Header.Del(mcpCallerScopesHeader)
+	var scopes []string
 	if g, ok := grantFromContext(r.Context()); ok {
-		r2.Header.Set(mcpCallerScopesHeader, strings.Join(append([]string{mcpNoGrantScopes}, g.Scope...), " "))
-	} else {
-		r2.Header.Set(mcpCallerScopesHeader, mcpNoGrantScopes)
+		scopes = g.Scope
 	}
+	r2.Header.Set(mcpCallerScopesHeader, encodeMCPCallerScopes(scopes))
 	return r2
+}
+
+// encodeMCPCallerScopes is the stamp for scopes: mcpNoGrantScopes, then each
+// scope path-escaped, space-separated. Escaping keeps every name one field:
+// a name holding whitespace (mint refuses those now, validateGrantScopeNames,
+// but a grant minted before may carry one) cannot split into two scopes, so
+// "x ledger:read" is never read back as ledger:read.
+func encodeMCPCallerScopes(scopes []string) string {
+	var b strings.Builder
+	b.WriteString(mcpNoGrantScopes)
+	for _, s := range scopes {
+		b.WriteByte(' ')
+		b.WriteString(url.PathEscape(s))
+	}
+	return b.String()
+}
+
+// stampHasScope reports whether a stamp carries scope (or node-root), by
+// exact name after decoding each field.
+func stampHasScope(stamp, scope string) bool {
+	fields := strings.Split(stamp, " ")
+	if len(fields) == 0 || fields[0] != mcpNoGrantScopes {
+		return false
+	}
+	for _, f := range fields[1:] {
+		name, err := url.PathUnescape(f)
+		if err != nil {
+			continue
+		}
+		if name == scope || name == nodeRootScope {
+			return true
+		}
+	}
+	return false
 }
 
 // mcpCallerHasScope reports whether this tool call carries scope: the
@@ -79,12 +114,7 @@ func (m *MCPServer) mcpCallerHasScope(req *mcp.CallToolRequest, scope string) bo
 		// these scopes answer everyone, so the tools do too.
 		return true
 	}
-	for _, s := range strings.Fields(stamp) {
-		if s == scope || s == nodeRootScope {
-			return true
-		}
-	}
-	return false
+	return stampHasScope(stamp, scope)
 }
 
 // mcpLedgerReadAuthorized reports whether this tool call may read

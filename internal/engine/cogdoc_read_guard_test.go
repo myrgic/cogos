@@ -107,6 +107,16 @@ var homeLayoutSecrets = []string{
 	".config/app/credentials/db.yaml",
 	"project/tls/private.pem",
 	"project/tls/server-key.pem",
+	// Deny-list additions: git configuration and git internals, a
+	// deploy key by name.
+	".gitconfig",
+	".config/git/config",
+	".config/git/credentials",
+	"project/.git/modules/sub/config",
+	"project/.git/modules/a/modules/b/config",
+	"project/.git/worktrees/wt/gitdir",
+	"project/.git/worktrees/wt/config.worktree",
+	"project/deploy/deploy_key",
 }
 
 // newHomeLayoutWorkspace builds a workspace whose root stands in for the home

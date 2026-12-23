@@ -22,25 +22,42 @@
 //   - a symlink inside the workspace pointing at any of the above, or at a
 //     file outside every workspace.
 //
-// Ledger-class content (.cog/ledger: every bucket's events, so transcripts
-// and tool-call arguments; .cog/run: turn records and the run logs) is a
-// second class: GET /v1/ledger, /v1/uri/resolve and /v1/tool-calls need
-// ledger:read for it, so the raw readers ask for the same authority and do
-// not hand it to a write-only grant. The block store (.cog/blobs: stored
-// chats and every other content-addressed blob) is a third: GET /v1/blobs
-// and /v1/blocks need blocks:read for it, and so do the raw readers.
+// Ledger-class content (cogdocLedgerCogSeqs: .cog/ledger, every bucket's
+// events, so transcripts and tool-call arguments; .cog/run, turn records and
+// the run logs; the conversation index and transcripts under
+// .cog/state/conversations; the observatory's ingest, quarantine, ontology
+// and vitals; the kernel's own logs and traces under .cog/var; approval
+// holds; bridge envelopes) is a second class: GET /v1/ledger,
+// /v1/uri/resolve and /v1/tool-calls need ledger:read for it, so the raw
+// readers ask for the same authority and do not hand it to a write-only
+// grant. The block store (.cog/blobs: stored chats and every other
+// content-addressed blob; .cog/state/assets: the asset index over it) is a
+// third: GET /v1/blobs and /v1/blocks need blocks:read for it, and so do the
+// raw readers. A path can be in both (.cog/run/x/.cog/blobs/y) and then
+// needs both scopes.
 //
 // The check is made on what was OPENED, not on a path checked beforehand
 // (openGuardedContent): the file is opened through os.Root at the workspace
 // root, then the real path of the open file (from the descriptor, where the
 // platform names it: /proc/self/fd on Linux, GetFinalPathNameByHandle on
-// Windows; elsewhere a re-resolve plus same-file check) is judged against
-// every registered workspace root. A symlink swapped between the check and
-// the read therefore cannot hand back bytes from a path the check refused.
+// Windows; elsewhere a re-resolve plus same-file check) is judged. A symlink
+// swapped between the check and the read therefore cannot hand back bytes
+// from a path the check refused.
+//
+// Where the bytes may come from depends on the reader (contentRootSet). The
+// file tools (cog_read_file, cog_grep_files), /memory/read, cog_memory_toc
+// and cog_memory_index take a path and stay inside the SERVING workspace
+// root, both the path as given and the file as opened. Only cog: URI
+// resolution (cog_read_cogdoc, /v1/cogdoc/read, the cog_patch_frontmatter
+// read-back) may land in another workspace registered in the node's
+// global.yaml, because cog://<workspace>/... names one (uri_registry.go).
+// Either way the deny rules are judged against every registered root, so a
+// registered workspace's .cog/vault stays secret when it is reached through
+// a root that contains it.
 //
 // It is deliberately a deny list of secret locations plus one structural
-// rule (the bytes must live inside a registered workspace), not an allow list
-// of projections: every cog: projection that reads documents today keeps
+// rule (the bytes must live inside the reader's roots), not an allow list of
+// projections: every cog: projection that reads documents today keeps
 // working.
 package engine
 
@@ -67,11 +84,21 @@ const cogdocReadRefusedMessage = "this path holds secrets or leaves the workspac
 
 // contentReadLedgerMessage is what a read of ledger-class content answers to
 // a caller without ledger:read.
-const contentReadLedgerMessage = "this path holds ledger-class content (.cog/ledger, .cog/run); reading it needs a grant with " + ScopeLedgerRead
+const contentReadLedgerMessage = "this path holds ledger-class content (.cog/ledger, .cog/run, conversations, the observatory, kernel logs); reading it needs a grant with " + ScopeLedgerRead
 
 // contentReadBlocksMessage is what a read of the block store answers to a
 // caller without blocks:read.
-const contentReadBlocksMessage = "this path holds the block store (.cog/blobs); reading it needs a grant with " + ScopeBlocksRead
+const contentReadBlocksMessage = "this path holds the block store (.cog/blobs, .cog/state/assets); reading it needs a grant with " + ScopeBlocksRead
+
+// contentReadMaxBytes caps a whole-file guarded read (cog_read_cogdoc,
+// GET /v1/cogdoc/read, GET /memory/read, cog_memory_toc, cog_memory_index).
+// The largest cogdoc or memory file in the repository is about 157 KB
+// (docs/rfc-drafts); 8 MiB is some fifty times that. Without a cap a 128 MiB
+// file of NULs drove one read to about 3.8 GB of memory.
+const contentReadMaxBytes = 8 << 20
+
+// contentReadTooLargeMessage is what an over-cap read answers.
+const contentReadTooLargeMessage = "file is larger than the 8 MiB content read cap"
 
 // contentReadAuth is what a raw content read may reach beyond ordinary
 // workspace files: ledger-class content (ledger:read) and the block store
@@ -83,6 +110,7 @@ var (
 	errContentReadNeedsLedger = errors.New(contentReadLedgerMessage)
 	errContentReadNeedsBlocks = errors.New(contentReadBlocksMessage)
 	errContentReadNotRegular  = errors.New("not a regular file")
+	errContentReadTooLarge    = errors.New(contentReadTooLargeMessage)
 )
 
 // contentReadRefusal reports whether err is one of the guard's refusals (as
@@ -107,6 +135,9 @@ func contentReadDescribe(err error) string {
 	if errors.Is(err, errContentReadNotRegular) {
 		return "read failed: not a regular file"
 	}
+	if errors.Is(err, errContentReadTooLarge) {
+		return "read failed: " + contentReadTooLargeMessage
+	}
 	return fmt.Sprintf("read failed: %v", err)
 }
 
@@ -118,16 +149,21 @@ func contentReadPathError(err error, path string) error {
 	if msg, refused := contentReadRefusal(err); refused {
 		return fmt.Errorf("%s: %s", path, msg)
 	}
+	if errors.Is(err, errContentReadTooLarge) {
+		return fmt.Errorf("%s: %s", path, contentReadTooLargeMessage)
+	}
 	return fmt.Errorf("file not found: %s", path)
 }
 
-// contentClass is what a path holds. contentLedger and contentBlocks each
-// need their own scope; contentSecret is never read.
-type contentClass int
+// contentClass is what a path holds, as a set of flags: a path can be both
+// ledger-class and in the block store (.cog/run/x/.cog/blobs/y) and then
+// needs both scopes. contentLedger and contentBlocks each need their own
+// scope; contentSecret is never read.
+type contentClass uint8
 
 const (
-	contentOrdinary contentClass = iota
-	contentLedger
+	contentOrdinary contentClass = 0
+	contentLedger   contentClass = 1 << iota
 	contentBlocks
 	contentSecret
 )
@@ -135,15 +171,45 @@ const (
 // contentRoot is one workspace root in both its given and its real form.
 type contentRoot struct{ abs, real string }
 
-// contentReadRootsCalls counts contentReadRoots calls (each reads
-// global.yaml), so a test can hold a search to one per call.
+// contentRootSet is what a guarded read is judged against. judge holds every
+// root the deny rules are applied relative to (the serving root and every
+// registered workspace); contain holds the roots the bytes may come from,
+// both the path as given and the file as opened. For a path-taking reader
+// contain is the serving root alone (contentReadServingRoots); for cog: URI
+// resolution it is every root (contentReadURIRoots).
+type contentRootSet struct{ judge, contain []contentRoot }
+
+// contentReadRootsCalls counts root-set builds (each reads global.yaml), so
+// a test can hold a search to one per call.
 var contentReadRootsCalls atomic.Int64
+
+// contentReadServingRoots is the root set of a reader that takes a path:
+// the bytes must sit inside the serving workspace root, judged against
+// every registered root.
+func contentReadServingRoots(servingRoot string) contentRootSet {
+	all := contentReadRoots(servingRoot)
+	return contentRootSet{judge: all, contain: buildContentRoots([]string{servingRoot})}
+}
+
+// contentReadURIRoots is the root set of cog: URI resolution, which may name
+// another registered workspace (cog://<workspace>/...): the bytes may sit in
+// any registered root.
+func contentReadURIRoots(servingRoot string) contentRootSet {
+	all := contentReadRoots(servingRoot)
+	return contentRootSet{judge: all, contain: all}
+}
 
 // contentReadRoots returns the serving workspace root and every workspace
 // registered in the node's global.yaml (the roots cross-workspace cog://
 // URIs resolve into, uri_registry.go).
 func contentReadRoots(servingRoot string) []contentRoot {
 	contentReadRootsCalls.Add(1)
+	return buildContentRoots(append([]string{servingRoot}, registeredWorkspaceRoots()...))
+}
+
+// buildContentRoots turns root paths into contentRoots, dropping empty and
+// duplicate ones.
+func buildContentRoots(paths []string) []contentRoot {
 	var out []contentRoot
 	seen := map[string]bool{}
 	add := func(p string) {
@@ -166,9 +232,8 @@ func contentReadRoots(servingRoot string) []contentRoot {
 		seen[key] = true
 		out = append(out, contentRoot{abs: abs, real: real})
 	}
-	add(servingRoot)
-	for _, r := range registeredWorkspaceRoots() {
-		add(r)
+	for _, p := range paths {
+		add(p)
 	}
 	return out
 }
@@ -199,10 +264,9 @@ func registeredWorkspaceRoots() []string {
 }
 
 // classifyInRoots judges p relative to every root that contains it and
-// returns every class any of them gives. found is false when no root
-// contains p: the bytes would come from outside every workspace.
-func classifyInRoots(roots []contentRoot, p string, isDir bool) (classes map[contentClass]bool, found bool) {
-	classes = map[contentClass]bool{}
+// returns the union of the classes they give. found is false when no root
+// contains p.
+func classifyInRoots(roots []contentRoot, p string, isDir bool) (classes contentClass, found bool) {
 	for _, r := range roots {
 		bases := []string{r.real}
 		if r.abs != r.real {
@@ -214,21 +278,40 @@ func classifyInRoots(roots []contentRoot, p string, isDir bool) (classes map[con
 				continue
 			}
 			found = true
-			classes[contentPathClass(rel, isDir)] = true
+			classes |= contentPathClass(rel, isDir)
 		}
 	}
 	return classes, found
 }
 
-// judgeContentPath turns a classification into the refusal it calls for.
-func judgeContentPath(roots []contentRoot, p string, isDir bool, auth contentReadAuth) error {
-	classes, found := classifyInRoots(roots, p, isDir)
-	switch {
-	case !found || classes[contentSecret]:
+// rootsContain reports whether p is one of roots or below it, in either
+// form of the root.
+func rootsContain(roots []contentRoot, p string) bool {
+	for _, r := range roots {
+		for _, b := range []string{r.abs, r.real} {
+			if _, ok := cogdocRelWithin(b, p); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// judgeContentPath turns a classification into the refusal it calls for:
+// p must sit inside one of set.contain, and is judged against every root in
+// set.judge. A path needing both ledger:read and blocks:read is refused for
+// whichever the caller lacks.
+func judgeContentPath(set contentRootSet, p string, isDir bool, auth contentReadAuth) error {
+	if !rootsContain(set.contain, p) {
 		return errContentReadRefused
-	case classes[contentLedger] && !auth.Ledger:
+	}
+	classes, found := classifyInRoots(set.judge, p, isDir)
+	switch {
+	case !found || classes&contentSecret != 0:
+		return errContentReadRefused
+	case classes&contentLedger != 0 && !auth.Ledger:
 		return errContentReadNeedsLedger
-	case classes[contentBlocks] && !auth.Blocks:
+	case classes&contentBlocks != 0 && !auth.Blocks:
 		return errContentReadNeedsBlocks
 	}
 	return nil
@@ -247,18 +330,19 @@ func lexicalContentRoot(roots []contentRoot, p string) (base, rel string, ok boo
 	return base, rel, ok
 }
 
-// openGuardedContent opens path for a raw content read, or refuses it.
-// auth says what the caller may reach beyond ordinary files. The returned
-// file is a regular file whose real location was judged after it was
-// opened. A missing file answers an error satisfying
-// errors.Is(err, fs.ErrNotExist).
+// openGuardedContent opens path for a raw content read by a path-taking
+// reader, or refuses it: the path and the opened file must both sit inside
+// the serving workspace root. auth says what the caller may reach beyond
+// ordinary files. The returned file is a regular file whose real location
+// was judged after it was opened. A missing file answers an error
+// satisfying errors.Is(err, fs.ErrNotExist).
 func openGuardedContent(servingRoot, path string, auth contentReadAuth) (*os.File, error) {
-	return openGuardedContentIn(contentReadRoots(servingRoot), path, auth)
+	return openGuardedContentIn(contentReadServingRoots(servingRoot), path, auth)
 }
 
-// openGuardedContentIn is openGuardedContent against roots computed once by
-// the caller (a search reads many files against the same roots).
-func openGuardedContentIn(roots []contentRoot, path string, auth contentReadAuth) (*os.File, error) {
+// openGuardedContentIn is openGuardedContent against a root set computed
+// once by the caller (a search reads many files against the same roots).
+func openGuardedContentIn(roots contentRootSet, path string, auth contentReadAuth) (*os.File, error) {
 	if path == "" {
 		return nil, errContentReadRefused
 	}
@@ -338,10 +422,11 @@ func openGuardedContentIn(roots []contentRoot, path string, auth contentReadAuth
 	if err := judgeContentPath(roots, real, false, auth); err != nil {
 		return nil, err
 	}
-	// A .pem whose name doesn't say "key" is a certificate unless its
-	// content says otherwise.
-	if contentNeedsKeySniff(p) || contentNeedsKeySniff(real) {
-		if holdsPrivateKey(f) {
+	// Last, after every cheap check: a file whose name suggests key material
+	// but doesn't settle it (a .pem or .crt not named as a key, a .json, an
+	// armored PGP file, an extensionless *key name) is judged by its content.
+	if kind := contentKeySniffKind(p) | contentKeySniffKind(real); kind != sniffNone {
+		if holdsPrivateKey(f, info.Size(), kind) {
 			return nil, errContentReadRefused
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -352,24 +437,50 @@ func openGuardedContentIn(roots []contentRoot, path string, auth contentReadAuth
 	return f, nil
 }
 
-// privateKeyPEMMarker ends every PEM private-key header: "-----BEGIN PRIVATE
+// privateKeyMarkers end every PEM private-key header ("-----BEGIN PRIVATE
 // KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE
-// KEY-----", "-----BEGIN ENCRYPTED PRIVATE KEY-----" and the rest.
-var privateKeyPEMMarker = []byte("PRIVATE KEY-----")
+// KEY-----", "-----BEGIN ENCRYPTED PRIVATE KEY-----" and the rest; a
+// service-account .json carries the same header inside its "private_key"
+// string) and the armored PGP secret key ("-----BEGIN PGP PRIVATE KEY
+// BLOCK-----").
+var privateKeyMarkers = [][]byte{[]byte("PRIVATE KEY-----"), []byte("PRIVATE KEY BLOCK-----")}
 
-// holdsPrivateKey reports whether f holds a PEM private-key block anywhere
-// (a bundle may put a key after its certificates). A read error counts as
-// holding one.
-func holdsPrivateKey(f *os.File) bool {
+// contentKeySniffMaxBytes caps the content sniff. A PEM bundle can put a key
+// after its certificates, so a PEM-family file (.pem, .crt, .cer) larger
+// than the cap is refused rather than read past it; any other sniffed file
+// (a service-account .json puts its key in the first few KB) is judged on
+// its first contentKeySniffMaxBytes.
+const contentKeySniffMaxBytes = 1 << 20
+
+// holdsPrivateKey reports whether f holds a private-key block within the
+// sniff cap. size is f's size; kind says whether f is PEM-family. A read
+// error counts as holding one.
+func holdsPrivateKey(f *os.File, size int64, kind keySniffKind) bool {
+	if kind&sniffPEM != 0 && size > contentKeySniffMaxBytes {
+		return true
+	}
+	keep := 0
+	for _, m := range privateKeyMarkers {
+		if len(m)-1 > keep {
+			keep = len(m) - 1
+		}
+	}
 	buf := make([]byte, 64*1024)
-	keep := len(privateKeyPEMMarker) - 1
 	var carry []byte
-	for {
-		n, err := f.Read(buf)
+	var read int64
+	for read < contentKeySniffMaxBytes {
+		want := int64(len(buf))
+		if rest := contentKeySniffMaxBytes - read; rest < want {
+			want = rest
+		}
+		n, err := f.Read(buf[:want])
 		if n > 0 {
+			read += int64(n)
 			chunk := append(carry, buf[:n]...)
-			if bytes.Contains(chunk, privateKeyPEMMarker) {
-				return true
+			for _, m := range privateKeyMarkers {
+				if bytes.Contains(chunk, m) {
+					return true
+				}
 			}
 			if len(chunk) > keep {
 				carry = append([]byte(nil), chunk[len(chunk)-keep:]...)
@@ -384,6 +495,7 @@ func holdsPrivateKey(f *os.File) bool {
 			return true
 		}
 	}
+	return false
 }
 
 // openWithinContentRoot opens p through os.Root at the workspace root it
@@ -392,8 +504,8 @@ func holdsPrivateKey(f *os.File) bool {
 // platform names an open file (openedFileRealPath) the open is retried
 // without the root, because the real-path check after it decides anyway.
 // Elsewhere such a link is refused.
-func openWithinContentRoot(roots []contentRoot, p string) (*os.File, error) {
-	base, rel, ok := lexicalContentRoot(roots, p)
+func openWithinContentRoot(roots contentRootSet, p string) (*os.File, error) {
+	base, rel, ok := lexicalContentRoot(roots.contain, p)
 	if !ok {
 		return nil, errContentReadRefused
 	}
@@ -422,23 +534,51 @@ func openWithinContentRoot(roots []contentRoot, p string) (*os.File, error) {
 	return f, nil
 }
 
-// readGuardedContent is openGuardedContent plus a full read.
+// readGuardedContent is openGuardedContent plus a whole-file read capped at
+// contentReadMaxBytes: a path-taking reader (GET /memory/read,
+// cog_memory_toc, cog_memory_index).
 func readGuardedContent(servingRoot, path string, auth contentReadAuth) ([]byte, error) {
-	f, err := openGuardedContent(servingRoot, path, auth)
+	return readGuardedContentIn(contentReadServingRoots(servingRoot), path, auth)
+}
+
+// readGuardedURIContent is the same read for a path a cog: URI resolved to
+// (cog_read_cogdoc, GET /v1/cogdoc/read, the cog_patch_frontmatter
+// read-back), which may sit in another registered workspace.
+func readGuardedURIContent(servingRoot, path string, auth contentReadAuth) ([]byte, error) {
+	return readGuardedContentIn(contentReadURIRoots(servingRoot), path, auth)
+}
+
+func readGuardedContentIn(roots contentRootSet, path string, auth contentReadAuth) ([]byte, error) {
+	f, err := openGuardedContentIn(roots, path, auth)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(f)
+	if info, err := f.Stat(); err == nil && info.Size() > contentReadMaxBytes {
+		return nil, errContentReadTooLarge
+	}
+	// The size can change after the stat: read one byte past the cap to
+	// notice.
+	data, err := io.ReadAll(io.LimitReader(f, contentReadMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > contentReadMaxBytes {
+		return nil, errContentReadTooLarge
+	}
+	return data, nil
 }
 
-// guardedSearchRoot judges a directory (or file) a search starts from and
-// returns its real path. A search may not start inside a secret location, or
-// inside ledger-class content or the block store without the scope for it;
-// what it then visits is judged directory by directory
-// (guardedSearchSkipsDir) and file by file (openGuardedContentIn), against
-// the same roots, computed once per search.
-func guardedSearchRoot(roots []contentRoot, path string, auth contentReadAuth) (string, error) {
+// guardedSearchRoot judges a directory (or regular file) a search starts
+// from and returns its real path. A search may not start outside the
+// serving root, inside a secret location, or inside ledger-class content or
+// the block store without the scope for it; what it then visits is judged
+// directory by directory (guardedSearchSkipsDir) and file by file
+// (openGuardedContentIn), against the same roots, computed once per search.
+// Anything but a directory or a regular file (a FIFO, a socket, a device,
+// or a symlink to one) is refused: ripgrep opens an explicit path whatever
+// its type, and a FIFO blocks the open until a writer appears.
+func guardedSearchRoot(roots contentRootSet, path string, auth contentReadAuth) (string, error) {
 	p, err := filepath.Abs(path)
 	if err != nil {
 		return "", errContentReadRefused
@@ -455,6 +595,9 @@ func guardedSearchRoot(roots []contentRoot, path string, auth contentReadAuth) (
 	if err != nil {
 		return "", errContentReadRefused
 	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return "", errContentReadNotRegular
+	}
 	for _, q := range []string{p, filepath.Clean(real)} {
 		if err := judgeContentPath(roots, q, info.IsDir(), auth); err != nil {
 			return "", err
@@ -465,7 +608,7 @@ func guardedSearchRoot(roots []contentRoot, path string, auth contentReadAuth) (
 
 // guardedSearchSkipsDir reports whether a search walk must not descend into
 // dir (a path found while walking).
-func guardedSearchSkipsDir(roots []contentRoot, dir string, auth contentReadAuth) bool {
+func guardedSearchSkipsDir(roots contentRootSet, dir string, auth contentReadAuth) bool {
 	return judgeContentPath(roots, dir, true, auth) != nil
 }
 
@@ -503,6 +646,10 @@ var cogdocSecretDirSeqs = [][]string{
 	{".local", "share", "kwalletd"},
 	{".gnome2", "keyrings"},
 	{"library", "keychains"},
+	// A linked worktree's admin directory (gitdir, commondir, its own
+	// config.worktree): git internals that point at and configure the main
+	// repository.
+	{".git", "worktrees"},
 }
 
 // cogdocSecretCogDirs are directory names that hold secrets when they sit
@@ -511,15 +658,36 @@ var cogdocSecretDirSeqs = [][]string{
 // node identity cache (node).
 var cogdocSecretCogDirs = map[string]bool{"keys": true, "etc": true, "node": true}
 
-// cogdocLedgerCogDirs are the directories directly under .cog/ that hold
-// ledger-class content: the hash-chained ledger (every bucket, conversation
-// turns and tool calls included) and the run directory (turn records,
-// tool-call and kernel logs, session state).
-var cogdocLedgerCogDirs = map[string]bool{"ledger": true, "run": true}
+// cogdocLedgerCogSeqs are the runs directly under .cog/ that hold
+// ledger-class content, each with what is there:
+//
+//   - ledger: the hash-chained ledger, every bucket (conversation turns,
+//     tool calls, approvals, identity grants);
+//   - run: turn records, tool-call and kernel logs, session state, the bus;
+//   - state/conversations: the conversation index (_meta.json) and the
+//     transcripts it holds (internal/conversations);
+//   - observatory: transcript ingest and its quarantine (raw transcript
+//     lines), the ontology built from them, and the host vitals series;
+//   - var: the kernel's own logs (var/logs), the observer's cycle traces
+//     (var/observer) and the Stage MCP event store (var/stage);
+//   - approvals: imported approval holds (stageimportop);
+//   - sync: bridge envelopes dropped into sync/inbox.
+//
+// The rest of .cog/state (eval baselines and dispatch triggers, the
+// projection compiler's state, the ingest watermarks) holds no content and
+// stays ordinary, as do .cog/reviews and .cog/reviews-shadow (PR review
+// records), .cog/handoffs, .cog/work and the other document directories.
+var cogdocLedgerCogSeqs = [][]string{
+	{"ledger"}, {"run"}, {"state", "conversations"}, {"observatory"}, {"var"},
+	{"approvals"}, {"sync"},
+}
 
-// cogdocBlocksCogDir is the block store directly under .cog/ (blobstore.go):
-// stored Responses API items, conversations and every other blob.
-const cogdocBlocksCogDir = "blobs"
+// cogdocBlocksCogSeqs are the runs directly under .cog/ that hold the block
+// store: the blobs themselves (blobstore.go: stored Responses API items,
+// conversations and every other blob) and the asset index over them
+// (.cog/state/assets/index.jsonl, internal/providers/assets), which
+// cog_assets_list serves behind blocks:read.
+var cogdocBlocksCogSeqs = [][]string{{"blobs"}, {"state", "assets"}}
 
 // cogdocSecretFileNames are file names that carry a secret wherever they sit.
 var cogdocSecretFileNames = map[string]bool{
@@ -527,8 +695,11 @@ var cogdocSecretFileNames = map[string]bool{
 	".pypirc": true, ".pgpass": true, ".git-credentials": true, "credentials": true,
 	".credentials.json": true, "credentials.json": true, "secret-reveals.json": true,
 	".mcp.json": true, ".vault-token": true, ".claude.json": true, ".s3cfg": true, ".boto": true,
-	"api_key": true,
-	"id_rsa":  true, "id_dsa": true, "id_ecdsa": true, "id_ed25519": true,
+	"api_key": true, "deploy_key": true,
+	// Git configuration: credential helpers, url.insteadOf rewrites with
+	// tokens, http.extraHeader.
+	".gitconfig": true,
+	"id_rsa":     true, "id_dsa": true, "id_ecdsa": true, "id_ed25519": true,
 	"id_ecdsa_sk": true, "id_ed25519_sk": true, "id_xmss": true,
 	// Browser password stores (Firefox logins.json, key3.db, key4.db;
 	// Chromium "Login Data").
@@ -554,6 +725,8 @@ var cogdocSecretFileSeqs = [][]string{
 	{".config", "rclone", "rclone.conf"},
 	{".config", "gh", "hosts.yml"},
 	{".config", "gh", "hosts.yaml"},
+	{".config", "git", "config"},
+	{".config", "git", "credentials"},
 	{".docker", "config.json"},
 	// Relay and bot configs under .cog/config carry tokens and webhooks.
 	{".cog", "config", "mail-relay.yaml"},
@@ -564,6 +737,8 @@ var cogdocSecretFileSeqs = [][]string{
 // cogdocSecretFileSuffixes are extensions that mark key material, keystores
 // and env files. .pem is judged by name and content instead
 // (cogdocPEMIsKeyName, holdsPrivateKey): a certificate bundle is public.
+// Other names that suggest a key without settling it are judged by content
+// too (contentKeySniffKind).
 var cogdocSecretFileSuffixes = []string{".key", ".p12", ".pfx", ".kdbx", ".jks", ".keystore", ".env"}
 
 // cogdocEnvSampleSuffixes mark committed env templates, which carry no
@@ -586,10 +761,11 @@ var contentGuardWindowsNames = runtime.GOOS == "windows"
 // shortNamePattern matches the ~N of an 8.3 short name.
 var shortNamePattern = regexp.MustCompile(`~[0-9]`)
 
-// contentPathClass reports what rel (relative to a workspace root) holds.
-// isDir says rel names a directory (a search root), so its last component is
-// judged as a directory too. Components are folded (foldPathComponent), so a
-// case-insensitive filesystem cannot be used to step round a rule.
+// contentPathClass reports what rel (relative to a workspace root) holds,
+// as the union of every class a rule gives it. isDir says rel names a
+// directory (a search root), so its last component is judged as a directory
+// too. Components are folded (foldPathComponent), so a case-insensitive
+// filesystem cannot be used to step round a rule.
 func contentPathClass(rel string, isDir bool) contentClass {
 	rel = filepath.ToSlash(rel)
 	var parts []string
@@ -610,7 +786,7 @@ func contentPathClass(rel string, isDir bool) contentClass {
 		dirs, file = parts, ""
 	}
 	class := contentOrdinary
-	underCogConfig, inCog, inDot := false, false, false
+	underCogConfig, inCog, inDot, inGit := false, false, false, false
 	for i, part := range dirs {
 		if cogdocSecretDirs[part] {
 			return contentSecret
@@ -630,12 +806,6 @@ func contentPathClass(rel string, isDir bool) contentClass {
 			if cogdocSecretCogDirs[part] {
 				return contentSecret
 			}
-			if cogdocLedgerCogDirs[part] {
-				class = contentLedger
-			}
-			if part == cogdocBlocksCogDir {
-				class = contentBlocks
-			}
 			if part == "config" {
 				underCogConfig = true
 			}
@@ -643,12 +813,38 @@ func contentPathClass(rel string, isDir bool) contentClass {
 		if part == ".cog" {
 			inCog = true
 		}
+		if part == ".git" {
+			inGit = true
+		}
 		if strings.HasPrefix(part, ".") {
 			inDot = true
 		}
 	}
+	// Ledger-class content and the block store, wherever a .cog/ sits in the
+	// path. Every match counts: .cog/run/x/.cog/blobs/y is both.
+	for i := 1; i < len(parts); i++ {
+		if parts[i-1] != ".cog" {
+			continue
+		}
+		for _, seq := range cogdocLedgerCogSeqs {
+			if i+len(seq) <= len(parts) && componentsMatch(parts[i:i+len(seq)], seq) {
+				class |= contentLedger
+			}
+		}
+		for _, seq := range cogdocBlocksCogSeqs {
+			if i+len(seq) <= len(parts) && componentsMatch(parts[i:i+len(seq)], seq) {
+				class |= contentBlocks
+			}
+		}
+	}
 	if file != "" {
 		if cogdocSecretFileName(file, underCogConfig) {
+			return contentSecret
+		}
+		// Any config of a repository's git directory: .git/config, a
+		// submodule's .git/modules/<name>/config, a worktree's
+		// config.worktree.
+		if inGit && (file == "config" || file == "config.worktree") {
 			return contentSecret
 		}
 		for _, seq := range cogdocSecretFileSeqs {
@@ -724,11 +920,47 @@ func cogdocPEMIsKeyName(name string) bool {
 	return strings.Contains(name, "key") || strings.Contains(name, "private")
 }
 
-// contentNeedsKeySniff reports whether the file at p is a .pem whose name
-// doesn't mark it a key, so its content decides (holdsPrivateKey).
-func contentNeedsKeySniff(p string) bool {
+// keySniffKind says whether a file's content decides if it holds a key, and
+// whether it is PEM-family (holdsPrivateKey refuses an over-cap one).
+type keySniffKind uint8
+
+const (
+	sniffNone keySniffKind = 0
+	sniffAny  keySniffKind = 1 << iota
+	sniffPEM
+)
+
+// cogdocKeySniffPEMSuffixes are the PEM-family extensions sniffed when the
+// name doesn't already mark a key: certificates and bundles, which may carry
+// a key block too.
+var cogdocKeySniffPEMSuffixes = []string{".pem", ".crt", ".cer"}
+
+// cogdocKeySniffSuffixes are the other extensions sniffed: service-account
+// and other credential .json (the key sits in a "private_key" string), and
+// armored PGP files (.asc, .pgp), which can be a secret key block.
+var cogdocKeySniffSuffixes = []string{".json", ".asc", ".pgp"}
+
+// contentKeySniffKind reports whether the file at p must be judged by its
+// content (holdsPrivateKey): a PEM-family file not named as a key, a .json,
+// an armored PGP file, or an extensionless name ending in "key" (my_key,
+// server-key, deploy-key, privkey). Names that already mark a key (.key,
+// key-named .pem, deploy_key, id_*) are refused by name before this.
+func contentKeySniffKind(p string) keySniffKind {
 	name := foldPathComponent(filepath.Base(p))
-	return strings.HasSuffix(name, ".pem") && !cogdocPEMIsKeyName(name)
+	for _, ext := range cogdocKeySniffPEMSuffixes {
+		if strings.HasSuffix(name, ext) {
+			return sniffAny | sniffPEM
+		}
+	}
+	for _, ext := range cogdocKeySniffSuffixes {
+		if strings.HasSuffix(name, ext) {
+			return sniffAny
+		}
+	}
+	if !strings.Contains(strings.TrimPrefix(name, "."), ".") && strings.HasSuffix(name, "key") {
+		return sniffAny
+	}
+	return sniffNone
 }
 
 // foldPathComponent maps a path component to the form the rules compare:

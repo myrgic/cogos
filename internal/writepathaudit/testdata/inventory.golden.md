@@ -167,7 +167,7 @@ Total sites: 303  (cog: 126, home: 2, elsewhere: 12, unanchored: 114, dynamic: 4
 | `<TempDir>` | (*modalityProxy).playAudio (`os.CreateTemp`) | internal/engine/mcp_modality_proxy.go:853 | internal:engine |
 | `<TempDir>` | streamFetch (`os.CreateTemp`) | internal/engine/remote_hydrate_spike.go:195 | internal:engine |
 | `<TempDir>` | streamFetch (`io.Copy`) | internal/engine/remote_hydrate_spike.go:204 | internal:engine |
-| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1781 | internal:engine |
+| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1787 | internal:engine |
 | `<TempDir>` | writeTempMCPConfig (`os.CreateTemp`) | internal/engine/serve_claude_code.go:460 | internal:engine |
 | `<TempDir>` | verifyStageUICandidate (`os.MkdirTemp`) | internal/engine/stage_ui_render.go:708 | internal:engine |
 | `<TempDir>` | (*ghPagesStrategy).Deploy (`os.MkdirTemp`) | internal/providers/site/site.go:741 | provider:site |
@@ -394,7 +394,7 @@ Total subprocess sites: 93
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,ppid=,rss=")` | internal/engine/managed_session_procs.go:46 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "python3", cmdArgs...)` | internal/engine/mcp_architecture.go:156 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(player, args...)` | internal/engine/mcp_modality_proxy.go:879 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, rgPath, "--no-config", "--files-with-matches", "--null", "--color=never", "-e", input.Pattern, "--", realSearch)` | internal/engine/mcp_server.go:3401 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(rgCtx, rgPath, "--no-config", "--files-with-matches", "--null", "--color=never", "-e", input.Pattern, "--", realSearch)` | internal/engine/mcp_server.go:3428 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(cogScript, "memory", "search", query)` | internal/engine/memory.go:21 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("lsof", "-ti", fmt.Sprintf(":%d", port))` | internal/engine/node_cmd.go:129 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("ps", "-o", "etime=", "-p", pid)` | internal/engine/node_cmd.go:141 | internal:engine |

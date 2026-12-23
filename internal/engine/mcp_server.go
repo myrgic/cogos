@@ -1426,7 +1426,7 @@ func (m *MCPServer) toolReadCogdoc(ctx context.Context, req *mcp.CallToolRequest
 	}
 	// Same refusal as GET /v1/cogdoc/read (cogdoc_read_guard.go), judged on
 	// the file as opened.
-	data, err := readGuardedContent(m.cfg.WorkspaceRoot, res.Path, m.mcpContentReadAuth(ctx, req))
+	data, err := readGuardedURIContent(m.cfg.WorkspaceRoot, res.Path, m.mcpContentReadAuth(ctx, req))
 	if err != nil {
 		return textResult(contentReadDescribe(err))
 	}
@@ -1481,7 +1481,7 @@ func (m *MCPServer) toolPatchFrontmatter(ctx context.Context, req *mcp.CallToolR
 	// Read back the patched frontmatter for the response, through the same
 	// guard as cog_read_cogdoc: the frontmatter is file content.
 	var fm cogdocFrontmatter
-	if data, readErr := readGuardedContent(m.cfg.WorkspaceRoot, result.Path, m.mcpContentReadAuth(ctx, req)); readErr == nil {
+	if data, readErr := readGuardedURIContent(m.cfg.WorkspaceRoot, result.Path, m.mcpContentReadAuth(ctx, req)); readErr == nil {
 		fm, _ = parseCogdocFrontmatter(string(data))
 	}
 
@@ -3109,11 +3109,12 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 	}
 
 	// Workspace jail, secret paths, ledger-class content and the block
-	// store, judged on the file as opened (cogdoc_read_guard.go): the bytes
-	// must live inside a registered workspace, outside every vault, key, env
-	// and credential location, under .cog/ledger or .cog/run only for a
-	// caller with ledger:read and under .cog/blobs only for one with
-	// blocks:read. Both res forms read through this one open.
+	// store, judged on the file as opened (cogdoc_read_guard.go): the path
+	// as given and the bytes as opened must both live inside this
+	// workspace's root (never another workspace registered in global.yaml),
+	// outside every vault, key, env and credential location, in ledger-class
+	// content only for a caller with ledger:read and in the block store only
+	// for one with blocks:read. Both res forms read through this one open.
 	f, err := openGuardedContent(workspaceRoot, abs, m.mcpContentReadAuth(ctx, req))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -3261,6 +3262,16 @@ readLoop:
 	return marshalResult(resp)
 }
 
+// grepRipgrepTimeout bounds one cog_grep_files ripgrep run on top of the
+// call's own context: a search root swapped for a FIFO after it was judged
+// would otherwise hold rg (and the call) until a writer appeared. A
+// variable so a test can shorten it.
+var grepRipgrepTimeout = 60 * time.Second
+
+// grepCtxCheckLines is how often (in lines) a cog_grep_files file scan
+// checks whether the call was cancelled.
+const grepCtxCheckLines = 1024
+
 // toolGrepFiles implements cog_grep_files. Runs ripgrep (rg) when available,
 // otherwise falls back to a pure-Go regexp walk. The search path must be
 // within cfg.WorkspaceRoot.
@@ -3302,8 +3313,10 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 	// that it matched come back: a matched-file list is an oracle on a
 	// token's characters.
 	// The roots are read once per search (global.yaml), not once per file.
+	// The search stays inside this workspace's root: registered workspaces
+	// only add deny rules (contentReadServingRoots).
 	auth := m.mcpContentReadAuth(ctx, req)
-	roots := contentReadRoots(workspaceRoot)
+	roots := contentReadServingRoots(workspaceRoot)
 	realSearch, err := guardedSearchRoot(roots, absSearch, auth)
 	if err != nil {
 		if msg, refused := contentReadRefusal(err); refused {
@@ -3351,8 +3364,14 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 	}
 
 	// scanFile greps one file read through the guard; it reports true once
-	// the result cap is reached.
+	// the result cap is reached or the call is cancelled. The cheap checks
+	// come first: the cap and the context are checked before the file is
+	// opened (the open may sniff its content for a key), and the context
+	// again every grepCtxCheckLines lines.
 	scanFile := func(p string) bool {
+		if truncated || ctx.Err() != nil {
+			return true
+		}
 		f, ferr := openGuardedContentIn(roots, p, auth)
 		if ferr != nil {
 			return false
@@ -3370,6 +3389,9 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 				return false // EOF or an unreadable file: skip, like open errors
 			}
 			lineNo++
+			if lineNo%grepCtxCheckLines == 0 && ctx.Err() != nil {
+				return true
+			}
 			if re.Match(lineBytes) {
 				if len(matches) >= maxResults {
 					truncated = true
@@ -3398,17 +3420,43 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 		// flag, and cannot move the search path out of its slot.
 		// --no-config: RIPGREP_CONFIG_PATH in the kernel's environment must
 		// not add flags (--follow, --pre) behind the arguments chosen here.
-		cmd := exec.CommandContext(ctx, rgPath, "--no-config",
+		// rg runs under the call's context plus a deadline
+		// (grepRipgrepTimeout), and its list is read as it streams: once the
+		// cap is reached rg is stopped rather than left to list the rest.
+		rgCtx, rgCancel := context.WithTimeout(ctx, grepRipgrepTimeout)
+		defer rgCancel()
+		cmd := exec.CommandContext(rgCtx, rgPath, "--no-config",
 			"--files-with-matches", "--null", "--color=never",
 			"-e", input.Pattern, "--", realSearch)
-		out, _ := cmd.Output() // exit 1 means no match, not an error we care about
-		for _, p := range bytes.Split(out, []byte{0}) {
-			if len(p) == 0 {
-				continue
+		stdout, rgStartErr := cmd.StdoutPipe()
+		if rgStartErr == nil {
+			rgStartErr = cmd.Start()
+		}
+		if rgStartErr == nil {
+			listed := bufio.NewReader(stdout)
+			for {
+				p, lerr := listed.ReadBytes(0)
+				if lerr != nil {
+					// EOF, or a path cut short by a kill: only a
+					// NUL-terminated entry is a listed file.
+					break
+				}
+				p = p[:len(p)-1]
+				if len(p) > 0 && scanFile(filepath.Clean(string(p))) {
+					break
+				}
+				if rgCtx.Err() != nil {
+					break
+				}
 			}
-			if scanFile(filepath.Clean(string(p))) {
-				break
-			}
+		}
+		// Past the deadline the list may be incomplete: say so.
+		if rgCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			truncated = true
+		}
+		if rgStartErr == nil {
+			rgCancel()
+			_ = cmd.Wait() // exit 1 means no match; a kill after the cap is expected
 		}
 	} else {
 		// Pure-Go fallback: walk the tree (WalkDir never follows a directory
