@@ -231,7 +231,9 @@ type stageWiring struct {
 	boards *stagePostLimiter
 	// creates is create_room's hourly cap, per seat.
 	creates *stagePostLimiter
-	runs    *stageFrontRuns
+	// logs is append_log's rate cap, per seat.
+	logs *stagePostLimiter
+	runs *stageFrontRuns
 	// obsCursors seals observatory_read's next_before.
 	obsCursors cipher.AEAD
 	now        func() time.Time
@@ -253,7 +255,7 @@ func (m *MCPServer) SetStageBackend(b *StageBackend) {
 	}
 	creates := newStagePostLimiter(now)
 	creates.window = stageCreateRoomWindow
-	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), boards: newStagePostLimiter(now), creates: creates, runs: newStageFrontRuns(now), obsCursors: newStageObsCursors(), now: now})
+	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), boards: newStagePostLimiter(now), creates: creates, logs: newStagePostLimiter(now), runs: newStageFrontRuns(now), obsCursors: newStageObsCursors(), now: now})
 }
 
 func (m *MCPServer) stageWiring() *atomic.Pointer[stageWiring] { return &m.stage }

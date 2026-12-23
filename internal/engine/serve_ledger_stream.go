@@ -17,6 +17,9 @@
 //     grant reaches (the cog_read_ledger family, /v1/events, the live stream):
 //     a harness log holds full tool results. GET /v1/ledger (ledger:read) and
 //     the writer's own GET /v1/ledger/entries return it.
+//
+// A connector seat reaches the same streams through the append_log and
+// read_log tools (mcp_stage_log.go).
 package engine
 
 import (
@@ -59,7 +62,9 @@ var ErrLedgerEntryConflict = errors.New("ledger append: entry_id is already used
 // directory.
 var ledgerStreamName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$|^[a-z0-9]$`)
 
-// ledgerStreamWriter is who an entry is recorded as coming from.
+// ledgerStreamWriter is the sign-in an entry arrived through ("recorded_by").
+// It is not the entry's author: an author id and signature can be added to the
+// event data as fields of their own, and entries without them still verify.
 type ledgerStreamWriter struct {
 	Surface string `json:"surface"`
 	Actor   string `json:"actor,omitempty"`
@@ -152,28 +157,45 @@ func (st *ledgerStreamStore) heldLocked(workspaceRoot, bucket string) (map[strin
 	return held, nil
 }
 
-// append adds one entry to writer's stream, or returns the first append of an
-// entry the stream already holds. It returns only once the line is on disk: a
-// client may drop its own copy on the strength of the answer.
+// append adds one entry to writer's stream (see appendAll).
 func (st *ledgerStreamStore) append(workspaceRoot string, writer ledgerStreamWriter, req LedgerAppendRequest) (*LedgerAppendResult, error) {
 	if req.Bucket != "" {
 		return nil, fmt.Errorf("%w: give stream or bucket, not both", ErrLedgerAppendInvalid)
 	}
-	bucket, err := ledgerStreamBucket(writer, req.Stream)
+	res, err := st.appendAll(workspaceRoot, writer, req.Stream, []LedgerAppendRequest{req})
 	if err != nil {
 		return nil, err
 	}
-	if req.EntryID == "" || len(req.EntryID) > maxLedgerEntryIDLen {
-		return nil, fmt.Errorf("%w: entry_id is required with stream, up to %d bytes", ErrLedgerAppendInvalid, maxLedgerEntryIDLen)
+	if res[0] == nil {
+		return nil, fmt.Errorf("%w: %q", ErrLedgerEntryConflict, req.EntryID)
 	}
-	data, err := ledgerAppendData(req)
+	return res[0], nil
+}
+
+// appendAll adds entries to writer's stream in order. An entry the stream
+// already holds yields its first append; one whose entry_id holds different
+// content yields nil and does not stop the others. An invalid entry refuses
+// the whole call before anything is written. It returns only once every line is
+// on disk: a client may drop its own copy on the strength of the answer.
+func (st *ledgerStreamStore) appendAll(workspaceRoot string, writer ledgerStreamWriter, stream string, reqs []LedgerAppendRequest) ([]*LedgerAppendResult, error) {
+	bucket, err := ledgerStreamBucket(writer, stream)
 	if err != nil {
 		return nil, err
 	}
-	data["stream"] = req.Stream
-	data["entry_id"] = req.EntryID
-	data["recorded_by"] = writer
-	contentHash := dataString(data, "content_hash")
+	datas := make([]map[string]interface{}, len(reqs))
+	for i, req := range reqs {
+		if req.EntryID == "" || len(req.EntryID) > maxLedgerEntryIDLen {
+			return nil, fmt.Errorf("%w: entry_id is required with stream, up to %d bytes", ErrLedgerAppendInvalid, maxLedgerEntryIDLen)
+		}
+		data, err := ledgerAppendData(req)
+		if err != nil {
+			return nil, err
+		}
+		data["stream"] = stream
+		data["entry_id"] = req.EntryID
+		data["recorded_by"] = writer
+		datas[i] = data
+	}
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -181,38 +203,49 @@ func (st *ledgerStreamStore) append(workspaceRoot string, writer ledgerStreamWri
 	if err != nil {
 		return nil, fmt.Errorf("ledger append: %w", err)
 	}
-	entry, duplicate := held[req.EntryID]
-	if duplicate && entry.contentHash != contentHash {
-		return nil, fmt.Errorf("%w: %q", ErrLedgerEntryConflict, req.EntryID)
-	}
-	if !duplicate {
-		env := &EventEnvelope{
-			HashedPayload: EventPayload{
-				Type: LedgerStreamEventType, Timestamp: nowISO(), SessionID: bucket, Data: data,
-			},
-			Metadata: EventMetadata{Source: "ledger-append"},
+	results := make([]*LedgerAppendResult, len(reqs))
+	var unsynced []*ledgerStreamHeld
+	for i, data := range datas {
+		id, contentHash := reqs[i].EntryID, dataString(data, "content_hash")
+		entry, duplicate := held[id]
+		if duplicate && entry.contentHash != contentHash {
+			continue
 		}
-		if err := appendReservedLedgerEvent(workspaceRoot, bucket, env); err != nil {
-			return nil, fmt.Errorf("ledger append: %w", err)
+		if !duplicate {
+			env := &EventEnvelope{
+				HashedPayload: EventPayload{
+					Type: LedgerStreamEventType, Timestamp: nowISO(), SessionID: bucket, Data: data,
+				},
+				Metadata: EventMetadata{Source: "ledger-append"},
+			}
+			if err := appendReservedLedgerEvent(workspaceRoot, bucket, env); err != nil {
+				return nil, fmt.Errorf("ledger append: %w", err)
+			}
+			entry = &ledgerStreamHeld{seq: env.Metadata.Seq, eventHash: env.Metadata.Hash, contentHash: contentHash}
+			held[id] = entry
+			public := *env
+			public.HashedPayload.Data = withholdStreamContent(env.HashedPayload.Type, data)
+			publishLedgerEvent(&public)
 		}
-		entry = &ledgerStreamHeld{seq: env.Metadata.Seq, eventHash: env.Metadata.Hash, contentHash: contentHash}
-		held[req.EntryID] = entry
-		public := *env
-		public.HashedPayload.Data = withholdStreamContent(env.HashedPayload.Type, data)
-		publishLedgerEvent(&public)
+		if !entry.synced {
+			unsynced = append(unsynced, entry)
+		}
+		results[i] = &LedgerAppendResult{
+			Stream: stream, EntryID: id, Duplicate: duplicate, Bucket: bucket,
+			EventHash: entry.eventHash, Seq: entry.seq, ContentHash: contentHash,
+		}
 	}
-	// A failed sync leaves the entry held but not synced, so the client's
-	// retry syncs it again instead of appending it twice.
-	if !entry.synced {
+	// A failed sync leaves the entries held but not synced, so the client's
+	// retry syncs them again instead of appending them twice.
+	if len(unsynced) > 0 {
 		if err := syncLedgerBucket(workspaceRoot, bucket); err != nil {
 			return nil, fmt.Errorf("ledger append: %w", err)
 		}
-		entry.synced = true
+		for _, entry := range unsynced {
+			entry.synced = true
+		}
 	}
-	return &LedgerAppendResult{
-		Stream: req.Stream, EntryID: req.EntryID, Duplicate: duplicate, Bucket: bucket,
-		EventHash: entry.eventHash, Seq: entry.seq, ContentHash: contentHash,
-	}, nil
+	return results, nil
 }
 
 func syncLedgerBucket(workspaceRoot, bucket string) error {
@@ -280,7 +313,9 @@ type LedgerStreamPage struct {
 	Verification LedgerVerification  `json:"verification"`             // of the whole stream, not the page
 }
 
-func readLedgerStream(workspaceRoot string, writer ledgerStreamWriter, stream string, afterSeq int64, limit int, verify bool) (*LedgerStreamPage, error) {
+// readLedgerStream reads one page: up to limit entries after afterSeq, and up to
+// maxBytes of content but always at least one entry.
+func readLedgerStream(workspaceRoot string, writer ledgerStreamWriter, stream string, afterSeq int64, limit, maxBytes int, verify bool) (*LedgerStreamPage, error) {
 	bucket, err := ledgerStreamBucket(writer, stream)
 	if err != nil {
 		return nil, err
@@ -328,7 +363,7 @@ func readLedgerStream(workspaceRoot string, writer ledgerStreamWriter, stream st
 		if e.Content != nil {
 			size += len(*e.Content)
 		}
-		if n := len(page.Entries); n == limit || (n > 0 && size > maxLedgerEntriesPage) {
+		if n := len(page.Entries); n == limit || (n > 0 && size > maxBytes) {
 			full = true
 			page.NextAfterSeq = page.Entries[n-1].Seq
 			return true
@@ -387,7 +422,7 @@ func (s *Server) handleLedgerEntries(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page, err := readLedgerStream(s.cfg.WorkspaceRoot, ledgerStreamWriterFrom(r), q.Get("stream"), afterSeq, limit, verify)
+	page, err := readLedgerStream(s.cfg.WorkspaceRoot, ledgerStreamWriterFrom(r), q.Get("stream"), afterSeq, limit, maxLedgerEntriesPage, verify)
 	switch {
 	case errors.Is(err, ErrLedgerAppendInvalid):
 		writeLedgerError(w, http.StatusBadRequest, err.Error())
