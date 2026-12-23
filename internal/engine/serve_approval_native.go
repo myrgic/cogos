@@ -648,6 +648,8 @@ type approvalConfigSection struct {
 	// YOLONever adds path or text fragments no standing grant (room
 	// autonomy) ever answers for, to the built-in list.
 	YOLONever []string `yaml:"yolo_never"`
+	// ProjectionClients: see Config.ApprovalProjectionClients.
+	ProjectionClients []string `yaml:"projection_clients"`
 }
 
 // applyApprovalSection overlays a kernel.yaml approval block onto cfg.
@@ -659,6 +661,7 @@ func applyApprovalSection(cfg *Config, s *approvalConfigSection) {
 	cfg.ApprovalRootDevices = append([]string(nil), s.RootDevices...)
 	cfg.ApprovalWait = parseApprovalWait(s.Wait)
 	cfg.ApprovalYOLONever = append([]string(nil), s.YOLONever...)
+	cfg.ApprovalProjectionClients = approvalProjectionClients(s.ProjectionClients)
 }
 
 // The bounds of approval.wait. Below the minimum the owner could not reach a

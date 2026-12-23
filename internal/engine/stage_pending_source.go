@@ -10,7 +10,11 @@
 package engine
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
+
+	acp "github.com/coder/acp-go-sdk"
 
 	"github.com/myrgic/cogos/internal/approval"
 )
@@ -27,6 +31,12 @@ type stageKernelPending struct {
 	// pageBase is the approvals page's origin ("https://stage.myrgic.com"),
 	// or "" for none (stageApprovalPageBase).
 	pageBase string
+	// sessionProfile is a managed session's profile, for a card's "who asks";
+	// nil: unknown.
+	sessionProfile func(sessionID string) string
+	// projectTo is approval.projection_clients as honoured
+	// (approvalProjectionClients); empty: no model seat sees an approval.
+	projectTo []string
 }
 
 var _ StagePendingSource = (*stageKernelPending)(nil)
@@ -57,15 +67,44 @@ func (p *stageKernelPending) RoomApprovals(kernelRoom string) []StagePendingAppr
 	if !ok || sid == "" {
 		return nil
 	}
+	asker := ""
+	if p.sessionProfile != nil {
+		asker = p.sessionProfile(sid)
+	}
 	var out []StagePendingApproval
 	for _, id := range p.sessionHolds(sid) {
 		h, ok := p.broker.Held(id)
 		if !ok || h.SessionID != sid || !approvalHoldIDRe.MatchString(string(h.ID)) {
 			continue
 		}
-		out = append(out, StagePendingApproval{ID: string(h.ID), Title: h.Title, CreatedAt: h.CreatedAt, ExpiresAt: h.ExpiresAt})
+		out = append(out, StagePendingApproval{ID: string(h.ID), Title: h.Title, CreatedAt: h.CreatedAt, ExpiresAt: h.ExpiresAt,
+			Asker: asker, Kind: approvalToolKind(h.Request), OneShot: approvalOneShot(h)})
 	}
 	return out
+}
+
+// ProjectsTo reports whether clientID is, exactly, on the owner's list.
+func (p *stageKernelPending) ProjectsTo(clientID string) bool {
+	return p != nil && clientID != "" && slices.Contains(p.projectTo, clientID)
+}
+
+// approvalToolKind is the held request's ACP tool kind, or "".
+func approvalToolKind(req json.RawMessage) string {
+	var p struct {
+		ToolCall struct {
+			Kind string `json:"kind"`
+		} `json:"toolCall"`
+	}
+	if json.Unmarshal(req, &p) != nil {
+		return ""
+	}
+	return p.ToolCall.Kind
+}
+
+// approvalOneShot reports whether a hold offers an allow-once choice: an
+// answer that covers this request and nothing after it.
+func approvalOneShot(h approval.Hold) bool {
+	return slices.ContainsFunc(h.Options, func(o acp.PermissionOption) bool { return o.Kind == acp.PermissionOptionKindAllowOnce })
 }
 
 // ApprovalURL is <pageBase>/approvals/<id> (serve_approval_public.go), only
@@ -113,15 +152,30 @@ func (d *HermesACPDriver) heldApprovalIDs(sessionID string) []approval.HoldID {
 	return out
 }
 
+// sessionProfile is a managed session's profile, or "". A read.
+func (d *HermesACPDriver) sessionProfile(sessionID string) string {
+	if d == nil {
+		return ""
+	}
+	if s := d.Get(sessionID); s != nil {
+		return s.profile
+	}
+	return ""
+}
+
 // newStageKernelPending wires list_pending to the server's broker, front
 // turner and managed sessions.
 func (s *Server) newStageKernelPending(turner *KernelStageFrontTurner) *stageKernelPending {
 	p := &stageKernelPending{broker: s.ApprovalBroker(), pageBase: stageApprovalPageBase(s.oauthSettings().Issuer)}
+	if s.cfg != nil {
+		p.projectTo = s.cfg.ApprovalProjectionClients
+	}
 	if turner != nil {
 		p.frontSession = turner.FrontSession
 	}
 	if s.managedSessions != nil {
 		p.sessionHolds = s.managedSessions.heldApprovalIDs
+		p.sessionProfile = s.managedSessions.sessionProfile
 	}
 	return p
 }
