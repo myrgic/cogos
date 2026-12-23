@@ -290,6 +290,16 @@ func TestStageProjectedText(t *testing.T) {
 		"Edit notes password：hunter2":                   "Edit notes password…",
 		"Edit notes password→hunter2":                   "Edit notes password…",
 		"Edit notes password hunter2":                   "Edit notes password…",
+		"Edit notes password\nhunter2":                  "Edit notes password…",
+		"Edit notes token\r\nhunter2":                   "Edit notes token…",
+		"Edit notes Bearer\thunter2 end":                "Edit notes … end",
+		"Edit a.md\nand\u00a0b.md":                      "Edit a.md and b.md",
+		"Edit notes to\u200bken hunter2":                "Edit notes to …",
+		"Edit notes to\ufe0fken hunter2":                "Edit notes token…",
+		"Edit notes to\u034fken hunter2":                "Edit notes to …",
+		"Edit notes Bearer\u200bhunter2 end":            "Edit notes …",
+		"Edit notes password\x00hunter2":                "Edit notes password…",
+		"✏\ufe0f Edit notes.md":                         "Edit notes.md",
 		"Edit notes —token hunter2":                     "Edit notes …",
 		"Edit notes glpat-made-up_one end":              "Edit notes … end",
 		"Edit tokenizer.go and keys/a.md":               "Edit tokenizer.go and keys/a.md",
@@ -323,10 +333,15 @@ func TestStageProjectedText(t *testing.T) {
 			t.Errorf("stageProjectedText(%q) = %q", in, got)
 		}
 	}
-	// Nor anything that looks like the quotation mark that closes the quote, or
-	// like nothing.
-	for _, c := range "\u201d\u00bb\u05f4\u02dd\u275b\u275c\u275e\u2e42\u3003\u2034\u2033\u02f5\u02ba\u02ee\u300e\u300f\u301e\uff02\U0001f677\u3164\u115f\uffa0\u2800\u200b\u202e" {
+	// Nor anything that looks like the quotation mark that closes the quote.
+	for _, c := range "\u201d\u00bb\u05f4\u02dd\u275b\u275c\u275e\u2e42\u3003\u2034\u2033\u02f5\u02ba\u02ee\u300e\u300f\u301e\uff02\U0001f677" {
 		if got := stageProjectedText("Home" + string(c) + "B"); got != "Home B" {
+			t.Errorf("%U stays: %q", c, got)
+		}
+	}
+	// What follows a character nobody can see is not shown.
+	for _, c := range "\u3164\u115f\uffa0\u2800\u200b\u200d\u202e\u034f\ufeff\u00ad\x00\x7f" {
+		if got := stageProjectedText("Home" + string(c) + "B"); got != "Home …" {
 			t.Errorf("%U stays: %q", c, got)
 		}
 	}
@@ -341,6 +356,9 @@ func TestStageProjectedTitle_CommandShowsOnlyItsStart(t *testing.T) {
 		"ls":                   "ls",
 		"python3 deploy.py":    "python3 …",
 		"mysql -phunter2":      "mysql …",
+		"mysql\t-phunter2":     "mysql …",
+		"git\npush origin":     "git push …",
+		"sshpass\u200bhunter2": "",
 		`tool --password "correct hunter2 battery"`: "tool …",
 		`tool --pass"word hunter2`:                  "tool …",
 		"tool --db_password hunter2":                "tool …",

@@ -171,21 +171,39 @@ var (
 	stageProjectedHeadRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+-]{0,19}(?: [A-Za-z][A-Za-z-]{0,19})?(?: |$)`)
 )
 
+// stageProjectedVisible is raw up to its first character that shows as nothing
+// (a zero-width space, a control character, a blank Hangul letter). A reader
+// can't see it, so neither joining nor parting its two sides tells what they
+// say; either can hide a secret's name from the rules below.
+func stageProjectedVisible(raw string) string {
+	if i := strings.IndexFunc(raw, func(r rune) bool {
+		return !unicode.IsSpace(r) && !unicode.IsGraphic(r) ||
+			r == 0x2800 || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
+	}); i >= 0 {
+		return raw[:i] + " …"
+	}
+	return raw
+}
+
 // stageProjectedRune is one character of projected text, a space for one that
 // is not kept, so that what stood on its two sides stays apart.
 // Only letters, digits and ASCII marks are kept: that leaves out the signs that
 // could pass for the quotation mark that closes the card's quote, and every
-// look-alike of '.', '/' or ':' in an address. oauthCleanText drops the ASCII
-// quotes and the invisible characters; the blank Hangul letters and the
-// quote-shaped modifier letters are left to do here. Dashes become '-', so that
-// one that starts a flag is seen.
+// look-alike of '.', '/' or ':' in an address. The quote-shaped modifier
+// letters go too; oauthCleanText drops the ASCII quotes. Every kind of space
+// becomes the plain one, because oauthCleanText drops the others and so would
+// join two words. Dashes become '-', so that one that starts a flag is seen.
 func stageProjectedRune(r rune) rune {
 	switch {
+	case unicode.IsSpace(r):
+		return ' '
 	case r == '…':
 		return r
+	case unicode.Is(unicode.Variation_Selector, r): // half of an emoji
+		return -1
 	case unicode.Is(unicode.Pd, r):
 		return '-'
-	case r == 0x115F, r == 0x1160, r == 0x3164, r == 0xFFA0, r >= 0x2B0 && r <= 0x2FF:
+	case r >= 0x2B0 && r <= 0x2FF:
 		return ' '
 	case r < unicode.MaxASCII, unicode.IsLetter(r), unicode.IsMark(r), unicode.IsDigit(r):
 		return r
@@ -221,8 +239,7 @@ func stageProjectedNeutral(s string) string {
 // are cleaned first: a rule that ran before would miss what that joins
 // ("https:\"//host").
 func stageProjectedText(raw string) string {
-	t := oauthCleanText(strings.Map(stageProjectedRune, journalRedactAssignments(raw)), 4*stagePendingTitleMax)
-	t = strings.Join(strings.Fields(t), " ")
+	t := oauthCleanText(strings.Map(stageProjectedRune, journalRedactAssignments(stageProjectedVisible(raw))), 4*stagePendingTitleMax)
 	t = strings.ReplaceAll(journalRedactAssignments(t), "\\", "/")
 	t = stageProjectedFlagRe.ReplaceAllString(t, "$1…")
 	t = stageProjectedQueryRe.ReplaceAllString(t, "?…")
