@@ -402,13 +402,13 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/v1/manifest", false},
 		{"/metrics", false},
 		{"/v1/vitals", false},
-		{"/v1/hud/state", false},
+		{"/v1/hud/state", true}, // field view / transcript resolver: LOOP
 		{"/v1/resolve", false},
-		{"/v1/uri/resolve", false},
+		{"/v1/uri/resolve", true}, // field view / transcript resolver: LOOP
 		{"/v1/channel-sessions", false},
 		{"/v1/channels/ch1/peers", false},
-		{"/v1/constellation/fovea", false},
-		{"/v1/observer/state", false},
+		{"/v1/constellation/fovea", true}, // field view / transcript resolver: LOOP
+		{"/v1/observer/state", true},      // field view / transcript resolver: LOOP
 		{"/v1/services", false},
 		{"/health", false},
 		// Separator discipline: string-prefixed but different routes.

@@ -246,7 +246,7 @@ func TestGrantAuth_GetRoutesAndHealth_Unaffected(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	for _, path := range []string{"/health", "/v1/manifest", "/v1/context"} {
+	for _, path := range []string{"/health", "/v1/manifest", "/v1/vitals"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -865,8 +865,9 @@ func TestGrantAuth_NonIdentityGetRoutes_StillExempt(t *testing.T) {
 
 	// /v1/ledger left this list deliberately: it is now gated by ledger:read
 	// (see TestGrantAuth_ContentReads_*), because it returns every session's
-	// stored chats and Responses items.
-	for _, path := range []string{"/health", "/v1/manifest", "/v1/context", "/v1/vitals"} {
+	// stored chats and Responses items. /v1/context left it too: it names the
+	// documents in the attentional field (see serve_grant_auth_state_reads_test.go).
+	for _, path := range []string{"/health", "/v1/manifest", "/v1/vitals"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)

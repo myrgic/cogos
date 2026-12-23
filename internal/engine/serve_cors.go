@@ -268,19 +268,23 @@
 //	LOOP  /v1/traces              source defaults to "all" (traces_query.go),
 //	                              which includes the proprioceptive source;
 //	                              TraceResult.Line is the same raw passthrough
+//	LOOP  /v1/uri/resolve         cog:conversations/... returns transcript
+//	                              turns (other cog: URIs: path + exists)
+//	LOOP  /v1/constellation/*, /v1/hud/state, /v1/observer/state
+//	                              the attentional field /v1/context serves:
+//	                              documents in focus, sessions, predictions
 //
 //	TELEM /metrics, /v1/vitals   host/provider gauges and counters only
 //	TELEM /v1/context (GET)      fovea paths+scores only — the rendered-text
 //	                             sibling /v1/context/foveated is LOOP
-//	TELEM /v1/attention, /v1/constellation/*, /v1/observer/state,
-//	      /v1/lightcone          attention scores, doc paths/titles, cones
+//	TELEM /v1/attention, /v1/lightcone  attention signals (POST), cones
 //	TELEM /v1/reconcile/coherence, /v1/kernel/rates, /v1/cluster/status,
-//	      /coherence/check, /v1/hud/state  status snapshots, session ids
+//	      /coherence/check       status snapshots
 //
 //	META  GET /, /canvas         embedded dashboard HTML (fetches same-origin)
 //	META  /health, /v1/manifest, /v1/models, /v1/card, /v1/providers,
 //	      /v1/taa, /v1/settings/context, /v1/services/*
-//	META  /v1/resolve, /v1/uri/resolve  cog: URI → path + exists; discloses
+//	META  /v1/resolve            cog: URI → path + exists; discloses
 //	                             layout, never content
 //	META  /v1/channel-sessions/*, /v1/channels/{id}/peers  session-identity
 //	      records: ids, participant prefs, opaque metadata — no credential
@@ -521,7 +525,21 @@ var loopbackOnlyPrefixes = []string{
 // isLoopbackOnlyPath reports whether a request path serves content or
 // credential data, i.e. belongs to the corsLoopbackOnly tier.
 func isLoopbackOnlyPath(path string) bool {
-	return matchesAnyRoutePrefix(path, loopbackOnlyPrefixes...)
+	return matchesAnyRoutePrefix(path, loopbackOnlyPrefixes...) ||
+		matchesAnyRoutePrefix(path, loopbackOnlyFieldPrefixes...)
+}
+
+// loopbackOnlyFieldPrefixes are corsLoopbackOnly too: the cog: URI resolver
+// that answers cog:conversations/... with transcript turns, and the views of
+// the attentional field that GET /v1/context serves (they moved out of META
+// and TELEM together, when the grant gate started covering them). Kept apart
+// from loopbackOnlyPrefixes only to keep that list's edits independent.
+// Sorted.
+var loopbackOnlyFieldPrefixes = []string{
+	"/v1/constellation",
+	"/v1/hud",
+	"/v1/observer",
+	"/v1/uri",
 }
 
 // matchesAnyRoutePrefix reports whether path equals one of the given route

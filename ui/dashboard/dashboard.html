@@ -732,6 +732,17 @@ body {
 
 <script>
 const API = window.location.origin;
+
+// The pipeline snapshot (/v1/debug/*) and the attentional field (/v1/context)
+// need an identity grant. This page sends none, so a 401 or 403 from them
+// means "sign in to see this", not "the kernel is broken".
+const SIGN_IN_TEXT = 'Needs sign-in: this panel reads data that requires a grant.';
+function needsSignIn(res) { return res.status === 401 || res.status === 403; }
+async function fetchGatedJSON(path) {
+  const res = await fetch(API + path);
+  if (needsSignIn(res)) return { needs_sign_in: true };
+  return res.json();
+}
 let chatHistory = [];
 let requestCount = 0;
 let totalLatency = 0;
@@ -767,8 +778,8 @@ function exportMarkdown() {
 }
 
 async function exportJson() {
-  const debug = await fetch(API + '/v1/debug/last').then(r => r.json()).catch(() => null);
-  const ctx = await fetch(API + '/v1/debug/context').then(r => r.json()).catch(() => null);
+  const debug = await fetchGatedJSON('/v1/debug/last').catch(() => null);
+  const ctx = await fetchGatedJSON('/v1/debug/context').catch(() => null);
   const data = { timestamp: new Date().toISOString(), chatHistory, debug, context: ctx };
   downloadFile('cogos-debug.json', JSON.stringify(data, null, 2), 'application/json');
 }
@@ -1121,6 +1132,12 @@ async function sendMessage() {
 async function refreshContext() {
   try {
     const res = await fetch(API + '/v1/debug/context');
+    if (needsSignIn(res)) {
+      document.getElementById('budget-bar').innerHTML = '';
+      document.getElementById('zones-container').innerHTML = '<div class="debug-empty">' + SIGN_IN_TEXT + '</div>';
+      document.getElementById('budget-summary').textContent = '';
+      return;
+    }
     if (!res.ok) return;
     renderContextZones(await res.json());
   } catch {}
@@ -1227,6 +1244,11 @@ function renderContextZones(data) {
 async function refreshDebug() {
   try {
     const res = await fetch(API + '/v1/debug/last');
+    if (needsSignIn(res)) {
+      document.getElementById('debug-content').innerHTML = '<div class="debug-empty">' + SIGN_IN_TEXT + '</div>';
+      document.getElementById('metrics-content').innerHTML = '<div class="debug-empty">' + SIGN_IN_TEXT + '</div>';
+      return;
+    }
     if (!res.ok) {
       document.getElementById('debug-content').innerHTML = '<div class="debug-empty">No requests yet</div>';
       return;
@@ -1268,8 +1290,15 @@ async function pollHealth() {
     stateEl.className = 'pill ' + (data.status === 'ok' ? 'ok' : 'warn');
     document.getElementById('pill-identity').textContent = data.identity || '--';
     const ctxRes = await fetch(API + '/v1/context');
-    const ctxData = await ctxRes.json();
-    document.getElementById('pill-field').textContent = `field: ${ctxData.field_size || 0}`;
+    const fieldEl = document.getElementById('pill-field');
+    if (needsSignIn(ctxRes)) {
+      fieldEl.textContent = 'field: needs sign-in';
+      fieldEl.title = SIGN_IN_TEXT;
+    } else {
+      const ctxData = await ctxRes.json();
+      fieldEl.textContent = `field: ${ctxData.field_size || 0}`;
+      fieldEl.title = '';
+    }
   } catch {
     document.getElementById('pill-state').textContent = 'offline';
     document.getElementById('pill-state').className = 'pill warn';
@@ -1974,6 +2003,10 @@ document.getElementById('set-salience-floor')?.addEventListener('change', persis
 // ── Init ──
 pollHealth();
 setInterval(pollHealth, 5000);
+// One read at load, so a kernel that needs a grant shows the sign-in state
+// in the Context and Debug tabs before any message is sent.
+refreshDebug();
+refreshContext();
 startProprioPolling();
 startAutonomicPolling();
 startDecompPolling();
