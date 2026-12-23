@@ -20,15 +20,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -49,6 +50,14 @@ type MCPServer struct {
 	// allow-lists, the tools registered for them via addScopedTool, and the
 	// cached server and handler of each. See mcp_tool_sets.go.
 	scopes *mcpToolScopes
+
+	// stdioOperator is set by RunStdio: the server answers the operator's own
+	// process over stdio, which keeps ledger-class reads (mcp_read_authority.go).
+	stdioOperator atomic.Bool
+
+	// grepWithoutRipgrep makes cog_grep_files take its pure-Go walk even when
+	// rg is installed (tests exercise both paths).
+	grepWithoutRipgrep bool
 
 	// stageAppClients are the OAuth clients that may read the page of
 	// stage_ui.app; empty when none is served (mcp_stage_app.go).
@@ -1415,14 +1424,11 @@ func (m *MCPServer) toolReadCogdoc(ctx context.Context, req *mcp.CallToolRequest
 	if err != nil {
 		return textResult(fmt.Sprintf("resolve failed: %v", err))
 	}
-	// Same refusal as GET /v1/cogdoc/read (cogdoc_read_guard.go).
-	if cogdocReadRefused(m.cfg.WorkspaceRoot, res.Path) {
-		return textResult("read refused: " + cogdocReadRefusedMessage)
-	}
-
-	data, err := os.ReadFile(res.Path)
+	// Same refusal as GET /v1/cogdoc/read (cogdoc_read_guard.go), judged on
+	// the file as opened.
+	data, err := readGuardedContent(m.cfg.WorkspaceRoot, res.Path, m.mcpLedgerReadAuthorized(ctx, req))
 	if err != nil {
-		return textResult(fmt.Sprintf("read failed: %v", err))
+		return textResult(contentReadDescribe(err))
 	}
 
 	content := string(data)
@@ -1472,9 +1478,10 @@ func (m *MCPServer) toolPatchFrontmatter(ctx context.Context, req *mcp.CallToolR
 		return textResult(fmt.Sprintf("patch failed: %v", err))
 	}
 
-	// Read back the patched frontmatter for the response.
+	// Read back the patched frontmatter for the response, through the same
+	// guard as cog_read_cogdoc: the frontmatter is file content.
 	var fm cogdocFrontmatter
-	if data, readErr := os.ReadFile(result.Path); readErr == nil {
+	if data, readErr := readGuardedContent(m.cfg.WorkspaceRoot, result.Path, m.mcpLedgerReadAuthorized(ctx, req)); readErr == nil {
 		fm, _ = parseCogdocFrontmatter(string(data))
 	}
 
@@ -3096,31 +3103,24 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 		inputPath = filepath.Join(workspaceRoot, inputPath)
 	}
 
-	// Workspace jail: reject paths that are not under the workspace root.
-	// We resolve both to absolute paths so symlink traversal can't escape.
 	abs, err := filepath.Abs(inputPath)
 	if err != nil {
 		return textResult(fmt.Sprintf("invalid path: %v", err))
 	}
-	if workspaceRoot != "" {
-		rootAbs, err2 := filepath.Abs(workspaceRoot)
-		if err2 != nil {
-			return textResult(fmt.Sprintf("workspace root resolution failed: %v", err2))
+
+	// Workspace jail, secret paths and ledger-class content, judged on the
+	// file as opened (cogdoc_read_guard.go): the bytes must live inside a
+	// registered workspace, outside every vault, key, env and credential
+	// location, and under .cog/ledger or .cog/run only for a caller with
+	// ledger:read. Both res forms read through this one open.
+	f, err := openGuardedContent(workspaceRoot, abs, m.mcpLedgerReadAuthorized(ctx, req))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return textResult(fmt.Sprintf("stat failed: %v", err))
 		}
-		// EvalSymlinks to catch symlink escapes.
-		absReal, err3 := filepath.EvalSymlinks(abs)
-		if err3 != nil {
-			// If the file doesn't exist EvalSymlinks fails; use abs for the check.
-			absReal = abs
-		}
-		rootReal, _ := filepath.EvalSymlinks(rootAbs)
-		if rootReal == "" {
-			rootReal = rootAbs
-		}
-		if !strings.HasPrefix(absReal, rootReal+string(filepath.Separator)) && absReal != rootReal {
-			return textResult(fmt.Sprintf("path %q is outside workspace root %q", input.Path, workspaceRoot))
-		}
+		return textResult(contentReadDescribe(err))
 	}
+	defer f.Close()
 
 	// res=abstract (default, ADR pointer-first-mcp-responses): emit a pointer
 	// envelope without dumping file content into the agent context. The pointer
@@ -3128,7 +3128,7 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 	// A cog:file/<rel-path> URI projection that would make this dereferenceable
 	// purely by URI is deferred pending resolver work (uri.go projections).
 	if input.Res == "" || input.Res == "abstract" {
-		fi, statErr := os.Stat(abs)
+		fi, statErr := f.Stat()
 		if statErr != nil {
 			return textResult(fmt.Sprintf("stat failed: %v", statErr))
 		}
@@ -3143,15 +3143,12 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 		// without fetching the full file.
 		const excerptBytes = 512
 		excerpt := ""
-		if ef, efErr := os.Open(abs); efErr == nil {
-			var eb [excerptBytes]byte
-			n, _ := ef.Read(eb[:])
-			ef.Close()
-			if n > 0 {
-				excerpt = string(eb[:n])
-				if n == excerptBytes && fi.Size() > excerptBytes {
-					excerpt += "…"
-				}
+		var eb [excerptBytes]byte
+		n, _ := io.ReadFull(f, eb[:])
+		if n > 0 {
+			excerpt = string(eb[:n])
+			if n == excerptBytes && fi.Size() > excerptBytes {
+				excerpt += "…"
 			}
 		}
 		return marshalResult(map[string]any{
@@ -3162,12 +3159,6 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 			"note":            "pointer-first (ADR pointer-first-mcp-responses); pass res=full to retrieve line-numbered content",
 		})
 	}
-
-	f, err := os.Open(abs)
-	if err != nil {
-		return textResult(fmt.Sprintf("open failed: %v", err))
-	}
-	defer f.Close()
 
 	const defaultLimit = 500
 	limit := input.Limit
@@ -3302,23 +3293,24 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 		return textResult(fmt.Sprintf("invalid search path: %v", err))
 	}
 
-	// Workspace jail check.
-	if workspaceRoot != "" {
-		rootAbs, err2 := filepath.Abs(workspaceRoot)
-		if err2 != nil {
-			return textResult(fmt.Sprintf("workspace root resolution failed: %v", err2))
+	// Workspace jail, secret locations and ledger-class content
+	// (cogdoc_read_guard.go). The search root itself is judged first; then
+	// every file is read through openGuardedContent (judged on the file as
+	// opened) and the Go walk does not descend into a refused directory. A
+	// refused file is skipped silently, so neither its lines nor the fact
+	// that it matched come back: a matched-file list is an oracle on a
+	// token's characters.
+	ledgerRead := m.mcpLedgerReadAuthorized(ctx, req)
+	realSearch, err := guardedSearchRoot(workspaceRoot, absSearch, ledgerRead)
+	if err != nil {
+		if msg, refused := contentReadRefusal(err); refused {
+			return textResult("search refused: " + msg)
 		}
-		rootReal, _ := filepath.EvalSymlinks(rootAbs)
-		if rootReal == "" {
-			rootReal = rootAbs
-		}
-		absReal, err3 := filepath.EvalSymlinks(absSearch)
-		if err3 != nil {
-			absReal = absSearch
-		}
-		if !strings.HasPrefix(absReal, rootReal+string(filepath.Separator)) && absReal != rootReal {
-			return textResult(fmt.Sprintf("search path %q is outside workspace root %q", searchPath, workspaceRoot))
-		}
+		return textResult(fmt.Sprintf("invalid search path: %v", err))
+	}
+	re, err := regexp.Compile(input.Pattern)
+	if err != nil {
+		return textResult(fmt.Sprintf("invalid pattern: %v", err))
 	}
 
 	maxResults := input.MaxResults
@@ -3335,114 +3327,109 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 	var matches []matchEntry
 	truncated := false
 
-	// Try ripgrep first (much faster on large trees).
-	if rgPath, rgErr := exec.LookPath("rg"); rgErr == nil {
-		// rg --no-heading --line-number --max-count N pattern path
-		args := []string{
-			"--no-heading",
-			"--line-number",
-			"--color=never",
-			"--max-count", strconv.Itoa(maxResults + 1), // +1 to detect truncation
-			input.Pattern,
-			absSearch,
+	// Pointer paths are workspace-relative; the walk runs on the real path,
+	// so try both forms of the root.
+	var relBases []string
+	if workspaceRoot != "" {
+		if rootAbs, aerr := filepath.Abs(workspaceRoot); aerr == nil {
+			if rootReal, rerr := filepath.EvalSymlinks(rootAbs); rerr == nil {
+				relBases = append(relBases, rootReal)
+			}
+			relBases = append(relBases, rootAbs)
 		}
-		cmd := exec.CommandContext(ctx, rgPath, args...)
-		out, _ := cmd.Output() // exit 1 means no match, not an error we care about
-		// readLineCapped instead of bufio.Scanner: a single match on a
-		// minified multi-megabyte line must not abort (or silently stop)
-		// output parsing. Over-long lines are retained up to grepLineKeep
-		// and drained; the response-level byte cap bounds the final JSON.
-		reader := bufio.NewReaderSize(bytes.NewReader(out), 64*1024)
+	}
+	relOf := func(p string) string {
+		for _, base := range relBases {
+			if rel, ok := cogdocRelWithin(base, p); ok {
+				return rel
+			}
+		}
+		return p
+	}
+
+	// scanFile greps one file read through the guard; it reports true once
+	// the result cap is reached.
+	scanFile := func(p string) bool {
+		f, ferr := openGuardedContent(workspaceRoot, p, ledgerRead)
+		if ferr != nil {
+			return false
+		}
+		defer f.Close()
+		// readLineCapped instead of bufio.Scanner: a >64 KiB line used
+		// to silently stop the scan of the rest of the file. Over-long
+		// lines are matched against their first grepLineKeep bytes and
+		// fully drained so subsequent lines are still scanned.
+		reader := bufio.NewReaderSize(f, 64*1024)
+		lineNo := 0
 		for {
 			lineBytes, _, rerr := readLineCapped(reader, grepLineKeep, true)
-			if rerr == io.EOF {
-				break
-			}
 			if rerr != nil {
-				return textResult(fmt.Sprintf("read rg output: %v", rerr))
+				return false // EOF or an unreadable file: skip, like open errors
 			}
-			line := string(lineBytes)
-			// rg --no-heading format: path:linenum:text
-			parts := strings.SplitN(line, ":", 3)
-			if len(parts) < 3 {
+			lineNo++
+			if re.Match(lineBytes) {
+				if len(matches) >= maxResults {
+					truncated = true
+					return true
+				}
+				matches = append(matches, matchEntry{
+					Path: relOf(p),
+					Line: lineNo,
+					Text: string(lineBytes),
+				})
+			}
+		}
+	}
+
+	rgPath, rgErr := exec.LookPath("rg")
+	if m.grepWithoutRipgrep {
+		rgErr = errors.New("ripgrep disabled for this server")
+	}
+	if rgErr == nil {
+		// ripgrep only lists the candidate files (its own traversal rules:
+		// ignore files, hidden entries, no symlink following); the lines
+		// returned are read back through the guard above, never from rg's
+		// output, so a file swapped after rg read it cannot leak. The
+		// pattern goes in with -e and the path after --, so a pattern that
+		// starts with a dash (-L, --pre=..., --follow) is a pattern, never a
+		// flag, and cannot move the search path out of its slot.
+		cmd := exec.CommandContext(ctx, rgPath,
+			"--files-with-matches", "--null", "--color=never",
+			"-e", input.Pattern, "--", realSearch)
+		out, _ := cmd.Output() // exit 1 means no match, not an error we care about
+		for _, p := range bytes.Split(out, []byte{0}) {
+			if len(p) == 0 {
 				continue
 			}
-			lineNum, err2 := strconv.Atoi(parts[1])
-			if err2 != nil {
-				continue
-			}
-			if len(matches) >= maxResults {
-				truncated = true
+			if scanFile(filepath.Clean(string(p))) {
 				break
 			}
-			relPath := parts[0]
-			if workspaceRoot != "" {
-				if rel, err3 := filepath.Rel(workspaceRoot, relPath); err3 == nil {
-					relPath = rel
-				}
-			}
-			matches = append(matches, matchEntry{
-				Path: relPath,
-				Line: lineNum,
-				Text: parts[2],
-			})
 		}
 	} else {
-		// Pure-Go fallback: walk the tree and grep with regexp.
-		slog.Debug("cog_grep_files: rg not found, using Go fallback", "path", absSearch)
-		re, err2 := regexp.Compile(input.Pattern)
-		if err2 != nil {
-			return textResult(fmt.Sprintf("invalid pattern: %v", err2))
-		}
-		err = filepath.Walk(absSearch, func(p string, info os.FileInfo, walkErr error) error {
-			if walkErr != nil || info.IsDir() {
+		// Pure-Go fallback: walk the tree (WalkDir never follows a directory
+		// symlink), skip refused directories, and read each file through the
+		// guard, which judges where a file symlink actually points.
+		slog.Debug("cog_grep_files: rg not found, using Go fallback", "path", realSearch)
+		roots := contentReadRoots(workspaceRoot)
+		err = filepath.WalkDir(realSearch, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if d != nil && d.IsDir() && p != realSearch {
+					return fs.SkipDir
+				}
 				return nil
 			}
-			if len(matches) >= maxResults {
-				truncated = true
-				return io.EOF // stop walk
-			}
-			f, ferr := os.Open(p)
-			if ferr != nil {
+			if d.IsDir() {
+				if p != realSearch && guardedSearchSkipsDir(roots, p, ledgerRead) {
+					return fs.SkipDir
+				}
 				return nil
 			}
-			defer f.Close()
-			// readLineCapped instead of bufio.Scanner: a >64 KiB line used
-			// to silently stop the scan of the rest of the file. Over-long
-			// lines are matched against their first grepLineKeep bytes and
-			// fully drained so subsequent lines are still scanned.
-			reader := bufio.NewReaderSize(f, 64*1024)
-			lineNo := 0
-			for {
-				lineBytes, _, rerr := readLineCapped(reader, grepLineKeep, true)
-				if rerr == io.EOF {
-					break
-				}
-				if rerr != nil {
-					return nil // unreadable file — skip, like open errors
-				}
-				lineNo++
-				if re.Match(lineBytes) {
-					if len(matches) >= maxResults {
-						truncated = true
-						return io.EOF
-					}
-					relPath := p
-					if workspaceRoot != "" {
-						if rel, err3 := filepath.Rel(workspaceRoot, p); err3 == nil {
-							relPath = rel
-						}
-					}
-					matches = append(matches, matchEntry{
-						Path: relPath,
-						Line: lineNo,
-						Text: string(lineBytes),
-					})
-				}
+			if scanFile(p) {
+				return fs.SkipAll
 			}
 			return nil
 		})
-		if err != nil && err != io.EOF {
+		if err != nil {
 			return textResult(fmt.Sprintf("walk error: %v", err))
 		}
 	}

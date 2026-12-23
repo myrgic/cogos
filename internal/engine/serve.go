@@ -1153,16 +1153,17 @@ func (s *Server) handleCogDocRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Secret-bearing paths (a vault, key files, env files) and symlinks that
-	// leave the workspace are refused before any read (cogdoc_read_guard.go).
-	if cogdocReadRefused(s.cfg.WorkspaceRoot, res.Path) {
+	// Secret-bearing paths (a vault, key files, env files), anything whose
+	// bytes live outside every registered workspace, and ledger-class content
+	// without ledger:read are refused, judged on the file as opened
+	// (cogdoc_read_guard.go).
+	content, readErr := readGuardedContent(s.cfg.WorkspaceRoot, res.Path, s.httpLedgerReadAuthorized(r))
+	if msg, refused := contentReadRefusal(readErr); refused {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": cogdocReadRefusedMessage})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 		return
 	}
-
-	content, readErr := os.ReadFile(res.Path)
 	exists := readErr == nil
 
 	w.Header().Set("Content-Type", "application/json")

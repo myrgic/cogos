@@ -70,8 +70,8 @@ Total sites: 303  (cog: 126, home: 2, elsewhere: 12, unanchored: 114, dynamic: 4
 | `<WorkspaceRoot>/.cog/VERSION` | RunInit (`os.WriteFile`) | internal/engine/init.go:101 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>` | appendEventLocked (`os.MkdirAll`) | internal/engine/ledger.go:242 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>/events.jsonl` | appendEventLocked (`os.OpenFile`) | internal/engine/ledger.go:284 | internal:engine |
-| `dirname(<WorkspaceRoot>/.cog/mem/{path})` | WriteCogDoc (`os.MkdirAll`) | internal/engine/mcp_server.go:1672 | internal:engine |
-| `<WorkspaceRoot>/.cog/mem/{path}` | WriteCogDoc (`os.WriteFile`) | internal/engine/mcp_server.go:1724 | internal:engine |
+| `dirname(<WorkspaceRoot>/.cog/mem/{path})` | WriteCogDoc (`os.MkdirAll`) | internal/engine/mcp_server.go:1688 | internal:engine |
+| `<WorkspaceRoot>/.cog/mem/{path}` | WriteCogDoc (`os.WriteFile`) | internal/engine/mcp_server.go:1740 | internal:engine |
 | `{workspace}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | stageCogdocSearchable (`sql.Open(sqlite3)`) | internal/engine/mcp_stage_cogdoc.go:209 | internal:engine |
 | `<WorkspaceRoot>/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | searchMemoryFTSDriftRepair (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:124 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/mcp-client/events.jsonl` | EmitLedgerEvent (`engine.AppendEvent(bucket)`) | internal/engine/mcp_stubs.go:702 | internal:engine |
@@ -167,7 +167,7 @@ Total sites: 303  (cog: 126, home: 2, elsewhere: 12, unanchored: 114, dynamic: 4
 | `<TempDir>` | (*modalityProxy).playAudio (`os.CreateTemp`) | internal/engine/mcp_modality_proxy.go:853 | internal:engine |
 | `<TempDir>` | streamFetch (`os.CreateTemp`) | internal/engine/remote_hydrate_spike.go:195 | internal:engine |
 | `<TempDir>` | streamFetch (`io.Copy`) | internal/engine/remote_hydrate_spike.go:204 | internal:engine |
-| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1768 | internal:engine |
+| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1781 | internal:engine |
 | `<TempDir>` | writeTempMCPConfig (`os.CreateTemp`) | internal/engine/serve_claude_code.go:460 | internal:engine |
 | `<TempDir>` | verifyStageUICandidate (`os.MkdirTemp`) | internal/engine/stage_ui_render.go:708 | internal:engine |
 | `<TempDir>` | (*ghPagesStrategy).Deploy (`os.MkdirTemp`) | internal/providers/site/site.go:741 | provider:site |
@@ -394,7 +394,7 @@ Total subprocess sites: 93
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,ppid=,rss=")` | internal/engine/managed_session_procs.go:46 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "python3", cmdArgs...)` | internal/engine/mcp_architecture.go:156 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(player, args...)` | internal/engine/mcp_modality_proxy.go:879 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, rgPath, args...)` | internal/engine/mcp_server.go:3340 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, rgPath, "--files-with-matches", "--null", "--color=never", "-e", input.Pattern, "--", realSearch)` | internal/engine/mcp_server.go:3396 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(cogScript, "memory", "search", query)` | internal/engine/memory.go:21 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("lsof", "-ti", fmt.Sprintf(":%d", port))` | internal/engine/node_cmd.go:129 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("ps", "-o", "etime=", "-p", pid)` | internal/engine/node_cmd.go:141 | internal:engine |

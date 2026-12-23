@@ -339,33 +339,32 @@ func TestCogdocRead_OrdinaryDocsAndInWorkspaceLinksStillRead(t *testing.T) {
 
 func TestCogdocReadRefused_Rules(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
-	for rel, want := range map[string]bool{
-		".cog/mem/semantic/a.cog.md":        false,
-		".cog/config/kernel.yaml":           false,
-		".cog/config/providers.yaml":        false,
-		".cog/nodes/x.yaml":                 false,
-		".cog/mem/semantic/keys/k.cog.md":   false, // "keys" is secret only directly under .cog/
-		".cog/vault/node-root-grant":        true,
-		".cog/Vault/x":                      true,
-		".cog/mem/vault/x.cog.md":           true,
-		".cog/keys/public.pem":              true,
-		".cog/etc/cert.pem":                 true,
-		".cog/node/node_id":                 true,
-		".cog/config/secrets.yaml":          true,
-		".cog/config/providers.local.yaml":  true,
-		".cog/config/a.env":                 true,
-		".cog/mem/x/.env.local":             true,
-		".cog/mem/x/id_ed25519":             true,
-		".cog/mem/x/server.key":             true,
-		".claude/skills/s/credentials.json": true,
-		"architecture/rfcs/node-root-grant": true,
+	for rel, want := range map[string]contentClass{
+		".cog/mem/semantic/a.cog.md":        contentOrdinary,
+		".cog/config/kernel.yaml":           contentOrdinary,
+		".cog/config/providers.yaml":        contentOrdinary,
+		".cog/nodes/x.yaml":                 contentOrdinary,
+		".cog/mem/semantic/keys/k.cog.md":   contentOrdinary, // "keys" is secret only directly under .cog/
+		".cog/vault/node-root-grant":        contentSecret,
+		".cog/Vault/x":                      contentSecret,
+		".cog/mem/vault/x.cog.md":           contentSecret,
+		".cog/keys/public.pem":              contentSecret,
+		".cog/etc/cert.pem":                 contentSecret,
+		".cog/node/node_id":                 contentSecret,
+		".cog/config/secrets.yaml":          contentSecret,
+		".cog/config/providers.local.yaml":  contentSecret,
+		".cog/config/a.env":                 contentSecret,
+		".cog/mem/x/.env.local":             contentSecret,
+		".cog/mem/x/id_ed25519":             contentSecret,
+		".cog/mem/x/server.key":             contentSecret,
+		".claude/skills/s/credentials.json": contentSecret,
+		"architecture/rfcs/node-root-grant": contentSecret,
 	} {
-		if got := cogdocReadRefused(root, filepath.Join(root, filepath.FromSlash(rel))); got != want {
-			t.Errorf("%s: refused = %v, want %v", rel, got, want)
+		if got := contentPathClass(rel, false); got != want {
+			t.Errorf("%s: class = %v, want %v", rel, got, want)
 		}
 	}
-	if !cogdocReadRefused(root, "") {
+	if _, err := openGuardedContent(t.TempDir(), "", true); err == nil {
 		t.Error("empty path: not refused")
 	}
 }

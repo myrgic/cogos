@@ -258,7 +258,7 @@ func (bs *BlobStore) storeStream(r io.Reader, expected, contentType string, refs
 // Returns os.ErrNotExist if the blob is not stored.
 func (bs *BlobStore) Open(hash string) (*os.File, error) {
 	blobPath := bs.blobPath(hash)
-	f, err := os.Open(blobPath)
+	f, err := openBlobFile(hash, blobPath) // refuses a non-hex hash (serve_blocks.go)
 	if err != nil {
 		return nil, fmt.Errorf("open blob %s: %w", hash[:12], err)
 	}
