@@ -355,6 +355,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 		identityGrants = NewIdentityGrantRegistryWithLedger(cfg.WorkspaceRoot)
 	}
 	s.identityGrants = identityGrants
+	s.warnSeatGrants()
 	shareLinks, err := RebuildShareLinkStoreFromLedger(cfg.WorkspaceRoot)
 	if err != nil {
 		slog.Warn("serve: share-link ledger rebuild failed; starting with an empty share-link store", "err", err)
@@ -1069,6 +1070,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		mctx, cancel := context.WithTimeout(r.Context(), procStatsTimeout)
 		resp["managed_sessions"] = s.managedSessions.HealthBlock(mctx)
 		cancel()
+	}
+	// Seat grants (seat_grant_ids): counts only, never ids or tokens. A
+	// listed count above the live count means a seat grant was revoked,
+	// expired or re-minted under a new id, and that seat is refused
+	// off-device models until kernel.yaml lists the new id.
+	if s.cfg != nil && len(s.cfg.SeatGrantIDs) > 0 {
+		st, _ := s.seatGrantStatus()
+		resp["seat_grants"] = st
 	}
 
 	w.Header().Set("Content-Type", "application/json")
