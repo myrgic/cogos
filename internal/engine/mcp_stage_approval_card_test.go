@@ -297,7 +297,7 @@ func TestStageProjectedText(t *testing.T) {
 		"Edit notes (--token hunter2)":                  "Edit notes (…",
 		"Edit notes;--token hunter2":                    "Edit notes;…",
 		"Edit notes /p:hunter2 x":                       "Edit notes …",
-		"Edit notes xoxb-1234-ab-Zz9 end":               "Edit notes … end",
+		"Edit notes xoxz-made-up-one end":               "Edit notes … end",
 		"Edit notes Basic: dXNl end":                    "Edit notes … end",
 		"Edit notes chaz:pa/ss@host end":                "Edit notes … end",
 		"Edit notes abcdefgh12345678ZZ end":             "Edit notes … end",
