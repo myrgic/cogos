@@ -300,6 +300,7 @@ func TestStageProjectedText(t *testing.T) {
 		"Edit notes Bearer\u200bhunter2 end":             "Edit notes …",
 		"Edit notes password\x00hunter2":                 "Edit notes …",
 		"Edit notes chaz:hunter2\u200b@evil.example end": "Edit notes …",
+		"Edit\u00a0chaz:hunter2\u200b@evil.example end":  "Edit …",
 		"Edit notes chaz:hunter2@\u200bevil.example end": "Edit notes …",
 		"Edit notes ghp_hunter2\u200bhunter2 end":        "Edit notes …",
 		"✏\ufe0f Edit notes.md":                          "Edit notes.md",
@@ -681,7 +682,9 @@ func TestApprovalProjection_AwaitRunUnchangedWhenNotListed(t *testing.T) {
 		f.source.projectTo = []string{client}
 		ctx := ownerSeat(stageOAuthDuetClient)
 		binding, run, _, _ := f.awaitTurn(ctx)
+		raised := make(chan struct{})
 		go func() {
+			defer close(raised)
 			time.Sleep(50 * time.Millisecond)
 			f.raise("late-"+name, "sess-open", "sess-open", "Restart the build")
 		}()
@@ -690,5 +693,6 @@ func TestApprovalProjection_AwaitRunUnchangedWhenNotListed(t *testing.T) {
 		if o := okObj(t, "await_run", s); o["state"] != "running" || len(o) != 3 || time.Since(start) < 350*time.Millisecond {
 			t.Errorf("%s: await_run = %s after %v", name, s, time.Since(start))
 		}
+		<-raised // raise writes the fixture's map, and so does the next round's
 	}
 }

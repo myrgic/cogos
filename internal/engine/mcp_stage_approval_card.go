@@ -181,7 +181,7 @@ func stageProjectedVisible(raw string) string {
 		return !unicode.IsSpace(r) && !unicode.IsGraphic(r) ||
 			r == 0x2800 || r == 0xFFFC || r == 0x1D159 || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 	}); i >= 0 {
-		return raw[:strings.LastIndexFunc(raw[:i], unicode.IsSpace)+1] + " …"
+		return raw[:max(strings.LastIndexFunc(raw[:i], unicode.IsSpace), 0)] + " …"
 	}
 	return raw
 }
