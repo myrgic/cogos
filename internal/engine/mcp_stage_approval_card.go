@@ -171,16 +171,17 @@ var (
 	stageProjectedHeadRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+-]{0,19}(?: [A-Za-z][A-Za-z-]{0,19})?(?: |$)`)
 )
 
-// stageProjectedVisible is raw up to its first character that shows as nothing
-// (a zero-width space, a control character, a blank Hangul letter). A reader
-// can't see it, so neither joining nor parting its two sides tells what they
-// say; either can hide a secret's name from the rules below.
+// stageProjectedVisible is raw up to the word that holds its first character
+// that shows as nothing (a zero-width space, a control character, a blank
+// Hangul letter). A reader can't see it, so neither joining nor parting its two
+// sides tells what they say; either can hide a secret from the rules below, and
+// so can half a word ("user:password" without its "@host").
 func stageProjectedVisible(raw string) string {
 	if i := strings.IndexFunc(raw, func(r rune) bool {
 		return !unicode.IsSpace(r) && !unicode.IsGraphic(r) ||
-			r == 0x2800 || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
+			r == 0x2800 || r == 0xFFFC || r == 0x1D159 || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 	}); i >= 0 {
-		return raw[:i] + " …"
+		return raw[:strings.LastIndexFunc(raw[:i], unicode.IsSpace)+1] + " …"
 	}
 	return raw
 }

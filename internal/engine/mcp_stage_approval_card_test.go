@@ -280,38 +280,41 @@ func TestStageProjectedText(t *testing.T) {
 		}
 	}
 	for in, want := range map[string]string{
-		`Edit notes password="alpha bravo charlie" end`: "Edit notes password…",
-		`Edit notes pass"word: hunter2 alpha`:           "Edit notes password…",
-		"Edit notes PASS=hunter2 end":                   "Edit notes PASS…",
-		"Edit notes X = hunter2 end":                    "Edit notes X =…",
-		"Edit notes DB_PASS = hunter2 end":              "Edit notes DB_PASS…",
-		"Edit notes PGPASS: hunter2":                    "Edit notes PGPASS…",
-		"Edit notes api key: hunter2":                   "Edit notes api key…",
-		"Edit notes password：hunter2":                   "Edit notes password…",
-		"Edit notes password→hunter2":                   "Edit notes password…",
-		"Edit notes password hunter2":                   "Edit notes password…",
-		"Edit notes password\nhunter2":                  "Edit notes password…",
-		"Edit notes token\r\nhunter2":                   "Edit notes token…",
-		"Edit notes Bearer\thunter2 end":                "Edit notes … end",
-		"Edit a.md\nand\u00a0b.md":                      "Edit a.md and b.md",
-		"Edit notes to\u200bken hunter2":                "Edit notes to …",
-		"Edit notes to\ufe0fken hunter2":                "Edit notes token…",
-		"Edit notes to\u034fken hunter2":                "Edit notes to …",
-		"Edit notes Bearer\u200bhunter2 end":            "Edit notes …",
-		"Edit notes password\x00hunter2":                "Edit notes password…",
-		"✏\ufe0f Edit notes.md":                         "Edit notes.md",
-		"Edit notes —token hunter2":                     "Edit notes …",
-		"Edit notes glpat-made-up_one end":              "Edit notes … end",
-		"Edit tokenizer.go and keys/a.md":               "Edit tokenizer.go and keys/a.md",
-		"Edit résumé – 日本語.md":                          "Edit résumé - 日本語.md",
-		"Edit notes (--token hunter2)":                  "Edit notes (…",
-		"Edit notes;--token hunter2":                    "Edit notes;…",
-		"Edit notes /p:hunter2 x":                       "Edit notes …",
-		"Edit notes xoxz-made-up-one end":               "Edit notes … end",
-		"Edit notes Basic: dXNl end":                    "Edit notes … end",
-		"Edit notes chaz:pa/ss@host end":                "Edit notes … end",
-		"Edit notes abcdefgh12345678ZZ end":             "Edit notes … end",
-		"Edit " + strings.Repeat("ab ", 200):            "Edit " + strings.Repeat("ab ", 38) + "…",
+		`Edit notes password="alpha bravo charlie" end`:  "Edit notes password…",
+		`Edit notes pass"word: hunter2 alpha`:            "Edit notes password…",
+		"Edit notes PASS=hunter2 end":                    "Edit notes PASS…",
+		"Edit notes X = hunter2 end":                     "Edit notes X =…",
+		"Edit notes DB_PASS = hunter2 end":               "Edit notes DB_PASS…",
+		"Edit notes PGPASS: hunter2":                     "Edit notes PGPASS…",
+		"Edit notes api key: hunter2":                    "Edit notes api key…",
+		"Edit notes password：hunter2":                    "Edit notes password…",
+		"Edit notes password→hunter2":                    "Edit notes password…",
+		"Edit notes password hunter2":                    "Edit notes password…",
+		"Edit notes password\nhunter2":                   "Edit notes password…",
+		"Edit notes token\r\nhunter2":                    "Edit notes token…",
+		"Edit notes Bearer\thunter2 end":                 "Edit notes … end",
+		"Edit a.md\nand\u00a0b.md":                       "Edit a.md and b.md",
+		"Edit notes to\u200bken hunter2":                 "Edit notes …",
+		"Edit notes to\ufe0fken hunter2":                 "Edit notes token…",
+		"Edit notes to\u034fken hunter2":                 "Edit notes …",
+		"Edit notes Bearer\u200bhunter2 end":             "Edit notes …",
+		"Edit notes password\x00hunter2":                 "Edit notes …",
+		"Edit notes chaz:hunter2\u200b@evil.example end": "Edit notes …",
+		"Edit notes chaz:hunter2@\u200bevil.example end": "Edit notes …",
+		"Edit notes ghp_hunter2\u200bhunter2 end":        "Edit notes …",
+		"✏\ufe0f Edit notes.md":                          "Edit notes.md",
+		"Edit notes —token hunter2":                      "Edit notes …",
+		"Edit notes glpat-made-up_one end":               "Edit notes … end",
+		"Edit tokenizer.go and keys/a.md":                "Edit tokenizer.go and keys/a.md",
+		"Edit résumé – 日本語.md":                           "Edit résumé - 日本語.md",
+		"Edit notes (--token hunter2)":                   "Edit notes (…",
+		"Edit notes;--token hunter2":                     "Edit notes;…",
+		"Edit notes /p:hunter2 x":                        "Edit notes …",
+		"Edit notes xoxz-made-up-one end":                "Edit notes … end",
+		"Edit notes Basic: dXNl end":                     "Edit notes … end",
+		"Edit notes chaz:pa/ss@host end":                 "Edit notes … end",
+		"Edit notes abcdefgh12345678ZZ end":              "Edit notes … end",
+		"Edit " + strings.Repeat("ab ", 200):             "Edit " + strings.Repeat("ab ", 38) + "…",
 	} {
 		if got := stageProjectedText(in); got != want {
 			t.Errorf("stageProjectedText(%q) = %q, want %q", in, got, want)
@@ -340,8 +343,8 @@ func TestStageProjectedText(t *testing.T) {
 		}
 	}
 	// What follows a character nobody can see is not shown.
-	for _, c := range "\u3164\u115f\uffa0\u2800\u200b\u200d\u202e\u034f\ufeff\u00ad\x00\x7f" {
-		if got := stageProjectedText("Home" + string(c) + "B"); got != "Home …" {
+	for _, c := range "\u3164\u115f\uffa0\u2800\u200b\u200d\u202e\u034f\ufeff\u00ad\ufffc\U0001d159\x00\x7f" {
+		if got := stageProjectedText("Home" + string(c) + "B"); got != "…" {
 			t.Errorf("%U stays: %q", c, got)
 		}
 	}
