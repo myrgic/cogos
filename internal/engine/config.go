@@ -82,6 +82,21 @@ type Config struct {
 	// a port or trailing dot is ignored, matching is case-insensitive.
 	AllowedHosts []string
 
+	// SeatGrantIDs lists the grant ids of the kernel's own front seat and
+	// its workers (seat_grant_ids in kernel.yaml, empty by default). An
+	// inference-only grant (serve_pure_inference.go) whose id is listed here
+	// keeps the gate's route allowlist (model routes only) but is not
+	// treated as pure inference on those routes: it may resolve to a CLI
+	// agent or remote provider and keep its tools, exactly as such a grant
+	// could before the inference-only rule. A listed id does nothing unless
+	// a live, unexpired, unrevoked grant with that id presents its own
+	// token; an id that names a broader grant widens nothing. Ids are
+	// grant ids ("grant-..."), never tokens. When a listed grant is
+	// re-minted its id changes and the new id must be listed: the boot
+	// warning, the /health seat_grants counts and scripts/seat-canary.sh
+	// all show a listed id that no longer verifies.
+	SeatGrantIDs []string
+
 	// CORSOrigins lists browser origins ("http://localhost:7860",
 	// "https://dash.example.internal") that may read the kernel's content
 	// and credential routes cross-origin, with credentials (cors_origins in
@@ -368,6 +383,7 @@ type kernelConfigSection struct {
 	Port                        int      `yaml:"port"`
 	BindAddr                    string   `yaml:"bind_addr"`
 	AllowedHosts                []string `yaml:"allowed_hosts"`
+	SeatGrantIDs                []string `yaml:"seat_grant_ids"`
 	CORSOrigins                 []string `yaml:"cors_origins"`
 	ConsolidationInterval       int      `yaml:"consolidation_interval"`
 	HeartbeatInterval           int      `yaml:"heartbeat_interval"`
@@ -532,6 +548,9 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	}
 	if len(s.AllowedHosts) > 0 {
 		cfg.AllowedHosts = s.AllowedHosts
+	}
+	if len(s.SeatGrantIDs) > 0 {
+		cfg.SeatGrantIDs = s.SeatGrantIDs
 	}
 	if len(s.CORSOrigins) > 0 {
 		cfg.CORSOrigins = s.CORSOrigins

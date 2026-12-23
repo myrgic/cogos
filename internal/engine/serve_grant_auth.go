@@ -764,7 +764,9 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// before every exemption below, so no route without a scope
 		// requirement, no exempt GET and no handler-authenticated route can
 		// be reached with it; a route added later is refused until it is
-		// listed in inferenceOnlyGrantRoute.
+		// listed in inferenceOnlyGrantRoute. A grant listed in
+		// seat_grant_ids is held to the same allowlist: the listing changes
+		// only how the model routes treat it (withVerifiedGrant).
 		var pureGrant *IdentityGrant
 		if tok := grantTokenFromRequest(r); tok != "" && s.identityGrants != nil {
 			if g, ok := s.identityGrants.VerifyAny(tok); ok && inferenceOnlyGrant(g) {
@@ -781,7 +783,7 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 			// GET /v1/models is exempt, but answers an inference-only grant
 			// with only the models it may use, so hand the grant down.
 			if pureGrant != nil {
-				r = r.WithContext(contextWithGrant(r.Context(), pureGrant))
+				r = r.WithContext(s.withVerifiedGrant(r.Context(), pureGrant))
 			}
 			next.ServeHTTP(w, r)
 			return
@@ -882,7 +884,9 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// Hand the verified grant down to handlers that need to know WHO is
 		// calling (the surface-match check in handleIdentityGrantMint /
 		// handleIdentityGrantRevoke) — see grantFromContext's doc comment.
-		next.ServeHTTP(w, r.WithContext(contextWithGrant(r.Context(), grant)))
+		// A listed seat grant (seat_grant_ids) is marked here; the allowlist
+		// above has already confined it to the model routes.
+		next.ServeHTTP(w, r.WithContext(s.withVerifiedGrant(r.Context(), grant)))
 	})
 }
 
