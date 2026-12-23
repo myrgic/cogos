@@ -154,7 +154,12 @@ func (r *uriRegistryImpl) Resolve(ctx context.Context, rawURI string) (*uriConte
 	}
 
 	// Step 2: if authority is a known projection namespace, resolve locally.
+	// One without a filesystem projection is refused here as well as in
+	// ResolveURI, so neither side can hand it back to the other.
 	if isProjectionNamespace(authority) {
+		if _, ok := projections[authority]; !ok {
+			return nil, fmt.Errorf("uri_registry: projection %q has no filesystem resolver", authority)
+		}
 		workspaceRoot, _, err := resolveLocalWorkspace()
 		if err != nil {
 			return nil, fmt.Errorf("uri_registry: no workspace: %w", err)

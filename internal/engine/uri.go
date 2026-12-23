@@ -255,6 +255,15 @@ func ResolveURI(workspaceRoot, uri string) (*URIResolution, error) {
 
 	proj, ok := projections[uriType]
 	if !ok {
+		// A name the registry treats as a local projection namespace but this
+		// resolver has no filesystem projection for (signals, context, thread,
+		// coherence, identity, src, inference, voices) must not be handed
+		// to the registry: it hands a projection namespace straight back here,
+		// and the two recursed until the goroutine stack overflowed, a fatal
+		// error that kills the kernel rather than a panic anything recovers.
+		if isProjectionNamespace(uriType) {
+			return nil, fmt.Errorf("cog: projection %q in URI %q has no filesystem resolver", uriType, uri)
+		}
 		if isAuthorityForm {
 			// Not a known projection — attempt registry delegation before giving up.
 			if URIRegistry != nil {
