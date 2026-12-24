@@ -355,7 +355,7 @@ func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID
 	}
 	// Re-checked on every use: a private room this seat was not handed
 	// answers exactly as a gone room (no oracle for which private ids exist).
-	if !stageRoomVisible(ctx, acc, known) {
+	if !stageRoomVisible(ctx, b.Room, acc, known) {
 		return StageBinding{}, gone
 	}
 	return StageBinding{RoomID: kernelRoom, Session: b.Session, PythonRoom: b.Room, BoardHash: b.BoardHash}, ""
@@ -367,15 +367,21 @@ func (r *stageMappedBindings) ResolveStageBinding(ctx context.Context, bindingID
 // mark equals _creator_mark, which is "claude-web" (the attribution's by) on
 // the claude.ai path and the OAuth client_id for any other client; "" never
 // matches). A guest reaches only its allowlisted rooms it is a member of,
-// which the kernel does not carry yet, so a guest sees none. Unknown is
-// hidden: no record, or no door attribution.
-func stageRoomVisible(ctx context.Context, acc StageRoomAccess, known bool) bool {
+// which the kernel does not carry yet, so a guest sees none. A share-key
+// caller sees only its link's scope. Unknown is hidden: no record, or no door
+// attribution.
+func stageRoomVisible(ctx context.Context, pythonRoom string, acc StageRoomAccess, known bool) bool {
 	if !known || acc.Archived {
 		return false
 	}
 	a, ok := stageAttributionFromContext(ctx)
 	if !ok || a.Guest != "" {
 		return false
+	}
+	if a.Key != nil {
+		// A share-key caller sees the room(s) its link was issued for and no
+		// other, private or not (stage_key_scope.go).
+		return a.Key.reaches(pythonRoom)
 	}
 	if !acc.Private {
 		return true
@@ -387,6 +393,9 @@ func stageRoomVisible(ctx context.Context, acc StageRoomAccess, known bool) bool
 // stageCreatorMark is Python's _creator_mark: what a room this caller creates
 // records as created_by. "" never matches a room.
 func (a StageAttribution) stageCreatorMark() string {
+	if a.Key != nil {
+		return "" // a share key makes no room and is handed none by a mark
+	}
 	if a.Legacy {
 		return a.By
 	}
@@ -428,7 +437,7 @@ func (r *stageMappedBindings) StageRooms(ctx context.Context) []StageRoomRef {
 		if !ok {
 			continue
 		}
-		if acc, known := r.roomMap.Access(py); !stageRoomVisible(ctx, acc, known) {
+		if acc, known := r.roomMap.Access(py); !stageRoomVisible(ctx, py, acc, known) {
 			continue
 		}
 		spec, ok := r.rooms.Spec(k)
@@ -451,7 +460,7 @@ func (r *stageMappedBindings) MintStageBinding(ctx context.Context, pythonRoom, 
 	if !r.writesAdmitted(pythonRoom) {
 		return "", stageImportInProcess
 	}
-	if acc, known := r.roomMap.Access(pythonRoom); !stageRoomVisible(ctx, acc, known) {
+	if acc, known := r.roomMap.Access(pythonRoom); !stageRoomVisible(ctx, pythonRoom, acc, known) {
 		return "", "room " + pythonRoom + " is gone; re-attach"
 	}
 	caller := stageBindingCaller(ctx)
