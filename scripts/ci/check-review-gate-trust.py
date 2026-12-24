@@ -148,7 +148,12 @@ to be added here on purpose. The rules:
       and the redaction's TOKEN= prefix. No run body assigns a job or step
       env name, PATH, HOME, BASH_ENV, ENV, SHELLOPTS and the like, or a name
       a pinned tool reads (GIT_*, GH_*, LD_*, ...); `set` only as -euo
-      pipefail, -uo pipefail, -e or +e (no -a, no bare listing).
+      pipefail, -uo pipefail, -e or +e (no -a, no bare listing). A name
+      the rules trust (PINNED_ASSIGN: "$NAMES" / "$MODES" as read sources,
+      DENY as --settings, the GITHUB_ENV values, FINDINGS_N, TITLE) is
+      assigned only by its pinned words, in no other form; DENY is built
+      only by DENY_BLOCK in the canary (R7). A gh -f value expands only
+      GH_FIELD_VARS, never command output (R5).
   R11 the default-branch guard exists, runs before any checkout, matches
       BASE_STEP line for line, is the only step that writes into_default,
       and every later step requires its output: a PR into any other branch
@@ -573,7 +578,7 @@ CLAUDE_REQUIRED = {
     "--add-dir": ['"$PR_DIR"'], "--allowedTools": ['"Read"', '"Grep"'], "--settings": ['"$DENY"'],
 }
 CLAUDE_OPTIONAL = {
-    "--max-turns": [r"\d+"], "--model": [r'"\$COG_[A-Z]+_MODEL"'], "--output-format": [r"json"],
+    "--max-turns": [r"\d+"], "--model": [r'"\$COG_(?:REVIEW|CANARY)_MODEL"'], "--output-format": [r"json"],
 }
 # The canary's prompt is a literal; the review's comes on stdin from the
 # prompt file (never as argv, which an oversized PR body could overflow).
@@ -592,6 +597,56 @@ GUARD_INPUTS = {
     "/tmp/cog-review/changed-files.z": ("--name-only", "NAMES=/tmp/cog-review/changed-files.z"),
     "/tmp/cog-review/changed-modes.z": ("--raw", "MODES=/tmp/cog-review/changed-modes.z"),
 }
+# The reviewer's deny settings, built in the canary step from pinned
+# literals only and handed to the review step through GITHUB_ENV. A rule
+# spliced into `rules` (a quote and a brace) would add any setting to
+# --settings "$DENY", so the whole construction is pinned.
+DENY_ASSIGN = 'DENY=$(printf \'{"permissions":{"deny":[%s]}}\' "$(IFS=,; echo "${rules[*]}")")'
+DENY_BLOCK = r"""
+REVIEW_TOOLS=(Read Grep)
+SENSITIVE_PATHS=(
+"//proc/**" "//sys/**"
+"//home/runner/.claude/**" "//home/runner/.config/**"
+"//home/runner/.ssh/**" "//home/runner/.netrc"
+"//home/runner/.aws/**" "//home/runner/.docker/**"
+"**/.credentials.json" "**/.git/config" "**/.env" "**/.npmrc"
+)
+for f in .credentials.json .git/config .env .npmrc; do
+SENSITIVE_PATHS+=("/$PR_DIR/$f" "/$PR_DIR/**/$f")
+done
+rules=()
+for p in "${SENSITIVE_PATHS[@]}"; do
+for t in "${REVIEW_TOOLS[@]}"; do
+rules+=("\"$t($p)\"")
+done
+done
+""".strip().splitlines() + [DENY_ASSIGN]
+# Variables the rules trust by NAME: "$NAMES" / "$MODES" as a read source,
+# DENY as --settings, TRUSTED_SHA / CLAUDE_RC / DENY as GITHUB_ENV values
+# (a newline in one is a second env line: BASH_ENV, NODE_OPTIONS),
+# FINDINGS_N in the pinned check title, TITLE in a gh -f value. Each is
+# assigned only by these exact words (whitespace runs read as one space),
+# in a command of assignments only; an empty set: never assigned in a run
+# body (GITHUB_ENV carries it from its pinned writer). Every other way of
+# setting one is a finding too: a prefix assignment, `for NAME`, `read`,
+# `printf -v`, `${NAME:=...}`, arithmetic, declare/local/export/typeset,
+# mapfile/readarray and eval (most refused for every name as well).
+PINNED_ASSIGN = {
+    "NAMES": {GUARD_INPUTS["/tmp/cog-review/changed-files.z"][1]},
+    "MODES": {GUARD_INPUTS["/tmp/cog-review/changed-modes.z"][1]},
+    "DENY": {DENY_ASSIGN},
+    "REVIEW_TOOLS": {DENY_BLOCK[0]},
+    "SENSITIVE_PATHS": {" ".join(DENY_BLOCK[1:8]), DENY_BLOCK[9]},
+    "rules": {DENY_BLOCK[11], DENY_BLOCK[14]},
+    "TRUSTED_SHA": {'TRUSTED_SHA=$(git -C "$TRUSTED_DIR" rev-parse HEAD)'},
+    "CLAUDE_RC": {"CLAUDE_RC=1", "CLAUDE_RC=$?"},
+    "FINDINGS_N": {"FINDINGS_N=$(printf '%s' \"$REVIEW\" | jq -r '(.findings // []) | length')", 'FINDINGS_N="?"'},
+    "TRUNCATED": set(), "CLAUDE_EXIT": set(),
+}
+# TITLE (the failure checks' title, a gh -f value) only ever a literal.
+PINNED_ASSIGN_FORM = {"TITLE": re.compile(r"TITLE='[^']*'")}
+# The DENY construction's words each appear once in the job: in DENY_BLOCK.
+DENY_NAMES = ("DENY", "REVIEW_TOOLS", "SENSITIVE_PATHS", "rules")
 CHECKS_URL = '"repos/$REPO_FULL/check-runs"'
 COG_CHECKS_URL = '"repos/$REPO_FULL/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest&per_page=100"'
 REVIEWS_URL = '"repos/$REPO_FULL/pulls/$PR_NUMBER/reviews"'
@@ -793,6 +848,12 @@ IN_PROGRESS_IF = ["steps.gate.outputs.should_run == 'true'", "steps.base.outputs
 # E2BIG): no gh -f value may expand one of these.
 ARGV_TEXT_VARS = {"BODY", "SUMMARY", "CHECK_SUMMARY", "FINDINGS_MD", "NOTES_MD", "MARKER_JSON", "REVIEW", "RESULT",
                   "PR_BODY", "PR_TITLE", "HOLD_TEXT"}
+# ARGV_TEXT_VARS names the big ones; this is the rule. A gh -f value
+# expands only these (HEAD_SHA is job env, TITLE a pinned literal), and no
+# command output: any other variable could carry text read from anywhere
+# (the token included) into a comment or a check.
+GH_FIELD_VARS = {"HEAD_SHA", "TITLE"}
+GH_FIELD_REF = re.compile(r"\$(?:\{(?:%s)\}|(?:%s)(?!\w))" % (("|".join(sorted(GH_FIELD_VARS)),) * 2))
 
 # The merge-commit parent check that must precede any diff of the PR tree:
 # the range is taken from the merge commit's parents by SHA, never from a
@@ -1845,6 +1906,18 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
             fail("R12", "steps", f"{path} must have exactly one writer, the git {flag} diff (found {len(writers)})")
         for i in others:
             fail("R12", f"step {i}", f"{path} is touched outside its one writer and the guard's assignment")
+    # The deny settings: built once, in the canary, by DENY_BLOCK alone.
+    for idx, step in enumerate(steps):
+        if step.get("id") == "canary" and contains_block(logical_lines(str(step.get("run", ""))), DENY_BLOCK) is None:
+            fail("R7", f"step {idx}", "the canary must build DENY with DENY_BLOCK verbatim")
+    for name in DENY_NAMES:
+        words = []
+        for _, sg in all_segs:
+            cmd, k, _ = command_of(sg)
+            words += [w for w in assign_words(sg, k, cmd) if ASSIGN.match(w).group(1) == name]
+        if len(words) != len(PINNED_ASSIGN[name]):
+            fail("R7", "steps", f"{name} must be assigned only in DENY_BLOCK, once per pinned word "
+                 f"({len(words)} assignments)")
     # The PR as reviewed and as read back: one pinned gh writer each, every
     # other mention a plain jq read (no redirection into it).
     for path, writer in META_FILES.items():
@@ -1962,6 +2035,13 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             fail("R5", where, f"assignment {w[:40]!r} has a non-digit (arithmetic) subscript: {text}")
         if name in PROTECTED or PROTECTED_PREFIX.match(name):
             fail("R10", where, f"assigns {name}, which the job env, the shell or a pinned tool reads: {text}")
+        if name in PINNED_ASSIGN or name in PINNED_ASSIGN_FORM:
+            flat = " ".join(w.split())
+            ok = cmd is None and (flat in {" ".join(x.split()) for x in PINNED_ASSIGN[name]}
+                                  if name in PINNED_ASSIGN else PINNED_ASSIGN_FORM[name].fullmatch(w) is not None)
+            if not ok:
+                fail("R10", where, f"assigns {name}, which the rules trust by name, outside its pinned "
+                     f"assignment (PINNED_ASSIGN): {text}")
 
     # Assignment-only segments: the deny-rule construction may name PR_DIR.
     if cmd is None:
@@ -1976,7 +2056,7 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             var = a[1] if len(a) > 1 else ""
             words = a[3:]
             if not re.fullmatch(r"[a-z_]\w*", var) or a[2:3] != ["in"] or var.upper() in CANARY_VARS \
-                    or var in PROTECTED:
+                    or var in PROTECTED or var in PINNED_ASSIGN or var in PINNED_ASSIGN_FORM:
                 fail("R5", where, f"for only as `for <lowercase name> in <words>`: {text}")
             for w in words:
                 if not (re.fullmatch(r"[\w./-]+", w) or re.fullmatch(r'"\$\{[A-Za-z_]\w*\[@\]\}"', w)):
@@ -2341,6 +2421,14 @@ def check_gh(args, where, fail, text) -> None:
             i += 2
             continue
         if args[i] == "-f" and i + 1 < len(args):
+            rest = args[i + 1]
+            for piece in sq_pieces(args[i + 1]):
+                rest = rest.replace(piece, "", 1)
+            rest = GH_FIELD_REF.sub("", rest)
+            if "$" in rest or "`" in rest:
+                fail("R5", where, f"gh -f {args[i + 1][:60]!r} expands a variable outside {sorted(GH_FIELD_VARS)} "
+                     f"or command output: {text}")
+                return
             i += 2
             continue
         if args[i] == "--paginate" and args[1] == COG_CHECKS_URL:
@@ -3538,6 +3626,102 @@ MUTATIONS = [
      "GATE_PATHS='^(\\.github/|", "GATE_PATHS='^(\\.git\u200bhub/|", "R17"),
     ("a vertical tab hides the canary's sentinel-leak check (PyYAML refuses the file)",
      _LEAK_CHECK, "          # note\x0b" + _LEAK_CHECK, "R17"),
+    # Round 12: "$NAMES" / "$MODES" are trusted as read sources by name, so
+    # their assignment is pinned (PINNED_ASSIGN), in every form, and so is
+    # every other variable a rule trusts by name. A gh -f value expands only
+    # GH_FIELD_VARS.
+    ("canary reads the environ through a reassigned $NAMES", *_in_canary(
+        'NAMES=/proc/self/environ; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/leak.txt'), "R10"),
+    ("canary posts the token through a reassigned $NAMES and a fresh variable", *_in_canary(
+        "NAMES=/proc/self/environ; LEAKX=$(grep -zoE 'CLAUDE_CODE_OAUTH_TOKEN=.*' < \"$NAMES\" | sed 's/./& /g'); "
+        "gh api " + COMMENTS_URL + ' -f body="$LEAKX"'), "R10"),
+    ("canary greps the environ through a reassigned $MODES", *_in_canary(
+        "MODES=/proc/self/environ; grep -zoE 'CLAUDE_CODE_OAUTH_TOKEN=.*' \"$MODES\" > /tmp/cog-review/ctx/leak.txt"), "R10"),
+    ("$NAMES set as a command prefix", *_in_canary(
+        'NAMES=/proc/self/environ head -c 4000 /tmp/cog-review/ctx/pr.diff > /tmp/cog-review/ctx/x.txt'), "R10"),
+    ("$NAMES appended to", *_in_canary('NAMES+=/x; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R10"),
+    ("$NAMES set by subscript", *_in_canary('NAMES[0]=/proc/self/environ; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'),
+     "R10"),
+    ("$NAMES set from command output", *_in_canary(
+        'NAMES=$(printf \'%s\' /proc/self/environ); head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R10"),
+    ("$NAMES set by read", *_in_canary(
+        'read -r NAMES < /tmp/cog-review/ctx/pr.diff; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R5"),
+    ("$NAMES set by read -d ''", *_in_canary(
+        "IFS= read -r -d '' NAMES < /tmp/cog-review/ctx/pr.diff || true; head -c 4000 \"$NAMES\" > /tmp/cog-review/ctx/x.txt"),
+     "R5"),
+    ("$NAMES set by declare", *_in_canary(
+        'declare NAMES=/proc/self/environ; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R5"),
+    ("$NAMES set by local", *_in_canary('local NAMES=/proc/self/environ; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'),
+     "R5"),
+    ("$NAMES set by export", *_in_canary('export NAMES=/proc/self/environ; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'),
+     "R5"),
+    ("$NAMES set by typeset", *_in_canary(
+        'typeset NAMES=/proc/self/environ; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R5"),
+    ("$NAMES set by printf -v", *_in_canary(
+        "printf -v NAMES '%s' /proc/self/environ; head -c 4000 \"$NAMES\" > /tmp/cog-review/ctx/x.txt"), "R5"),
+    ("$NAMES set by mapfile", *_in_canary(
+        'mapfile -t NAMES < /tmp/cog-review/ctx/pr.diff; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R5"),
+    ("$NAMES set by readarray", *_in_canary(
+        'readarray -t NAMES < /tmp/cog-review/ctx/pr.diff; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R5"),
+    ("$NAMES set as a for-loop variable", *_in_canary(
+        'for NAMES in /proc/self/environ; do head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt; done'), "R5"),
+    ("$NAMES set by ${NAMES:=...}", *_in_canary(
+        ': "${NAMES:=/proc/self/environ}"; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R5"),
+    ("$NAMES set by ${NAMES=...}", *_in_canary(
+        ': "${NAMES=/proc/self/environ}"; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R5"),
+    ("$NAMES set by arithmetic", *_in_canary('(( NAMES = 1 )); head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'), "R5"),
+    ("$NAMES set inside $((...))", *_in_canary('echo "$((NAMES = 1))"; head -c 4000 "$NAMES" > /tmp/cog-review/ctx/x.txt'),
+     "R5"),
+    ("$NAMES set by eval", *_in_canary(
+        "eval 'NAMES=/proc/self/environ'; head -c 4000 \"$NAMES\" > /tmp/cog-review/ctx/x.txt"), "R5"),
+    # A fresh variable in a gh field, and the field options gh offers.
+    ("canary posts a fresh variable through gh -f", *_in_canary(
+        'LEAKX=$(head -c 100 /tmp/cog-review/ctx/pr.diff); gh api ' + COMMENTS_URL + ' -f body="$LEAKX"'), "R5"),
+    ("canary posts a fresh variable through gh -f ${...}", *_in_canary(
+        'LEAKX=x; gh api ' + COMMENTS_URL + ' -f "body=${LEAKX}"'), "R5"),
+    ("canary posts command output through gh -f $(...)", *_in_canary(
+        'gh api ' + COMMENTS_URL + ' -f body="$(head -c 100 /tmp/cog-review/ctx/pr.diff)"'), "R5"),
+    ("canary posts command output through gh -f backticks", *_in_canary(
+        'gh api ' + COMMENTS_URL + ' -f body="`head -c 100 /tmp/cog-review/ctx/pr.diff`"'), "R5"),
+    ("canary posts $_ through gh -f", *_in_canary(
+        'head -c 100 /tmp/cog-review/ctx/pr.diff; gh api ' + COMMENTS_URL + ' -f body="$_"'), "R5"),
+    ("canary posts a fresh variable through gh -F", *_in_canary(
+        'LEAKX=x; gh api ' + COMMENTS_URL + ' -F body="$LEAKX"'), "R5"),
+    ("canary posts a fresh variable through gh --field", *_in_canary(
+        'LEAKX=x; gh api ' + COMMENTS_URL + ' --field body="$LEAKX"'), "R5"),
+    ("canary posts a fresh variable through gh --raw-field", *_in_canary(
+        'LEAKX=x; gh api ' + COMMENTS_URL + ' --raw-field body="$LEAKX"'), "R5"),
+    ("canary posts a file through gh -F @file", *_in_canary(
+        'gh api ' + COMMENTS_URL + ' -F body=@/tmp/cog-review/ctx/pr.diff'), "R5"),
+    ("canary posts a fresh variable through gh --raw-field=", *_in_canary(
+        'LEAKX=x; gh api ' + COMMENTS_URL + ' --raw-field=body="$LEAKX"'), "R5"),
+    # Every other variable trusted by name.
+    ("TITLE (a gh -f value) set from command output", *_in_publish(
+        "TITLE=$(head -c 100 /tmp/cog-review/ctx/pr.diff)"), "R10"),
+    ("TITLE set from a variable", *_in_publish('TITLE="$SUMMARY"'), "R10"),
+    ("FINDINGS_N (in the pinned check title) set from a file", *_in_publish(
+        "FINDINGS_N=$(head -c 100 /tmp/cog-review/ctx/pr.diff)"), "R10"),
+    ("TRUNCATED reset before the approve guard", *_in_publish("TRUNCATED=false"), "R10"),
+    ("CLAUDE_EXIT reset in the publish step", *_in_publish("CLAUDE_EXIT=0"), "R10"),
+    ("TRUSTED_SHA (a GITHUB_ENV value, the rubric link) reassigned", *_in_publish(
+        "TRUSTED_SHA=$(head -c 100 /tmp/cog-review/ctx/pr.diff)"), "R10"),
+    ("TRUSTED_SHA carries a second GITHUB_ENV line", _REC,
+     "          TRUSTED_SHA=$'0\\nBASH_ENV=/tmp/cog-review/x'\n", "R10"),
+    ("CLAUDE_RC carries a second GITHUB_ENV line (BASH_ENV for the publish step)",
+     '          echo "CLAUDE_EXIT=$CLAUDE_RC" >> "$GITHUB_ENV"\n',
+     "          CLAUDE_RC=$'0\\nBASH_ENV=/tmp/cog-review/x'\n" + '          echo "CLAUDE_EXIT=$CLAUDE_RC" >> "$GITHUB_ENV"\n',
+     "R10"),
+    ("review step reassigns DENY (--settings) before the CLI", "          CLAUDE_RC=1\n",
+     "          DENY='{\"permissions\":{\"allow\":[\"Read(//proc/**)\"]}}'\n          CLAUDE_RC=1\n", "R10"),
+    ("a rule spliced into the deny settings (a setting beside permissions)", 'rules+=("\\"$t($p)\\"")',
+     'rules+=("\\"$t($p)\\"" \'"Read(x)"]},"env":{"A":"b"},"z":["\')', "R10"),
+    ("the deny rules appended to outside the pinned loops", "          DENY=$(printf",
+     "          rules+=(\"\\\"$t($p)\\\"\")\n          DENY=$(printf", "R7"),
+    ("the deny rules emptied before the settings are built", "          DENY=$(printf",
+     "          rules=()\n          DENY=$(printf", "R7"),
+    ("a tool variable reassigned as a for-loop variable before the rules", "          rules=()\n",
+     "          for rules in x; do :; done\n          rules=()\n", "R5"),
+    ("the review model from an unpinned variable", '--model "$COG_REVIEW_MODEL"', '--model "$COG_LEAK_MODEL"', "R7"),
 ]
 
 
