@@ -151,8 +151,7 @@ func (s *Server) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	// The registering surface is the verified grant's, never the body's:
 	// extras may not carry its payload keys.
-	delete(req.Extras, presencePayloadSurface)
-	delete(req.Extras, presencePayloadActor)
+	req.Extras = withoutPresenceOwnerKeys(req.Extras)
 	now := time.Now().UTC()
 	state := SessionState{
 		SessionID:    req.SessionID,

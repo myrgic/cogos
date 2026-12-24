@@ -949,6 +949,11 @@ func applySessionEvents(reg *SessionRegistry, events []BusBlock) {
 				child.Role = body.Overlay.Role.Role
 			}
 			reg.mu.Lock()
+			// The live path registers the child with no owner, which keeps
+			// the owner of a live row of that id; replay does the same.
+			if prev, ok := reg.rows[body.ChildSessionID]; ok && !prev.Ended {
+				child.RegisteredBy = prev.RegisteredBy
+			}
 			row := child
 			reg.rows[body.ChildSessionID] = &row
 			reg.mu.Unlock()
@@ -1215,6 +1220,28 @@ const (
 	presencePayloadSurface = "registered_by_surface"
 	presencePayloadActor   = "registered_by_actor"
 )
+
+// withoutPresenceOwnerKeys returns extras without the owner keys, so no
+// caller's extras can name the registering surface. Every register path
+// (HTTP presence and MCP) passes its extras through it.
+func withoutPresenceOwnerKeys(extras map[string]interface{}) map[string]interface{} {
+	if extras == nil {
+		return nil
+	}
+	_, s := extras[presencePayloadSurface]
+	_, a := extras[presencePayloadActor]
+	if !s && !a {
+		return extras
+	}
+	out := make(map[string]interface{}, len(extras))
+	for k, v := range extras {
+		if k == presencePayloadSurface || k == presencePayloadActor {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
 
 // presenceOwnerFromPayload reads the registering surface and actor from a
 // register event's payload (zero when it names none).
