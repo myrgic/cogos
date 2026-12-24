@@ -404,7 +404,7 @@ func TestInferenceOnlyGrant_EscapedPathsRefused(t *testing.T) {
 }
 
 // GET /v1/models for an inference-only grant lists only what it can be
-// served: on-device providers and their configured models.
+// served: "local", the on-device provider it names and its configured model.
 func TestInferenceOnlyGrant_ModelsListOnDeviceOnly(t *testing.T) {
 	t.Parallel()
 	srv := newGrantAuthTestServer(t)
@@ -437,12 +437,14 @@ func TestInferenceOnlyGrant_ModelsListOnDeviceOnly(t *testing.T) {
 		return out
 	}
 	got := ids(pureTok)
-	for _, want := range []string{"local", "lmstudio", "qwen-local", "ollama-cloudy"} {
+	for _, want := range []string{"local", "lmstudio", "qwen-local"} {
 		if !got[want] {
 			t.Errorf("pure model list missing %q: %v", want, got)
 		}
 	}
-	for _, never := range []string{"claude-code", "claude-oauth", "deepseek", "gpt-oss:120b-cloud", "kernel-agent"} {
+	// "ollama-cloudy" is on-device but not what "local" names (default_local
+	// is lmstudio), so an inference-only grant cannot name it.
+	for _, never := range []string{"ollama-cloudy", "claude-code", "claude-oauth", "deepseek", "gpt-oss:120b-cloud", "kernel-agent"} {
 		if got[never] {
 			t.Errorf("pure model list offers %q, which it cannot use: %v", never, got)
 		}

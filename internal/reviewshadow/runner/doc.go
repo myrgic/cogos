@@ -178,23 +178,29 @@
 //     codex, pi and claude-code name such providers, and the
 //     Anthropic-style messages route takes "claude"). The kernel resolves
 //     "local" to the node's on-device provider, which must be an inference
-//     server, not a CLI-type provider. Even then a grant reviewer is not
-//     safe: the kernel can still run its own MCP tools that a model's
-//     output names (server-side execution of internal tools on the chat
-//     route), so a prompt injection in the diff could drive them, and with
-//     its default configuration it adds operator memory to the prompt next
-//     to the pull request's text, so the reviewer is not fully blind. And
-//     the kernel's router does not stop at "local": when no provider
-//     "local" is registered, or it is unavailable, the router falls over
-//     to its fallback chain and then to every remaining provider,
-//     including the claude-code CLI provider, so a grant reviewer naming
-//     "local" can still end up running a tool-enabled agent CLI. A
-//     separate kernel change is needed before a grant reviewer is safe: it
-//     must stop the kernel's own tool execution on this route, stop memory
-//     injection into the prompt, and stop the router falling back to any
-//     other provider when "local" is unregistered or unavailable (the
-//     request must fail instead). Until it is live, leave grant_env (and
-//     unsafe_grant_before_kernel_fix) unset. The grant must never be a
+//     server, not a CLI-type provider. What the kernel guarantees such a
+//     reviewer (internal/engine/serve_pure_inference.go) holds only under
+//     four conditions: the kernel's grant gate is on (with it off no grant
+//     is verified, so none of this applies); the grant's scope is exactly
+//     ["inference"] (node-root or any wider scope gets none of it); the
+//     grant is not listed in the kernel's seat_grant_ids; and the model is
+//     "local". Then the kernel runs none of its own MCP or internal tools
+//     that the model's output names and offers the model no tool
+//     definition; it puts no operator memory, nucleus card or other
+//     assembled context into the prompt, so the provider sees the
+//     reviewer's messages as sent (and on /v1/responses a
+//     previous_response_id never pulls in a wider grant's stored history);
+//     and "local" resolves only to the node's on-device inference provider
+//     (a model server on a loopback endpoint), with no fallback: when none
+//     is registered, it is unavailable, or what stands behind "local" is a
+//     CLI-type provider (claude-code, codex, pi) or a remote one such as
+//     claude-oauth, the request fails (403 or 503, error type
+//     inference_only_grant) and no other provider is tried. CLI, remote and
+//     alias model names are refused with 403 for such a grant, and it is
+//     refused on every kernel route other than the model routes. Until a
+//     kernel with these guarantees is live on the node, leave grant_env
+//     (and unsafe_grant_before_kernel_fix) unset; removing the flag is a
+//     later change. The grant must never be a
 //     node-root one. Requests carrying a grant dial loopback addresses
 //     only, after name resolution, use no proxy, and cannot be given a
 //     caller's own HTTP client. Records stay local.
