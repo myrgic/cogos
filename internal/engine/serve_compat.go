@@ -270,6 +270,7 @@ func modelsCacheFor(router Router) *modelsCacheEntry {
 // advertised id never gets a boundary 400.
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	s.logCompatDeprecated(r)
+	r = s.modelsListGrantRequest(r)
 
 	var data []compatModel
 	if isPureInferenceRequest(r) {

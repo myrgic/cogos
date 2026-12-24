@@ -9,8 +9,9 @@
 // Why separate from IdentityGrantRegistry:
 //
 //   - A grant is a kernel API credential. requiredScopeForRequest returns ""
-//     for most POST routes, and "" passes any live grant, so a share link
-//     stored as a grant would pass every unscoped POST on the kernel API.
+//     for most reads and for the few writes listed in anyLiveGrantWriteRoutes,
+//     and "" passes any live grant, so a share link stored as a grant would
+//     pass every unscoped route on the kernel API.
 //   - The grant registry holds one live record per surface and caps at
 //     maxLiveGrantSurfaces (256). A deployment has hundreds of keys; they must
 //     not compete with surface grants for slots.
