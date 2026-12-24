@@ -7,6 +7,8 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -80,6 +82,51 @@ func TestLedgerFamilyTools_NeedLedgerRead(t *testing.T) {
 	}
 }
 
+// Item 2: the file tools read stored chats out of .cog/blobs, which
+// GET /v1/blobs and /v1/blocks gate behind blocks:read.
+func TestBlockStore_NeedsBlocksRead(t *testing.T) {
+	t.Parallel()
+	root := makeWorkspace(t)
+	m := guardTestServer(t, root)
+	blob := filepath.Join(root, ".cog", "blobs", "ab", "abcdef0123456789")
+	writeProbeFile(t, blob, guardBlobMarker)
+
+	for _, scopes := range [][]string{{ScopeWrite}, {ScopeWrite, ScopeLedgerRead}} {
+		req := stampedRequest(scopes...)
+		for _, res := range []string{"abstract", "full"} {
+			text := toolOut(m.toolReadFile(context.Background(), req, readFileInput{Path: blob, Res: res}))
+			if strings.Contains(text, guardBlobMarker) || !strings.Contains(text, ScopeBlocksRead) {
+				t.Errorf("cog_read_file blob %v res=%s: %.200q, want a blocks:read refusal", scopes, res, text)
+			}
+		}
+		for _, p := range []string{"", ".cog", ".cog/blobs"} {
+			text := toolOut(m.toolGrepFiles(context.Background(), req, grepFilesInput{Pattern: "BLOB-GUARD", Path: p, Res: "full"}))
+			if strings.Contains(text, guardBlobMarker) || strings.Contains(text, "abcdef0123456789") {
+				t.Errorf("cog_grep_files %q %v: blob returned: %.200q", p, scopes, text)
+			}
+		}
+		if text := toolOut(m.toolReadCogdoc(context.Background(), req, readCogdocInput{URI: "cog:kernel/blobs/ab/abcdef0123456789"})); strings.Contains(text, guardBlobMarker) {
+			t.Errorf("cog_read_cogdoc blob %v: blob returned", scopes)
+		}
+		for _, name := range []string{"cog_assets_list", "cog_assets_get"} {
+			if text := callDeferred(t, m, name, req, map[string]any{"hash": "abcdef0123456789"}); !strings.Contains(text, "refused") {
+				t.Errorf("%s %v: %.200q, want a blocks:read refusal", name, scopes, text)
+			}
+		}
+	}
+	// blocks:read reads it, through both file tools.
+	req := stampedRequest(ScopeWrite, ScopeBlocksRead)
+	if text := toolOut(m.toolReadFile(context.Background(), req, readFileInput{Path: blob, Res: "full"})); !strings.Contains(text, guardBlobMarker) {
+		t.Errorf("cog_read_file blob with blocks:read: %.200q, want the blob", text)
+	}
+	if text := toolOut(m.toolGrepFiles(context.Background(), req, grepFilesInput{Pattern: "BLOB-GUARD", Path: ".cog/blobs", Res: "full"})); !strings.Contains(text, guardBlobMarker) {
+		t.Errorf("cog_grep_files blob with blocks:read: %.200q, want the blob", text)
+	}
+	if text := callDeferred(t, m, "cog_assets_list", req, map[string]any{}); strings.Contains(text, "refused") {
+		t.Errorf("cog_assets_list with blocks:read: %.200q", text)
+	}
+}
+
 // Item 3: the narrowed rules, and the false positives the blind review found.
 func TestContentPathClass_DenyListNarrowing(t *testing.T) {
 	t.Parallel()
@@ -143,6 +190,46 @@ func TestContentPathClass_DenyListNarrowing(t *testing.T) {
 	}
 }
 
+const testCertPEM = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUFAKEFAKE\n-----END CERTIFICATE-----\n"
+
+// Item 3: a .pem is refused by content when its name doesn't say "key".
+func TestContentReads_PEMJudgedByContent(t *testing.T) {
+	t.Parallel()
+	root := makeWorkspace(t)
+	m := guardTestServer(t, root)
+	certs := filepath.Join(root, "certs")
+	writeProbeFile(t, filepath.Join(certs, "fulcio_roots.pem"), testCertPEM)
+	// A bundle whose key comes after its certificate, past one read buffer.
+	bundle := testCertPEM + strings.Repeat("# padding\n", 7000) + "-----BEGIN EC PRIVATE KEY-----\n" + guardSecretMarker + "\n-----END EC PRIVATE KEY-----\n"
+	writeProbeFile(t, filepath.Join(certs, "bundle.pem"), bundle)
+	mustSymlink(t, filepath.Join(certs, "bundle.pem"), filepath.Join(root, "notes.txt"))
+	mustSymlink(t, filepath.Join(root, "docs-key.txt"), filepath.Join(certs, "renamed.pem"))
+	writeProbeFile(t, filepath.Join(root, "docs-key.txt"), "-----BEGIN OPENSSH PRIVATE KEY-----\n"+guardSecretMarker+"\n")
+
+	req := stampedRequest(ScopeWrite)
+	if text := toolOut(m.toolReadFile(context.Background(), req, readFileInput{Path: "certs/fulcio_roots.pem", Res: "full"})); !strings.Contains(text, "BEGIN CERTIFICATE") {
+		t.Errorf("certificate: %.200q, want it read", text)
+	}
+	for _, p := range []string{"certs/bundle.pem", "notes.txt", "certs/renamed.pem"} {
+		for _, res := range []string{"abstract", "full"} {
+			if text := toolOut(m.toolReadFile(context.Background(), req, readFileInput{Path: p, Res: res})); strings.Contains(text, guardSecretMarker) || !strings.Contains(text, "refused") {
+				t.Errorf("%s res=%s: %.200q, want a refusal", p, res, text)
+			}
+		}
+	}
+	for _, rg := range []bool{true, false} {
+		gm := guardTestServer(t, root)
+		gm.grepWithoutRipgrep = !rg
+		text := toolOut(gm.toolGrepFiles(context.Background(), req, grepFilesInput{Pattern: "BEGIN", Path: "certs", Res: "full"}))
+		if strings.Contains(text, guardSecretMarker) || strings.Contains(text, "bundle.pem") || strings.Contains(text, "renamed.pem") {
+			t.Errorf("grep rg=%v: key returned: %.300q", rg, text)
+		}
+		if !strings.Contains(text, "fulcio_roots.pem") {
+			t.Errorf("grep rg=%v: %.300q, want the certificate", rg, text)
+		}
+	}
+}
+
 // Item 4: NTFS alternate data streams and 8.3 short names. Not parallel: it
 // flips the package-wide switch, and parallel tests resume only after every
 // sequential test has finished.
@@ -167,5 +254,60 @@ func TestContentPathClass_WindowsNames(t *testing.T) {
 	contentGuardWindowsNames = false
 	if got := contentPathClass("docs/note.md:hidden", false); got != contentOrdinary {
 		t.Errorf("off Windows a colon is an ordinary name byte: class %v", got)
+	}
+}
+
+// Item 5: a search reads the workspace registry once, not once per file.
+// Not parallel: it reads a package-wide counter.
+func TestToolGrepFiles_RootsComputedOncePerCall(t *testing.T) {
+	root := makeWorkspace(t)
+	for i := 0; i < 40; i++ {
+		writeProbeFile(t, filepath.Join(root, "docs", "n"+string(rune('a'+i%26))+string(rune('a'+i/26))+".md"), "match-me\n")
+	}
+	for _, rg := range []bool{true, false} {
+		m := guardTestServer(t, root)
+		m.grepWithoutRipgrep = !rg
+		before := contentReadRootsCalls.Load()
+		text := toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite), grepFilesInput{Pattern: "match-me", Path: "docs", MaxResults: 100}))
+		if got := contentReadRootsCalls.Load() - before; got != 1 {
+			t.Errorf("rg=%v: contentReadRoots called %d times, want 1", rg, got)
+		}
+		if !strings.Contains(text, `"match_count":40`) {
+			t.Errorf("rg=%v: %.200q, want 40 matches", rg, text)
+		}
+	}
+}
+
+// Item 6: ripgrep's config file is ignored, so RIPGREP_CONFIG_PATH in the
+// kernel's environment can't add --pre (run a program) or --hidden.
+// Not parallel: it sets an environment variable.
+func TestToolGrepFiles_RipgrepConfigIgnored(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep not installed")
+	}
+	root := makeWorkspace(t)
+	writeProbeFile(t, filepath.Join(root, "docs", "a.md"), "needle\n")
+	writeProbeFile(t, filepath.Join(root, ".hiddendir", "b.md"), "needle "+guardSecretMarker+"\n")
+	scratch := t.TempDir()
+	sentinel := filepath.Join(scratch, "pre-ran")
+	pre := filepath.Join(scratch, "pre.sh")
+	if err := os.WriteFile(pre, []byte("#!/bin/sh\ntouch '"+sentinel+"'\ncat \"$1\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(scratch, "rgrc")
+	if err := os.WriteFile(cfgPath, []byte("--pre="+pre+"\n--hidden\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RIPGREP_CONFIG_PATH", cfgPath)
+	m := guardTestServer(t, root)
+	text := toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite), grepFilesInput{Pattern: "needle", Res: "full"}))
+	if _, err := os.Stat(sentinel); err == nil {
+		t.Errorf("the config's --pre program ran")
+	}
+	if strings.Contains(text, guardSecretMarker) {
+		t.Errorf("the config's --hidden applied: %.200q", text)
+	}
+	if !strings.Contains(text, "docs/a.md") {
+		t.Errorf("%.200q, want docs/a.md", text)
 	}
 }
