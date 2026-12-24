@@ -556,9 +556,27 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 						t.Errorf("%s:%d pattern %q does not contain %q", file, line, s.Pattern, want)
 					}
 				}
-				wantBucket("internal/engine/serve_identity_grants.go", 747, "identity-grants")
-				wantBucket("internal/engine/serve_identity_grants.go", 805, "identity-grants")
-				wantBucket("internal/engine/serve_identity_grants.go", 849, "identity-grants")
+				// The identity-grants rows are located by identity (file +
+				// enclosing func), not by line number, so an unrelated edit
+				// above them in serve_identity_grants.go does not break
+				// the check. Each func must hold exactly one bucket row.
+				wantBucketIn := func(file, fn, bucket string) {
+					t.Helper()
+					var hits []Site
+					for _, s := range report.Sites {
+						if s.File == file && s.Func == fn && s.Primitive == "engine.AppendEvent(bucket)" {
+							hits = append(hits, s)
+						}
+					}
+					if len(hits) != 1 {
+						t.Errorf("%s %s: %d engine.AppendEvent(bucket) rows, want exactly 1 (the %q ledger bucket row)", file, fn, len(hits), bucket)
+						return
+					}
+					wantBucket(file, hits[0].Line, bucket)
+				}
+				wantBucketIn("internal/engine/serve_identity_grants.go", "(*IdentityGrantRegistry).appendExtendEventLocked", "identity-grants")
+				wantBucketIn("internal/engine/serve_identity_grants.go", "(*IdentityGrantRegistry).appendGrantEventLocked", "identity-grants")
+				wantBucketIn("internal/engine/serve_identity_grants.go", "(*IdentityGrantRegistry).appendSupersessionEventLocked", "identity-grants")
 				wantBucket("internal/engine/worktree_spawn.go", 273, "worktree-reconciler")
 				wantBucket("internal/engine/mcp_stubs.go", 702, "mcp-client")
 
