@@ -198,6 +198,9 @@ func (m *BusSessionManager) buildRotationSnapshotLocked(busID string, last *BusB
 type sessionsSnapshotState struct {
 	Sessions []SessionState `json:"sessions"`
 	Forks    forkSnapshot   `json:"forks"`
+	// RegisteredBy maps session id to SessionState.RegisteredBy, which the
+	// row's own JSON leaves out.
+	RegisteredBy map[string]string `json:"registered_by,omitempty"`
 }
 
 func buildSessionsSnapshot(events []BusBlock, now time.Time) (map[string]interface{}, error) {
@@ -211,7 +214,16 @@ func buildSessionsSnapshot(events []BusBlock, now time.Time) (map[string]interfa
 	slog.Info("bus: sessions snapshot pruned",
 		"sessions_in", len(all), "sessions_kept", len(rows),
 		"fork_children_kept", len(forks.ByChild))
-	return toStateMap(sessionsSnapshotState{Sessions: rows, Forks: forks})
+	var by map[string]string
+	for _, row := range rows {
+		if row.RegisteredBy != "" {
+			if by == nil {
+				by = map[string]string{}
+			}
+			by[row.SessionID] = row.RegisteredBy
+		}
+	}
+	return toStateMap(sessionsSnapshotState{Sessions: rows, Forks: forks, RegisteredBy: by})
 }
 
 // exportRows returns every row by value, ordered by session id.
@@ -226,13 +238,15 @@ func (r *SessionRegistry) exportRows() []SessionState {
 	return out
 }
 
-// restoreRows replaces the registry contents with rows.
-func (r *SessionRegistry) restoreRows(rows []SessionState) {
+// restoreRows replaces the registry contents with rows, putting back each
+// row's registering grant from registeredBy.
+func (r *SessionRegistry) restoreRows(rows []SessionState, registeredBy map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rows = make(map[string]*SessionState, len(rows))
 	for i := range rows {
 		row := rows[i]
+		row.RegisteredBy = registeredBy[row.SessionID]
 		r.rows[row.SessionID] = &row
 	}
 }

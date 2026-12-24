@@ -199,6 +199,7 @@ func openBlobFile(hash, blobPath string) (*os.File, error) {
 //	201 → stored successfully
 //	400 → invalid hash or the request body could not be read
 //	409 → hash mismatch
+//	413 → the body is larger than the cap (Config.BlockPutMax)
 //	500 → the store failed
 func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 	hash := r.PathValue("hash")
@@ -206,6 +207,16 @@ func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid hash", http.StatusBadRequest)
 		return
 	}
+
+	// Per-request body cap. A declared length over it is refused before
+	// anything is written; a chunked body is cut off by MaxBytesReader and
+	// its partial temp file is removed by the store.
+	limit := s.cfg.BlockPutMax()
+	if r.ContentLength > limit {
+		writeBlockTooLarge(w, limit)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 
 	ct := r.Header.Get("Content-Type")
 	if ct == "" {
@@ -236,6 +247,11 @@ func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeBlockTooLarge(w, limit)
+		return
+	}
 	if errors.Is(err, ErrBlobRead) {
 		http.Error(w, "write error: "+err.Error(), http.StatusBadRequest)
 		return
@@ -254,6 +270,12 @@ func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 		"hash":   hash,
 		"size":   size,
 	})
+}
+
+// writeBlockTooLarge answers a PUT whose body is over the cap.
+func writeBlockTooLarge(w http.ResponseWriter, limit int64) {
+	writeJSONError(w, http.StatusRequestEntityTooLarge, "body_too_large",
+		fmt.Sprintf("block body exceeds the %d-byte cap (block_put_max_bytes)", limit))
 }
 
 // handleBlocksManifest returns the full blob manifest.

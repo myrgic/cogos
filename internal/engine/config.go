@@ -37,6 +37,11 @@ const (
 	// hardcoded limit — agentic workflows push dispatch budgets past any
 	// fixed number.
 	DefaultDispatchTimeoutCapSeconds = 600
+	// DefaultBlockPutMaxBytes caps one PUT /v1/blocks/{hash} body when
+	// kernel.yaml sets no block_put_max_bytes: 64 GiB, above the largest
+	// single model file the weight cache handles (Hugging Face stores files
+	// of at most 50 GB; safetensors shards are usually 2-10 GB).
+	DefaultBlockPutMaxBytes int64 = 64 << 30
 	// DefaultMCPSessionTimeoutSeconds is how long an MCP streamable-HTTP
 	// session may sit with no client request before the kernel closes it,
 	// when kernel.yaml sets no mcp_session_timeout_seconds. Without a bound,
@@ -274,6 +279,12 @@ type Config struct {
 	// for long-running agentic dispatch workloads instead of patching code.
 	DispatchTimeoutCapSeconds int
 
+	// BlockPutMaxBytes caps the body of one PUT /v1/blocks/{hash}; a larger
+	// body is refused with 413 and nothing is stored. 0 means use
+	// DefaultBlockPutMaxBytes. Configurable via block_put_max_bytes in
+	// kernel.yaml.
+	BlockPutMaxBytes int64
+
 	localModelConfigured bool
 
 	// IdentityNakedDefault controls per-session identity embedding at the
@@ -415,10 +426,12 @@ type kernelConfigSection struct {
 	HarnessProvider             string   `yaml:"harness_provider"`
 	// DispatchTimeoutCapSeconds caps dispatch timeout_seconds requests.
 	// 0 means use DefaultDispatchTimeoutCapSeconds (600).
-	DispatchTimeoutCapSeconds int               `yaml:"dispatch_timeout_cap_seconds,omitempty"`
-	DigestPaths               map[string]string `yaml:"digest_paths"`
-	KernelLogPath             string            `yaml:"kernel_log_path"`
-	Mod3URL                   string            `yaml:"mod3_url"`
+	DispatchTimeoutCapSeconds int `yaml:"dispatch_timeout_cap_seconds,omitempty"`
+	// BlockPutMaxBytes caps one PUT /v1/blocks/{hash} body (Config.BlockPutMaxBytes).
+	BlockPutMaxBytes int64             `yaml:"block_put_max_bytes,omitempty"`
+	DigestPaths      map[string]string `yaml:"digest_paths"`
+	KernelLogPath    string            `yaml:"kernel_log_path"`
+	Mod3URL          string            `yaml:"mod3_url"`
 	// CoreInferencePath is an optional override for the core-inference.yaml file path.
 	// When empty, LoadConfig uses workspaceRoot/.cog/config/core-inference.yaml.
 	// Reserved for future use — not yet wired into the loader.
@@ -635,6 +648,9 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	if s.DispatchTimeoutCapSeconds != 0 {
 		cfg.DispatchTimeoutCapSeconds = s.DispatchTimeoutCapSeconds
 	}
+	if s.BlockPutMaxBytes > 0 {
+		cfg.BlockPutMaxBytes = s.BlockPutMaxBytes
+	}
 	if len(s.DigestPaths) > 0 {
 		if cfg.DigestPaths == nil {
 			cfg.DigestPaths = make(map[string]string, len(s.DigestPaths))
@@ -705,6 +721,15 @@ func (c *Config) ContextGating() (maxDocs int, salienceFloor float64) {
 		salienceFloor = DefaultSalienceFloor
 	}
 	return maxDocs, salienceFloor
+}
+
+// BlockPutMax returns the effective cap on one PUT /v1/blocks/{hash} body:
+// BlockPutMaxBytes, or DefaultBlockPutMaxBytes when unset. Nil-receiver-safe.
+func (c *Config) BlockPutMax() int64 {
+	if c == nil || c.BlockPutMaxBytes <= 0 {
+		return DefaultBlockPutMaxBytes
+	}
+	return c.BlockPutMaxBytes
 }
 
 // DispatchTimeoutCap returns the effective ceiling for dispatch

@@ -42,8 +42,12 @@
 //     managed-session reads (scope managed-sessions, as for the writes; the
 //     event WebSocket's handshake is a GET and is refused before the
 //     upgrade), which return prompts, agent text and pending permissions.
-//     Raw workspace file reads (GET /v1/cogdoc/read, GET /memory/read: scope
-//     write, as /mcp), the pipeline snapshot (GET /v1/debug/*: scope
+//     Raw workspace file reads and the memory search (GET /v1/cogdoc/read,
+//     GET /memory/read, GET /memory/search: scope write, as /mcp), the bus
+//     event reads (GET /v1/bus/events, /v1/bus/{id}/events, /v1/bus/{id}/stream:
+//     scope bus:read or write), the raw kernel.yaml (GET /v1/config with
+//     include_raw_yaml) and the kernel log (GET /v1/kernel-log: scope admin),
+//     the pipeline snapshot (GET /v1/debug/*: scope
 //     ledger:read), conversation transcripts and the tool-call log
 //     (GET /v1/uri/resolve, GET /v1/tool-calls: scope ledger:read) and the
 //     attentional field (GET /v1/context, /v1/constellation/*,
@@ -265,7 +269,8 @@ const (
 	// other write-capable tool — see requiredScopeForRequest on why the
 	// whole multiplexer takes the write requirement rather than per-tool).
 	// The raw workspace file reads (GET /v1/cogdoc/read, GET /memory/read)
-	// take it too, as cog_read_cogdoc does through /mcp, and so does
+	// and the memory search (GET /memory/search) take it too, as
+	// cog_read_cogdoc does through /mcp, and so does
 	// POST /v1/context/foveated, which returns memory excerpts.
 	ScopeWrite = "write"
 
@@ -347,7 +352,41 @@ const (
 	// own scope rather than a reuse of ScopeWrite; the guard also requires the
 	// grant to name the actor it acts for (stage_ui.local_actor).
 	ScopeStageLocal = "stage:local"
+
+	// ScopeHook authorizes the session-presence calls a Claude Code hook
+	// makes (POST /v1/sessions/register, /v1/sessions/{id}/heartbeat and
+	// /v1/sessions/{id}/end). A grant holding ScopeWrite satisfies it too
+	// (scopeAlternatives).
+	ScopeHook = "hook"
+
+	// ScopeBusRead authorizes the bus event reads: GET /v1/bus/events,
+	// /v1/bus/{id}/events[/{seq}] and the /v1/bus/{id}/stream SSE feed. Bus
+	// events carry message bodies (bus_dashboard_chat among them). A grant
+	// holding ScopeWrite satisfies it too (scopeAlternatives).
+	ScopeBusRead = "bus:read"
 )
+
+// scopeAlternatives lists, for a required scope, other scopes that satisfy
+// it. A required scope with no entry is satisfied only by itself (and the
+// node-root scope, grantHasScope).
+var scopeAlternatives = map[string][]string{
+	ScopeHook:    {ScopeWrite},
+	ScopeBusRead: {ScopeWrite},
+}
+
+// grantSatisfiesScope reports whether g may act under want: it holds want
+// itself (grantHasScope) or one of want's scopeAlternatives.
+func grantSatisfiesScope(g *IdentityGrant, want string) bool {
+	if grantHasScope(g, want) {
+		return true
+	}
+	for _, alt := range scopeAlternatives[want] {
+		if grantHasScope(g, alt) {
+			return true
+		}
+	}
+	return false
+}
 
 // ScopeStageKeys is declared in serve_share_links.go.
 
@@ -443,6 +482,28 @@ func requiredScopeForRequest(r *http.Request) string {
 	return scope
 }
 
+// GrantGateRule reports the grant gate's rule for a request to target (a
+// path, optionally with a query) with method, for route audits outside this
+// package (cmd/cogos's route walk): the scope a grant must carry ("" = any
+// live grant), whether a rule names the request (false = only the
+// fail-closed default covers it), and whether the request is exempt from the
+// gate. The exemptions that depend on configuration (native consent, typed
+// approvals, the disable knob) are not reflected.
+func GrantGateRule(method, target string) (scope string, explicit, exempt bool) {
+	r, err := http.NewRequest(method, target, nil)
+	if err != nil {
+		return ScopeWrite, false, false
+	}
+	if isGrantExemptRequest(r) {
+		return "", true, true
+	}
+	scope, explicit = classifyRequestScope(r)
+	if !explicit && !isReadMethod(method) {
+		scope = ScopeWrite
+	}
+	return scope, explicit, false
+}
+
 // anyLiveGrantRoute is one mutating route that accepts any live grant on
 // purpose. Pattern is the mux pattern as registered ("POST /v1/x/{id}").
 type anyLiveGrantRoute struct {
@@ -454,18 +515,6 @@ type anyLiveGrantRoute struct {
 // live grant with no scope. Every entry says why; adding one is a security
 // decision, not a default.
 var anyLiveGrantWriteRoutes = []anyLiveGrantRoute{
-	// Session presence, the three calls scripts/hooks/cogos_session_awareness.py
-	// makes from Claude Code hooks (SessionStart/SubagentStart register,
-	// UserPromptSubmit/SessionEnd heartbeat, SubagentStop end). A hook that
-	// presents a grant presents one scoped ["hook"], a scope no rule names
-	// (the in-repo script presents none and is refused 401, as before
-	// this change); these routes only
-	// record that a session is alive in the session registry and
-	// bus_sessions. They run nothing and return no stored content. Fork is
-	// not here: it pins and branches session state, so it takes ScopeWrite.
-	{"POST /v1/sessions/register", "hook session presence: registers a live session; runs nothing, reads no content"},
-	{"POST /v1/sessions/{id}/heartbeat", "hook session presence: refreshes a live session's last-seen; runs nothing, reads no content"},
-	{"POST /v1/sessions/{id}/end", "hook session presence: marks a session ended; runs nothing, reads no content"},
 	// The content-addressed store write. The body is hashed while it streams
 	// and stored only under its own sha256 (StoreReaderVerified), so a PUT
 	// can add bytes but never replace or alter a stored block, and reading
@@ -473,6 +522,34 @@ var anyLiveGrantWriteRoutes = []anyLiveGrantRoute{
 	// PUTs with whichever grant it is given, documented as node-root or one
 	// minted with blocks:read.
 	{"PUT /v1/blocks/{hash}", "content-addressed, write-once: a block lands only under its own verified hash; reads need blocks:read"},
+}
+
+// sessionPresenceRoutes are the three session-presence calls
+// scripts/hooks/cogos_session_awareness.py makes from Claude Code hooks
+// (SessionStart/SubagentStart register, UserPromptSubmit/SessionEnd
+// heartbeat, SubagentStop end). They take ScopeHook, which ScopeWrite also
+// satisfies. The handlers bind a row to the grant that registered it
+// (serve_sessions_mgmt.go). Fork is not here: it pins and branches session
+// state, so it takes ScopeWrite.
+var sessionPresenceRoutes = []string{
+	"POST /v1/sessions/register",
+	"POST /v1/sessions/{id}/heartbeat",
+	"POST /v1/sessions/{id}/end",
+}
+
+// isSessionPresenceRoute reports whether r is one of sessionPresenceRoutes.
+// Like isAnyLiveGrantWriteRoute, a path carrying escapes never matches and
+// falls through to its family's scope.
+func isSessionPresenceRoute(r *http.Request) bool {
+	if r.URL.RawPath != "" {
+		return false
+	}
+	for _, p := range sessionPresenceRoutes {
+		if routePatternMatches(p, r.Method, r.URL.Path) {
+			return true
+		}
+	}
+	return false
 }
 
 // routePatternMatches reports whether method and path match a mux pattern of
@@ -691,6 +768,19 @@ func classifyRequestScope(r *http.Request) (string, bool) {
 		return ScopeInference, true
 	}
 
+	// The bus event reads (ScopeBusRead) and the reads that sit with the
+	// admin authority: the raw kernel.yaml (GET /v1/config?include_raw_yaml)
+	// and the kernel log. isGrantExemptRequest carves them out of the GET
+	// exemption.
+	if isReadMethod(r.Method) {
+		if isBusContentRead(path) {
+			return ScopeBusRead, true
+		}
+		if isRawConfigRead(r) || path == kernelLogPath {
+			return ScopeAdmin, true
+		}
+	}
+
 	// Writes: config mutation, and the MCP multiplexer (cogdoc writes and
 	// every other mutating tool arrive here).
 	if path == mcpRequestPath {
@@ -707,6 +797,12 @@ func classifyRequestScope(r *http.Request) (string, bool) {
 	// unmapped "" (and are mostly exempt from the gate).
 	if isReadMethod(r.Method) {
 		return "", false
+	}
+
+	// Session presence (sessionPresenceRoutes), before the /v1/sessions
+	// family below.
+	if isSessionPresenceRoute(r) {
+		return ScopeHook, true
 	}
 
 	// The explicit any-live-grant writes (see anyLiveGrantWriteRoutes for
@@ -1044,7 +1140,7 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// 403 rather than 401: the credential is genuine and the caller is
 		// authenticated, it simply lacks authority for THIS route, so
 		// re-presenting or refreshing the same grant will not help.
-		if want := requiredScopeForRequest(r); !grantHasScope(grant, want) && !legacyWriteDrivesManagedSessions(grant, want) && !classScopedManagedSessions(grant, want) {
+		if want := requiredScopeForRequest(r); !grantSatisfiesScope(grant, want) && !legacyWriteDrivesManagedSessions(grant, want) && !classScopedManagedSessions(grant, want) {
 			writeJSONError(w, http.StatusForbidden, "insufficient_scope",
 				"grant does not carry the '"+want+"' scope required for this route")
 			return
@@ -1236,6 +1332,11 @@ func isGrantExemptRequest(r *http.Request) bool {
 	if isLedgerClassRead(r.URL.Path) || isFieldViewRead(r.URL.Path) {
 		return false
 	}
+	// The bus event reads, the raw kernel.yaml read and the kernel log are
+	// gated on GET too (ScopeBusRead, ScopeAdmin).
+	if isBusContentRead(r.URL.Path) || isRawConfigRead(r) || r.URL.Path == kernelLogPath {
+		return false
+	}
 	// Every other GET (and HEAD, which ServeMux treats as GET for handler
 	// dispatch) is a read — exempt. Everything else (POST/PUT/PATCH/DELETE
 	// on any other path) falls through to the grant check.
@@ -1288,6 +1389,7 @@ func isLedgerContentRead(path string) bool {
 const (
 	cogdocReadPath      = "/v1/cogdoc/read"
 	memoryReadPath      = "/memory/read"
+	memorySearchPath    = "/memory/search"
 	contextFieldPath    = "/v1/context"
 	foveatedContextPath = "/v1/context/foveated"
 )
@@ -1320,9 +1422,44 @@ func isFieldViewRead(path string) bool {
 }
 
 // isMemoryContentRead reports whether path returns raw workspace file
-// content, operator memory included, and so needs ScopeWrite.
+// content, operator memory included, and so needs ScopeWrite. The memory
+// search (GET /memory/search) is here too: its results carry memory
+// excerpts and transcript matches.
 func isMemoryContentRead(path string) bool {
-	return path == cogdocReadPath || path == memoryReadPath
+	return path == cogdocReadPath || path == memoryReadPath || path == memorySearchPath
+}
+
+// kernelLogPath is GET /v1/kernel-log (kernel_log_query.go): the kernel's own
+// slog rows. It needs ScopeAdmin.
+const kernelLogPath = "/v1/kernel-log"
+
+// configReadPath is GET /v1/config (serve_config.go). With include_raw_yaml
+// it returns the raw kernel.yaml bytes, which needs ScopeAdmin; without it
+// the read keeps the GET exemption.
+const configReadPath = "/v1/config"
+
+// isRawConfigRead reports whether r is a GET or HEAD of /v1/config that asks
+// for the raw kernel.yaml, read with the handler's own test (truthyQuery).
+func isRawConfigRead(r *http.Request) bool {
+	return isReadMethod(r.Method) && r.URL.Path == configReadPath &&
+		truthyQuery(r.URL.Query().Get("include_raw_yaml"))
+}
+
+// isBusContentRead reports whether path is a bus event read: the cross-bus
+// search GET /v1/bus/events, or /v1/bus/{id}/events[/{seq}] and
+// /v1/bus/{id}/stream, parsed the way handleBusRoute parses them (the action
+// is the second segment), so a trailing slash or extra segment is matched
+// too.
+func isBusContentRead(path string) bool {
+	if path == "/v1/bus/events" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(path, "/v1/bus/")
+	if !ok {
+		return false
+	}
+	parts := strings.SplitN(rest, "/", 3)
+	return len(parts) >= 2 && (parts[1] == "events" || parts[1] == "stream")
 }
 
 // isDebugSnapshotRead reports whether path is in the /v1/debug family

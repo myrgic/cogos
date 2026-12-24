@@ -34,6 +34,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -108,7 +109,31 @@ type sessionWriteResponse struct {
 	Session   *SessionState `json:"session,omitempty"`
 }
 
+// sessionPresenceMaxBody caps the body of the three session-presence calls
+// (register, heartbeat, end). The in-repo hook sends a few hundred bytes.
+const sessionPresenceMaxBody = 64 << 10
+
+// sessionPresenceActor is the presence writer a request acts as: its
+// verified grant, elevated when that grant holds write or node-root. No
+// grant in the context means the gate is disabled, which acts on any row as
+// before.
+func sessionPresenceActor(r *http.Request) presenceActor {
+	g, ok := grantFromContext(r.Context())
+	if !ok {
+		return presenceKernel
+	}
+	return presenceActor{grantID: g.GrantID, elevated: grantHasScope(g, ScopeWrite)}
+}
+
+// writeSessionNotOwner answers a presence write on a row another grant
+// registered.
+func writeSessionNotOwner(w http.ResponseWriter, id string) {
+	writeJSONError(w, http.StatusForbidden, "forbidden",
+		fmt.Sprintf("session %q is registered by another grant", id))
+}
+
 func (s *Server) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, sessionPresenceMaxBody)
 	var req sessionRegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "body must be JSON")
@@ -143,6 +168,7 @@ func (s *Server) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
 	// the canonical value (which for a re-register of an active session is
 	// the original T1, not `now`). Fixes #44: bus event payload must agree
 	// with the in-memory SessionState.RegisteredAt.
+	actor := sessionPresenceActor(r)
 	payload := map[string]interface{}{
 		"session_id":    req.SessionID,
 		"workspace":     req.Workspace,
@@ -154,9 +180,12 @@ func (s *Server) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
 		"current_task":  req.CurrentTask,
 		"context_usage": req.ContextUsage,
 	}
+	if actor.grantID != "" {
+		payload["registered_by_grant"] = actor.grantID
+	}
 	if req.Extras != nil {
 		for k, v := range req.Extras {
-			if _, exists := payload[k]; !exists {
+			if _, exists := payload[k]; !exists && k != "registered_by_grant" {
 				payload[k] = v
 			}
 		}
@@ -171,12 +200,17 @@ func (s *Server) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
 		evt, err = s.busSessions.AppendEvent(BusSessions, EvtSessionRegister, req.SessionID, payload)
 		return err
 	}
-	stored, created, err := s.sessionRegistry.ApplyRegister(
+	stored, created, err := s.sessionRegistry.applyRegisterAs(
+		actor,
 		state,
 		time.Duration(defaultActiveWithinSeconds)*time.Second,
 		now,
 		appendFn,
 	)
+	if errors.Is(err, errSessionNotOwner) {
+		writeSessionNotOwner(w, req.SessionID)
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "bus_append_failed", err.Error())
 		return
@@ -202,6 +236,7 @@ func (s *Server) handleSessionHeartbeat(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, sessionPresenceMaxBody)
 	var req sessionHeartbeatRequest
 	if r.ContentLength > 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -223,12 +258,16 @@ func (s *Server) handleSessionHeartbeat(w http.ResponseWriter, r *http.Request) 
 		evt, err = s.busSessions.AppendEvent(BusSessions, EvtSessionHeartbeat, id, payload)
 		return err
 	}
-	stored, ok, err := s.sessionRegistry.ApplyHeartbeat(
-		id, req.ContextUsage, req.Status, req.CurrentTask, now, appendFn,
+	stored, ok, err := s.sessionRegistry.applyHeartbeatAs(
+		sessionPresenceActor(r), id, req.ContextUsage, req.Status, req.CurrentTask, now, appendFn,
 	)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, "not_found",
 			fmt.Sprintf("session %q is not registered", id))
+		return
+	}
+	if errors.Is(err, errSessionNotOwner) {
+		writeSessionNotOwner(w, id)
 		return
 	}
 	if err != nil {
@@ -264,6 +303,7 @@ func (s *Server) handleSessionEnd(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, sessionPresenceMaxBody)
 	var req sessionEndRequest
 	if r.ContentLength > 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -284,10 +324,14 @@ func (s *Server) handleSessionEnd(w http.ResponseWriter, r *http.Request) {
 		evt, err = s.busSessions.AppendEvent(BusSessions, EvtSessionEnd, id, payload)
 		return err
 	}
-	stored, known, err := s.sessionRegistry.ApplyEnd(id, req.Reason, req.HandoffID, now, appendFn)
+	stored, known, err := s.sessionRegistry.applyEndAs(sessionPresenceActor(r), id, req.Reason, req.HandoffID, now, appendFn)
 	if !known {
 		writeJSONError(w, http.StatusNotFound, "not_found",
 			fmt.Sprintf("session %q is not registered", id))
+		return
+	}
+	if errors.Is(err, errSessionNotOwner) {
+		writeSessionNotOwner(w, id)
 		return
 	}
 	if err != nil {

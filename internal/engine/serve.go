@@ -250,6 +250,11 @@ type Server struct {
 	// slice is frozen by the time Start returns.
 	httpRoutes []routeMeta
 
+	// mux is the route table NewServer builds, before the gate and CORS
+	// wrap it; kept so tests can ask which pattern a request reaches
+	// (mux.Handler).
+	mux *http.ServeMux
+
 	// spanEmitter is wired to busSessions at startup so that withSpan
 	// closures can emit KernelHandlerSpan events to bus_traces. Nil-safe:
 	// withSpan is a no-op wrapper when spanEmitter is nil.
@@ -419,11 +424,13 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	}
 	idleTimeout, reapInterval := cfg.ManagedSessions.reaperSettings()
 	s.managedSessions = NewHermesACPDriver(HermesACPDriverConfig{Classes: classes, RecordDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "managed-sessions"), JournalDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "sessions"),
+		CwdRoots:    cfg.ManagedSessions.cwdRoots(cfg.WorkspaceRoot),
 		IdleTimeout: idleTimeout, ReapInterval: reapInterval, Retention: cfg.ManagedSessions.retention(),
 		Approvals: s.ApprovalBroker(), PermissionTimeout: s.approvalWait(), OnHeld: s.approvalOnHeld,
 		WaitFromHold: true})
 
 	mux := http.NewServeMux()
+	s.mux = mux
 	s.routeH(mux, "GET /", dashboard.Handler())
 	s.routeH(mux, "GET /canvas", canvas.Handler())
 	// Workspace-hosted UI artifacts (see serve_ui_artifacts.go). Unlike the

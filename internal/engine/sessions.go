@@ -144,6 +144,34 @@ type SessionState struct {
 	// Lifecycle flag, computed from EndedAt. Kept as its own JSON field so
 	// presence responses don't need derivation on the client side.
 	Ended bool `json:"ended"`
+
+	// RegisteredBy is the id of the grant that registered the row over HTTP
+	// ("" when none was verified: the gate disabled, an MCP or fork
+	// registration, or a row from before this field). Only that grant, or
+	// one holding write or node-root, may heartbeat, end or re-register the
+	// row while it is live. Not part of the presence JSON; it is carried in
+	// the bus payload (registered_by_grant) and the bus snapshot.
+	RegisteredBy string `json:"-"`
+}
+
+// presenceActor is who writes a session row: the verified grant's id, and
+// whether that grant holds write or node-root authority, which may act on
+// any row. The kernel's own paths (MCP tools, fork) act as presenceKernel.
+type presenceActor struct {
+	grantID  string
+	elevated bool
+}
+
+var presenceKernel = presenceActor{elevated: true}
+
+// errSessionNotOwner is returned when a live row was registered by another
+// grant and the actor may not act on it.
+var errSessionNotOwner = errors.New("session is registered by another grant")
+
+// mayAct reports whether a may write row: an elevated actor, a row with no
+// recorded grant, or the grant that registered it.
+func (a presenceActor) mayAct(row *SessionState) bool {
+	return a.elevated || row.RegisteredBy == "" || row.RegisteredBy == a.grantID
 }
 
 // IsActive returns true iff the session has been heard from within the given
@@ -229,6 +257,21 @@ func (r *SessionRegistry) ApplyRegister(
 	now time.Time,
 	appendFn func(canonicalRegisteredAt time.Time) error,
 ) (*SessionState, bool, error) {
+	return r.applyRegisterAs(presenceKernel, state, activeWindow, now, appendFn)
+}
+
+// applyRegisterAs is ApplyRegister on behalf of actor. A live (not ended)
+// row registered by another grant is refused with errSessionNotOwner unless
+// actor may act on it; an ended row starts a fresh lifecycle for anyone.
+// The stored row records actor's grant, or keeps the live row's own when
+// actor names none.
+func (r *SessionRegistry) applyRegisterAs(
+	actor presenceActor,
+	state SessionState,
+	activeWindow time.Duration,
+	now time.Time,
+	appendFn func(canonicalRegisteredAt time.Time) error,
+) (*SessionState, bool, error) {
 	if err := ValidateSessionID(state.SessionID); err != nil {
 		return nil, false, err
 	}
@@ -241,6 +284,13 @@ func (r *SessionRegistry) ApplyRegister(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	existing, found := r.rows[state.SessionID]
+	if found && !existing.Ended && !actor.mayAct(existing) {
+		return nil, false, errSessionNotOwner
+	}
+	state.RegisteredBy = actor.grantID
+	if found && !existing.Ended && actor.grantID == "" {
+		state.RegisteredBy = existing.RegisteredBy
+	}
 	if found && !existing.Ended {
 		// Live prior row — allow re-register only if heartbeat is stale.
 		if existing.IsActive(activeWindow, now) {
@@ -286,11 +336,27 @@ func (r *SessionRegistry) ApplyHeartbeat(
 	now time.Time,
 	appendFn func() error,
 ) (*SessionState, bool, error) {
+	return r.applyHeartbeatAs(presenceKernel, id, contextUsage, status, currentTask, now, appendFn)
+}
+
+// applyHeartbeatAs is ApplyHeartbeat on behalf of actor: a row actor may not
+// act on is refused with errSessionNotOwner, unmutated.
+func (r *SessionRegistry) applyHeartbeatAs(
+	actor presenceActor,
+	id string,
+	contextUsage float64,
+	status, currentTask string,
+	now time.Time,
+	appendFn func() error,
+) (*SessionState, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	row, ok := r.rows[id]
 	if !ok {
 		return nil, false, nil
+	}
+	if !actor.mayAct(row) {
+		return nil, true, errSessionNotOwner
 	}
 	if row.Ended {
 		// Return the CURRENT (unmutated) state so the caller can still
@@ -331,11 +397,25 @@ func (r *SessionRegistry) ApplyEnd(
 	now time.Time,
 	appendFn func() error,
 ) (*SessionState, bool, error) {
+	return r.applyEndAs(presenceKernel, id, reason, handoffID, now, appendFn)
+}
+
+// applyEndAs is ApplyEnd on behalf of actor: a row actor may not act on is
+// refused with errSessionNotOwner, unmutated.
+func (r *SessionRegistry) applyEndAs(
+	actor presenceActor,
+	id, reason, handoffID string,
+	now time.Time,
+	appendFn func() error,
+) (*SessionState, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	row, ok := r.rows[id]
 	if !ok {
 		return nil, false, nil
+	}
+	if !actor.mayAct(row) {
+		return nil, true, errSessionNotOwner
 	}
 	if row.Ended {
 		cp := *row
@@ -727,7 +807,7 @@ func applySessionEvents(reg *SessionRegistry, events []BusBlock) {
 		case EvtBusSnapshot:
 			var st sessionsSnapshotState
 			if snapshotState(&evt, snapshotKindSessionsV1, &st) {
-				reg.restoreRows(st.Sessions)
+				reg.restoreRows(st.Sessions, st.RegisteredBy)
 			}
 
 		case EvtSessionRegister:
@@ -755,8 +835,15 @@ func applySessionEvents(reg *SessionRegistry, events []BusBlock) {
 				}
 			}
 			// Replay bypasses the "refuse re-register when live" check —
-			// we're reconstructing history, not enforcing invariants.
+			// we're reconstructing history, not enforcing invariants. The
+			// registering grant follows applyRegisterAs: the payload's, or
+			// the live row's own when the payload names none.
 			reg.mu.Lock()
+			if by, _ := evt.Payload["registered_by_grant"].(string); by != "" {
+				state.RegisteredBy = by
+			} else if prev, ok := reg.rows[state.SessionID]; ok && !prev.Ended {
+				state.RegisteredBy = prev.RegisteredBy
+			}
 			row := *state
 			reg.rows[state.SessionID] = &row
 			reg.mu.Unlock()
@@ -992,6 +1079,7 @@ func parseSessionPayload(fromField string, p map[string]interface{}) *SessionSta
 		"session_id": true, "workspace": true, "role": true, "task": true,
 		"model": true, "hostname": true, "status": true,
 		"current_task": true, "context_usage": true, "content": true,
+		"registered_by_grant": true,
 	}
 	for k, v := range p {
 		if known[k] {
