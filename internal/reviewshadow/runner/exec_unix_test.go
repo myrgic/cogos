@@ -1,0 +1,662 @@
+//go:build unix
+
+package runner
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// toolsOffArgv is toolsOff as an argv tail.
+var toolsOffArgv = []string{"-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted"}
+
+// privateDir is a fresh directory, 0700, under t.TempDir.
+func privateDir(t *testing.T, name string, mode os.FileMode) string {
+	t.Helper()
+	d := filepath.Join(t.TempDir(), name)
+	if err := os.Mkdir(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(d, mode); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// writeExe writes an executable file name in dir and returns its path.
+func writeExe(t *testing.T, dir, name, body string, mode os.FileMode) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, mode); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func realOf(t *testing.T, p string) string {
+	t.Helper()
+	r, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// markerScript is fakeClaudeScript that first creates marker, with a
+// shell redirection rather than touch (see drainStdin), so that the file
+// shows the program ran whatever the child's PATH holds.
+func markerScript(marker string) string {
+	return "#!/bin/sh\n: >'" + marker + "'\n" + strings.TrimPrefix(fakeClaudeScript, "#!/bin/sh\n")
+}
+
+// childPATHReport says what planCLIExec would give a child as its PATH
+// under the current PATH, and why each other entry was dropped, for a
+// test failure.
+func childPATHReport() string {
+	safe, dropped := safePATH(os.Getenv("PATH"))
+	var b strings.Builder
+	fmt.Fprintf(&b, "child PATH %q", strings.Join(safe, string(os.PathListSeparator)))
+	for _, d := range dropped {
+		fmt.Fprintf(&b, "; dropped %s: %v", d.entry, d.why)
+	}
+	return b.String()
+}
+
+func wantRefused(t *testing.T, what, argv0, want string) {
+	t.Helper()
+	x, err := planCLIExec(argv0)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("%s: planCLIExec(%q) = %+v, %v; want an error containing %q", what, argv0, x, err, want)
+	}
+}
+
+// The program a command given the login token runs, and its PATH, must be
+// writable by no one but this user or root, links and interpreters
+// included.
+func TestCLIExecIsChecked(t *testing.T) {
+	orig := os.Getenv("PATH")
+	safe := privateDir(t, "safe", 0o700)
+	claude := writeExe(t, safe, "claude", fakeClaudeScript, 0o700)
+
+	// Happy path: absolute, bare through PATH, and through a link between
+	// safe directories, each run by its resolved path.
+	x, err := planCLIExec(claude)
+	if err != nil || x.path != realOf(t, claude) {
+		t.Fatalf("absolute: %+v %v", x, err)
+	}
+	t.Setenv("PATH", safe+string(os.PathListSeparator)+orig)
+	if x, err := planCLIExec("claude"); err != nil || x.path != realOf(t, claude) {
+		t.Fatalf("bare: %+v %v", x, err)
+	}
+	links := privateDir(t, "links", 0o755)
+	if err := os.Symlink(claude, filepath.Join(links, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	if x, err := planCLIExec(filepath.Join(links, "claude")); err != nil || x.path != realOf(t, claude) {
+		t.Fatalf("link between safe directories: %+v %v", x, err)
+	}
+	wantRefused(t, "relative path", "./claude", "relative path")
+
+	// A group-writable directory, and a group-writable file.
+	gw := privateDir(t, "group-writable", 0o770)
+	writeExe(t, gw, "claude", fakeClaudeScript, 0o700)
+	wantRefused(t, "group-writable directory", filepath.Join(gw, "claude"), "writable by its group or by others")
+	// (Not in safe: a group-writable file drops its directory from PATH.)
+	gwFile := privateDir(t, "group-writable-file", 0o700)
+	writeExe(t, gwFile, "claude-gw", fakeClaudeScript, 0o770)
+	wantRefused(t, "group-writable file", filepath.Join(gwFile, "claude-gw"), "writable by its group or by others")
+
+	// A link from a safe directory into a world-writable one, and a link
+	// in a world-writable one into a safe one.
+	ww := privateDir(t, "world-writable", 0o777)
+	writeExe(t, ww, "claude", fakeClaudeScript, 0o700)
+	into := privateDir(t, "into", 0o700)
+	if err := os.Symlink(filepath.Join(ww, "claude"), filepath.Join(into, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, "link into a writable directory", filepath.Join(into, "claude"), "writable by its group or by others")
+	from := privateDir(t, "from", 0o777)
+	if err := os.Symlink(claude, filepath.Join(from, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, "link in a writable directory", filepath.Join(from, "claude"), "the link")
+
+	// A bare claude whose first match in PATH is in an unsafe entry is
+	// refused, not skipped; an unsafe entry without one is dropped from
+	// the child's PATH.
+	t.Setenv("PATH", gw+string(os.PathListSeparator)+safe+string(os.PathListSeparator)+orig)
+	wantRefused(t, "bare claude through an unsafe PATH entry", "claude", "writable by its group or by others")
+	empty := privateDir(t, "empty-ww", 0o777)
+	t.Setenv("PATH", empty+string(os.PathListSeparator)+safe)
+	x, err = planCLIExec("claude")
+	if err != nil {
+		t.Fatalf("with an unsafe PATH entry before a safe one: %v", err)
+	}
+	if strings.Contains(x.envPath, empty) || !strings.Contains(x.envPath, realOf(t, safe)) {
+		t.Errorf("child PATH %q: want %s dropped and %s kept", x.envPath, empty, safe)
+	}
+	t.Setenv("PATH", empty)
+	wantRefused(t, "no safe PATH entry", claude, "no PATH entry")
+
+	// #! interpreters: absolute in an unsafe directory, and found by env
+	// only in a dropped PATH entry, are refused; found in a safe one, it
+	// passes.
+	interp := writeExe(t, gw, "interp", "#!/bin/sh\nexec /bin/sh \"$@\"\n", 0o700)
+	writeExe(t, safe, "claude-abs", "#!"+interp+"\n", 0o700)
+	t.Setenv("PATH", safe+string(os.PathListSeparator)+orig)
+	wantRefused(t, "interpreter in an unsafe directory", filepath.Join(safe, "claude-abs"), "interpreter")
+	if _, err := os.Stat("/usr/bin/env"); err == nil {
+		name := fmt.Sprintf("cog-test-interp-%d", time.Now().UnixNano())
+		writeExe(t, safe, "claude-env", "#!/usr/bin/env -S "+name+"\n", 0o700)
+		// An argument after the program could make it load a file no
+		// check looks at, so it is refused.
+		writeExe(t, safe, "claude-env-args", "#!/usr/bin/env -S "+name+" --require ./x.js\n", 0o700)
+		wantRefused(t, "env -S with arguments after the program", filepath.Join(safe, "claude-env-args"), "after the program")
+		writeExe(t, ww, name, "#!/bin/sh\n", 0o700)
+		t.Setenv("PATH", ww+string(os.PathListSeparator)+safe+string(os.PathListSeparator)+orig)
+		wantRefused(t, "env interpreter only in an unsafe PATH entry", filepath.Join(safe, "claude-env"), "found only in the PATH entry")
+		okDir := privateDir(t, "interp-ok", 0o700)
+		writeExe(t, okDir, name, "#!/bin/sh\n", 0o700)
+		t.Setenv("PATH", ww+string(os.PathListSeparator)+okDir+string(os.PathListSeparator)+safe+string(os.PathListSeparator)+orig)
+		if _, err := planCLIExec(filepath.Join(safe, "claude-env")); err != nil {
+			t.Errorf("env interpreter in a safe PATH entry: %v", err)
+		}
+	}
+
+	// Owned by another user: only root can make such files here.
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other-owner cases")
+		return
+	}
+	t.Setenv("PATH", safe+string(os.PathListSeparator)+orig)
+	other := privateDir(t, "other", 0o755)
+	writeExe(t, other, "claude", fakeClaudeScript, 0o755)
+	if err := os.Chown(other, 65534, -1); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, "directory owned by another user", filepath.Join(other, "claude"), "neither this user nor root")
+	theirs := writeExe(t, privateDir(t, "theirs", 0o755), "claude-theirs", fakeClaudeScript, 0o755)
+	if err := os.Chown(theirs, 65534, -1); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, "file owned by another user", theirs, "neither this user nor root")
+	sticky := privateDir(t, "sticky", 0o777|os.ModeSticky)
+	link := filepath.Join(sticky, "claude")
+	if err := os.Symlink(claude, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(link, 65534, -1); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, "link owned by another user in a sticky directory", link, "neither this user nor root")
+	t.Setenv("PATH", other+string(os.PathListSeparator)+safe)
+	wantRefused(t, "bare claude in a PATH entry owned by another user", "claude", "neither this user nor root")
+}
+
+// Each directory kept in the child's PATH must hold only entries no other
+// user can change or point elsewhere: one that does not is dropped whole.
+func TestSafePATHChecksEveryEntry(t *testing.T) {
+	kept := func(dir string) bool {
+		safe, _ := safePATH(dir)
+		return len(safe) == 1 && safe[0] == realOf(t, dir)
+	}
+	why := func(dir string) string {
+		_, dropped := safePATH(dir)
+		if len(dropped) != 1 {
+			return ""
+		}
+		return dropped[0].why.Error()
+	}
+
+	// Happy path: regular files, a non-executable file, a subdirectory, a
+	// link between safe directories, and a link to a missing name in a
+	// safe directory.
+	clean := privateDir(t, "clean", 0o755)
+	writeExe(t, clean, "git", "#!/bin/sh\n", 0o755)
+	writeExe(t, clean, "README", "text", 0o644)
+	if err := os.Mkdir(filepath.Join(clean, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := privateDir(t, "other-safe", 0o755)
+	target := writeExe(t, other, "tool", "#!/bin/sh\n", 0o755)
+	if err := os.Symlink(target, filepath.Join(clean, "tool")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "absent"), filepath.Join(clean, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if !kept(clean) {
+		t.Fatalf("a clean directory was dropped: %s", why(clean))
+	}
+
+	// A group-writable file, even one not executable, drops its directory.
+	gwf := privateDir(t, "gw-file", 0o755)
+	writeExe(t, gwf, "git", "#!/bin/sh\n", 0o775)
+	if w := why(gwf); !strings.Contains(w, "writable by its group or by others") || !strings.Contains(w, "git") {
+		t.Errorf("a group-writable git: %q", w)
+	}
+	gwn := privateDir(t, "gw-nonexec", 0o755)
+	writeExe(t, gwn, "notes", "text", 0o666)
+	if kept(gwn) {
+		t.Error("a world-writable file kept its directory")
+	}
+
+	// A link into a writable place, to a file or to a missing name there.
+	ww := privateDir(t, "world-writable", 0o777|os.ModeSticky)
+	wwFile := writeExe(t, ww, "git", "#!/bin/sh\n", 0o755)
+	linkDir := privateDir(t, "link-out", 0o755)
+	if err := os.Symlink(wwFile, filepath.Join(linkDir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if w := why(linkDir); !strings.Contains(w, "writable by its group or by others") {
+		t.Errorf("a link to a file in a writable directory: %q", w)
+	}
+	missDir := privateDir(t, "link-missing", 0o755)
+	if err := os.Symlink(filepath.Join(ww, "not-yet"), filepath.Join(missDir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if w := why(missDir); !strings.Contains(w, "missing name") {
+		t.Errorf("a link to a name anyone could create: %q", w)
+	}
+
+	// A bare claude found in a directory dropped for an entry is refused,
+	// and so is an env interpreter found only there.
+	withClaude := privateDir(t, "with-claude", 0o755)
+	writeExe(t, withClaude, "claude", fakeClaudeScript, 0o755)
+	writeExe(t, withClaude, "git", "#!/bin/sh\n", 0o775)
+	orig := os.Getenv("PATH")
+	t.Setenv("PATH", withClaude+string(os.PathListSeparator)+clean+string(os.PathListSeparator)+orig)
+	wantRefused(t, "bare claude beside a group-writable git", "claude", "which the child does not get")
+	if x, err := planCLIExec(filepath.Join(withClaude, "claude")); err != nil || strings.Contains(x.envPath, withClaude) {
+		t.Errorf("absolute claude beside a group-writable git: %+v %v; want it run, its directory dropped", x, err)
+	}
+	if _, err := os.Stat("/usr/bin/env"); err == nil {
+		name := fmt.Sprintf("cog-test-interp-%d", time.Now().UnixNano())
+		writeExe(t, withClaude, name, "#!/bin/sh\n", 0o755)
+		script := writeExe(t, clean, "claude-env", "#!/usr/bin/env "+name+"\n", 0o755)
+		wantRefused(t, "env interpreter only beside a group-writable git", script, "the interpreter would not resolve")
+	}
+
+	// Owned by another user: only root can make such files here.
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other-owner cases")
+		return
+	}
+	// A root-owned 0755 directory holding someone else's git.
+	theirs := privateDir(t, "theirs", 0o755)
+	git := writeExe(t, theirs, "git", "#!/bin/sh\n", 0o755)
+	if err := os.Chown(git, 65534, -1); err != nil {
+		t.Fatal(err)
+	}
+	if w := why(theirs); !strings.Contains(w, "neither this user nor root") || !strings.Contains(w, "git") {
+		t.Errorf("a git owned by another user: %q", w)
+	}
+	// A link owned by another user.
+	theirLink := privateDir(t, "their-link", 0o755)
+	l := filepath.Join(theirLink, "git")
+	if err := os.Symlink(target, l); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(l, 65534, -1); err != nil {
+		t.Fatal(err)
+	}
+	if w := why(theirLink); !strings.Contains(w, "neither this user nor root") {
+		t.Errorf("a link owned by another user: %q", w)
+	}
+}
+
+// An env #! line may give only the program, or -S and the program; any
+// other option (several take a value), an assignment or an argument after
+// the program is refused.
+func TestEnvShebangOptions(t *testing.T) {
+	for _, ok := range [][]string{{"node"}, {"-S", "node"}} {
+		if name, err := envProgram(ok); err != nil || name != "node" {
+			t.Errorf("%q: %q %v", ok, name, err)
+		}
+	}
+	for _, bad := range [][]string{{}, {"-S"}, {"-u", "NAME", "node"}, {"--unset", "NAME", "node"}, {"--unset=NAME", "node"},
+		{"-C", "/tmp", "node"}, {"--chdir", "/tmp", "node"}, {"-S", "-u", "X", "node"}, {"--split-string", "node"},
+		{"--split-string=node"}, {"-P", "/tmp", "node"}, {"-i", "node"}, {"-", "node"}, {"A=B", "node"}, {"-S", "A=B", "node"},
+		{"-S", "${X}"}, {"-S", `node\ x`}, {"-S", `"node"`}, {"-Snode"}, {"-S", "node", "--flag"}, {"node", "--x"},
+		{"-S", "node", "--require", "./x.js"}} {
+		if name, err := envProgram(bad); err == nil {
+			t.Errorf("%q accepted as %q", bad, name)
+		}
+	}
+	if _, err := os.Stat("/usr/bin/env"); err != nil {
+		t.Skip("no /usr/bin/env")
+	}
+	safe := privateDir(t, "safe", 0o700)
+	writeExe(t, safe, "sh-like", "#!/bin/sh\n", 0o700)
+	t.Setenv("PATH", safe+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, line := range []string{"-u FOO sh-like", "-C /tmp sh-like", "--unset=FOO sh-like", "-S -u FOO sh-like"} {
+		p := writeExe(t, safe, "claude", "#!/usr/bin/env "+line+"\n", 0o700)
+		wantRefused(t, "env "+line, p, "refused")
+	}
+	p := writeExe(t, safe, "claude", "#!/usr/bin/env -S sh-like\n", 0o700)
+	if _, err := planCLIExec(p); err != nil {
+		t.Errorf("env -S sh-like: %v", err)
+	}
+	p = writeExe(t, safe, "claude", "#!/usr/bin/env -S sh-like --flag\n", 0o700)
+	wantRefused(t, "env -S sh-like --flag", p, "after the program")
+}
+
+// A link in a PATH directory drops it when its target's directory, or a
+// directory target itself, is not this user's or root's to change, whatever
+// the target's type; a link to a safe directory (as /usr/bin/X11 -> .) does
+// not.
+func TestSafePATHChecksEveryLinkTarget(t *testing.T) {
+	kept := func(dir string) bool {
+		safe, _ := safePATH(dir)
+		return len(safe) == 1 && safe[0] == realOf(t, dir)
+	}
+	dirLink := privateDir(t, "dir-link", 0o755)
+	if err := os.Symlink(".", filepath.Join(dirLink, "X11")); err != nil {
+		t.Fatal(err)
+	}
+	if !kept(dirLink) {
+		t.Errorf("a link to its own directory dropped it: %s", childPATHReport())
+	}
+	// A link to a directory in a directory others can write.
+	ww := privateDir(t, "ww", 0o777)
+	if err := os.Mkdir(filepath.Join(ww, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	toWW := privateDir(t, "to-ww", 0o755)
+	if err := os.Symlink(filepath.Join(ww, "sub"), filepath.Join(toWW, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if kept(toWW) {
+		t.Error("a link to a directory inside a world-writable directory was kept")
+	}
+	// A link to a directory others can write.
+	toOpen := privateDir(t, "to-open", 0o755)
+	if err := os.Symlink(ww, filepath.Join(toOpen, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if kept(toOpen) {
+		t.Error("a link to a world-writable directory was kept")
+	}
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other user's directory")
+		return
+	}
+	// A root-owned link to a directory inside another user's directory.
+	theirs := privateDir(t, "theirs", 0o755)
+	if err := os.Mkdir(filepath.Join(theirs, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(theirs, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	toTheirs := privateDir(t, "to-theirs", 0o755)
+	if err := os.Symlink(filepath.Join(theirs, "sub"), filepath.Join(toTheirs, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if kept(toTheirs) {
+		t.Error("a link to a directory inside another user's directory was kept")
+	}
+}
+
+// Every name that changes what a program runs, loads or trusts, or where
+// its requests go, is refused while a credential is in the runner's
+// environment; others pass.
+func TestStrictEnvAllow(t *testing.T) {
+	for _, n := range []string{"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "GIT_EXEC_PATH", "GIT_CONFIG_COUNT",
+		"GIT_CONFIG_KEY_0", "GIT_DIR", "BASH_ENV", "ENV", "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONSTARTUP", "PERL5LIB", "PERL5OPT",
+		"RUBYOPT", "ANTHROPIC_BASE_URL", "anthropic_base_url", "CLAUDE_CODE_USE_VERTEX", "HTTP_PROXY", "https_proxy", "All_Proxy", "no_proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "PATH", "HOME", "XDG_CONFIG_HOME", "TMPDIR",
+		"GCONV_PATH", "LOCPATH", "TERMINFO", "TERMINFO_DIRS", "SHELL", "ZDOTDIR", "EDITOR", "VISUAL", "PAGER", "GIT_PAGER",
+		"OPENSSL_CONF", "OPENSSL_MODULES", "openssl_engines", "NODE_TLS_REJECT_UNAUTHORIZED", "BUN_INSTALL", "BUN_CONFIG_REGISTRY",
+		"npm_config_registry", "NPM_CONFIG_USERCONFIG", "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "shell", "Pager"} {
+		if err := checkStrictEnvAllow([]string{n}); err == nil {
+			t.Errorf("%s: accepted", n)
+		}
+	}
+	if err := checkStrictEnvAllow([]string{"LANG", "EXTRA_OK", "LDAP_HOST", "ENVIRONMENT", "GITLAB_HOST", "SHELLCHECK_OPTS_X", "BUNDLE_X", "NPM_TOKEN_X"}); err != nil {
+		t.Errorf("plain names: %v", err)
+	}
+}
+
+// The login token is found in any entry of the environment the runner was
+// started with, not only the first Go keeps, and a token set twice with
+// different values is refused.
+func TestTokenFoundInEveryEntry(t *testing.T) {
+	if _, err := os.Stat("/proc/self/environ"); err != nil {
+		t.Skip("no /proc/self/environ here")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(env ...string) string {
+		t.Helper()
+		// os.StartProcess, not os/exec, which would keep only the last of
+		// a duplicated name.
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		devnull, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer devnull.Close()
+		p, err := os.StartProcess(exe, []string{exe, helperArg, "token-env"}, &os.ProcAttr{Env: env, Files: []*os.File{devnull, w, os.Stderr}})
+		w.Close()
+		if err != nil {
+			r.Close()
+			t.Fatal(err)
+		}
+		out, _ := io.ReadAll(r)
+		r.Close()
+		p.Wait()
+		return string(out)
+	}
+	if got := run("PATH=/usr/bin:/bin"); got != "held=false once=true" {
+		t.Errorf("no token: %q", got)
+	}
+	if got := run(ClaudeOAuthEnv+"=", ClaudeOAuthEnv+"=FAKE-HIDDEN-789"); got != "held=true once=false" {
+		t.Errorf("a token behind an empty first entry: %q", got)
+	}
+	if got := run(ClaudeOAuthEnv+"=FAKE-TOKEN-123", ClaudeOAuthEnv+"=FAKE-TOKEN-123"); got != "held=true once=true" {
+		t.Errorf("the same token twice: %q", got)
+	}
+}
+
+// A review given the login token is refused when another user could put a
+// file at a path the Claude Code CLI reads whatever HOME is, or create one
+// there later.
+func TestCLIFixedFilesAreChecked(t *testing.T) {
+	orig := cliFixedHome
+	t.Cleanup(func() { cliFixedHome = orig })
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	parent := privateDir(t, "parent", 0o755)
+	cliFixedHome = filepath.Join(parent, "claude")
+	if err := checkCLIFixedFiles(); err != nil {
+		t.Errorf("no such home, its parent safe: %v", err)
+	}
+	remote := filepath.Join(cliFixedHome, ".claude", "remote")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(remote, ".api_key")
+	if err := os.WriteFile(key, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err != nil {
+		t.Errorf("this user's own files: %v", err)
+	}
+	if err := os.Chmod(key, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err == nil {
+		t.Error("a world-writable key was accepted")
+	}
+	os.Chmod(key, 0o600)
+	if err := os.Chmod(cliFixedHome, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err != nil {
+		t.Errorf("a sticky home holding this user's .claude: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(cliFixedHome, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), "writable by its group or by others") {
+		t.Errorf("a sticky home others could add .claude to: %v", err)
+	}
+	// Config load and review refuse it, before the command starts.
+	_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`+withWorkdir(t))))
+	if err == nil || !strings.Contains(err.Error(), "reads whatever HOME is") {
+		t.Errorf("config: %v", err)
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
+	c := CLIReviewer{Command: append([]string{good}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Workdir: privateWorkdir(t), Timeout: time.Minute}
+	if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "reads whatever HOME is") {
+		t.Errorf("review: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the command started")
+	}
+	os.Chmod(cliFixedHome, 0o755)
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other user's home")
+		return
+	}
+	if err := os.Chown(cliFixedHome, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), "neither this user nor root") {
+		t.Errorf("a home owned by another user: %v", err)
+	}
+}
+
+// While a credential is held, a CLI review is refused when another user
+// could change the CLI's managed settings (cliManagedDirs, the directory,
+// everything below it and every directory above it) or git's system
+// configuration (cliSystemFiles), or create either: an env block there
+// would send the token wherever it names. Absent is fine.
+func TestCLIManagedSettingsAreChecked(t *testing.T) {
+	origDirs, origFiles := cliManagedDirs, cliSystemFiles
+	t.Cleanup(func() { cliManagedDirs, cliSystemFiles = origDirs, origFiles })
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	parent := privateDir(t, "etc", 0o755)
+	managed := filepath.Join(parent, "claude-code")
+	gitconfig := filepath.Join(parent, "gitconfig")
+	cliManagedDirs, cliSystemFiles = []string{managed}, []string{gitconfig}
+	ok := func(what string) {
+		t.Helper()
+		if err := checkCLIFixedFiles(); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	refused := func(what, want string) {
+		t.Helper()
+		if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", what, err, want)
+		}
+	}
+	ok("absent, parent safe")
+	if err := os.Chmod(parent, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	refused("absent, in a directory others could create it in", "writable by its group or by others")
+	os.Chmod(parent, 0o755)
+	if err := os.Mkdir(managed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(managed, "managed-settings.json")
+	if err := os.WriteFile(settings, []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dropins := filepath.Join(managed, "managed-settings.d")
+	if err := os.Mkdir(dropins, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ok("this user's own managed settings")
+	os.Chmod(settings, 0o666)
+	refused("a world-writable managed-settings.json", "writable by its group or by others")
+	os.Chmod(settings, 0o644)
+	os.Chmod(dropins, 0o777|os.ModeSticky)
+	refused("a sticky managed-settings.d others can add to", "writable by its group or by others")
+	os.Chmod(dropins, 0o755)
+	os.Chmod(managed, 0o775)
+	refused("a group-writable managed directory", "writable by its group or by others")
+	os.Chmod(managed, 0o755)
+	link := filepath.Join(dropins, "10-link.json")
+	if err := os.Symlink(settings, link); err != nil {
+		t.Fatal(err)
+	}
+	refused("a link below the managed directory", "is a link")
+	os.Remove(link)
+	if err := os.WriteFile(gitconfig, []byte("[safe]\n\tdirectory = *\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok("this user's own gitconfig")
+	os.Chmod(gitconfig, 0o666)
+	refused("a world-writable gitconfig", "writable by its group or by others")
+	os.Chmod(gitconfig, 0o644)
+	// The managed directory reached through a link.
+	real := filepath.Join(parent, "real")
+	if err := os.Rename(managed, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, managed); err != nil {
+		t.Fatal(err)
+	}
+	refused("the managed directory is a link", "is a link")
+	os.Remove(managed)
+	if err := os.Rename(real, managed); err != nil {
+		t.Fatal(err)
+	}
+	ok("restored")
+
+	// Config load and review refuse it, given the token or not, before the
+	// command starts.
+	os.Chmod(settings, 0o666)
+	for _, extra := range []string{`, "claude_oauth_token_from_env": true`, ``} {
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, extra+withWorkdir(t))))
+		if err == nil || !strings.Contains(err.Error(), "managed settings") {
+			t.Errorf("config %q: %v", extra, err)
+		}
+		noValue(t, "config", err, "FAKE-TOKEN-123")
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
+	for _, pass := range []bool{true, false} {
+		c := CLIReviewer{Command: append([]string{good}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: pass, Workdir: privateWorkdir(t), Timeout: time.Minute}
+		if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "managed settings") {
+			t.Errorf("review, token passed %v: %v", pass, err)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the command started")
+	}
+	os.Chmod(settings, 0o644)
+
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other user's files")
+		return
+	}
+	for _, p := range []string{settings, dropins, managed, gitconfig} {
+		if err := os.Lchown(p, 65534, -1); err != nil {
+			t.Fatal(err)
+		}
+		refused(p+" owned by another user", "neither this user nor root")
+		if err := os.Lchown(p, 0, -1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ok("root's own")
+}

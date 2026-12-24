@@ -26,10 +26,11 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -969,17 +970,20 @@ func (s *Server) handleMemoryRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The containment check above is lexical; a symlink under .cog/mem/ can
-	// still point at a vault. Same refusal as GET /v1/cogdoc/read.
-	if cogdocReadRefused(s.cfg.WorkspaceRoot, cleanPath) {
-		http.Error(w, cogdocReadRefusedMessage, http.StatusForbidden)
+	// still point at a vault or at ledger-class content. Same refusal as
+	// GET /v1/cogdoc/read, judged on the file as opened.
+	content, err := readGuardedContent(s.cfg.WorkspaceRoot, cleanPath, s.httpContentReadAuth(r))
+	if msg, refused := contentReadRefusal(err); refused {
+		http.Error(w, msg, http.StatusForbidden)
 		return
 	}
-
-	content, err := os.ReadFile(cleanPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			http.Error(w, "not found", http.StatusNotFound)
-		} else {
+		case errors.Is(err, errContentReadTooLarge):
+			http.Error(w, contentReadTooLargeMessage, http.StatusRequestEntityTooLarge)
+		default:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 		return

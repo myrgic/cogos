@@ -53,7 +53,11 @@ func (s *Server) registerBlockRoutes(mux *http.ServeMux) {
 //	404 → blob not found
 func (s *Server) handleBlockGet(w http.ResponseWriter, r *http.Request) {
 	hash := r.PathValue("hash")
-	if hash == "" || len(hash) != 64 {
+	// 64 hex digits, not just 64 bytes: PathValue is the unescaped segment,
+	// so "..%2F.." reaches here as "../..", and blobPath joins hash[:2] and
+	// hash[2:] onto the store root. A 64-byte "../../vault/..." value used to
+	// read any file the kernel can open.
+	if !isBlobHashHex(hash) {
 		http.Error(w, "invalid hash", http.StatusBadRequest)
 		return
 	}
@@ -160,6 +164,30 @@ func parseSHA256Digest(digest string) (string, bool) {
 		return "", false
 	}
 	return hexPart, true
+}
+
+// isBlobHashHex reports whether hash is a SHA-256 in lower-case hex, the only
+// form the block store keys blobs by.
+func isBlobHashHex(hash string) bool {
+	if len(hash) != 64 {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		c := hash[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// openBlobFile opens a stored blob. Only a hex digest names a blob: anything
+// else would be joined onto the store root as a path (see handleBlockGet).
+func openBlobFile(hash, blobPath string) (*os.File, error) {
+	if !isBlobHashHex(strings.ToLower(hash)) {
+		return nil, errors.New("invalid blob hash")
+	}
+	return os.Open(blobPath)
 }
 
 // handleBlockPut stores a blob, verifying the hash matches the content.
