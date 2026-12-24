@@ -228,8 +228,10 @@ type CompletionRequest struct {
 	// Only ClaudeCodeProvider consults this field; other providers ignore it.
 	WorkDir string `json:"work_dir,omitempty"`
 
-	// PureInference marks a request whose only authority is an
-	// inference-scoped grant (see isPureInferenceRequest,
+	// PureInference marks a request on a verified grant without kernel
+	// authority, neither write nor node-root (kernelAuthorityGrant: scoped
+	// ["inference"], or inference mixed with other non-write scopes) and
+	// not a listed seat grant (see isPureInferenceRequest,
 	// serve_pure_inference.go). Such a request gets plain model inference:
 	// no tools, no server-side tool execution, no CLI provider (the router
 	// skips them and ClaudeOAuthProvider does not fall back to its CLI), and

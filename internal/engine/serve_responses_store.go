@@ -474,10 +474,25 @@ func (rl *responseLog) lookupLocked(owner, id string) (*responseRecord, error) {
 	return rec, nil
 }
 
-// object returns a stored response object, with its ledger binding attached.
-func (rl *responseLog) object(owner, id string) (responsesObject, error) {
-	rl.mu.Lock()
+// lookupForLocked is lookupLocked for a caller that may be an inference-only
+// request (inferenceOnly set): such a caller finds only records stored for
+// an inference-only request (responseRecord.InferenceOnly). Any other
+// record, even one with the same owner (a surface re-minted from a write
+// grant to a non-write one), is reported as not found.
+func (rl *responseLog) lookupForLocked(owner, id string, inferenceOnly bool) (*responseRecord, error) {
 	rec, err := rl.lookupLocked(owner, id)
+	if err == nil && inferenceOnly && !rec.InferenceOnly {
+		return nil, errResponseNotFound
+	}
+	return rec, err
+}
+
+// object returns a stored response object, with its ledger binding attached.
+// With inferenceOnly (the request is an inference-only grant's), only a
+// response stored for such a request is returned (lookupForLocked).
+func (rl *responseLog) object(owner, id string, inferenceOnly bool) (responsesObject, error) {
+	rl.mu.Lock()
+	rec, err := rl.lookupForLocked(owner, id, inferenceOnly)
 	var cp responseRecord
 	if err == nil {
 		cp = *rec
@@ -528,10 +543,7 @@ func (rl *responseLog) history(owner, id string, inferenceOnly bool) ([]json.Raw
 			rl.mu.Unlock()
 			return nil, &chainError{missingID: cur, cause: errors.New("chain too deep")}
 		}
-		rec, err := rl.lookupLocked(owner, cur)
-		if err == nil && inferenceOnly && !rec.InferenceOnly {
-			err = errResponseNotFound
-		}
+		rec, err := rl.lookupForLocked(owner, cur, inferenceOnly)
 		if err != nil {
 			rl.mu.Unlock()
 			return nil, &chainError{missingID: cur, cause: err}
@@ -556,11 +568,13 @@ func (rl *responseLog) history(owner, id string, inferenceOnly bool) ([]json.Raw
 	return items, nil
 }
 
-// delete appends a tombstone for id.
-func (rl *responseLog) delete(owner, id string) error {
+// delete appends a tombstone for id. With inferenceOnly (the request is an
+// inference-only grant's), only a response stored for such a request may be
+// deleted (lookupForLocked); any other is not found and stays live.
+func (rl *responseLog) delete(owner, id string, inferenceOnly bool) error {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	rec, err := rl.lookupLocked(owner, id)
+	rec, err := rl.lookupForLocked(owner, id, inferenceOnly)
 	if err != nil {
 		return err
 	}

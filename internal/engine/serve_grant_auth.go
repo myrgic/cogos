@@ -764,26 +764,33 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// before every exemption below, so no route without a scope
 		// requirement, no exempt GET and no handler-authenticated route can
 		// be reached with it; a route added later is refused until it is
-		// listed in inferenceOnlyGrantRoute. A grant listed in
-		// seat_grant_ids is held to the same allowlist: the listing changes
-		// only how the model routes treat it (withVerifiedGrant).
-		var pureGrant *IdentityGrant
+		// listed in inferenceOnlyGrantRoute. An inference-only grant listed
+		// in seat_grant_ids is held to the same allowlist: the listing
+		// changes only how the model routes treat it (withVerifiedGrant).
+		var plainGrant *IdentityGrant
 		if tok := grantTokenFromRequest(r); tok != "" && s.identityGrants != nil {
-			if g, ok := s.identityGrants.VerifyAny(tok); ok && inferenceOnlyGrant(g) {
-				if !inferenceOnlyGrantRoute(r) {
+			if g, ok := s.identityGrants.VerifyAny(tok); ok {
+				if inferenceOnlyGrant(g) && !inferenceOnlyGrantRoute(r) {
 					writeJSONError(w, http.StatusForbidden, "inference_only_grant",
 						"an inference-only grant may call only the model routes (POST /v1/chat/completions, /v1/messages, /v1/responses; GET /v1/models)")
 					return
 				}
-				pureGrant = g
+				if !kernelAuthorityGrant(g) {
+					plainGrant = g
+				}
 			}
 		}
 
 		if isGrantExemptRequest(r) {
-			// GET /v1/models is exempt, but answers an inference-only grant
-			// with only the models it may use, so hand the grant down.
-			if pureGrant != nil {
-				r = r.WithContext(s.withVerifiedGrant(r.Context(), pureGrant))
+			// GET /v1/models is exempt, but answers a grant without kernel
+			// authority (kernelAuthorityGrant: inference-only, or inference
+			// mixed with other non-write scopes) with only the models the
+			// chat route would serve it, so hand that grant down there. The
+			// list follows the same predicate as the model routes
+			// (isPureInferenceRequest), a listed seat grant included. No
+			// other exempt route is handed a grant.
+			if plainGrant != nil && isModelsListRequest(r) {
+				r = r.WithContext(s.withVerifiedGrant(r.Context(), plainGrant))
 			}
 			next.ServeHTTP(w, r)
 			return
@@ -884,8 +891,9 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// Hand the verified grant down to handlers that need to know WHO is
 		// calling (the surface-match check in handleIdentityGrantMint /
 		// handleIdentityGrantRevoke) — see grantFromContext's doc comment.
-		// A listed seat grant (seat_grant_ids) is marked here; the allowlist
-		// above has already confined it to the model routes.
+		// A listed seat grant (seat_grant_ids) is marked here; the mark
+		// matters only on the model routes (isPureInferenceRequest), and the
+		// allowlist above has already confined an inference-only one to them.
 		next.ServeHTTP(w, r.WithContext(s.withVerifiedGrant(r.Context(), grant)))
 	})
 }
@@ -908,6 +916,14 @@ func inferenceOnlyGrantRoute(r *http.Request) bool {
 		return r.Method == http.MethodGet || r.Method == http.MethodHead
 	}
 	return false
+}
+
+// isModelsListRequest reports whether r is the model list (GET or HEAD
+// /v1/models, unescaped path), the one exempt route that is handed a grant
+// without kernel authority (grantAuthMiddleware).
+func isModelsListRequest(r *http.Request) bool {
+	return r.URL.RawPath == "" && r.URL.Path == "/v1/models" &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead)
 }
 
 // isGrantExemptRequest reports whether r may bypass the grant gate
