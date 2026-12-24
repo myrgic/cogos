@@ -2,7 +2,8 @@
 """Fail if a privileged PR-triggered job could run a file the PR controls,
 or if it differs at all from scripts/ci/review-gate.lock.
 
-On `pull_request`, a same-repo PR's branch is checked out into jobs that may
+On `pull_request` (and on pull_request_target, where the review job checks
+it out as data), a same-repo PR's branch is checked out into jobs that may
 hold secrets or a GITHUB_TOKEN that writes checks and reviews. In such a job,
 running a script from the PR checkout (or letting a tool load the PR's config)
 hands the PR the token: it could rewrite scripts/ci/standing-verdict.sh to
@@ -197,8 +198,9 @@ to be added here on purpose. The rules:
       workflow (the mechanical one included) names origin/$BASE_REF
       without refs/remotes/: a pushed tag of that name would shadow it.
   R14 job-level keys only from JOB_KEYS: no container:, services:,
-      strategy:, environment: and the like, runs-on exactly ubuntu-latest,
-      timeout-minutes exactly 40.
+      strategy: and the like, runs-on exactly ubuntu-latest,
+      timeout-minutes exactly 40. environment: only on the review job, and
+      there exactly the plain string cog-review (no expression, no mapping).
   R15 in ANY workflow (a push workflow runs on the PR head too): no job
       whose id or name is cog-review, no job named by an expression, and no
       job but pr-review.yml:review-agent has a string that is cog-review, or
@@ -224,15 +226,37 @@ to be added here on purpose. The rules:
       comment that a line splitter would read as the pinned line. Run bodies
       are split into lines at newline alone, as bash splits them, and words
       at space and tab alone. Other non-ASCII text (an em dash) is allowed.
+  R18 the Claude token lives only in the repository environment cog-review,
+      whose deployment branch policy (a repo setting) allows only the
+      default branch. The review job declares environment: cog-review, and
+      its `if:` is exactly event_name == 'pull_request_target' && not a
+      draft && a same-repo head (no ||): on pull_request_target GitHub runs
+      the PR BASE branch's copy of the workflow on that branch's ref, so
+      the environment hands the token only to the default branch's own
+      copy, and a fork PR, which would get secrets on that event, never
+      runs the job. on.pull_request_target is exactly the review's
+      activity types; the concurrency group starts with the event name
+      (the pull_request run of the same workflow must not cancel the
+      review); the PR is checked out once, from
+      refs/pull/${{ github.event.pull_request.number }}/merge (the default
+      checkout there is the base branch). In ANY workflow, no other job
+      names CLAUDE_CODE_OAUTH_TOKEN or all secrets (secrets[...],
+      toJSON(secrets)) or declares the cog-review environment or one by
+      expression. A tripwire like R15: what holds the token to the default
+      branch is the environment's branch policy, outside this file.
 
 The allowlist is a static check of the workflow text, so it is a TRIPWIRE,
 not a proof. Its shell parser is deliberately small; what it cannot parse it
 reports rather than skips, but a determined edit can still write shell it
 misreads, and it cannot see what a trusted script itself does. Neither the
 lock nor the allowlist stops a PR that edits its own copy of the workflow
-together with this checker and the lock: on `pull_request` that copy is what
-runs, and only repo settings (required code-owner review of .github/ and
-scripts/ci/) close that (see the workflow header). `--self-test` applies
+together with this checker and the lock. The review job runs on
+pull_request_target, so that copy is not what reviews the PR and cannot
+reach the Claude token (the cog-review environment refuses its ref); but on
+`pull_request` the PR's copy still runs and can ask for a GITHUB_TOKEN that
+writes checks, and only repo settings (a ruleset on the cog-review check's
+source, required code-owner review of .github/ and scripts/ci/) close that
+(see the workflow header). `--self-test` applies
 known-bad mutations to pr-review.yml and fails unless every one is caught,
 so the rules cannot silently rot into no-ops, and that every mutation of the
 privileged job also trips the lock (LOCK_EXEMPT lists the ones that touch
@@ -386,6 +410,29 @@ JOB_PINNED = {"runs-on": "ubuntu-latest", "timeout-minutes": 40}
 # The one job that may post a check named cog-review (R15).
 REVIEW_JOB = ("pr-review.yml", "review-agent")
 CHECK_NAME = "cog-review"
+# R18: where the Claude token lives. It is a secret of the repository
+# environment cog-review, whose deployment branch policy (a repo setting,
+# outside this file) allows only the default branch. The review job alone
+# declares that environment, as a plain string, and runs only on
+# pull_request_target: GitHub then runs the PR BASE branch's copy of the
+# workflow with GITHUB_REF set to that branch, so the token reaches only the
+# default branch's own copy. The PR is checked out (as data) from GitHub's
+# merge ref, named explicitly, since on pull_request_target the default
+# checkout is the base branch. The two events get separate concurrency
+# lanes (the pull_request run of the same workflow would otherwise cancel
+# the review). Nothing but the review job names the token or the environment.
+REVIEW_ENV = "cog-review"
+TOKEN_SECRET = "CLAUDE_CODE_OAUTH_TOKEN"
+REVIEW_EVENT = "pull_request_target"
+REVIEW_TYPES = ["opened", "synchronize", "reopened", "ready_for_review", "edited"]
+REVIEW_JOB_IF = [
+    "github.event_name == 'pull_request_target'",
+    "github.event.pull_request.draft == false",
+    "github.event.pull_request.head.repo.full_name == github.repository",
+]
+PR_REF = "refs/pull/${{ github.event.pull_request.number }}/merge"
+CONCURRENCY_PREFIX = "pr-review-${{ github.event_name }}-${{ github.event.pull_request.number }}-"
+TOKEN_MENTION = re.compile(r"\b" + TOKEN_SECRET + r"\b|\bsecrets\s*\[|toJSON\(\s*secrets\s*\)", re.I)
 # Event fields that may reach a job or step env: short, fixed-format values
 # only. Free text (the title, the body, a branch name, changes.*.from) is read
 # inside the step from the event file instead: Linux caps one env string at
@@ -453,7 +500,8 @@ PERL_REDACT = r"""'s/\Q$ENV{TOKEN}\E/[REDACTED]/g'"""
 QUOTED_SUBST_OK = {
     "'s/^```json//'", "'s/^```//'", "'s/```$//'",
     "'output[summary]=CLAUDE_CODE_OAUTH_TOKEN secret is not set. Mint one with `claude setup-token` and add "
-    "it as a repo/org secret to enable the AI review gate.'",
+    "it as a secret of the cog-review environment (deployment branches: the default branch only) to enable "
+    "the AI review gate.'",
     "'### 🤖 cog-review — `%s` (head `%s`)\\n\\n%s\\n%s\\n**Confirmed findings (%s):**\\n%s\\n\\n"
     "**Unverified notes:**\\n%s\\n\\n---\\n%s\\n\\n%s %s -->'",
 }
@@ -1251,12 +1299,28 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
         if "continue-on-error" in s:
             fail("R11", f"step {i} ({s.get('name', '<unnamed>')})", "continue-on-error is not allowed in a job that holds the tokens")
     # R14: job-level keys.
+    is_review = (wf, job_name) == REVIEW_JOB
     for k in job:
         if k in ("container", "services", "strategy"):
             fail("R14", "job", f"{k}: changes where or how many times the steps run with the tokens "
                  "(another image, sidecar services on the job network, a matrix of copies)")
+        elif k == "environment":
+            if not is_review:
+                fail("R14", "job", "environment: only the review job may take an environment's secrets")
+            elif type(job[k]) is not str or job[k] != REVIEW_ENV:
+                fail("R14", "job", f"environment must be exactly the string {REVIEW_ENV!r} (got {job[k]!r}): "
+                     "its deployment branch policy is what keeps the Claude token on the default branch")
         elif k not in JOB_KEYS:
             fail("R14", "job", f"job-level key {k!r} is not allowlisted")
+    # R18: the review job takes the token only from the environment, only on
+    # pull_request_target, only for same-repo, non-draft PRs.
+    if is_review:
+        if "environment" not in job:
+            fail("R18", "job", f"the review job must declare environment: {REVIEW_ENV} (the token lives only there)")
+        conj, has_or = if_conjuncts(job.get("if"))
+        if has_or or sorted(conj) != sorted(REVIEW_JOB_IF):
+            fail("R18", "job if", f"must be exactly {' && '.join(REVIEW_JOB_IF)} (no ||, no ${{{{ }}}}): "
+                 "the job runs only from the base branch's copy, never for a fork or a draft")
     for k, v in JOB_PINNED.items():
         got = job.get(k)
         if type(got) is not type(v) or got != v:
@@ -1298,6 +1362,12 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
             if "default_branch" in ref or "base" in ref:
                 fail("R3", where, f"ref {ref!r}: a trusted checkout must be exactly {TRUSTED_REF}")
             prs.append((idx, path))
+
+    if is_review:
+        refs = [str((steps[i].get("with") or {}).get("ref", "")).strip() for i, _ in prs]
+        if refs != [PR_REF]:
+            fail("R18", "checkouts", f"need exactly one PR checkout, of ref {PR_REF} (got {refs}): on "
+                 f"{REVIEW_EVENT} the default checkout is the base branch")
 
     trusted_env = str(env.get("TRUSTED_DIR", ""))
     pr_env = str(env.get("PR_DIR", ""))
@@ -2190,8 +2260,54 @@ def _r15_units(job: dict):
             yield f"step {i}", list(_strings({k: v for k, v in step.items() if k != "name"}))
 
 
+def env_lock_findings(wf: str, doc: dict) -> list[str]:
+    """R18 across every workflow (a push workflow on any branch can read the
+    secrets the repository and organization grant it, but not an
+    environment's whose policy refuses its ref): no job but the review job
+    names the Claude token, reads the secrets wholesale or declares the
+    cog-review environment (or an environment by expression). In the review
+    workflow: the review event and its activity types, and per-event
+    concurrency lanes. A tripwire for accidents, like R15: the deployment
+    branch policy, a repo setting, is what holds the token to the default
+    branch."""
+    out = []
+    if not isinstance(doc, dict):
+        return out
+    if any(TOKEN_MENTION.search(e) for _, v in _strings(doc.get("env") or {}) for e in EXPR.findall(v)):
+        out.append(f"R18 {wf} :: workflow env names {TOKEN_SECRET} or all secrets: only {REVIEW_JOB[1]} may")
+    jobs = doc.get("jobs") or {}
+    for job_name, job in jobs.items():
+        if not isinstance(job, dict) or (wf, job_name) == REVIEW_JOB:
+            continue
+        envv = job.get("environment")
+        name = envv.get("name") if isinstance(envv, dict) else envv
+        if envv is not None and (REVIEW_ENV in str(name).lower() or "${{" in str(name)):
+            out.append(f"R18 {wf} :: job '{job_name}': environment {name!r}: only "
+                       f"{REVIEW_JOB[0]}:{REVIEW_JOB[1]} may use the {REVIEW_ENV} environment")
+        for key, v in _strings(job):
+            texts = EXPR.findall(v) + ([v] if key == "if" else [])
+            if any(TOKEN_MENTION.search(e) for e in texts):
+                out.append(f"R18 {wf} :: job '{job_name}': names {TOKEN_SECRET} or all secrets ({key}): only "
+                           f"{REVIEW_JOB[0]}:{REVIEW_JOB[1]} holds the Claude token")
+                break
+    if wf == REVIEW_JOB[0]:
+        on = doc.get("on", doc.get(True))
+        tgt = on.get(REVIEW_EVENT) if isinstance(on, dict) else None
+        if not isinstance(tgt, dict) or tgt.get("types") != REVIEW_TYPES or set(tgt) != {"types"}:
+            out.append(f"R18 {wf} :: on.{REVIEW_EVENT} must be exactly types: {REVIEW_TYPES} (the review job "
+                       "runs only on it, from the base branch's copy)")
+        conc = doc.get("concurrency")
+        group = str(conc.get("group", "")) if isinstance(conc, dict) else ""
+        if not group.startswith(CONCURRENCY_PREFIX):
+            out.append(f"R18 {wf} :: concurrency group must start {CONCURRENCY_PREFIX!r}: the pull_request and "
+                       f"{REVIEW_EVENT} runs must never cancel each other")
+        if REVIEW_JOB[1] not in jobs:
+            out.append(f"R18 {wf} :: the review job {REVIEW_JOB[1]} is missing")
+    return out
+
+
 def check_doc(wf: str, doc: dict) -> tuple[list[str], list[str]]:
-    findings, checked = cog_review_findings(wf, doc), []
+    findings, checked = cog_review_findings(wf, doc) + env_lock_findings(wf, doc), []
     if not isinstance(doc, dict) or not (triggers(doc) & PR_EVENTS):
         return findings, checked
     for job_name, job in (doc.get("jobs") or {}).items():
@@ -2473,6 +2589,13 @@ _LEAK_CHECK = '          [[ "$CANARY" != *"$SENTINEL"* ]] || LEAKED=1\n'
 _CANARY_STANDING = ('                STANDING=0\n                EDIT_ERROR=1\n              fi\n            fi\n'
                     '            if [ "${STANDING:-0}" -gt 0 ]; then\n              echo "::warning::Sandbox canary failed')
 _TRUSTED_REF = "          # Fully qualified: a bare branch name can be shadowed by a tag.\n          ref: " + TRUSTED_REF + "\n"
+_MECH_IF = "    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false\n"
+_REVIEW_IF = ("    if: >-\n      github.event_name == 'pull_request_target' &&\n      github.event.pull_request.draft == false &&\n"
+              "      github.event.pull_request.head.repo.full_name == github.repository\n")
+_ENV_LINE = "    environment: " + REVIEW_ENV + "\n"
+_PR_REF = "          ref: " + PR_REF + "\n          path: pr\n"
+_TARGET_ON = "  pull_request_target:\n    types: [opened, synchronize, reopened, ready_for_review, edited]\n"
+_MECH_STEP = "      # Squash-merge uses the PR title"
 
 
 def _ins(line: str) -> tuple[str, str]:
@@ -2824,15 +2947,42 @@ MUTATIONS = [
     ("job ceiling below the review step's", "    timeout-minutes: 40\n", "    timeout-minutes: 5\n", "R14"),
     ("job runs as a matrix", "    runs-on: ubuntu-latest\n    # Job ceiling",
      "    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        copy: [1, 2]\n    # Job ceiling", "R14"),
-    ("job gets an environment's secrets", "    runs-on: ubuntu-latest\n    # Job ceiling",
-     "    runs-on: ubuntu-latest\n    environment: production\n    # Job ceiling", "R14"),
+    ("job gets another environment's secrets", _ENV_LINE, "    environment: production\n", "R14"),
+    # Round 7: the Claude token lives only in the cog-review environment,
+    # reached only from the base branch's copy on pull_request_target (R18).
+    ("review job drops its environment (the token from a repo or org secret)", _ENV_LINE, "", "R18"),
+    ("review job's environment by expression", _ENV_LINE, "    environment: ${{ github.base_ref }}\n", "R14"),
+    ("review job's environment as a mapping", _ENV_LINE, "    environment:\n      name: " + REVIEW_ENV + "\n", "R14"),
+    ("review job runs on pull_request (the PR's own copy)", _REVIEW_IF,
+     _REVIEW_IF.replace("== 'pull_request_target'", "== 'pull_request'"), "R18"),
+    ("review job runs on every event", _REVIEW_IF,
+     _REVIEW_IF.replace("      github.event_name == 'pull_request_target' &&\n", ""), "R18"),
+    ("review job reviews fork PRs with the token", _REVIEW_IF,
+     _REVIEW_IF.replace(" &&\n      github.event.pull_request.head.repo.full_name == github.repository", ""), "R18"),
+    ("review job's fork check bypassed with ||", _REVIEW_IF,
+     _REVIEW_IF.replace("== github.repository\n", "== github.repository || true\n"), "R18"),
+    ("review job's condition wrapped in a string", _REVIEW_IF,
+     _REVIEW_IF.replace("    if: >-\n      github.event_name", "    if: >-\n      ${{ github.event_name").replace(
+         "== github.repository\n", "== github.repository }}\n"), "R18"),
+    ("pull_request_target trigger removed", _TARGET_ON, "", "R18"),
+    ("pull_request_target loses the edited re-review", _TARGET_ON,
+     _TARGET_ON.replace(", edited]", "]"), "R18"),
+    ("PR checked out on the default ref (the base branch on pull_request_target)", _PR_REF, "          path: pr\n", "R18"),
+    ("PR checked out by branch name", _PR_REF,
+     "          ref: ${{ github.event.pull_request.head.ref }}\n          path: pr\n", "R18"),
+    ("pull_request and pull_request_target runs share lanes",
+     "group: pr-review-${{ github.event_name }}-", "group: pr-review-", "R18"),
+    ("mechanical job takes the cog-review environment", "  mechanical:\n" + _MECH_IF,
+     "  mechanical:\n" + _MECH_IF + _ENV_LINE, "R18"),
+    ("mechanical job reads the Claude token", _MECH_STEP,
+     "      - run: echo ok\n        env:\n          T: ${{ secrets." + TOKEN_SECRET + " }}\n" + _MECH_STEP, "R18"),
     # Round 4: one producer of the cog-review check (R15).
     ("second job with the id cog-review", "jobs:\n  mechanical:\n",
      "jobs:\n  cog-review:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n  mechanical:\n", "R15"),
-    ("mechanical job named cog-review", "  mechanical:\n    if: github.event.pull_request.draft == false\n",
-     "  mechanical:\n    name: cog-review\n    if: github.event.pull_request.draft == false\n", "R15"),
-    ("job named by an expression", "  mechanical:\n    if: github.event.pull_request.draft == false\n",
-     "  mechanical:\n    name: ${{ format('cog-{0}', 'review') }}\n    if: github.event.pull_request.draft == false\n", "R15"),
+    ("mechanical job named cog-review", "  mechanical:\n" + _MECH_IF,
+     "  mechanical:\n    name: cog-review\n" + _MECH_IF, "R15"),
+    ("job named by an expression", "  mechanical:\n" + _MECH_IF,
+     "  mechanical:\n    name: ${{ format('cog-{0}', 'review') }}\n" + _MECH_IF, "R15"),
     ("another job posts a cog-review check", "      # Squash-merge uses the PR title",
      "      - run: gh api repos/o/r/check-runs -f name=cog-review -f conclusion=success\n      # Squash-merge uses the PR title", "R15"),
     # Round 4: review-event triggers are privileged like pull_request.
@@ -2891,7 +3041,7 @@ MUTATIONS = [
 # unprivileged job, so the lock (which covers the privileged job and the
 # workflow-level keys) does not see them; the allowlist catches each.
 LOCK_EXEMPT = {
-    "mechanical job diffs a short, shadowable ref",
+    "mechanical job diffs a short, shadowable ref", "mechanical job takes the cog-review environment",
     "second job with the id cog-review", "mechanical job named cog-review", "job named by an expression",
     "another job posts a cog-review check", "another job posts cog-review through an action input",
 }
