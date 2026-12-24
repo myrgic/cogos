@@ -505,10 +505,11 @@ func (m *MCPServer) registerTools() {
 		Description: "Poll the status of an async cog_dispatch_to_harness job (one issued with async=true). Returns {job_id, status: pending|running|done|failed, cycle_id, result, error, created_at, updated_at}. result/error populate only once status is terminal (done/failed). Jobs are retained for a bounded window after completion (~30m) then lazily reclaimed — an unknown job_id after that window returns a clear not-found error. Convenience wrapper; the primary poll surface is GET /v1/dispatch-jobs/{id} (local port 6931).",
 	}, m.toolPollDispatch)
 
+	// The kernel log needs admin, as GET /v1/kernel-log does.
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_kernel_log",
 		Description: "Read recent entries from the kernel's own diagnostic log (slog JSON at .cog/run/kernel.log.jsonl). Returns newest-first, optionally filtered by level, substring, and time range. This is the OPERATOR/DEBUG surface — for hash-chained event history use cog_read_ledger (when available); for client metabolites (turn metrics, attention, proprioceptive) use cog_search_traces. Fallback: tail -n 100 .cog/run/kernel.log.jsonl | jq -c .",
-	}, requireToolScope(m, "cog_tail_kernel_log", ScopeLedgerRead, m.toolTailKernelLog))
+	}, requireToolScope(m, "cog_tail_kernel_log", ScopeAdmin, m.toolTailKernelLog))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name: "cog_read_conversation",
@@ -522,7 +523,7 @@ func (m *MCPServer) registerTools() {
 	// Config mutation API (Agent O design — closes Agent F gaps #5 + #19).
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_config",
-		Description: "Read the kernel config (.cog/config/kernel.yaml). Returns the effective resolved config (defaults + file overrides). Optional include_raw_yaml returns the raw file bytes; include_defaults also returns the hardcoded defaults for diffing. kernel.yaml only — sibling configs (providers.yaml, secrets.yaml) are out of scope. Gated by Config.EnableConfigMutation (default false, parity with the REST /v1/config surface); returns a disabled error when the gate is off.",
+		Description: "Read the kernel config (.cog/config/kernel.yaml). Returns the effective resolved config (defaults + file overrides). Optional include_raw_yaml returns the raw file bytes (the calling grant needs admin); include_defaults also returns the hardcoded defaults for diffing. kernel.yaml only — sibling configs (providers.yaml, secrets.yaml) are out of scope. Gated by Config.EnableConfigMutation (default false, parity with the REST /v1/config surface); returns a disabled error when the gate is off.",
 	}, m.toolReadConfig)
 
 	trackToolDeferred(m, &mcp.Tool{
@@ -2785,6 +2786,11 @@ func (m *MCPServer) requireConfigMutationMCP() (*mcp.CallToolResult, any, error)
 func (m *MCPServer) toolReadConfig(ctx context.Context, req *mcp.CallToolRequest, input readConfigInput) (*mcp.CallToolResult, any, error) {
 	if res, data, err := m.requireConfigMutationMCP(); res != nil {
 		return res, data, err
+	}
+	// The raw kernel.yaml needs admin, as GET /v1/config?include_raw_yaml
+	// does; the effective config keeps the EnableConfigMutation gate alone.
+	if input.IncludeRawYAML && !m.mcpCallerHasScope(req, ScopeAdmin) {
+		return textResult("cog_read_config refused: include_raw_yaml returns the raw kernel.yaml; the calling grant needs " + ScopeAdmin)
 	}
 	snapshot, err := ReadConfigSnapshot(m.cfg.WorkspaceRoot, input.IncludeRawYAML, input.IncludeDefaults)
 	if err != nil {
