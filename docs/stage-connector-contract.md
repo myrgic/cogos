@@ -122,7 +122,7 @@ A binding
 | `"reply"` (default) | the line is written and the room's agent takes a turn; `run_id` names it |
 | `"none"` | the line is written; `run_id` is null |
 
-- `to` names up to 8 seats to wake; the answer then has `wakes`, a state per seat.
+- `to` names up to 8 seats to wake, by the names this node declares for waking, which can differ from a seat's `origin.actor`. The answer then has `wakes`, a state per seat, which says so when this node wakes no seat of that name.
 - `relay` says that the text is the person's own words. It is honoured only for claude.ai's OAuth client; from any other caller the line is posted without the mark, and `summary` says so.
 - Text shaped like an answer to an approval is refused.
 - **There is no idempotency key.** If the answer was lost, read `room_events` from your cursor before you send again.
@@ -256,7 +256,7 @@ The board here is a summary: 20 cards, titles cut at 120 characters. `read_board
 
 A line longer than 1500 characters is cut in `stage_sync` and `room_events`. It then has `cut` right after its `text`, for a reader ("1500 of 4310 characters shown; read on with fetch_message(message_id, offset=1500)"), and `truncated: true`, for a program. Do not parse `cut`; its wording may change. Agent replies are often this long.
 
-`fetch_message(binding_id, message_id)` returns the line whole, with its files, for a line of the bound room only. To read it in parts, add `offset`, `limit` or both, in characters. The answer then also has `offset`, `total` and `next_offset`, which is null at the end. You keep your own place: the Stage does not record who has read what. A line can be edited between two parts, so if `rev` changed, start again from 0.
+`fetch_message(binding_id, message_id)` returns the line whole, with its files, for a line of the bound room only. To read it in parts, add `offset`, `limit` or both, in characters. When either is above 0 the answer also has `offset`, `total` and `next_offset`, which is null at the end. You keep your own place: the Stage does not record who has read what. It always answers with the newest `rev`, while `room_events` also shows older ones, so when `rev` is not that of the line or part you are reading on from, start again from 0.
 
 ## Board
 

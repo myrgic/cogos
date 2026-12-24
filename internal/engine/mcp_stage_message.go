@@ -43,9 +43,10 @@ const stageMessageIDEchoMax = 128
 const stageFetchMessageDescription = "Read one message of the bound room in full, by its `id` from stage_sync's inbox (or post_message's\n" +
 	"    message_id). Use it when stage_sync cuts a message (`cut`, truncated:true): `text` here is never cut unless you\n" +
 	"    ask for a part. `offset` skips that many characters, so the offset in `cut` reads on from where the inbox\n" +
-	"    stopped; `limit` returns at most that many (default 0: all the rest). With either, the output also has offset,\n" +
-	"    total (the whole text's characters) and next_offset, which is null at the end. If `rev` differs between two\n" +
-	"    parts, the message was edited in between: start again. An edited message is returned at its latest rev.\n" +
+	"    stopped; `limit` returns at most that many (default 0: all the rest). When either is above 0 the output also\n" +
+	"    has offset, total (the whole text's characters) and next_offset, which is null at the end. A message is always\n" +
+	"    returned at its latest rev, so when `rev` is not that of the line or part you are reading on from, the message\n" +
+	"    was edited: start again from 0.\n" +
 	"    Read-only: it changes nothing (it does not even refresh the binding).\n" +
 	"    Output JSON: {id, rev, from, by, text, offset?, total?, next_offset?, ts, thread, origin?, files?, room_id}.\n" +
 	"    `by` is the full author record: {role, session} when the message was posted with a session. `files` is the attachments' metadata\n" +
