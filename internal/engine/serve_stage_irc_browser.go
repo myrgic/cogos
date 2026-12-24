@@ -94,7 +94,9 @@ func (a *stageIRCBrowser) binding(r *http.Request) (ircBrowserKey, *stageIRC, st
 		return denied()
 	}
 	g, ok := s.oauth.Grant(seat.grantID)
-	if !ok || g.ClientID != stageOAuthStageWebClient || g.Actor != oauthActor || g.Delegate != stageOAuthSeats[stageOAuthStageWebClient] ||
+	// The client id says which seat this is. The sign-in door records every
+	// seat's grant with the one delegate oauthDelegate, never the seat's name.
+	if !ok || g.ClientID != stageOAuthStageWebClient || g.Actor != oauthActor || g.Delegate != oauthDelegate ||
 		g.Consent.ApprovedVia != OAuthApprovedViaPairedDevice ||
 		!g.HasScope(OAuthScopeMCPConnector) {
 		return denied()
