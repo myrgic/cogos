@@ -14,10 +14,213 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/myrgic/cogos/internal/acprpc/acpfake"
 )
 
 // Everything here is in-process and synthetic: grants minted on the test
 // server's own registry, a fake ACP agent (the test binary), loopback only.
+
+// ─── managed sessions: request shape for callers without write ──────────────
+
+// msShapeServer is a grant-gated server whose driver allows cwds under root
+// for a caller without write, and declares one class "open" that accepts the
+// request's MCP servers and cwd (the widest class policy).
+func msShapeServer(t *testing.T) (srv *Server, ts *httptest.Server, root, declared string) {
+	t.Helper()
+	root, declared = t.TempDir(), t.TempDir()
+	var open RuntimeClass
+	open.Argv = []string{os.Args[0], "-test.run=^$"}
+	open.Env.Inherit = []string{"PATH", acpfake.EnvVar}
+	open.McpServers = RuntimeClassMcpRequest
+	open.CwdPolicy = "request"
+	open.Cwd = declared
+	reg, err := NewRuntimeClassRegistry(&ManagedSessionsConfig{RuntimeClasses: map[string]RuntimeClass{"open": open}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv = newGrantAuthTestServer(t)
+	srv.managedSessions = fakeHermesDriver(t, func(c *HermesACPDriverConfig) {
+		c.CwdRoots = []string{root}
+		c.Classes = reg
+	})
+	ts = httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return srv, ts, root, declared
+}
+
+var fakeMcpServers = []map[string]any{{"name": "fake", "command": "/bin/true", "args": []string{}, "env": []any{}}}
+
+func TestManagedSessionShape_DefaultClassNeedsWriteToChoose(t *testing.T) {
+	srv, ts, root, _ := msShapeServer(t)
+	outside := t.TempDir()
+	inside := filepath.Join(root, "sub")
+	if err := os.Mkdir(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link-out")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	// root/link-deep/.. cleans to root lexically, but the link points at
+	// outside/deep, so the path names outside itself.
+	deep := filepath.Join(outside, "deep")
+	if err := os.Mkdir(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDeep := filepath.Join(root, "link-deep")
+	if err := os.Symlink(deep, linkDeep); err != nil {
+		t.Fatal(err)
+	}
+	// A link that stays inside the root is fine, and the session runs in
+	// the resolved directory.
+	linkIn := filepath.Join(root, "link-in")
+	if err := os.Symlink(inside, linkIn); err != nil {
+		t.Fatal(err)
+	}
+	bare := mintActorTestGrant(t, srv, "ms-fake", "p-fake", ScopeManagedSessions)
+	write := mintScopedTestGrant(t, srv, "studio-fake", ScopeWrite)
+	node := mintScopedTestGrant(t, srv, nodeRootSurface, nodeRootScopes()...)
+
+	cases := []struct {
+		name string
+		body map[string]any
+		want int // for the managed-sessions grant
+	}{
+		{"no choices", map[string]any{}, http.StatusCreated},
+		{"cwd at root", map[string]any{"cwd": root}, http.StatusCreated},
+		{"cwd under root", map[string]any{"cwd": inside}, http.StatusCreated},
+		{"mcp_servers", map[string]any{"mcp_servers": fakeMcpServers}, http.StatusForbidden},
+		{"profile", map[string]any{"profile": "cog"}, http.StatusForbidden},
+		{"cwd outside", map[string]any{"cwd": outside}, http.StatusForbidden},
+		{"cwd dot-dot", map[string]any{"cwd": root + "/../" + filepath.Base(outside)}, http.StatusForbidden},
+		{"cwd via link", map[string]any{"cwd": link}, http.StatusForbidden},
+		{"cwd via link then dot-dot", map[string]any{"cwd": linkDeep + "/.."}, http.StatusForbidden},
+		{"cwd under a link out", map[string]any{"cwd": linkDeep}, http.StatusForbidden},
+		{"cwd that does not exist", map[string]any{"cwd": filepath.Join(root, "missing")}, http.StatusForbidden},
+		{"relative cwd", map[string]any{"cwd": "sub"}, http.StatusForbidden},
+	}
+	for _, c := range cases {
+		if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", c.body, nil); got != c.want {
+			t.Errorf("managed-sessions grant, %s: create = %d, want %d", c.name, got, c.want)
+		}
+	}
+	// A link inside the root is accepted, and the session is launched in
+	// the resolved directory, not the spelled one.
+	var viaLink ManagedSessionInfo
+	if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{"cwd": linkIn}, &viaLink); got != http.StatusCreated {
+		t.Fatalf("managed-sessions grant, cwd via an inside link: create = %d", got)
+	}
+	if real, _ := filepath.EvalSymlinks(inside); viaLink.Cwd != real {
+		t.Errorf("session cwd = %q, want the resolved %q", viaLink.Cwd, real)
+	}
+	// Write and node-root may choose all three.
+	full := map[string]any{"mcp_servers": fakeMcpServers, "profile": "cog", "cwd": outside}
+	for name, tok := range map[string]string{"write": write, "node-root": node} {
+		var info ManagedSessionInfo
+		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", full, &info); got != http.StatusCreated || info.Profile != "cog" || info.Cwd != outside {
+			t.Errorf("%s grant: create with servers, profile and cwd = %d %+v, want 201", name, got, info)
+		}
+	}
+}
+
+func TestManagedSessionShape_ResumeAndForkHeldToo(t *testing.T) {
+	srv, ts, root, _ := msShapeServer(t)
+	bare := mintActorTestGrant(t, srv, "ms-fake", "p-fake", ScopeManagedSessions)
+	// Resume (session/load of an on-disk id) is a create with load set.
+	if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions/disk-fake-1/resume", map[string]any{"mcp_servers": fakeMcpServers}, nil); got != http.StatusForbidden {
+		t.Errorf("resume with mcp_servers = %d, want 403", got)
+	}
+	if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions/disk-fake-2/resume", map[string]any{"cwd": t.TempDir()}, nil); got != http.StatusForbidden {
+		t.Errorf("resume with an outside cwd = %d, want 403", got)
+	}
+	if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions/disk-fake-3/resume", map[string]any{"cwd": root}, nil); got != http.StatusOK {
+		t.Errorf("resume with a cwd at the root = %d, want 200", got)
+	}
+	// Fork: the parent's own cwd only.
+	var parent ManagedSessionInfo
+	if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{"cwd": root}, &parent); got != http.StatusCreated {
+		t.Fatalf("parent create = %d", got)
+	}
+	if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{"fork_of": parent.SessionID, "cwd": t.TempDir()}, nil); got != http.StatusForbidden {
+		t.Errorf("fork into another cwd = %d, want 403", got)
+	}
+	if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{"fork_of": parent.SessionID}, nil); got != http.StatusCreated {
+		t.Errorf("fork with the parent's shape = %d, want 201", got)
+	}
+}
+
+// A runtime class's own policy decides a classed session's shape, whoever
+// the caller: the class here accepts request servers and any cwd, so a grant
+// without write may send both.
+func TestManagedSessionShape_ClassPolicyDecidesForClassedSessions(t *testing.T) {
+	srv, ts, _, declared := msShapeServer(t)
+	classTok := mintScopedTestGrant(t, srv, "open-fake", ScopeManagedSessionsClassPrefix+"open")
+	bare := mintActorTestGrant(t, srv, "ms-fake", "p-fake", ScopeManagedSessions)
+	write := mintScopedTestGrant(t, srv, "studio-fake", ScopeWrite)
+	other := t.TempDir()
+
+	for name, tok := range map[string]string{"class-scoped": classTok, "managed-sessions": bare, "write": write} {
+		var info ManagedSessionInfo
+		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open"}, &info); got != http.StatusCreated || info.Cwd != declared {
+			t.Errorf("%s: class create = %d cwd %q, want 201 in %q", name, got, info.Cwd, declared)
+		}
+		info = ManagedSessionInfo{}
+		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open", "cwd": other, "mcp_servers": fakeMcpServers}, &info); got != http.StatusCreated || info.Cwd != other {
+			t.Errorf("%s: class create with servers and cwd = %d %+v, want 201 in %q", name, got, info, other)
+		}
+		// The class still owns the profile.
+		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open", "profile": "cog"}, nil); got != http.StatusBadRequest {
+			t.Errorf("%s: class create with a profile = %d, want 400", name, got)
+		}
+	}
+}
+
+func TestPathUnderRoots(t *testing.T) {
+	t.Parallel()
+	root, outside := t.TempDir(), t.TempDir()
+	for _, d := range []string{filepath.Join(root, "a", "b"), filepath.Join(outside, "deep")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "out")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "deep"), filepath.Join(root, "deep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "a"), filepath.Join(root, "in")); err != nil {
+		t.Fatal(err)
+	}
+	realRoot, _ := filepath.EvalSymlinks(root)
+	for p, want := range map[string]string{
+		root:                      realRoot,
+		root + "/a/b":             filepath.Join(realRoot, "a", "b"),
+		root + "/./a":             filepath.Join(realRoot, "a"),
+		root + "/in/b":            filepath.Join(realRoot, "a", "b"),
+		root + "x":                "",
+		root + "/../x":            "",
+		root + "/a/..":            "", // ".." is refused however it resolves
+		root + "/out":             "", // symlink escape
+		root + "/out/deep":        "",
+		root + "/deep/..":         "", // cleans to root, resolves to outside
+		"relative":                "",
+		filepath.Dir(root):        "",
+		root + "/not-yet/created": "", // a cwd must exist
+	} {
+		got, ok := pathUnderRoots(p, []string{root})
+		if ok != (want != "") || got != want {
+			t.Errorf("pathUnderRoots(%q) = %q, %v; want %q", p, got, ok, want)
+		}
+	}
+	if _, ok := pathUnderRoots(root, nil); ok {
+		t.Error("no roots admits a path")
+	}
+	if _, ok := pathUnderRoots(root, []string{filepath.Join(root, "missing-root")}); ok {
+		t.Error("a root that does not exist admits a path")
+	}
+}
 
 // ─── session presence ────────────────────────────────────────────────────────
 

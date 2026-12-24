@@ -69,8 +69,10 @@ func startRunAPI(t *testing.T) *runAPIHarness {
 	h.ts = httptest.NewServer(h.srv.Handler())
 	// A hermes-fork run starts a managed session, so its caller needs the
 	// session authority a managed-sessions caller needs (the Stage's grant has
-	// it), plus runs:write.
-	h.token = mintActorScopedTestGrant(t, h.srv, "run-api", "chaz", ScopeRunsWrite, ScopeManagedSessions)
+	// it), plus runs:write. The harness's runs choose the session's profile
+	// and cwd, which takes write too (managedSessionRestricted); a caller
+	// without it is TestRunAPI_RestrictedGrantGetsTheDefaultShape.
+	h.token = mintActorScopedTestGrant(t, h.srv, "run-api", "chaz", ScopeRunsWrite, ScopeManagedSessions, ScopeWrite)
 	t.Cleanup(func() {
 		cancel()
 		reconcile.UnregisterProvider(RunReconcileType)
@@ -484,6 +486,45 @@ func TestRunAPI_HermesOptsCarryNoAuthorityTheGrantLacks(t *testing.T) {
 	}
 	if got := h.board.List(RunFilter{}); len(got) != 0 {
 		t.Fatalf("a refused open still recorded a run: %+v", got)
+	}
+}
+
+// TestRunAPI_RestrictedGrantGetsTheDefaultShape: a [runs:write,
+// managed-sessions] grant (no write) starts a default-class run only in the
+// default shape, as on POST /v1/managed-sessions: request MCP servers, a
+// profile or a cwd outside the driver's roots are refused with 403 before
+// any run is opened; a cwd under a root is accepted.
+func TestRunAPI_RestrictedGrantGetsTheDefaultShape(t *testing.T) {
+	h := startRunAPI(t)
+	root := t.TempDir()
+	h.driver.cfg.CwdRoots = []string{root}
+	restricted := mintActorScopedTestGrant(t, h.srv, "run-api-restricted", "chaz", ScopeRunsWrite, ScopeManagedSessions)
+	servers := `[{"name":"fake","command":"/bin/true","args":[],"env":[]}]`
+	for name, hermes := range map[string]string{
+		"mcp_servers":  `{"mcp_servers":` + servers + `}`,
+		"profile":      `{"profile":"cog"}`,
+		"off-root cwd": fmt.Sprintf(`{"cwd":%q}`, t.TempDir()),
+		"dot-dot cwd":  fmt.Sprintf(`{"cwd":%q}`, root+"/../x"),
+		"relative cwd": `{"cwd":"sub"}`,
+	} {
+		body := fmt.Sprintf(`{"title":"t","brief":"b","owner":"cog","executor":{"kind":"hermes-fork"},`+
+			`"origin":{"by":"node-a"},"hermes":%s}`, hermes)
+		if code, run := runsPost(t, h.ts.URL+"/v1/runs", restricted, body); code != http.StatusForbidden {
+			t.Errorf("%s = %d (%v); want 403", name, code, run)
+		}
+	}
+	if got := h.board.List(RunFilter{}); len(got) != 0 {
+		t.Fatalf("a refused open still recorded a run: %+v", got)
+	}
+	body := fmt.Sprintf(`{"title":"t","brief":"b","owner":"cog","executor":{"kind":"hermes-fork"},`+
+		`"origin":{"by":"node-a"},"hermes":{"cwd":%q}}`, root)
+	code, run := runsPost(t, h.ts.URL+"/v1/runs", restricted, body)
+	if code != http.StatusCreated {
+		t.Fatalf("cwd at the root = %d (%v); want 201", code, run)
+	}
+	id, _ := run["id"].(string)
+	if end := waitRunEnd(t, h.board, id); end.Outcome != RunOutcomeOK {
+		t.Fatalf("restricted run ended %q (%s); want ok", end.Outcome, end.Reason)
 	}
 }
 
