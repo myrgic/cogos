@@ -1,6 +1,7 @@
 // serve_oauth_clients.go — the kernel serving the CIMD client-metadata
 // documents (draft-ietf-oauth-client-id-metadata-document) for the OAuth
-// clients whose documents the stage hosts today: dsh, cog-duet, cog-codex, stage-web.
+// clients whose documents the stage hosts today: dsh, cog-duet, cog-codex, stage-web,
+// stage-android.
 //
 // A port of stage-python oauth_clients.py. The kernel's own /authorize
 // (serve_oauth_cimd.go) FETCHES these documents over SSRF-guarded https and
@@ -62,7 +63,8 @@ type oauthStageClient struct {
 }
 
 // oauthStageClients mirrors oauth_clients.CLIENTS, in order, then adds
-// stage-web, which is kernel-only and has no Python counterpart.
+// stage-web and stage-android, which are kernel-only and have no Python
+// counterpart.
 var oauthStageClients = []oauthStageClient{
 	{
 		Key:             "dsh",
@@ -95,6 +97,17 @@ var oauthStageClients = []oauthStageClient{
 		Name:            "Stage Web",
 		RedirectEnv:     "STAGE_OAUTH_STAGE_WEB_REDIRECT_URI",
 		DefaultRedirect: "http://127.0.0.1:4300/oauth/callback",
+	},
+	{
+		// Stage for Android: the phone app. Its callback is a private-use URI
+		// scheme named after the app id (RFC 8252 section 7.1). The app collects
+		// the code with the poll secret of its own JSON /authorize request, so
+		// nothing has to open this URI; it is the identifier the code is bound to.
+		Key:             "stage-android",
+		Path:            "/oauth/clients/stage-android",
+		Name:            "Stage for Android",
+		RedirectEnv:     "STAGE_OAUTH_STAGE_ANDROID_REDIRECT_URI",
+		DefaultRedirect: "com.myrgic.stage:/oauth/callback",
 	},
 }
 

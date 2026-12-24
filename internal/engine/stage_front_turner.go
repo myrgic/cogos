@@ -72,7 +72,7 @@ const (
 var stageFrontMachineSources = map[string]bool{"work": true, "worker": true, "kanban": true, "heartbeat": true, "meeting": true}
 
 // stageFrontSeats is connector_seats.SEATS: actor id -> display name.
-var stageFrontSeats = map[string]string{"cog-dot": "Cog Dot", "cog-duet": "Cog Duet", "cog-codex": "Cog Codex", oauthGeminiSeat: "Cog Gemini", "stage-web": "Stage Web"}
+var stageFrontSeats = map[string]string{"cog-dot": "Cog Dot", "cog-duet": "Cog Duet", "cog-codex": "Cog Codex", oauthGeminiSeat: "Cog Gemini", "stage-web": "Stage Web", "stage-android": "Stage for Android"}
 
 // StageFrontTurnState is a room's front-turn state (Room attributes of the
 // same names). CtxLastMID "" is Python's None.

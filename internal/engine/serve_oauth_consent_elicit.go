@@ -21,7 +21,7 @@
 //     (F3). The code is never sent to the connector, the form or the model.
 //   - The session's grant must be live, for the owner, from an admitted client
 //     (oauthElicitationClientAdmitted: the claude.ai and ChatGPT connectors by
-//     default; agent seats and stage-web never), and itself approved on a
+//     default; agent seats, stage-web and stage-android never), and itself approved on a
 //     paired device. A grant approved by elicitation can never approve another
 //     (no chaining), so trust always roots in a paired device.
 //   - The new grant records ApprovedVia connector-elicitation, ApproverGrant
@@ -45,11 +45,12 @@ import (
 var oauthElicitationDefaultClients = []string{stageOAuthClaudeAIClient, stageOAuthDotClient}
 
 // oauthElicitationNeverClients may never answer by elicitation, whatever the
-// config says: agent seats, and the UI that is the usual subject of a sign-in.
+// config says: agent seats, and the UIs that are the usual subjects of a sign-in.
 var oauthElicitationNeverClients = map[string]bool{
 	stageOAuthDuetClient:     true,
 	stageOAuthCodexClient:    true,
 	stageOAuthStageWebClient: true,
+	stageOAuthAndroidClient:  true,
 }
 
 // elicitConsentOn reports oauth.elicitation_consent (with native consent on).
