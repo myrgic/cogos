@@ -398,6 +398,9 @@ func (rc ReviewerConfig) build(guard, held []string) (Reviewer, error) {
 			if err := checkTokenSetOnce(); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
+			if err := checkCLIFixedFiles(); err != nil {
+				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
+			}
 			if err := checkCLIArgv(expandCommand(rc.Command, rc.Model)); err != nil {
 				return nil, fmt.Errorf("claude_oauth_token_from_env: %w", err)
 			}
