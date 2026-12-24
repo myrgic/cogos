@@ -127,6 +127,10 @@ func helper(mode string, args []string) int {
 		}
 		wd, _ := os.Getwd()
 		fmt.Print(verdict(strings.Join(names, ",") + "|" + os.Getenv("PWD") + "|" + wd + "|" + os.Getenv("HOME") + "|" + os.Getenv("TMPDIR")))
+	case "token-env":
+		// Whether this process sees the login token in its environment,
+		// and whether it is set more than once with different values.
+		fmt.Printf("held=%t once=%t", tokenInRunnerEnv(), checkTokenSetOnce() == nil)
 	case "tools":
 		// A reviewer with a file tool: it reads canary.txt when there is
 		// one, as a tool-enabled model asked to would.

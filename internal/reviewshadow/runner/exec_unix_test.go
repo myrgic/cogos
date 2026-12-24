@@ -4,6 +4,7 @@ package runner
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -392,5 +393,71 @@ func TestSafePATHChecksEveryLinkTarget(t *testing.T) {
 	}
 	if kept(toTheirs) {
 		t.Error("a link to a directory inside another user's directory was kept")
+	}
+}
+
+// Every name that changes what a program runs, loads or trusts, or where
+// its requests go, is refused while a credential is in the runner's
+// environment; others pass.
+func TestStrictEnvAllow(t *testing.T) {
+	for _, n := range []string{"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "GIT_EXEC_PATH", "GIT_CONFIG_COUNT",
+		"GIT_CONFIG_KEY_0", "GIT_DIR", "BASH_ENV", "ENV", "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONSTARTUP", "PERL5LIB", "PERL5OPT",
+		"RUBYOPT", "ANTHROPIC_BASE_URL", "anthropic_base_url", "CLAUDE_CODE_USE_VERTEX", "HTTP_PROXY", "https_proxy", "All_Proxy", "no_proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "PATH", "HOME", "XDG_CONFIG_HOME", "TMPDIR",
+		"GCONV_PATH", "LOCPATH", "TERMINFO", "TERMINFO_DIRS", "SHELL", "ZDOTDIR", "EDITOR", "VISUAL", "PAGER", "GIT_PAGER",
+		"OPENSSL_CONF", "OPENSSL_MODULES", "openssl_engines", "NODE_TLS_REJECT_UNAUTHORIZED", "BUN_INSTALL", "BUN_CONFIG_REGISTRY",
+		"npm_config_registry", "NPM_CONFIG_USERCONFIG", "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "shell", "Pager"} {
+		if err := checkStrictEnvAllow([]string{n}); err == nil {
+			t.Errorf("%s: accepted", n)
+		}
+	}
+	if err := checkStrictEnvAllow([]string{"LANG", "EXTRA_OK", "LDAP_HOST", "ENVIRONMENT", "GITLAB_HOST", "SHELLCHECK_OPTS_X", "BUNDLE_X", "NPM_TOKEN_X"}); err != nil {
+		t.Errorf("plain names: %v", err)
+	}
+}
+
+// The login token is found in any entry of the environment the runner was
+// started with, not only the first Go keeps, and a token set twice with
+// different values is refused.
+func TestTokenFoundInEveryEntry(t *testing.T) {
+	if _, err := os.Stat("/proc/self/environ"); err != nil {
+		t.Skip("no /proc/self/environ here")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(env ...string) string {
+		t.Helper()
+		// os.StartProcess, not os/exec, which would keep only the last of
+		// a duplicated name.
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		devnull, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer devnull.Close()
+		p, err := os.StartProcess(exe, []string{exe, helperArg, "token-env"}, &os.ProcAttr{Env: env, Files: []*os.File{devnull, w, os.Stderr}})
+		w.Close()
+		if err != nil {
+			r.Close()
+			t.Fatal(err)
+		}
+		out, _ := io.ReadAll(r)
+		r.Close()
+		p.Wait()
+		return string(out)
+	}
+	if got := run("PATH=/usr/bin:/bin"); got != "held=false once=true" {
+		t.Errorf("no token: %q", got)
+	}
+	if got := run(ClaudeOAuthEnv+"=", ClaudeOAuthEnv+"=FAKE-HIDDEN-789"); got != "held=true once=false" {
+		t.Errorf("a token behind an empty first entry: %q", got)
+	}
+	if got := run(ClaudeOAuthEnv+"=FAKE-TOKEN-123", ClaudeOAuthEnv+"=FAKE-TOKEN-123"); got != "held=true once=true" {
+		t.Errorf("the same token twice: %q", got)
 	}
 }
