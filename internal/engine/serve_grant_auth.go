@@ -1039,6 +1039,19 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// The hook grant's own bus sends and attention signals, checked on
+		// the body (serve_hook_scope.go). Anything else it sends falls
+		// through to the scope rule below.
+		switch s.hookGrantCall(grant, r) {
+		case hookCallAllowed:
+			next.ServeHTTP(w, r.WithContext(s.withVerifiedGrant(r.Context(), grant)))
+			return
+		case hookCallRateLimited:
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limited",
+				"too many calls of this kind for this grant; try again in a minute")
+			return
+		}
+
 		// Scope enforcement (ledger L02). VerifyAny above answers liveness
 		// only; this is where IdentityGrant.Scope stops being documentary.
 		// 403 rather than 401: the credential is genuine and the caller is

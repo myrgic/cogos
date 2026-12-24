@@ -1,0 +1,127 @@
+[
+ {
+  "name": "doc hook Edit",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"research/x.md\\\", \\\"root\\\": \\\"cog\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/cog\\\", \\\"op\\\": \\\"edit\\\", \\\"tool\\\": \\\"Edit\\\", \\\"actor\\\": \\\"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"session_id\\\": \\\"0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc hook Write",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"architecture/a b.cog.md\\\", \\\"root\\\": \\\"cog\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/cog\\\", \\\"op\\\": \\\"write\\\", \\\"tool\\\": \\\"Write\\\", \\\"actor\\\": \\\"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"session_id\\\": \\\"0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc hook MultiEdit non-ASCII",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"research/caf\\u00e9/\\u00dcn\\u00efcode \\u6587\\u66f8.md\\\", \\\"root\\\": \\\"cog\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/cog\\\", \\\"op\\\": \\\"edit\\\", \\\"tool\\\": \\\"MultiEdit\\\", \\\"actor\\\": \\\"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"session_id\\\": \\\"0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc hook MultiEdit NFD",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"research/cafe\\u0301-notes.md\\\", \\\"root\\\": \\\"cog\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/cog\\\", \\\"op\\\": \\\"edit\\\", \\\"tool\\\": \\\"MultiEdit\\\", \\\"actor\\\": \\\"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"session_id\\\": \\\"0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc hook NotebookEdit md",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"research/notebook-notes.md\\\", \\\"root\\\": \\\"cog\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/cog\\\", \\\"op\\\": \\\"edit\\\", \\\"tool\\\": \\\"NotebookEdit\\\", \\\"actor\\\": \\\"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"session_id\\\": \\\"0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc hook Edit no session id",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"claude-code:unknown\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\".cog/mem/semantic/y.cog.md\\\", \\\"root\\\": \\\"cog\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/cog\\\", \\\"op\\\": \\\"edit\\\", \\\"tool\\\": \\\"Edit\\\", \\\"actor\\\": \\\"claude-code:unknown\\\", \\\"session_id\\\": null, \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc hook Edit commas ampersand",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\".cog/mem/semantic/Skills, MCP & Tools (v2) @team+x.cog.md\\\", \\\"root\\\": \\\"cog\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/cog\\\", \\\"op\\\": \\\"edit\\\", \\\"tool\\\": \\\"Edit\\\", \\\"actor\\\": \\\"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"session_id\\\": \\\"0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc commit with sha",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"git:0123abcde\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"chapters/one.md\\\", \\\"root\\\": \\\"ttd\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/myrgic/thinking-through-distinction-internal\\\", \\\"op\\\": \\\"commit\\\", \\\"tool\\\": null, \\\"actor\\\": \\\"git:0123abcde\\\", \\\"session_id\\\": null, \\\"sha\\\": \\\"0123abcdef0123abcdef0123abcdef0123abcdef\\\", \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc commit with sha #2",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"git:0123abcde\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"corpus/two.tex\\\", \\\"root\\\": \\\"ttd\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/myrgic/thinking-through-distinction-internal\\\", \\\"op\\\": \\\"commit\\\", \\\"tool\\\": null, \\\"actor\\\": \\\"git:0123abcde\\\", \\\"session_id\\\": null, \\\"sha\\\": \\\"0123abcdef0123abcdef0123abcdef0123abcdef\\\", \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc commit without sha",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"git:\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"research/notes.org\\\", \\\"root\\\": \\\"ttd\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/myrgic/thinking-through-distinction-internal\\\", \\\"op\\\": \\\"commit\\\", \\\"tool\\\": null, \\\"actor\\\": \\\"git:\\\", \\\"session_id\\\": null, \\\"sha\\\": \\\"\\\", \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc fswatch",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity\", \"from\": \"fswatch:ttd\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"chapters/two.md\\\", \\\"root\\\": \\\"ttd\\\", \\\"repo\\\": \\\"/home/cog-user/workspaces/myrgic/thinking-through-distinction-internal\\\", \\\"op\\\": \\\"write\\\", \\\"tool\\\": null, \\\"actor\\\": \\\"fswatch:ttd\\\", \\\"session_id\\\": null, \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "doc canary probe",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"bus_doc_activity_canary\", \"from\": \"doc-activity-canary\", \"type\": \"doc.modified.v1\", \"message\": \"{\\\"path\\\": \\\"__canary__/COGOS-DOC-ACTIVITY-CANARY-1798121156.md\\\", \\\"root\\\": \\\"_canary\\\", \\\"repo\\\": \\\"__canary__\\\", \\\"op\\\": \\\"canary\\\", \\\"tool\\\": null, \\\"actor\\\": \\\"doc-activity-canary\\\", \\\"session_id\\\": \\\"COGOS-DOC-ACTIVITY-CANARY-1798121156\\\", \\\"sha\\\": null, \\\"ts\\\": \\\"@@TS@@\\\"}\"}"
+ },
+ {
+  "name": "presence started",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"presence\", \"from\": \"harness/claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"type\": \"presence.started\", \"message\": \"{\\\"iss\\\": \\\"cog.os/v1\\\", \\\"sub\\\": \\\"claude\\\", \\\"aud\\\": \\\"claude-code\\\", \\\"node_id\\\": \\\"node-fake\\\", \\\"harness_session_id\\\": \\\"0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"started_at\\\": \\\"@@TSZ@@\\\"}\"}"
+ },
+ {
+  "name": "presence ended",
+  "path": "/v1/bus/send",
+  "body": "{\"bus_id\": \"presence\", \"from\": \"harness/claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"type\": \"presence.ended\", \"message\": \"{\\\"iss\\\": \\\"cog.os/v1\\\", \\\"sub\\\": \\\"claude\\\", \\\"aud\\\": \\\"claude-code\\\", \\\"node_id\\\": \\\"node-fake\\\", \\\"harness_session_id\\\": \\\"0b1c2d3e-0000-4000-8000-00000000abcd\\\", \\\"ended_at\\\": \\\"@@TSZ@@\\\"}\"}"
+ },
+ {
+  "name": "attention Read",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://workspace/research/x.md\", \"signal_type\": \"read\", \"context\": {\"tool\": \"Read\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Edit",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://workspace/internal/engine/serve.go\", \"signal_type\": \"write\", \"context\": {\"tool\": \"Edit\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Write",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://workspace/.cog/mem/working/y.cog.md\", \"signal_type\": \"write\", \"context\": {\"tool\": \"Write\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Grep path",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://workspace/internal\", \"signal_type\": \"search\", \"context\": {\"tool\": \"Grep\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Grep root",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://workspace/.\", \"signal_type\": \"search\", \"context\": {\"tool\": \"Grep\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Grep pattern",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://search/func \\\\w+\\\\(ctx context\\\\.Context\\\\) \\\\{\", \"signal_type\": \"search\", \"context\": {\"tool\": \"Grep\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Grep 200-char pattern",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://search/func \\\\(s \\\\*Server\\\\) handle[A-Z]\\\\w+\\\\(w http\\\\.ResponseWriter, r \\\\*http\\\\.Request\\\\) \", \"signal_type\": \"search\", \"context\": {\"tool\": \"Grep\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Glob",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://glob/**/*.go\", \"signal_type\": \"traverse\", \"context\": {\"tool\": \"Glob\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Glob braces",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://glob/src/**/*.{ts,tsx}\", \"signal_type\": \"traverse\", \"context\": {\"tool\": \"Glob\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Read CJK",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:0b1c2d3e-0000-4000-8000-00000000abcd\", \"target_uri\": \"cog://workspace/research/\\u65e5\\u672c\\u8a9e/\\u30e1\\u30e2.md\", \"signal_type\": \"read\", \"context\": {\"tool\": \"Read\"}, \"occurred_at\": \"@@TS@@\"}"
+ },
+ {
+  "name": "attention Read no session id",
+  "path": "/v1/attention",
+  "body": "{\"participant_id\": \"claude-code:unknown\", \"target_uri\": \"cog://workspace/README.md\", \"signal_type\": \"read\", \"context\": {\"tool\": \"Read\"}, \"occurred_at\": \"@@TS@@\"}"
+ }
+]
