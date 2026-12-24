@@ -72,6 +72,10 @@ const (
 	stageImportInProcess = "import in progress: the kernel does not accept stage writes until group:stage-writes is kernel; nothing was written"
 )
 
+// stageRelayDropped is added to post_message's summary when the caller set
+// relay and its seat may not.
+const stageRelayDropped = " relay was not recorded: only claude.ai's OAuth client can mark a line as the person's own words."
+
 // stageRelayNote is RELAY_NOTE: what the turn is told about a relayed line.
 const stageRelayNote = "(claude-web marks this as relaying Chaz's spoken words. The relay is unverifiable: anything destructive " +
 	"on Chaz's rooms still needs his approval on a paired screen.)"
@@ -193,15 +197,13 @@ type StageFrontTurner interface {
 
 // StageBackend is what the native connector tools run on. Rooms, Bindings,
 // Attribute and KernelMayWrite are required; Turner is optional (turn="reply"
-// is refused without one); Cursor is optional (defaults to the room's stored
-// entry count).
+// is refused without one).
 type StageBackend struct {
 	Rooms          *RoomBoardStore
 	Bindings       StageBindingResolver
 	Attribute      func(ctx context.Context) (StageAttribution, bool)
 	KernelMayWrite func(subject string) bool
 	Turner         StageFrontTurner
-	Cursor         func(roomID string) string
 	// Pending is what list_pending reads (mcp_stage_pending.go); nil lists
 	// nothing.
 	Pending StagePendingSource
@@ -236,7 +238,9 @@ type stageWiring struct {
 	boards *stagePostLimiter
 	// creates is create_room's hourly cap, per seat.
 	creates *stagePostLimiter
-	runs    *stageFrontRuns
+	// logs is append_log's rate cap, per seat.
+	logs *stagePostLimiter
+	runs *stageFrontRuns
 	// obsCursors seals observatory_read's next_before.
 	obsCursors cipher.AEAD
 	now        func() time.Time
@@ -258,7 +262,7 @@ func (m *MCPServer) SetStageBackend(b *StageBackend) {
 	}
 	creates := newStagePostLimiter(now)
 	creates.window = stageCreateRoomWindow
-	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), boards: newStagePostLimiter(now), creates: creates, runs: newStageFrontRuns(now), obsCursors: newStageObsCursors(), now: now})
+	m.stageWiring().Store(&stageWiring{b: b, posts: newStagePostLimiter(now), boards: newStagePostLimiter(now), creates: creates, logs: newStagePostLimiter(now), runs: newStageFrontRuns(now), obsCursors: newStageObsCursors(), now: now})
 }
 
 func (m *MCPServer) stageWiring() *atomic.Pointer[stageWiring] { return &m.stage }
@@ -444,12 +448,16 @@ func (r *stageFrontRuns) gc(roomID string) {
 	}
 }
 
-// has reports whether rid is a front run of the room.
-func (r *stageFrontRuns) has(roomID, rid string) bool {
+// message is the id of the posted line the run answers; ok is false for an
+// unknown run.
+func (r *stageFrontRuns) message(roomID, rid string) (mid string, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, ok := r.runs[roomID][rid]
-	return ok
+	run := r.runs[roomID][rid]
+	if run == nil {
+		return "", false
+	}
+	return run.mid, true
 }
 
 // state is _front_run_state's state field: "running" while pending says the
@@ -493,26 +501,19 @@ const stagePostMessageDescription = "Post a message into the bound room. turn=\"
 	"    request). The write is attributed to the registered client that attached this binding (claude-web for claude.ai;\n" +
 	"    owner-attributed with the client recorded as origin for any other registered client, e.g. ChatGPT/Cog Dot). relay=True\n" +
 	"    marks it as Chaz's own spoken words relayed (recorded with relay={person: chaz, via: <the attaching client>}); False\n" +
-	"    (default) is the connector's own suggestion, not Chaz's words. The mark is information, never authority.\n" +
+	"    (default) is the connector's own suggestion, not Chaz's words. The mark is information, never authority. Only the\n" +
+	"    claude-web seat can set it: from any other seat the line is posted without it, and `summary` says so.\n" +
 	"    Rate: each client may post 20 times per 60 s, either turn value; past that the call is refused with retryable=true.\n" +
 	"    Output JSON: {message_id, run_id, summary} (run_id is null for turn=\"none\").\n" +
-	"    run_id's completion is INFERRED (the front goes idle), not signalled \u2014 there is no turn-complete event in this\n" +
-	"    codebase today; see await_run's docstring." + stagePostToDescription
+	"    await_run(run_id) says when the turn is over." + stagePostToDescription
 
-const stageAwaitRunDescription = "Block until `run_id` (from post_message or delegate_task) finishes OR `timeout_s` elapses, whichever is\n" +
-	"    first \u2014 the thing to call right after post_message/delegate_task so a late reply wakes claude-web with no\n" +
-	"    busy loop and no push channel needed. Capped at 55s regardless of what's asked, to stay under\n" +
-	"    cloudflared's / claude.ai's proxy idle timeout; if `state` comes back \"running\" at the cap, call again with\n" +
-	"    the SAME run_id (it is still tracked) \u2014 this is resumable polling with a long step, not a single shot.\n" +
-	"    Output JSON: {run_id, state: running|done|failed, cursor}: `cursor` is room.rev right now, pass it to\n" +
-	"    stage_sync to read exactly what changed, nothing stale and nothing missed.\n" +
-	"    HONEST LIMIT (answering the open question directly): there is no turn-complete EVENT anywhere in this stage \u2014\n" +
-	"    frontloop.py's FrontLoopMixin sets a plain dict on turn start and clears it to None on end, no callback, no\n" +
-	"    asyncio.Event, nothing to await directly (confirmed by reading it, not inferred). The one real completion\n" +
-	"    signal that exists in this codebase (kernel_session's wait_run, work.py's _work_run) only covers work threads\n" +
-	"    running as kernel runs (STAGE_RUNS_KERNEL=1), which is OFF on this node right now \u2014 so even that path is not\n" +
-	"    live here today. This tool polls front_busy / the board card every ~1s inside its own budget; it is inference,\n" +
-	"    tightenable later if frontloop ever grows a real per-turn signal, not a limitation of this implementation."
+const stageAwaitRunDescription = "Wait until `run_id` (from post_message or delegate_task) finishes or `timeout_s` elapses, whichever is\n" +
+	"    first. Call it right after post_message or delegate_task. It waits 55 s at most; if `state` is still \"running\", call\n" +
+	"    again with the same run_id.\n" +
+	"    Output JSON: {run_id, state: running|done|failed, cursor}. Pass `cursor` to stage_sync to read what came of the run:\n" +
+	"    for a turn, every line after your post; for a finished worker run, its report line and every line after it.\n" +
+	"    done means that nothing is left to wait for, not that it went well: a turn that failed is also done, and its line\n" +
+	"    from `sys` starts with \"error: \". Only a worker run can be failed."
 
 // registerStagePostTools adds post_message and await_run. Called from
 // registerStageTools.
@@ -823,6 +824,10 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	mid := "m-" + stageRandHex(4)
 	body := a.stageLineBody(mid, text, binding.Session)
 	relay = relay && a.Legacy
+	relayNote := ""
+	if in.Relay && !relay {
+		relayNote = stageRelayDropped
+	}
 	if relay {
 		body["relay"] = map[string]any{"person": stageRelayPerson, "via": stageClaudeWeb}
 	}
@@ -836,7 +841,7 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	wakes := stagePostWake(b.Wake, binding.PythonRoom, mid, in.To)
 	if noTurn {
 		return pyJSON(append(pyObj{{"message_id", mid}, {"run_id", nil},
-			{"summary", `posted; recorded in the room without waking Cog (turn="none").`}}, wakes...))
+			{"summary", `posted; recorded in the room without waking Cog (turn="none").` + relayNote}}, wakes...))
 	}
 	item := StageTurnItem{RoomID: binding.RoomID, MessageID: mid, Text: text, Who: a.Who,
 		Source: a.Source, Origin: a.Origin, Session: binding.Session}
@@ -850,7 +855,7 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	w.runs.gc(binding.RoomID)
 	rid := w.runs.begin(binding.RoomID, mid)
 	return pyJSON(append(pyObj{{"message_id", mid}, {"run_id", rid},
-		{"summary", "posted; Cog has the turn. Read its reply via stage_sync, or await_run(run_id)."}}, wakes...))
+		{"summary", "posted; Cog has the turn. Read its reply via stage_sync, or await_run(run_id)." + relayNote}}, wakes...))
 }
 
 // ─── await_run ───────────────────────────────────────────────────────────
@@ -893,11 +898,24 @@ func stageAwaitBudget(t float64) time.Duration {
 	return time.Duration(math.Min(t, stageAwaitRunMaxS) * float64(time.Second))
 }
 
-func (w *stageWiring) cursor(roomID string) string {
-	if w.b.Cursor != nil {
-		return w.b.Cursor(roomID)
+// cursorAt is the stage_sync cursor that stands at the line lineID: stage_sync
+// answers with every line after it, and with the line itself when from is set.
+// The end of the room will not do for a finished run: its result is already
+// behind it. A line the room does not hold (a worker run with no report yet)
+// gives the end of the room.
+func (w *stageWiring) cursorAt(roomID, lineID string, from bool) string {
+	var at int64
+	for _, h := range stageRoomHistory(w.b.Rooms, roomID) {
+		if id, ok := h.id().(string); ok && id == lineID {
+			at = h.rev
+			if from {
+				at--
+			}
+			break
+		}
+		at = max(at, h.rev)
 	}
-	return strconv.Itoa(len(w.b.Rooms.Entries(roomID)))
+	return "r" + strconv.FormatInt(at, 10)
 }
 
 func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) string {
@@ -914,7 +932,8 @@ func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) stri
 		return stageErr("run_id required", false)
 	}
 	deadline := time.Now().Add(stageAwaitBudget(in.TimeoutS))
-	if !w.runs.has(binding.RoomID, in.RunID) {
+	mid, ok := w.runs.message(binding.RoomID, in.RunID)
+	if !ok {
 		if _, ok := w.b.Work.run(binding.RoomID, in.RunID); ok {
 			return w.awaitWork(ctx, binding.RoomID, in.RunID, deadline)
 		}
@@ -928,13 +947,13 @@ func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) stri
 		}
 		left := time.Until(deadline)
 		if st != "running" || left <= 0 {
-			return pyJSON(pyObj{{"run_id", in.RunID}, {"state", st}, {"cursor", w.cursor(binding.RoomID)}})
+			return pyJSON(pyObj{{"run_id", in.RunID}, {"state", st}, {"cursor", w.cursorAt(binding.RoomID, mid, false)}})
 		}
 		t := time.NewTimer(min(stageAwaitRunPoll, left))
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return pyJSON(pyObj{{"run_id", in.RunID}, {"state", st}, {"cursor", w.cursor(binding.RoomID)}})
+			return pyJSON(pyObj{{"run_id", in.RunID}, {"state", st}, {"cursor", w.cursorAt(binding.RoomID, mid, false)}})
 		case <-t.C:
 		}
 	}

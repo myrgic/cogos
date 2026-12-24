@@ -596,13 +596,13 @@ func (k *stageWork) stop(id, reason, actor string) error {
 }
 
 // awaitWork is await_run's wait for a worker run: it is over once the run has
-// ended and its line is in the room, so the cursor returned covers the line.
+// ended and its line is in the room; the cursor returned is just before that line.
 // A run that did not finish its task is "failed", whatever ended it.
 func (w *stageWiring) awaitWork(ctx context.Context, roomID, id string, deadline time.Time) string {
 	for {
-		state := "running"
+		state, line := "running", ""
 		if r, ok := w.b.Work.run(roomID, id); ok && r.End != nil && r.Delivered != nil {
-			state = "failed"
+			state, line = "failed", "m-"+stageWorkKey(r)
 			if r.End.Outcome == RunOutcomeOK {
 				state = "done"
 			}
@@ -617,6 +617,6 @@ func (w *stageWiring) awaitWork(ctx context.Context, roomID, id string, deadline
 				t.Stop()
 			}
 		}
-		return pyJSON(pyObj{{"run_id", id}, {"state", state}, {"cursor", w.cursor(roomID)}})
+		return pyJSON(pyObj{{"run_id", id}, {"state", state}, {"cursor", w.cursorAt(roomID, line, true)}})
 	}
 }

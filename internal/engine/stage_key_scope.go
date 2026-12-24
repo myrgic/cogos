@@ -173,6 +173,8 @@ var stageToolPolicies = map[string]stageToolPolicy{
 	"review_sign_ins":  {stageToolOwnerOnly, stageKeyClosed, "answers pending sign-ins"},
 	"irc_sync":         {stageToolOwnerOnly, stageKeyClosed, "reads the IRC bridge for a configured OAuth seat"},
 	"irc_send":         {stageToolOwnerOnly, stageKeyClosed, "sends on the IRC bridge for a configured OAuth seat"},
+	"append_log":       {stageToolOwnerOnly, stageKeyClosed, "writes a log on the node's ledger, not in a room"},
+	"read_log":         {stageToolOwnerOnly, stageKeyClosed, "reads a log on the node's ledger, not a room"},
 	"revoke_keys":      {stageToolOwnerOnly, stageKeyClosed, "revokes share keys"},
 	stageAppTool:       {stageToolRead, stageKeyOpen, "shows the configured page (stage-app set only, never the key door's)"},
 }

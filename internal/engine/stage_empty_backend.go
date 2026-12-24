@@ -42,7 +42,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -496,8 +495,6 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 		},
 		Attribute:      stageAttributionFromContext,
 		KernelMayWrite: s.stageOwnership.KernelMayWrite,
-		// await_run's cursor is Python's str(room.rev): the room's head rev.
-		Cursor: func(roomID string) string { return strconv.FormatInt(stageRoomHeadRev(s.roomBoard, roomID), 10) },
 	}
 	// The front turner (stage_front_backend.go). Assigned only when built: a
 	// nil *KernelStageFrontTurner in the interface would read as a turner.

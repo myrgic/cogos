@@ -78,6 +78,8 @@ var stageToolNames = []string{
 	"irc_sync",
 	"irc_send",
 	"revoke_keys",
+	"append_log",
+	"read_log",
 }
 
 // stageTextOut is the structured twin of a Python str-returning tool.
@@ -146,6 +148,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStageSignInTools()
 	m.registerStageIRCTools()
 	m.registerStageKeysTools()
+	m.registerStageLogTools()
 }
 
 // stageMemorySearchIn is the call's arguments after FastMCP-style
