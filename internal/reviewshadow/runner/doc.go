@@ -84,6 +84,28 @@
 // reviewer's verdict. Model names, commands and endpoints come from
 // node-local configuration (Config), never from this repository.
 //
+// What the kernel guarantees a grant reviewer. A kernel grant whose only
+// scope is "inference" (an inference-only grant) is served as pure
+// inference (internal/engine/serve_pure_inference.go), provided the
+// kernel's grant gate is on (with it off no grant is verified, so none of
+// this applies) and the grant is not listed in the kernel's seat_grant_ids.
+// On POST /v1/chat/completions, and on the other model routes: the kernel
+// runs none of its own MCP or internal tools that the model's output names,
+// and offers the model no tool definition; it puts no memory, nucleus card
+// or other assembled context into the prompt, so the provider sees the
+// reviewer's messages as sent; the model must be exactly "local", every
+// other model name is refused (403), and "local" resolves only to the
+// node's on-device inference provider (a model server on a loopback
+// endpoint). When none is registered, it is unavailable, or what stands
+// behind "local" is a CLI-type provider (claude-code, codex, pi) or a
+// remote one such as claude-oauth, the request fails (403 or 503, error
+// type inference_only_grant) and no other provider is tried. The grant is
+// refused on every other kernel route. A grant with any wider scope, or
+// node-root, gets none of this, so mint a reviewer's grant with exactly
+// ["inference"]. These are the three conditions the grant warning names;
+// grant_env still needs unsafe_grant_before_kernel_fix until a kernel with
+// them is live on the node, and dropping that flag is a later change.
+//
 // Only this package may import internal/reviewshadow, and only
 // cmd/cog-review-shadow may import this package
 // (reviewshadow.TestNothingImportsReviewShadow enforces both).

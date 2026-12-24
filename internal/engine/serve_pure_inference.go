@@ -20,20 +20,31 @@
 //  2. every tool is dropped from the request sent to the provider, and a
 //     provider-emitted call to a kernel-owned tool is never executed nor
 //     rendered (splitToolCallsByOwnershipFor);
-//  3. routing goes to one on-device provider or nowhere
-//     (SimpleRouter.routePureInference): the provider the request names, else
-//     the node's local provider. On-device is decided from where the provider
+//  3. the request must name exactly the model "local" (pureInferenceModel);
+//     every other model string, the empty one included, is refused with 403
+//     before any model resolution, so no alias, provider name or model id
+//     (claude, claude-code, codex, pi, claude-oauth, kernel-agent, a
+//     provider's own model, ...) is ever resolved for such a grant. "local"
+//     then goes to one on-device provider or nowhere
+//     (SimpleRouter.routePureInference, which takes no provider or model
+//     from the request): a provider registered under the name "local", else
+//     routing.default_local, else the one on-device provider
+//     (pureLocalProvider). On-device is decided from where the provider
 //     runs, not from its type (pureInferenceOnDevice): a model-serving
 //     provider (not an agentic CLI) whose configured endpoint is a loopback
 //     address, a localhost name that resolves only to loopback, or a unix
 //     socket. A CLI, a remote API, or a local-type provider pointed at another
-//     host is refused (403), and so is a model the provider does not list or
-//     an Ollama-style cloud model (pureInferenceModelAllowed). A missing or
+//     host behind "local" is refused (403), and so is an Ollama-style cloud
+//     model configured on it (pureInferenceModelAllowed). A missing or
 //     unavailable on-device provider is 503. No fallback chain, no default
 //     routing, no other provider tried. As a second line,
 //     ClaudeOAuthProvider returns its 429 instead of falling back to its CLI;
 //  4. context assembly and the nucleus card are skipped: the client's
-//     messages, its own system prompt included, go to the provider as sent;
+//     messages, its own system prompt included, go to the provider as sent.
+//     On /v1/responses, previous_response_id continues only a chain whose
+//     every response was stored for an inference-only request
+//     (responseLog.history), never a broader grant's history, even one with
+//     the same surface and actor;
 //  5. all of the above on /v1/messages too (which never injects tools).
 //
 // Outside the model routes, such a grant is refused with 403 by the grant
@@ -161,8 +172,24 @@ func validateGrantScopeNames(scope []string) error {
 // kernel's own front seat gets what an inference-only grant had before the
 // rule, on the model routes only.
 func isPureInferenceRequest(r *http.Request) bool {
-	g, ok := grantFromContext(r.Context())
-	return ok && inferenceOnlyGrant(g) && !seatGrantFromContext(r.Context())
+	return isPureInferenceContext(r.Context())
+}
+
+// isPureInferenceContext is isPureInferenceRequest for a request context.
+func isPureInferenceContext(ctx context.Context) bool {
+	g, ok := grantFromContext(ctx)
+	return ok && inferenceOnlyGrant(g) && !seatGrantFromContext(ctx)
+}
+
+// pureInferenceModel is the one model string an inference-only grant may
+// send: the node's on-device inference provider (pureLocalProvider).
+const pureInferenceModel = "local"
+
+// pureInferenceModelNamed reports whether model is the one model string a
+// PureInference request may carry. The match is exact: "", "LOCAL", " local"
+// and every alias, provider name or model id are refused.
+func pureInferenceModelNamed(model string) bool {
+	return model == pureInferenceModel
 }
 
 // seatGrantContextKey marks a request whose verified grant is an
@@ -385,6 +412,7 @@ const (
 	pureInferenceProviderMessage    = "an inference-only grant may use only an on-device model; the resolved provider is a CLI agent, a remote API, or not on this machine"
 	pureInferenceNoLocalMessage     = "no on-device model is available for an inference-only grant"
 	pureInferenceModelMessage       = "an inference-only grant may use only a model the on-device provider lists, and no cloud-hosted model"
+	pureInferenceModelNameMessage   = "an inference-only grant must name the model \"local\" (the node's on-device inference provider); no other model name is served"
 )
 
 // writePureInferenceRefusal answers a refused PureInference request with
@@ -401,37 +429,19 @@ func writePureInferenceRefusal(w http.ResponseWriter, status int, anthropicShape
 }
 
 // pureInferenceModelsList is GET /v1/models for an inference-only grant: only
-// what a PureInference request can be served by. That is each on-device
-// provider by name, its configured model unless cloud-hosted, and "local" when
-// the router resolves one (SimpleRouter.pureLocalProvider). No CLI, remote or
-// cloud model, and no alias.
+// what a PureInference request can name, which is "local", listed when the
+// router resolves it (SimpleRouter.pureLocalProvider) and owned by the
+// provider it resolves to. No provider name, model id, alias, CLI, remote or
+// cloud model.
 func pureInferenceModelsList(ctx context.Context, router Router) []compatModel {
-	if router == nil {
-		return []compatModel{}
-	}
-	now := time.Now().Unix()
 	out := []compatModel{}
-	seen := map[string]bool{}
-	add := func(id, owner string) {
-		if id == "" || seen[id] {
-			return
-		}
-		seen[id] = true
-		out = append(out, mkCompatModel(id, owner, "local", "on-device model", now))
+	sr, ok := router.(*SimpleRouter)
+	if !ok || sr == nil {
+		return out
 	}
-	if sr, ok := router.(*SimpleRouter); ok {
-		if p, err := sr.pureLocalProvider(ctx); err == nil {
-			add("local", p.Name())
-		}
+	p, err := sr.pureLocalProvider(ctx)
+	if err != nil || !pureInferenceModelAllowed(p, "") {
+		return out
 	}
-	router.RangeProviders(func(p Provider) {
-		if !pureInferenceOnDevice(ctx, p) {
-			return
-		}
-		add(p.Name(), p.Name())
-		if m := p.Model(); m != "" && !cloudHostedModelName(m) {
-			add(m, p.Name())
-		}
-	})
-	return out
+	return append(out, mkCompatModel(pureInferenceModel, p.Name(), "local", "on-device model", time.Now().Unix()))
 }

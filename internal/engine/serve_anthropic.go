@@ -430,6 +430,14 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// An inference-only grant names the model "local" and nothing else
+	// (serve_pure_inference.go), refused before the switch below can map
+	// "claude" or "codex" to a CLI provider or pass a model id through.
+	if pure && !pureInferenceModelNamed(oaiReq.Model) {
+		writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceModelNameMessage)
+		return
+	}
+
 	switch oaiReq.Model {
 	case "", "local":
 	case "claude":

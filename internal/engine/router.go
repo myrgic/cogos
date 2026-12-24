@@ -354,72 +354,78 @@ func (r *SimpleRouter) Route(ctx context.Context, req *CompletionRequest) (Provi
 	return selected, decision, nil
 }
 
-// routePureInference selects the provider for a PureInference request: the
-// provider the request names, else the node's local provider
-// (LocalProvider: routing.default_local, else the first on-device one). It
-// must be on-device by where it runs (pureInferenceOnDevice: a model server on
-// a loopback endpoint), serve a model it lists (pureInferenceModelAllowed),
-// be allowed by policy and be available. There is no fallback: a CLI or remote provider is refused with
+// routePureInference selects the provider for a PureInference request. Such
+// a request names the model "local" and nothing else (the routes refuse every
+// other model string before resolution), so it carries no provider or model
+// choice: a request that does anyway is refused with
+// ErrPureInferenceModelRefused rather than honoured. The provider is the
+// node's local one (pureLocalProvider); it must be on-device by where it runs
+// (pureInferenceOnDevice: a model server on a loopback endpoint), serve no
+// cloud-hosted model (pureInferenceModelAllowed), be allowed by policy and be
+// available. There is no fallback: a CLI or remote provider behind "local" is
 // ErrPureInferenceProviderRefused, and a missing or unavailable on-device
 // provider is ErrPureInferenceNoLocalProvider. No other provider is tried.
 func (r *SimpleRouter) routePureInference(ctx context.Context, req *CompletionRequest, start time.Time) (Provider, *RoutingDecision, error) {
-	name := req.Metadata.PreferProvider
-	var p Provider
-	if name == "" {
-		local, err := r.pureLocalProvider(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		p, name = local, local.Name()
-	} else {
-		r.mu.RLock()
-		named, ok := r.byName[name]
-		r.mu.RUnlock()
-		if !ok {
-			return nil, nil, fmt.Errorf("router: %w: %q is not registered", ErrPureInferenceNoLocalProvider, name)
-		}
-		p = named
+	if req.Metadata.PreferProvider != "" || req.ModelOverride != "" {
+		return nil, nil, fmt.Errorf("router: %w (an inference-only grant names no provider or model; got provider %q, model %q)",
+			ErrPureInferenceModelRefused, req.Metadata.PreferProvider, req.ModelOverride)
 	}
+	p, err := r.pureLocalProvider(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	name := p.Name()
 	if !pureInferenceOnDevice(ctx, p) {
 		return nil, nil, fmt.Errorf("router: %w (provider %q)", ErrPureInferenceProviderRefused, name)
 	}
-	if !pureInferenceModelAllowed(p, req.ModelOverride) {
-		return nil, nil, fmt.Errorf("router: %w (provider %q, model %q)", ErrPureInferenceModelRefused, name, req.ModelOverride)
+	if !pureInferenceModelAllowed(p, "") {
+		return nil, nil, fmt.Errorf("router: %w (provider %q, model %q)", ErrPureInferenceModelRefused, name, p.Model())
 	}
-	effectiveModel := req.ModelOverride
-	if effectiveModel == "" {
-		effectiveModel = p.Model()
-	}
-	if _, denied := DeniedByPolicy(p.Name(), effectiveModel); denied {
+	if _, denied := DeniedByPolicy(name, p.Model()); denied {
 		return nil, nil, fmt.Errorf("router: %w (provider %q denied by policy)", ErrPureInferenceProviderRefused, name)
 	}
 	if !r.available(ctx, p) {
 		return nil, nil, fmt.Errorf("router: %w: %q is unavailable", ErrPureInferenceNoLocalProvider, name)
 	}
-	counter, _ := r.byProvider.LoadOrStore(p.Name(), &atomic.Int64{})
+	counter, _ := r.byProvider.LoadOrStore(name, &atomic.Int64{})
 	counter.(*atomic.Int64).Add(1)
 	return p, &RoutingDecision{
 		RequestID:        req.Metadata.RequestID,
-		SelectedProvider: p.Name(),
+		SelectedProvider: name,
 		Reason:           "inference-only grant: on-device provider, no fallback",
 		Timestamp:        time.Now().UTC(),
 		LatencyNs:        time.Since(start).Nanoseconds(),
 	}, nil
 }
 
-// pureLocalProvider is LocalProvider for a PureInference request, without
-// the guess: routing.default_local when it names a provider that is on-device
-// by where it runs (pureInferenceOnDevice); with no default_local, the one
-// such provider when there is exactly one. A default_local that is not
-// on-device, none, or several are ErrPureInferenceNoLocalProvider: the first
-// IsLocal provider by name may be a remote endpoint, so it is never picked.
+// pureLocalProvider is what "local" names for a PureInference request,
+// without the first-by-name guess LocalProvider makes. In order:
+//
+//  1. a provider registered under the name "local" (as for every other
+//     caller, a provider named like the alias wins). It must be on-device by
+//     where it runs (pureInferenceOnDevice), else
+//     ErrPureInferenceProviderRefused: a CLI or remote provider registered as
+//     "local" is refused, never stepped over to another provider;
+//  2. routing.default_local, when it names a provider that is on-device;
+//     a default_local that is unregistered or not on-device (a CLI such as
+//     claude-code, or claude-oauth) is ErrPureInferenceNoLocalProvider;
+//  3. with neither, the one on-device provider when there is exactly one;
+//     none, or several, is ErrPureInferenceNoLocalProvider: the first IsLocal
+//     provider by name may be a remote endpoint, so it is never picked.
 func (r *SimpleRouter) pureLocalProvider(ctx context.Context) (Provider, error) {
 	r.mu.RLock()
+	literal, literalOK := r.byName[pureInferenceModel]
 	want := r.cfg.DefaultLocal
 	named, wantOK := r.byName[want]
 	providers := make([]Provider, len(r.providers))
 	copy(providers, r.providers)
 	r.mu.RUnlock()
+	if literalOK {
+		if pureInferenceOnDevice(ctx, literal) {
+			return literal, nil
+		}
+		return nil, fmt.Errorf("router: %w (the provider registered as %q is not on-device)", ErrPureInferenceProviderRefused, pureInferenceModel)
+	}
 	if want != "" {
 		if wantOK && pureInferenceOnDevice(ctx, named) {
 			return named, nil

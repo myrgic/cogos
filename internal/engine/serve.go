@@ -1583,6 +1583,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		dropToolsForPureInference(creq)
 	}
 
+	// An inference-only grant names the model "local" and nothing else
+	// (serve_pure_inference.go): every other model string is refused here,
+	// before any alias, provider name or model id is resolved, so none of the
+	// resolution below can steer it to a CLI, a remote provider or a tool
+	// harness.
+	if pure && !pureInferenceModelNamed(req.Model) {
+		writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceModelNameMessage)
+		return
+	}
+
 	// Map client model names to provider routing via the shared resolver.
 	// ResolveModelRequest centralises all alias + router-probe logic so that
 	// the gateway and dispatch tool share a single source of truth. The
@@ -1686,13 +1696,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// "local" names the node's local provider. For an inference-only
-		// grant the router picks it without the first-by-name guess
-		// (SimpleRouter.pureLocalProvider), unless a provider is literally
-		// registered as "local".
-		if pure && req.Model == "local" {
-			if _, named := s.router.ProviderForName("local"); !named {
-				creq.Metadata.PreferProvider = ""
-			}
+		// grant the router alone picks it (SimpleRouter.pureLocalProvider),
+		// without the first-by-name guess, so the request carries no
+		// provider or model choice of its own.
+		if pure {
+			creq.Metadata.PreferProvider = ""
+			creq.ModelOverride = ""
 		}
 		// kernel-agent / ollama: auto-inject the kernel's MCP tool registry when
 		// the client did not supply tools of its own. Closes myrgic/cogos#89.
