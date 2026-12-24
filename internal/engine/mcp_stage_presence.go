@@ -86,7 +86,7 @@ func (r *stageMappedBindings) AttachedStageSeats(b StageBinding) []StageAttached
 	last := map[string]time.Time{}
 	for seat, at := range r.table().LiveMintedSeats(b.PythonRoom) {
 		name, ok := stageSeatName(seat)
-		if !ok || !stageRoomVisible(stageSeatContext(seat), acc, known) || (r.liveSeats != nil && !live[seat]) {
+		if !ok || !stageRoomVisible(stageSeatContext(seat), b.PythonRoom, acc, known) || (r.liveSeats != nil && !live[seat]) {
 			continue
 		}
 		if cur, seen := last[name]; !seen || at.After(cur) {

@@ -432,6 +432,29 @@ func (st *ShareLinkStore) LiveOnSurface(surface string) (*ShareLink, bool) {
 	return l, true
 }
 
+// LiveRoomsOf is the set of Python room ids for which actor holds a live
+// "share" room key: an owner or member key on stage/room/<room>/..., with
+// that room as its Room. It is the room part of a home key's scope on the
+// native key door (stage_key_scope.go). An empty or invalid actor holds none.
+func (st *ShareLinkStore) LiveRoomsOf(actor string) map[string]bool {
+	out := map[string]bool{}
+	if st == nil || !validActorID(actor) {
+		return out
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, l := range st.byID {
+		if l.Actor != actor || l.Kind != ShareLinkKindShare || l.Room == "" || l.expired(now) {
+			continue
+		}
+		if strings.HasPrefix(l.Surface, stageRoomSurfacePrefix+l.Room+"/") {
+			out[l.Room] = true
+		}
+	}
+	return out
+}
+
 // LiveByAttempt counts the live (unexpired) links tagged with attempt. The
 // empty attempt counts nothing: untagged links are no attempt's.
 func (st *ShareLinkStore) LiveByAttempt(attempt string) int {

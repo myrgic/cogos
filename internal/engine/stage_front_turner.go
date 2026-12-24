@@ -706,6 +706,9 @@ func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFront
 // stageFrontFromLabel names who a turn is from; ok is false for the owner's
 // own words, which carry no label.
 func stageFrontFromLabel(people StageFrontPeople, item StageTurnItem) (label string, ok bool) {
+	if label, ok := stageFrontShareLinkLabel(item.Origin); ok {
+		return label, true
+	}
 	if label, ok := stageFrontGuestAgent(item.Origin); ok {
 		return label, true
 	}
@@ -780,6 +783,9 @@ func stageFrontSpeakerLabel(people StageFrontPeople, h StageFrontLine) string {
 		return "Cog"
 	}
 	if o := h.Origin; o != nil {
+		if label, ok := stageFrontShareLinkLabel(o); ok {
+			return label
+		}
 		if label, ok := stageFrontGuestAgent(o); ok {
 			return label
 		}
@@ -801,11 +807,32 @@ func stageFrontSpeakerLabel(people StageFrontPeople, h StageFrontLine) string {
 	return stageFrontUnknownAuthor
 }
 
+// stageFrontShareLinkLabel labels a line a share key wrote (origin.kind
+// "share-link", stageKeyAttribution) as a share link's, with its actor and
+// its link id: never as the owner, a Cog seat or a person, whatever
+// the people map says of the actor.
+func stageFrontShareLinkLabel(o map[string]any) (string, bool) {
+	if o == nil || o["kind"] != stageKeyOriginKind {
+		return "", false
+	}
+	label := "share link"
+	if a := stageFrontTrunc(stageFrontPyStrip(stageFrontOStr(o, "label")), 40); a != "" {
+		label += " " + a
+	}
+	if id := stageFrontTrunc(stageFrontPyStrip(stageFrontOStr(o, "link")), 40); id != "" {
+		label += " (" + id + ")"
+	}
+	return label, true
+}
+
 // stageFrontTurnByLabel is rooms._turn_by_label for an item with an origin.
 func stageFrontTurnByLabel(item StageTurnItem) string {
 	o := item.Origin
 	if o == nil {
 		return ""
+	}
+	if label, ok := stageFrontShareLinkLabel(o); ok {
+		return label
 	}
 	return stageFrontFirst(stageFrontOStr(o, "person"), stageFrontOStr(o, "login"), stageFrontSeats[stageFrontOStr(o, "actor")],
 		stageFrontOriginLabel(o))

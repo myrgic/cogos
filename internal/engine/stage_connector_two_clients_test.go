@@ -43,6 +43,10 @@ import (
 
 const twoClientsKey = "tctctctctctctctctctctctctctctctc"
 
+// twoClientsMemberKey is the member key of client A's actor on the shared
+// room: what puts that room in the home key's scope (stage_key_scope.go).
+const twoClientsMemberKey = "tcmtcmtcmtcmtcmtcmtcmtcmtcmtcmtc"
+
 // Who a line is from, as signature shows it. Written out here, not taken from
 // the kernel's tables: these are what the contract promises.
 const (
@@ -126,6 +130,8 @@ func (k *twoClientsKernel) install(root, device string) {
 	for _, in := range []ShareLinkImport{
 		{Kind: ShareLinkKindDevice, Surface: "stage/device/door1", Actor: oauthActor, Role: "owner", Scope: []string{"stage:device"}, IntegrityHash: device},
 		{Kind: ShareLinkKindShare, Surface: "stage/home/claude-web", Actor: "claude-web", Role: "guest", Scope: []string{"stage:home"}, IntegrityHash: sha256Hex(twoClientsKey)},
+		{Kind: ShareLinkKindShare, Surface: "stage/room/" + twoClientsRoom + "/member/claude-web", Actor: "claude-web", Role: "guest",
+			Room: twoClientsRoom, Scope: []string{"stage:room:" + twoClientsRoom}, IntegrityHash: sha256Hex(twoClientsMemberKey)},
 	} {
 		if _, err := k.s.shareLinks.Import(in, ""); err != nil {
 			k.t.Fatal(err)
@@ -706,10 +712,14 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	a.connect(t, k)
 	b.connect(t, k)
 
-	// A room that A creates is A's alone: B neither sees it nor gets in.
+	// A room that B creates is B's alone: A, on its share key, neither sees
+	// it nor gets in, and may not create one (stage_key_scope.go).
 	const roomID = twoClientsRoom
-	private := a.must(t, "create_room", map[string]any{"title": "A's own room"})["room_id"].(string)
-	for c, want := range map[*roomClient][]string{a: {roomID, private}, b: {roomID}} {
+	if out, err := a.try("create_room", map[string]any{"title": "A's own room"}); err == nil || !strings.Contains(err.Error(), "not available on a share-key connector") {
+		t.Fatalf("A created a room on its share key: %v, %v", out, err)
+	}
+	private := b.must(t, "create_room", map[string]any{"title": "B's own room"})["room_id"].(string)
+	for c, want := range map[*roomClient][]string{a: {roomID}, b: {roomID, private}} {
 		var got []string
 		for _, r := range c.must(t, "list_rooms", map[string]any{})["rooms"].([]any) {
 			got = append(got, r.(map[string]any)["id"].(string))
@@ -718,8 +728,8 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 			t.Fatalf("%s sees the rooms %v, want %v", c.name, got, want)
 		}
 	}
-	if out, err := b.try("attach_room", map[string]any{"room": private}); err != nil || out["error"] == nil || out["binding_id"] != nil {
-		t.Fatalf("B attached to A's private room: %v, %v", out, err)
+	if out, err := a.try("attach_room", map[string]any{"room": private}); err != nil || out["error"] == nil || out["binding_id"] != nil {
+		t.Fatalf("A attached to B's private room: %v, %v", out, err)
 	}
 
 	// Both attach to the shared room; the bindings are two seats'.
@@ -765,17 +775,23 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		}
 	}
 
-	// A posts and the agent answers. B is in a held read from before the post,
-	// and it is the post that ends it, not the end of the hold.
+	// A's share key may not start a turn: a reply is refused, and nothing is
+	// written.
+	if out, err := a.try("post_message", map[string]any{"text": "wake up", "turn": "reply"}); err != nil || !strings.Contains(fmt.Sprint(out["error"]), "share-key connector") {
+		t.Fatalf("A's reply turn on its share key = %v, %v", out, err)
+	}
+
+	// B posts and the agent answers. A is in a held read from before the
+	// post, and it is the post that ends it, not the end of the hold.
 	const question = "how many of us are here?"
 	const hold = time.Duration(stageEventsWaitMaxS * float64(time.Second))
 	holding, held := make(chan struct{}), make(chan error, 1)
 	var woken time.Time
 	go func() {
-		err := b.heldPage(50, sync.OnceFunc(func() { close(holding) }))
+		err := a.heldPage(50, sync.OnceFunc(func() { close(holding) }))
 		if woken = time.Now(); err == nil {
-			err = b.follow(50, func(v *roomView) []string {
-				missing := lacksLines(fromA + ": " + question)(v)
+			err = a.follow(50, func(v *roomView) []string {
+				missing := lacksLines(fromB + ": " + question)(v)
 				if !slices.ContainsFunc(v.transcript(), func(line string) bool { return answers(line, question) }) {
 					missing = append(missing, answerTo(question))
 				}
@@ -787,26 +803,26 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	select {
 	case <-holding:
 	case err := <-held:
-		t.Fatalf("B's read ended before anything was posted: %v", err)
+		t.Fatalf("A's read ended before anything was posted: %v", err)
 	}
 	posting := time.Now()
-	asked, run, err := a.post(question, "reply")
+	asked, run, err := b.post(question, "reply")
 	if err != nil || run == "" {
 		t.Fatalf("post = %q %q %v", asked, run, err)
 	}
-	a.awaitDone(t, run)
+	b.awaitDone(t, run)
 	if err := <-held; err != nil {
 		t.Fatal(err)
 	}
 	if took := woken.Sub(posting); took > hold/2 {
-		t.Fatalf("B's held read ended %v after the post, so the post did not wake it (it holds for %v)", took, hold)
+		t.Fatalf("A's held read ended %v after the post, so the post did not wake it (it holds for %v)", took, hold)
 	}
-	said = append(said, fromA+": "+question, answerTo(question))
+	said = append(said, fromB+": "+question, answerTo(question))
 	for _, c := range []*roomClient{a, b} {
 		c.catchUp(t, 50) // done means that the answer is in the room
 		says(c.name, c.view, said)
 		if !c.view.has(asked) {
-			t.Errorf("%s has no line %s, which is A's post", c.name, asked)
+			t.Errorf("%s has no line %s, which is B's post", c.name, asked)
 		}
 	}
 	if t.Failed() {
@@ -889,9 +905,15 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	// A card keeps the name of whoever added it, whoever changes it. For B's
 	// that is its door, and the seat is in the card's origin.
 	byA, byB := map[string]any{"role": "claude-web"}, map[string]any{"role": "connector"}
+	// A's names the share-link door, the link's actor and the link's own id.
+	linkA, ok := k.s.shareLinks.Resolve(twoClientsKey)
+	if !ok {
+		t.Fatal("client A's key is not in the share-link store")
+	}
+	originA := map[string]any{"kind": "share-link", "label": "claude-web", "link": linkA.LinkID}
 	originB := map[string]any{"kind": "oauth-client", "client_id": stageOAuthDuetClient, "label": doorHost, "actor": "cog-duet", "principal": oauthActor}
 	edited := map[string]map[string]any{
-		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued", "author": "claude-web", "by": byA, "origin": nil},
+		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued", "author": "claude-web", "by": byA, "origin": originA},
 		b.name: {"section": "tasks", "text": "card of client B", "state": "done", "author": "connector", "by": byB, "origin": originB},
 	}
 	boardShows("after the edits", edited)
@@ -966,8 +988,11 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	if brief := a.must(t, "read_work_brief", map[string]any{"run_id": taskRun}); !strings.HasPrefix(brief["content"].(string), "count the lines\n") || brief["report_at"] == nil {
 		t.Errorf("A reads the run's brief as %v", brief)
 	}
-	if out, err := a.try("stop_work", map[string]any{"run_id": taskRun}); err != nil || out["error"] == nil {
+	if out, err := a.try("stop_work", map[string]any{"run_id": taskRun}); err == nil || !strings.Contains(err.Error(), "not available on a share-key connector") {
 		t.Errorf("A stopped B's run: %v, %v", out, err)
+	}
+	if out, err := a.try("delegate_task", map[string]any{"task": "count the lines again"}); err == nil || !strings.Contains(err.Error(), "not available on a share-key connector") {
+		t.Errorf("A started a worker on its share key: %v, %v", out, err)
 	}
 
 	// Both post at once, while both follow in small pages.

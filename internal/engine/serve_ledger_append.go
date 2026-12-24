@@ -73,6 +73,8 @@ var (
 
 // LedgerAppendRequest is the POST /v1/ledger/append body.
 type LedgerAppendRequest struct {
+	Stream      string                 `json:"stream,omitempty"`       // the caller's own named log (serve_ledger_stream.go); excludes bucket
+	EntryID     string                 `json:"entry_id,omitempty"`     // the entry's id at its source; required with stream
 	Bucket      string                 `json:"bucket,omitempty"`       // destination bucket; default DefaultLedgerAppendBucket
 	SourceURI   string                 `json:"source_uri,omitempty"`   // where the content came from
 	RoomID      string                 `json:"room_id,omitempty"`      // room the content belongs to
@@ -84,6 +86,9 @@ type LedgerAppendRequest struct {
 
 // LedgerAppendResult is the POST response: the identifier for read-back.
 type LedgerAppendResult struct {
+	Stream      string `json:"stream,omitempty"`
+	EntryID     string `json:"entry_id,omitempty"`
+	Duplicate   bool   `json:"duplicate,omitempty"` // the stream already held this entry; nothing was written
 	Bucket      string `json:"bucket"`
 	EventHash   string `json:"event_hash"` // the id: metadata.hash of the appended event
 	Seq         int64  `json:"seq"`
@@ -148,11 +153,39 @@ func AppendLedgerEnvelope(workspaceRoot string, req LedgerAppendRequest) (*Ledge
 	if err != nil {
 		return nil, err
 	}
-	if req.Content == nil && req.ContentHash == "" {
-		return nil, fmt.Errorf("%w: content or content_hash is required", ErrLedgerAppendInvalid)
+	if req.EntryID != "" {
+		return nil, fmt.Errorf("%w: entry_id needs a stream", ErrLedgerAppendInvalid)
 	}
 	if req.SourceURI == "" && req.RoomID == "" {
 		return nil, fmt.Errorf("%w: source_uri or room_id is required", ErrLedgerAppendInvalid)
+	}
+	data, err := ledgerAppendData(req)
+	if err != nil {
+		return nil, err
+	}
+	data["bucket"] = bucket
+	env := &EventEnvelope{
+		HashedPayload: EventPayload{
+			Type:      LedgerAppendEventType,
+			Timestamp: nowISO(),
+			SessionID: bucket,
+			Data:      data,
+		},
+		Metadata: EventMetadata{Source: "ledger-append"},
+	}
+	if err := AppendEvent(workspaceRoot, bucket, env); err != nil {
+		return nil, fmt.Errorf("ledger append: %w", err)
+	}
+	return &LedgerAppendResult{
+		Bucket: bucket, EventHash: env.Metadata.Hash, Seq: env.Metadata.Seq, ContentHash: dataString(data, "content_hash"),
+	}, nil
+}
+
+// ledgerAppendData validates req's content fields and renders them as event
+// data, without the fields that say where the event goes.
+func ledgerAppendData(req LedgerAppendRequest) (map[string]interface{}, error) {
+	if req.Content == nil && req.ContentHash == "" {
+		return nil, fmt.Errorf("%w: content or content_hash is required", ErrLedgerAppendInvalid)
 	}
 	contentHash := strings.TrimPrefix(req.ContentHash, "sha256:")
 	if req.Content != nil {
@@ -173,7 +206,6 @@ func AppendLedgerEnvelope(workspaceRoot string, req LedgerAppendRequest) (*Ledge
 	}
 
 	data := map[string]interface{}{
-		"bucket":       bucket,
 		"content_hash": contentHash,
 		"observed_at":  observed,
 	}
@@ -189,21 +221,7 @@ func AppendLedgerEnvelope(workspaceRoot string, req LedgerAppendRequest) (*Ledge
 	if len(req.Metadata) > 0 {
 		data["metadata"] = req.Metadata
 	}
-	env := &EventEnvelope{
-		HashedPayload: EventPayload{
-			Type:      LedgerAppendEventType,
-			Timestamp: nowISO(),
-			SessionID: bucket,
-			Data:      data,
-		},
-		Metadata: EventMetadata{Source: "ledger-append"},
-	}
-	if err := AppendEvent(workspaceRoot, bucket, env); err != nil {
-		return nil, fmt.Errorf("ledger append: %w", err)
-	}
-	return &LedgerAppendResult{
-		Bucket: bucket, EventHash: env.Metadata.Hash, Seq: env.Metadata.Seq, ContentHash: contentHash,
-	}, nil
+	return data, nil
 }
 
 // ReadLedgerEntry finds the event with metadata.hash == eventHash in bucket
@@ -278,7 +296,8 @@ func verifyLedgerEntry(bucket string, env *EventEnvelope, hashAlg string) *Ledge
 
 // handleLedgerAppend serves POST /v1/ledger/append.
 //
-//	200 → LedgerAppendResult   400 → invalid   413 → too large   500 → append failure
+//	200 → LedgerAppendResult   400 → invalid   409 → entry_id holds other content
+//	413 → too large            500 → append failure
 func (s *Server) handleLedgerAppend(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	var req LedgerAppendRequest
@@ -292,8 +311,18 @@ func (s *Server) handleLedgerAppend(w http.ResponseWriter, r *http.Request) {
 		writeLedgerError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
-	res, err := AppendLedgerEnvelope(s.cfg.WorkspaceRoot, req)
+	var res *LedgerAppendResult
+	var err error
+	if req.Stream != "" {
+		res, err = s.ledgerStreams.append(s.cfg.WorkspaceRoot, ledgerStreamWriterFrom(r), req)
+	} else {
+		res, err = AppendLedgerEnvelope(s.cfg.WorkspaceRoot, req)
+	}
 	if err != nil {
+		if errors.Is(err, ErrLedgerEntryConflict) {
+			writeLedgerError(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, ErrLedgerAppendInvalid) {
 			writeLedgerError(w, http.StatusBadRequest, err.Error())
 			return

@@ -75,6 +75,10 @@ type MCPServer struct {
 	// provider is not an authorization decision.
 	stageIRC *stageIRC
 
+	// ledgerStreams is the Server's store, shared so the HTTP routes and the
+	// connector tools append under one lock (serve_mcp.go).
+	ledgerStreams *ledgerStreamStore
+
 	// Session management backends (see SetSessionsBackend). Optional —
 	// NewMCPServer without a live HTTP server skips wiring and the
 	// session tools return a graceful "not configured" error.
@@ -238,6 +242,7 @@ func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Pro
 		deferredHandlers: make(map[string]deferredToolHandler),
 		dispatchJobs:     NewDispatchJobRegistry(),
 		scopes:           newMCPToolScopes(),
+		ledgerStreams:    &ledgerStreamStore{},
 	}
 
 	m.registerTools()

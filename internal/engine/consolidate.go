@@ -139,7 +139,9 @@ func readLedgerEvents(workspaceRoot string) ([]consolidationEvent, map[consolida
 	var events []consolidationEvent
 	summaries := make(map[consolidationGroupKey]time.Time)
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		// A log stream is its writer's own log, not a session to summarise
+		// into shared memory.
+		if !entry.IsDir() || isLedgerStreamBucket(entry.Name()) {
 			continue
 		}
 

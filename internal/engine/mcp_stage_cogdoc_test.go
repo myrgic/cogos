@@ -72,6 +72,30 @@ func TestStageReadCogdocReadOnlyContract(t *testing.T) {
 	}
 }
 
+// A heading with an explicit anchor is found by its title, by its anchor and
+// by both together; the section still ends at the next heading of its level.
+func TestStageReadCogdocSectionAnchor(t *testing.T) {
+	_, root := newToolSetTestServer(t)
+	writeTestFile(t, filepath.Join(root, ".cog", "mem", "anchored.md"),
+		"# Doc\n## Disposition policy {#disposition}\nkept\n### Classes {#disposition-classes}\nfour\n## Plain {braces}\nother\n")
+	for _, tc := range []struct{ section, want string }{
+		{"disposition", "## Disposition policy {#disposition}\nkept\n### Classes {#disposition-classes}\nfour"},
+		{"Disposition policy", "## Disposition policy {#disposition}\nkept\n### Classes {#disposition-classes}\nfour"},
+		{"disposition-policy-disposition", "## Disposition policy {#disposition}\nkept\n### Classes {#disposition-classes}\nfour"},
+		{"disposition-classes", "### Classes {#disposition-classes}\nfour"},
+		{"Plain", ""},
+		{"Plain braces", "## Plain {braces}\nother\n"},
+	} {
+		got := readCogdocAs(t, root, "anchored.md", tc.section, true)
+		if got.Content != tc.want || (tc.want == "") != (got.Error != "") {
+			t.Errorf("section %q = %+v, want %q", tc.section, got, tc.want)
+		}
+	}
+	if got := readCogdocAs(t, root, "anchored.md#disposition", "", true); !strings.Contains(got.Content, "kept") {
+		t.Errorf("#disposition = %+v", got)
+	}
+}
+
 // indexStageCogdocs writes files (workspace-relative) and builds the real
 // index over them, with architecture/ declared as an extra root and
 // .cog/workers/ excluded.

@@ -1612,6 +1612,16 @@
       "raw": "bucket"
     },
     {
+      "file": "internal/engine/serve_ledger_stream.go",
+      "primitive": "os.OpenFile",
+      "func": "syncLedgerBucket",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:ledgerStreamBucket\u003e/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "ledgerBucketFile(workspaceRoot, bucket)"
+    },
+    {
       "file": "internal/engine/serve_oauth_store.go",
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*OAuthStore).appendLocked",
@@ -3043,8 +3053,8 @@
     }
   ],
   "summary": {
-    "total": 304,
-    "cog": 126,
+    "total": 305,
+    "cog": 127,
     "home": 2,
     "elsewhere": 12,
     "unanchored": 115,
@@ -3056,7 +3066,7 @@
       "os.CreateTemp": 14,
       "os.MkdirAll": 94,
       "os.MkdirTemp": 4,
-      "os.OpenFile": 37,
+      "os.OpenFile": 38,
       "os.Rename": 46,
       "os.Symlink": 1,
       "os.WriteFile": 72,

@@ -184,6 +184,7 @@ type Server struct {
 	// responses is the /v1/responses conversation index over the
 	// content-addressed log (serve_responses_store.go), built on first use.
 	responses     *responseLog
+	ledgerStreams ledgerStreamStore
 	responsesOnce sync.Once
 
 	// oauth is the ledger-backed OAuth grant/token store (serve_oauth_store.go),
@@ -238,6 +239,12 @@ type Server struct {
 	// bootstrap-exempt path of the write-route grant-auth gate (see
 	// serve_grant_auth.go). Always non-nil after NewServer.
 	grantMintLimiter *grantMintLimiter
+
+	// hookAttention and hookBusSends bound the hook grant's POST
+	// /v1/attention signals and POST /v1/bus/send lines, each in its own
+	// bucket (serve_hook_scope.go). The zero values are ready.
+	hookAttention hookRateLimiter
+	hookBusSends  hookRateLimiter
 
 	// mod3Client is the HTTP client used to forward channel-session calls
 	// to mod3. Nil in production (falls back to the package-level
@@ -457,6 +464,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.route(mux, "GET /v1/ledger", s.handleLedger)
 	s.route(mux, "POST /v1/ledger/append", s.handleLedgerAppend)
 	s.route(mux, "GET /v1/ledger/entry", s.handleLedgerEntry)
+	s.route(mux, "GET /v1/ledger/entries", s.handleLedgerEntries)
 	s.route(mux, "GET /v1/traces", s.handleTraces)
 	s.route(mux, "GET /v1/lightcone", s.handleLightCone)
 	s.route(mux, "POST /v1/context/foveated", s.handleFoveatedContext)
@@ -3060,6 +3068,7 @@ func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
 		SessionID:      q.Get("session_id"),
 		EventType:      q.Get("event_type"),
 		SinceTimestamp: q.Get("since_timestamp"),
+		StreamContent:  true, // the route takes ScopeLedgerRead
 	}
 	if v := q.Get("after_seq"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)

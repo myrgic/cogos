@@ -24,9 +24,10 @@
 // principal) is the owner person, and which the door marked as
 // owner-attributed (Who empty, not Legacy, not a guest). Dot, Duet and Codex
 // act for the owner too, but they are model seats and see no approval. The
-// legacy claude-web attribution (the key door and the claude.ai client)
-// carries Who "claude-web", the kernel's mark of a non-owner principal whose
-// lines are relayed text, so it sees none either; nor does a guest, an
+// legacy claude-web attribution (the claude.ai client) carries Who
+// "claude-web", the kernel's mark of a non-owner principal whose lines are
+// relayed text, so it sees none either; a key-door caller carries its link's
+// actor as Who (stage_key_scope.go) and sees none; nor does a guest, an
 // unattributed caller, or a client the door did not register. A caller that
 // may not see approvals is answered exactly as a caller with nothing pending.
 //

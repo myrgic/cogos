@@ -320,6 +320,14 @@ func (s *Server) startStageUIListener(name string) error {
 	}
 
 	c := e.StageUI
+	if stageConnectorActorIsOwner(c.ConnectorActor) {
+		// A share key never acts as the owner. The entry still serves its
+		// other routes; its key door (native and edge) admits no key.
+		slog.Error("stage-ui: listener's key door admits no key: connector_actor names the owner, and a share key never acts as the owner",
+			"listener", name)
+		c.ConnectorActor = ""
+		c.connectorActorRefused = true
+	}
 	c.shareLinks = func() *ShareLinkStore { return s.shareLinks }
 	c.grants = func() *IdentityGrantRegistry { return s.identityGrants }
 	c.oauthPublic = s.oauthPublicHandler
