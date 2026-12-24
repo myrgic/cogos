@@ -80,8 +80,9 @@ name: PR Review Gate
 # file on the default branch's ref, so the environment DOES release the
 # token to it. The default-branch guard step is the correctness barrier
 # (the token is held by the environment's branch policy plus the job
-# handling PR content as data only): every step after it requires into_default == 'true' (the trust check pins this,
-# R18), and the guard posts its one-time comment on such a PR.
+# handling PR content as data only): every step after it requires
+# into_default == 'true' (the trust check pins this, R18), and the guard
+# posts its one-time comment on such a PR.
 #
 # The reviewer CLI (pinned to 2.1.355; the isolation depends on what these
 # flags mean in that version) runs from a directory outside the PR tree with

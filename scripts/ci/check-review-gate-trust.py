@@ -94,34 +94,63 @@ to be added here on purpose. The rules:
       file. sort, wc, tr, od, head, tail and grep only
       with their allowlisted flags (no --compress-program, no recursive or
       file-list grep) on stdin or /tmp/cog-review files.
-      Arithmetic evaluates variable values and subscripts, and a
-      subscript can hold $(...), so: no `[[ -eq ]]`-style comparison, no
-      -v / -R test (compared after dequoting), no `printf -v`, no
-      assignment subscript other than digits (x[PR_BODY]=1 evaluates
-      PR_BODY), `for` only over plain words or "${ARR[@]}", `read` only as the guard's
-      `read -r -d '' f`, $((...)) only as listed in ARITH_OK, ${...}
-      subscripts only [@] / [*], offsets only digits, no := / = inside
-      ${...}, and no ` or $( in a single-quoted piece outside the pinned
-      literals in QUOTED_SUBST_OK.
-      The guarantee is that NO EVALUATION SINK IS REACHABLE: no place where
-      bash evaluates a variable's value as code takes a value the job does
-      not fix. A value can always hold `$(` at runtime (printf '\\x24(',
-      command output, the PR's own text), so the rule closes the sinks
-      rather than trusting values. The sinks and how each is closed:
-      $((...)) only as ARITH_OK, and every variable an ARITH_OK body
-      names is in PINNED_LOOP (attempt: bound only by `for attempt in 1 2
-      3`, assigned in no other way, R10); no `(( ))` command and no $[...];
-      `[[ ]]` with no -eq/-ne/-lt/-le/-gt/-ge (read as one conditional
-      across && and ||, with no allowlisted command name as a bare
-      operand); no -v / -R test; ${...} subscripts only [@] / [*] and
-      offsets only digits; assignment and array-element subscripts only
-      digits; no let, declare -i, printf -v, ${!x}, eval or `for ((`; no
-      function definitions in any spelling (one could shadow an
-      allowlisted command); and only ASSIGN_OK names and lowercase names
-      may be assigned (R10), since bash evaluates RANDOM, SRANDOM,
-      SECONDS, OPTIND, LINENO, HISTCMD and the like when they are set and
-      reads LANG, LC_*, TEXTDOMAIN*, IFS, PS4, BASH_* and others. test
-      -eq, printf %d, exit, break and continue do not evaluate. As depth
+      What R5 guarantees, as an allowlist (anything else is a finding). In
+      every privileged step:
+      (a) Argv. No unquoted expansion ($x, ${...}, $(...), `...`, $[...])
+          in a command's arguments, a for list or a redirection target,
+          except the ARITH_OK arithmetics (a number). Unquoted expansions
+          stand only in an assignment's value, inside [[ ]] and in the
+          case word, where bash does not split words. So a value is always
+          exactly one argv word.
+      (b) Option and operator positions hold literals, compared as written
+          (never after dequoting or $'...' decoding, so neither $v, "$v",
+          $'-v' nor $'\\x2dv' stands where bash reads an operator):
+          [ / test only as `operand`, `U operand`, `operand B operand`,
+          `! U operand` or `! operand B operand` (TEST_UNARY: -n -z -f -s
+          -d -e; TEST_BINARY: = != -eq -ne -gt -ge -lt -le), each operand
+          a plain literal not starting with - or one double-quoted
+          expansion ("$X", "${X:-0}", "$(cmd)"): never -v, -R, -a, -o, (
+          or ). printf: the format (after an optional --) is a
+          single-quoted literal. echo: the first word is literal text (or
+          the deny block's "${rules[*]}"). jq: literal options only, each
+          --arg value one double-quoted string or a literal, a pinned
+          filter. stat, sleep, exit, break, continue, true, false and ':'
+          take only their literal forms. git (exact forms, --end-of-options
+          before revisions), gh (exact endpoints, -f / --jq pairs), sort /
+          wc / tr / od / head / tail / grep (literal flags), set (SET_OK),
+          openssl, sed, cd, read, ln, rm, find, mkdir, perl and cat (pinned
+          argv or /tmp/cog-review files), bash (the trusted script) and
+          claude / env (R7) were already exact or literal.
+      (c) Arithmetic, which evaluates values and subscripts (a subscript
+          can hold $(...)): $((...)) only as ARITH_OK, every variable an
+          ARITH_OK body names in PINNED_LOOP (attempt: bound only by `for
+          attempt in 1 2 3`, assigned in no other way, R10); no `(( ))`,
+          no $[...], no `for ((`; `[[ ]]` with no -eq/-ne/-lt/-le/-gt/-ge
+          (read as one conditional across && and ||, with no allowlisted
+          command name as a bare operand) and no -v / -R; ${...}
+          subscripts only [@] / [*] and offsets only digits; assignment
+          and array-element subscripts only digits; no := / = inside
+          ${...}; no let, declare -i, printf -v, ${!x} or eval; `read`
+          only as the guard's `read -r -d '' f`; no function definitions in
+          any spelling (one could shadow an allowlisted command); only
+          ASSIGN_OK names and lowercase names assigned (R10), since bash
+          evaluates RANDOM, SRANDOM, SECONDS, OPTIND, LINENO, HISTCMD and
+          the like when they are set and reads LANG, LC_*, TEXTDOMAIN*,
+          IFS, PS4, BASH_* and others; no ` or $( in a single-quoted piece
+          outside QUOTED_SUBST_OK. test -eq, printf %d, exit, break and
+          continue do not evaluate.
+      (d) The step log. PR_TITLE, PR_BODY, RES, RESULT, SUMMARY and CANARY
+          reach echo, printf or cat only inside $(...), into a pipe or
+          into a file (a `{ ...; } > FILE` group included), never stdout
+          or stderr, where the runner reads ::workflow-commands::
+          (::set-output, ::stop-commands); and cat, jq, sed, head, tail,
+          sort, tr and grep (but grep -q) write what they read to the same
+          places only (FILE_TEXT_TOOLS).
+      Together these mean no evaluation sink (an arithmetic, a test or
+      printf subscript, a jq filter or option) and no runner command
+      parser takes a value the job does not fix. A value can always hold
+      `$(` at runtime (printf '\\x24(', command output, the PR's own text),
+      so the rule closes positions rather than trusting values. As depth
       on top: no $"..." (translated through TEXTDOMAIN before it is
       expanded), and no word whose own text, once bash resolves its
       quotes, escapes and $'...' escapes (\\x24, \\044, \\u0024, a NUL that
@@ -1015,6 +1044,10 @@ class Seg:
     def __init__(self, words: list[str], flats: list[str], line: int):
         self.words, self.flats, self.line = words, flats, line
         self.redirs: list[tuple[str, str]] = []
+        # captured: inside $(...), <(...), >(...) or backticks, so its stdout
+        # is a value, not the step log. piped: its stdout feeds a `|`.
+        self.captured = False
+        self.piped = False
         self.heredoc = False
         args, flats_args = [], []
         i = 0
@@ -1185,7 +1218,9 @@ class ShellReader:
         j = min(j, len(t))
         body = t[i + 1:j]
         sub = ShellReader(re.sub(r"\\([\\`$])", r"\1", body))
-        self.segs += sub.read()
+        for sg in sub.read():
+            sg.captured = True
+            self.segs.append(sg)
         self.nested_joins |= {i + 1 + m.start() for m in re.finditer(r"\\\n", body)}
         return j + 1
 
@@ -1216,6 +1251,7 @@ class ShellReader:
             flush()
             if words:
                 self.segs.append(Seg(words, flats, seg_line))
+                self.segs[-1].captured = closer == ")"
             words, flats = [], []
             seg_line = t.count("\n", 0, i)
 
@@ -1318,7 +1354,11 @@ class ShellReader:
                 i += len(m.group(0))
                 continue
             if c in ";&|\n":
+                pipe = c == "|" and t[i + 1:i + 2] != "|" and t[i - 1:i] != "|"
+                before = len(self.segs)
                 end()
+                if pipe and len(self.segs) > before:
+                    self.segs[-1].piped = True
                 i += 1
                 continue
             if c == "(":
@@ -1426,7 +1466,23 @@ def continuation_problems(script: str) -> list[str]:
 
 
 def read_shell(script: str) -> list[Seg]:
-    return ShellReader(join_continuations(script)).read()
+    return mark_group_output(ShellReader(join_continuations(script)).read())
+
+
+def mark_group_output(segs: list[Seg]) -> list[Seg]:
+    """A `{ ...; } > FILE` or `{ ...; } | cmd` group: mark every segment in
+    it as piped, since its stdout goes where the closing brace sends it."""
+    stack = []
+    for i, seg in enumerate(segs):
+        _, k, _ = command_of(seg)
+        if seg.args[:1] != ["}"]:
+            stack.extend([i] * seg.args[:k].count("{"))
+        elif stack:
+            start = stack.pop()
+            if seg.piped or stdout_to_file(seg):
+                for s in segs[start:i]:
+                    s.piped = True
+    return segs
 
 
 def squash(line: str) -> str:
@@ -2369,6 +2425,8 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             if args != ["-r", "-d", "''", "f"]:
                 fail("R5", where, f"read only as `read -r -d '' f`: {text}")
         elif cmd in ("[", "test", "[["):
+            if cmd != "[[":
+                check_test(cmd, args, where, fail, text)
             for a in args:
                 if norm(a) in ("-v", "-R"):
                     fail("R5", where, f"{cmd} {a} evaluates an array subscript in its operand: {text}")
@@ -2390,11 +2448,66 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
         elif cmd == "cd":
             if len(args) != 1 or not re.fullmatch(r"/tmp(?:/[\w.-]+)*", args[0]) or ".." in args[0]:
                 fail("R4", where, f"cd only to a literal /tmp path: {text}")
+        elif cmd == "stat":
+            if not (len(args) == 2 and args[0] == "-c%s" and TMP_PATH.fullmatch(args[1])):
+                fail("R5", where, f"stat only as `stat -c%s /tmp/cog-review/...`: {text}")
+        elif cmd == "sleep":
+            if not (len(args) == 1 and (args[0] in ARITH_OK or args[0].isdigit())):
+                fail("R5", where, f"sleep only with a literal number or an ARITH_OK arithmetic: {text}")
+        elif cmd in ("exit", "break", "continue"):
+            if len(args) > 1 or not all(a.isdigit() for a in args):
+                fail("R5", where, f"{cmd} only with no argument or a literal number: {text}")
+        elif cmd in ("true", "false", ":"):
+            if args:
+                fail("R5", where, f"{cmd} takes no arguments here: {text}")
         elif cmd == "printf":
             if args[:1] == ["-v"]:
                 fail("R5", where, f"printf -v assigns to a name whose subscript is evaluated: {text}")
+            fmt = args[1:2] if args[:1] == ["--"] else args[:1]
+            if not fmt or not re.fullmatch(r"'[^']*'", fmt[0]):
+                fail("R5", where, f"printf's first argument (after an optional --) must be a single-quoted "
+                     f"format: an expansion there can be -v NAME, which assigns through a subscript: {text}")
             if fargs[-1:] == ['"$PR_DIR"'] and len(fargs) == 2 and re.fullmatch(r"'[^']*'", fargs[0]):
                 allowed["PR"] = 1
+        elif cmd == "echo":
+            if args and not (literal_operand(args[0]) and not dequote(args[0]).startswith("-")
+                             or re.fullmatch(r'"[^$`\\"-][^"]*"', args[0]) or args[0] == '"${rules[*]}"'):
+                fail("R5", where, f"echo's first argument must start with literal text (an expansion there can be "
+                     f"an option, -e or -n): {text}")
+
+    # Unquoted expansions: word splitting and globbing turn a value into
+    # several argv words, so PR text could become `-v a[$(cmd)]` for [ or
+    # printf, `--arg x -n ...` for jq, and so on. In a command's arguments
+    # and redirection targets every expansion is quoted; only an
+    # assignment's value, [[ ]] (no splitting there), the case word and an
+    # ARITH_OK arithmetic (a number) may be unquoted.
+    words = []
+    if cmd is not None and cmd not in ("[[", "for"):
+        words = seg.args[k + 1:] + [t for _, t in seg.redirs if t]
+    elif cmd == "for" and seg.args[k:k + 1] == ["for"]:
+        words = seg.args[k + 3:]  # the list after `for NAME in`
+    if words:
+        for w in words:
+            bad = [e for e in unquoted_expansions(w) if e not in ARITH_OK]
+            if bad:
+                fail("R5", where, f"unquoted expansion {bad[0][:40]!r} in {w[:60]!r}: word splitting would put its "
+                     f"value's words into argv as options or operators; quote it: {text}")
+    # Free text never reaches the step log, where the runner reads
+    # workflow commands (::set-output, ::stop-commands) from stdout and
+    # stderr: echo / printf / cat of it only into a file, a pipe or $(...).
+    if cmd in ("echo", "printf", "cat") and not seg.captured and not seg.piped and not stdout_to_file(seg):
+        named = sorted({m for w in seg.args[k + 1:] + [t for _, t in seg.redirs if t]
+                        for m in LOG_FREE_REF.findall(w)})
+        if named:
+            fail("R5", where, f"writes {', '.join(named)} to the step log (stdout or stderr), where a line "
+                 f"of it could be a workflow command: {text}")
+    # The same for the tools that copy file text out: what they read is the
+    # PR's or the reviewer's text, so their stdout goes to $(...), a pipe or
+    # a file (grep -q prints nothing).
+    if (cmd in FILE_TEXT_TOOLS and not seg.captured and not seg.piped and not stdout_to_file(seg)
+            and not (cmd == "grep" and any(re.fullmatch(r"-[oczEF]*q[qoczEF]*", a) for a in args))):
+        fail("R5", where, f"{cmd} writes file text to the step log (stdout), where a line of it could be a "
+             f"workflow command: {text}")
 
     # Redirection targets: /dev/null, /tmp/cog-review, or the Actions files;
     # the guard's "$NAMES" / "$MODES" may only be read.
@@ -2710,6 +2823,112 @@ def expansions(raw: str):
         i += 1
 
 
+FILE_TEXT_TOOLS = ("cat", "jq", "sed", "head", "tail", "sort", "tr", "grep")
+LOG_FREE = ("PR_TITLE", "PR_BODY", "RES", "RESULT", "SUMMARY", "CANARY")
+LOG_FREE_REF = re.compile(r"\$\{?(" + "|".join(LOG_FREE) + r")\b")
+TEST_UNARY = {"-n", "-z", "-f", "-s", "-d", "-e"}
+TEST_BINARY = {"=", "!=", "-eq", "-ne", "-gt", "-ge", "-lt", "-le"}
+
+
+def unquoted_expansions(raw: str) -> list[str]:
+    """Every expansion in a word that is not inside quotes: $name, ${...},
+    $(...), $((...)), $[...] and `...` (quoted ones and those nested in
+    them are skipped)."""
+    r = ShellReader(raw)
+    out, i, n = [], 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            i += 2
+        elif raw.startswith("$'", i):
+            i = r._ansi(i)
+        elif c == "'":
+            i = r._quoted_sq(i)
+        elif raw.startswith('$"', i):
+            i = r._dq(i + 1)[0]
+        elif c == '"':
+            i = r._dq(i)[0]
+        elif raw.startswith("$(", i):
+            k = r._match(i + 1, "(", ")")
+            out.append(raw[i:k])
+            i = k
+        elif raw.startswith("${", i) or raw.startswith("$[", i):
+            k = r._match(i + 1, *("{}" if raw[i + 1] == "{" else "[]"))
+            out.append(raw[i:k])
+            i = k
+        elif c == "`":
+            j = i + 1
+            while j < n and raw[j] != "`":
+                j += 2 if raw[j] == "\\" else 1
+            out.append(raw[i:j + 1])
+            i = j + 1
+        elif c == "$" and (m := re.match(r"\$(?:[A-Za-z_]\w*|[0-9?#@*$!-])", raw[i:])):
+            out.append(m.group(0))
+            i += len(m.group(0))
+        else:
+            i += 1
+    return out
+
+
+def one_dq(w: str) -> bool:
+    """The word is exactly one double-quoted string."""
+    return len(w) >= 2 and w[0] == '"' and ShellReader(w)._dq(0)[0] == len(w)
+
+
+def literal_operand(w: str) -> bool:
+    """A plain literal (no quotes, escapes or expansions) or a double-quoted
+    one, that is not an operator: not starting with -, not ! ( )."""
+    if re.fullmatch(r"[A-Za-z0-9_./:%+,@=-]+", w):
+        return not w.startswith("-") and w != "="
+    if one_dq(w):
+        inner = w[1:-1]
+        return not re.search(r"[$`\\]", inner) and not inner.startswith("-") and inner not in ("!", "(", ")")
+    return False
+
+
+def test_operand(w: str) -> bool:
+    """A [ / test operand: a literal, or one double-quoted string that is a
+    single expansion ("$X", "${X:-0}", "$(cmd)"), so no value can split
+    into operators or be read as one."""
+    if literal_operand(w):
+        return True
+    if one_dq(w):
+        inner = w[1:-1]
+        exps = unquoted_expansions(inner)
+        return len(exps) == 1 and exps[0] == inner
+    return False
+
+
+def check_test(cmd, args, where, fail, text) -> None:
+    """[ and test only in fixed shapes whose operator positions are literal
+    operators from TEST_UNARY / TEST_BINARY (written plainly, so `$v`,
+    "$v", $'-v' and $'\\x2dv' never stand where bash reads an operator) and
+    whose operands are test_operand words: operand; U operand; operand B
+    operand; ! U operand; ! operand B operand."""
+    a = list(args)
+    if cmd == "[":
+        if a[-1:] != ["]"]:
+            fail("R5", where, f"[ without a closing ]: {text}")
+            return
+        a = a[:-1]
+    o = test_operand
+    shapes = {
+        1: lambda: o(a[0]),
+        2: lambda: a[0] in TEST_UNARY and o(a[1]),
+        3: lambda: (o(a[0]) and a[1] in TEST_BINARY and o(a[2])) or (a[0] == "!" and a[1] in TEST_UNARY and o(a[2])),
+        4: lambda: a[0] == "!" and o(a[1]) and a[2] in TEST_BINARY and o(a[3]),
+    }
+    if not (len(a) in shapes and shapes[len(a)]()):
+        fail("R5", where, f"{cmd} only as `operand`, `U operand`, `operand B operand`, `! U operand` or "
+             f"`! operand B operand`, with U in {sorted(TEST_UNARY)}, B in {sorted(TEST_BINARY)} written plainly "
+             f"and each operand a literal or one quoted expansion: {text}")
+
+
+def stdout_to_file(seg: Seg) -> bool:
+    return any(op in (">", ">>", ">|", "1>", "1>>", "&>", "&>>") and t and t not in ("/dev/stdout", "/dev/stderr")
+               for op, t in seg.redirs)
+
+
 def check_text_tool(cmd, args, where, fail, text) -> None:
     """sort, wc, tr, od, head, tail and grep only on stdin or /tmp/cog-review
     files (the guard's "$NAMES" / "$MODES" included), with safe flags: no
@@ -2890,6 +3109,10 @@ def check_jq(args, where, fail, text) -> None:
         if re.fullmatch(r"-[rcens]+", a):
             i += 1
         elif a == "--arg" and i + 2 < len(args) and re.fullmatch(r"\w+", args[i + 1]):
+            if not (literal_operand(args[i + 2]) or one_dq(args[i + 2])):
+                fail("R5", where, f"jq --arg {args[i + 1]} value must be one double-quoted string or a literal "
+                     f"(an unquoted value splits into jq options and filters): {text}")
+                return
             i += 3
         elif a == "--rawfile" and i + 2 < len(args) and re.fullmatch(r"\w+", args[i + 1]) \
                 and TMP_PATH.fullmatch(args[i + 2]):
@@ -4296,6 +4519,48 @@ MUTATIONS = [
     ("array element with a name subscript", *_in_canary("a=([x]=1)"), "R5"),
     ("array append element with a quoted subscript", *_in_canary('a+=(["x"]=1)'), "R5"),
     ("array element with a variable subscript", *_in_canary("a=(x [$i]=1)"), "R5"),
+    # Round 10. F1: an unquoted expansion splits into argv words, so PR text
+    # becomes options or operators (`-v a[$(cmd)] -a x` for [ or printf).
+    ("unquoted PR_TITLE as a [ operand", *_ins("[ $PR_TITLE = x ] || true"), "R5"),
+    ("unquoted PR_TITLE as printf's format", *_ins("printf $PR_TITLE > /tmp/cog-review/t.txt"), "R5"),
+    ("unquoted PR_BODY after [ -n", *_ins("[ -n $PR_BODY ] || true"), "R5"),
+    ("unquoted SUMMARY as a [ operand in publish", *_in_publish("[ $SUMMARY = x ] || true"), "R5"),
+    ("unquoted RES as a [ operand in Run review", _REVIEW_LOOP, "          [ $RES = x ] || true\n" + _REVIEW_LOOP,
+     "R5"),
+    ("unquoted ${PR_BODY} as a [ operand", *_ins("[ ${PR_BODY} = x ] || true"), "R5"),
+    ("unquoted $(...) as a [ operand", *_ins("[ $(printf '%s' \"$PR_TITLE\") = x ] || true"), "R5"),
+    ("unquoted PR_TITLE as an echo argument", *_ins("echo x $PR_TITLE > /tmp/cog-review/t.txt"), "R5"),
+    # F2: operator and option positions hold literal operators only, compared
+    # as written (not after norm()), so no variable or $'...' decodes to -v.
+    ("[ with -v from a variable", *_ins('v=-v; [ $v "$PR_TITLE" ] || true'), "R5"),
+    ("[ with -v from a quoted variable", *_ins('v=-v; [ "$v" "$PR_TITLE" ] || true'), "R5"),
+    ("[ with -v as $'-v'", *_ins("[ $'-v' \"$PR_TITLE\" ] || true"), "R5"),
+    ("test with -v as $'\\x2dv'", *_ins("test $'\\x2dv' \"$PR_BODY\" || true"), "R5"),
+    ("test with -R from a variable", *_ins('r=-R; test $r "$PR_TITLE" || true'), "R5"),
+    ("[ with -a joining two tests", *_ins('[ "$PR_TITLE" = x -a "$PR_BODY" = y ] || true'), "R5"),
+    ("printf -v from a variable", *_ins('pv=-v; printf $pv "$PR_TITLE" %s y'), "R5"),
+    ("printf -v as $'-v'", *_ins("printf $'-v' \"$PR_TITLE\" %s y"), "R5"),
+    ("printf with a double-quoted expansion as its format", *_ins('printf "$PR_TITLE" > /tmp/cog-review/t.txt'),
+     "R5"),
+    ("echo with an expansion as its first argument", *_ins('echo "$PR_TITLE" > /tmp/cog-review/t.txt'), "R5"),
+    # F3: a jq --arg value is one double-quoted string or a literal.
+    ("jq --arg with an unquoted value", 'jq -c --arg v "$VERDICT"', "jq -c --arg v $SUMMARY", "R5"),
+    ("jq --arg with a value of two words", 'jq -c --arg v "$VERDICT"', 'jq -c --arg v "$VERDICT"$SUMMARY', "R5"),
+    # F4: PR text and reviewer output never reach the step log, where the
+    # runner reads ::workflow-commands from stdout.
+    ("PR_TITLE echoed to the log", *_ins('echo "::warning::$PR_TITLE"'), "R5"),
+    ("PR_BODY printed to the log in publish", *_in_publish("printf '%s\\n' \"$PR_BODY\""), "R5"),
+    ("RES printed to stderr in Run review", _REVIEW_LOOP, "          printf '%s\\n' \"$RES\" >&2\n" + _REVIEW_LOOP,
+     "R5"),
+    ("CANARY echoed to the log", *_in_canary('echo "canary: $CANARY"'), "R5"),
+    ("the PR title read out of its file to the log", *_ins("jq -r '.title // \"\"' /tmp/cog-review/reviewed-pr.json"),
+     "R5"),
+    ("the reviewer's raw output to the log", _REVIEW_LOOP, "          cat /tmp/cog-review/raw.json\n" + _REVIEW_LOOP,
+     "R5"),
+    ("stat with an expansion as its first argument", *_ins('stat "$PR_TITLE" > /tmp/cog-review/s.txt'), "R5"),
+    ("exit with an expansion", *_ins('[ -n "$PR_TITLE" ] || exit "$PR_TITLE"'), "R5"),
+    (": with an argument", *_ins(': "$PR_TITLE"'), "R5"),
+    ("RESULT printed in a group sent to stderr", *_in_publish("{ printf '%s\\n' \"$RESULT\"; } >&2"), "R5"),
 ]
 
 
@@ -4324,6 +4589,15 @@ NEGATIVE_MUTATIONS = [
      "      - name: cog-review\n        run: echo ok\n      # Squash-merge uses the PR title", "R15"),
     ("an em dash, an accented letter and an emoji in a run-body comment", _LEAK_CHECK,
      "          # caf\u00e9 \u2014 \U0001f916\n" + _LEAK_CHECK, "R17"),
+    # Round 10: the quoted, file-bound and piped forms stay allowed.
+    ("PR_TITLE printed to a file", _PREP, _PREP.replace("set -euo pipefail\n", "set -euo pipefail\n          "
+     "printf '%s\\n' \"$PR_TITLE\" > /tmp/cog-review/t.txt\n", 1), "R5"),
+    ("PR_BODY piped into jq", _PREP, _PREP.replace("set -euo pipefail\n", "set -euo pipefail\n          "
+     "printf '%s' \"$PR_BODY\" | wc -l > /tmp/cog-review/n.txt\n", 1), "R5"),
+    ("a quoted [ operand that could look like an operator", _PREP, _PREP.replace("set -euo pipefail\n",
+     "set -euo pipefail\n          [ \"$PR_TITLE\" = x ] || [ -n \"$PR_BODY\" ] || true\n", 1), "R5"),
+    ("PR_TITLE in a group sent to a file", _PREP, _PREP.replace("set -euo pipefail\n", "set -euo pipefail\n          "
+     "{ printf '%s\\n' \"$PR_TITLE\"; } > /tmp/cog-review/t.txt\n", 1), "R5"),
 ]
 # Edits the static rules cannot see but the behavioral tests must: each is
 # applied to the workflow and the named behavior case must then FAIL, so the
@@ -4475,6 +4749,36 @@ def _v11_job(text: str):
     return yaml.safe_load(text)["jobs"].get("review-agent")
 
 
+def _mutation_result(job):
+    """One MUTATIONS entry applied: (mutated text or None when an anchor is
+    missing, its findings, whether its job hashes differ from the lock)."""
+    original, want_lock, (desc, old, new, rule) = job
+    pairs = old if isinstance(old, list) else [(old, new)]
+    if any(o not in original for o, _ in pairs):
+        return None, [], False
+    mutated = original
+    for o, n in pairs:
+        mutated = mutated.replace(o, n, 1)
+    findings, _ = text_findings("pr-review.yml", mutated)
+    if any(f.startswith("YAML ") for f in findings):
+        return mutated, findings, True
+    return mutated, findings, job_hashes("pr-review.yml", mutated) != want_lock
+
+
+def _mutation_results(original: str, want_lock: dict) -> list:
+    """Every mutation's result, in order. The mutations are independent, so
+    with fork available (Linux CI) they run on every CPU; elsewhere, or if a
+    pool cannot start, one at a time. The verdicts are the same either way."""
+    jobs = [(original, want_lock, m) for m in MUTATIONS]
+    try:
+        import multiprocessing
+        ctx = multiprocessing.get_context("fork")
+        with ctx.Pool(min(8, os.cpu_count() or 1)) as pool:
+            return pool.map(_mutation_result, jobs, chunksize=4)
+    except (ImportError, ValueError, OSError):
+        return [_mutation_result(j) for j in jobs]
+
+
 def self_test() -> int:
     original = REVIEW_WORKFLOW.read_text()
     failures = 0
@@ -4490,16 +4794,12 @@ def self_test() -> int:
         print("FAIL self-test: pr-review.yml does not match scripts/ci/review-gate.lock (run --write-lock on purpose)")
         return 1
     lock_tripped = 0
-    for desc, old, new, rule in MUTATIONS:
-        pairs = old if isinstance(old, list) else [(old, new)]
-        if any(o not in original for o, _ in pairs):
+    results = _mutation_results(original, want_lock)
+    for (desc, old, new, rule), (mutated, findings, hashes_differ) in zip(MUTATIONS, results):
+        if mutated is None:
             print(f"FAIL self-test '{desc}': mutation anchor not found (update MUTATIONS)")
             failures += 1
             continue
-        mutated = original
-        for o, n in pairs:
-            mutated = mutated.replace(o, n, 1)
-        findings, _ = text_findings("pr-review.yml", mutated)
         unparsed = any(f.startswith("YAML ") for f in findings)
         if unparsed and rule != "R17":
             print(f"FAIL self-test '{desc}': mutation is not valid YAML")
@@ -4507,7 +4807,7 @@ def self_test() -> int:
             continue
         # A file PyYAML cannot read cannot be hashed: lint fails on it, so
         # it counts as tripping the lock.
-        tripped = unparsed or job_hashes("pr-review.yml", mutated) != want_lock
+        tripped = unparsed or hashes_differ
         lock_tripped += tripped
         want_trip = desc not in LOCK_EXEMPT and desc not in LOCK_BLIND
         if desc in COERCED and _v11_job(original) != _v11_job(mutated):
