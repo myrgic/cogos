@@ -91,9 +91,10 @@ type Config struct {
 	// to a CLI agent or remote provider and keep its tools, exactly as such
 	// a grant could before the rule. Its routes are unchanged (an
 	// inference-only grant keeps the gate's model-route allowlist, a mixed
-	// one its other scopes' routes). A listed id does nothing unless a
-	// live, unexpired, unrevoked grant with that id presents its own
-	// token; an id that names a write or node-root grant widens nothing.
+	// one the routes its other scopes name plus what any live grant
+	// reaches; serve_grant_auth.go's requiredScopeForRequest). A listed id
+	// does nothing unless a live, unexpired, unrevoked grant with that id
+	// presents its own token; an id that names a write or node-root grant widens nothing.
 	// Ids are grant ids ("grant-..."), never tokens. When a listed grant is
 	// re-minted its id changes and the new id must be listed: the boot
 	// warning, the /health seat_grants counts and scripts/seat-canary.sh

@@ -1319,6 +1319,11 @@ func (s *Server) handleIdentityGrantList(w http.ResponseWriter, r *http.Request)
 // Surface may arrive as a `surface` query param (unchanged from the GET
 // shape, so callers only change the verb) or as {"surface": "..."} in a JSON
 // body. Query param wins when both are present.
+//
+// A caller reads only its own surface's grant (the presented grant's surface
+// must be the one asked for), unless it presents the node-root grant: 403
+// surface_mismatch otherwise, before the registry is consulted, so the answer
+// says nothing about whether another surface has a live grant.
 func (s *Server) handleIdentityGrantCurrent(w http.ResponseWriter, r *http.Request) {
 	surface := r.URL.Query().Get("surface")
 	if surface == "" && r.Body != nil {
@@ -1332,6 +1337,21 @@ func (s *Server) handleIdentityGrantCurrent(w http.ResponseWriter, r *http.Reque
 	if surface == "" {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "surface query param is required")
 		return
+	}
+	// Own surface only, unless the caller is node-root. ScopeAdmin (the gate's
+	// requirement here) is the authority to mint and attenuate, and the mint
+	// route already holds a non-root caller to its own surface; it was never
+	// meant to hand one surface another surface's raw token. Before this
+	// check an ["inference","admin"] grant could read node-root's token
+	// here and act with root authority. Same surface rule, and the same
+	// gate-disabled exception, as handleIdentityGrantMint.
+	if !s.grantAuthDisabled() {
+		presented, ok := grantFromContext(r.Context())
+		if !ok || (presented.Surface != nodeRootSurface && presented.Surface != surface) {
+			writeJSONError(w, http.StatusForbidden, "surface_mismatch",
+				"the presented grant may read only its own surface's grant")
+			return
+		}
 	}
 	grant, ok := s.identityGrants.Current(surface)
 	if !ok {

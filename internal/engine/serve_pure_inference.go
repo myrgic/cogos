@@ -18,9 +18,11 @@
 // covers a grant scoped exactly ["inference"] and equally one that mixes
 // inference with other non-write scopes (relay:send, pairing:approve,
 // oauth:introspect, blocks:read, ...): none of those scopes lets a caller run
-// kernel MCP tools or read operator memory anywhere else (/mcp and the raw
-// memory reads take ScopeWrite), so the model routes must not hand that out
-// either. Such a request, then:
+// kernel MCP tools, an agent, or read operator memory anywhere else (/mcp, the
+// raw memory reads and the execution routes such as POST /v1/claude-code/spawn
+// and /v1/agents/{id}/dispatch take ScopeWrite, and every mutating route no
+// rule names fails closed to ScopeWrite; serve_grant_auth.go), so the model
+// routes must not hand that out either. Such a request, then:
 //
 //  1. the kernel-agent / ollama aliases (kernel tool injection) are refused
 //     with 403 on /v1/chat/completions, by the model-name check in item 3
@@ -69,8 +71,11 @@
 // (inferenceOnlyGrant) is refused with 403 by the grant gate itself
 // (inferenceOnlyGrantRoute in serve_grant_auth.go): an allowlist of POST
 // /v1/chat/completions, /v1/messages, /v1/responses and GET /v1/models, deny
-// by default. A grant that mixes inference with other scopes keeps those
-// scopes' routes; only its model-route treatment is the one above.
+// by default. A grant that mixes inference with other scopes reaches the
+// routes those scopes name, plus what any live grant reaches (the gated reads
+// that need no scope, and the few writes listed in anyLiveGrantWriteRoutes);
+// no other mutating route, since an unmapped one needs ScopeWrite. Only its
+// model-route treatment is the one above.
 //
 // The node-root credential, any grant carrying ScopeWrite, a listed seat
 // grant, and a request with no verified grant (the grant gate disabled) are
@@ -502,8 +507,10 @@ func writePureInferenceRefusal(w http.ResponseWriter, status int, anthropicShape
 // pureInferenceModelsList is GET /v1/models for an inference-only grant: only
 // what such a grant can name (pureInferenceModelOverride), all served by the
 // provider "local" resolves to (SimpleRouter.pureLocalProvider): "local",
-// that provider by name, and its configured model unless cloud-hosted. No
-// other provider, CLI, remote or cloud model, and no other alias.
+// that provider by name, its configured model, and every ModelsAvailable
+// entry pureInferenceModelAllowed accepts (none of them cloud-hosted; nothing
+// at all when the configured model is). No other provider, CLI, remote or
+// cloud model, and no other alias.
 func pureInferenceModelsList(ctx context.Context, router Router) []compatModel {
 	out := []compatModel{}
 	sr, ok := router.(*SimpleRouter)
@@ -516,7 +523,16 @@ func pureInferenceModelsList(ctx context.Context, router Router) []compatModel {
 	}
 	now := time.Now().Unix()
 	seen := map[string]bool{}
-	for _, id := range []string{pureInferenceModel, p.Name(), p.Model()} {
+	ids := []string{pureInferenceModel, p.Name(), p.Model()}
+	// Every ModelsAvailable entry the model routes would serve the grant
+	// (pureInferenceModelAllowed: listed, not cloud-hosted), so the list
+	// names exactly what chat accepts.
+	for _, m := range p.Capabilities().ModelsAvailable {
+		if pureInferenceModelAllowed(p, m) {
+			ids = append(ids, m)
+		}
+	}
+	for _, id := range ids {
 		if id == "" || seen[id] {
 			continue
 		}
