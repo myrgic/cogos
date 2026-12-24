@@ -199,8 +199,10 @@ func openBlobFile(hash, blobPath string) (*os.File, error) {
 //	201 → stored successfully
 //	400 → invalid hash or the request body could not be read
 //	409 → hash mismatch
-//	413 → the body is larger than the cap (Config.BlockPutMax)
+//	413 → the body is larger than the cap (Config.BlockPutMax, or
+//	      Config.BlockPutLargeMax with blocks:write)
 //	500 → the store failed
+//	507 → the store's disk lacks room for the body plus blockPutDiskReserve
 func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 	hash := r.PathValue("hash")
 	if hash == "" || len(hash) != 64 {
@@ -208,10 +210,15 @@ func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Per-request body cap. A declared length over it is refused before
-	// anything is written; a chunked body is cut off by MaxBytesReader and
-	// its partial temp file is removed by the store.
+	// Per-request body cap: BlockPutMax for any live grant, BlockPutLargeMax
+	// for a caller with block-write authority (blockPutLargeAllowed). A
+	// declared length over it is refused before anything is written; a
+	// chunked body is cut off by MaxBytesReader, and the store removes its
+	// partial temp file, as it does on every other failure.
 	limit := s.cfg.BlockPutMax()
+	if s.blockPutLargeAllowed(r) {
+		limit = s.cfg.BlockPutLargeMax()
+	}
 	if r.ContentLength > limit {
 		writeBlockTooLarge(w, limit)
 		return
@@ -227,6 +234,18 @@ func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 	if err := bs.Init(); err != nil {
 		http.Error(w, "init blob store: "+err.Error(), http.StatusInternalServerError)
 		return
+	}
+	// Disk headroom: the declared body plus blockPutDiskReserve must fit in
+	// the store's free space. A chunked body declares no length, so only the
+	// reserve is checked for it. Where free space cannot be read the check
+	// is skipped.
+	if free, err := diskFreeBytes(bs.root); err == nil {
+		need := blockPutDiskReserve + max(r.ContentLength, 0)
+		if free < uint64(need) {
+			writeJSONError(w, http.StatusInsufficientStorage, "insufficient_storage",
+				fmt.Sprintf("the block store has %d bytes free; this PUT needs %d (body plus a %d-byte reserve)", free, need, blockPutDiskReserve))
+			return
+		}
 	}
 
 	// Storage is content-addressed; the URL-provided hash is the expected
@@ -275,7 +294,25 @@ func (s *Server) handleBlockPut(w http.ResponseWriter, r *http.Request) {
 // writeBlockTooLarge answers a PUT whose body is over the cap.
 func writeBlockTooLarge(w http.ResponseWriter, limit int64) {
 	writeJSONError(w, http.StatusRequestEntityTooLarge, "body_too_large",
-		fmt.Sprintf("block body exceeds the %d-byte cap (block_put_max_bytes)", limit))
+		fmt.Sprintf("block body exceeds the %d-byte cap (block_put_max_bytes; a grant with blocks:write gets block_put_large_max_bytes)", limit))
+}
+
+// blockPutDiskReserve is the free space a block PUT must leave on the store's
+// disk beyond its declared body.
+const blockPutDiskReserve int64 = 256 << 20
+
+// blockPutLargeAllowed reports whether r may PUT a body up to
+// Config.BlockPutLargeMax: its grant holds blocks:write (or write, or
+// node-root), or the grant gate is off.
+func (s *Server) blockPutLargeAllowed(r *http.Request) bool {
+	if s.grantAuthDisabled() {
+		return true
+	}
+	g, ok := grantFromContext(r.Context())
+	if !ok {
+		return true // no grant in the context: the gate did not run
+	}
+	return grantSatisfiesScope(g, ScopeBlocksWrite)
 }
 
 // handleBlocksManifest returns the full blob manifest.

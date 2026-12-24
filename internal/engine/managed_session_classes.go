@@ -174,10 +174,7 @@ type ResolvedRuntimeClass struct {
 	Env     []string
 	Profile string
 	Cwd     string // "" = request supplied none and the class has none
-	// DeclaredCwd is the class's own cwd (expanded), whatever the request
-	// sent; "" when the class declares none.
-	DeclaredCwd string
-	Toolset     string
+	Toolset string
 	// McpServers is the class's mcpServers policy ("", "none", "configured"
 	// or "request"); "request" means the create request's servers are used.
 	McpServers string
@@ -325,7 +322,6 @@ func (r *RuntimeClassRegistry) Resolve(name string, baseEnv []string, reqCwd str
 		out.Argv = append(out.Argv, r.expand(a, profile))
 	}
 	classCwd := r.expand(c.Cwd, profile)
-	out.DeclaredCwd = classCwd
 	switch {
 	case c.CwdPolicy == "fixed":
 		if reqCwd != "" && reqCwd != classCwd {

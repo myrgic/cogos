@@ -13,7 +13,8 @@
 //     (no rule names it), or takes any live grant without being listed in
 //     anyLiveGrantMutatingRoutes;
 //   - a route is exempt from the gate without being listed (mutating:
-//     selfAuthenticatingMutatingRoutes; GET: reviewedExemptGETs);
+//     selfAuthenticatingMutatingRoutes; GET: reviewedExemptGETs, or
+//     preexistingExemptGETs for pprof and expvar);
 //   - the gate's answer to the hook grant disagrees with its rule.
 //
 // The exempt GETs are reviewed here rather than in internal/engine because
@@ -58,8 +59,16 @@ var anyLiveGrantMutatingRoutes = map[string]bool{
 
 // reviewedExemptGETs is every GET route of the wired daemon that the gate
 // lets through with no credential (OAuth and the typed approvals switched
-// on). A new exempt GET fails the walk until it is added here.
+// on), other than preexistingExemptGETs. A new exempt GET fails the walk
+// until it is added here.
 var reviewedExemptGETs = map[string]bool{}
+
+// preexistingExemptGETs are exempt GETs that are not reviewed as safe: the
+// Go runtime's pprof and expvar handlers, exempt before this audit and left
+// as they are. Exempt, pre-existing, follow-up: they are listed so the walk
+// still fails on a new exempt GET, not as a judgement that they may stay
+// open.
+var preexistingExemptGETs = map[string]bool{}
 
 func init() {
 	for _, p := range strings.Fields(`
@@ -68,13 +77,10 @@ func init() {
 		/v1/taa /v1/traces /coherence/check /v1/reconcile/coherence /v1/reconcile/convergence
 		/v1/agent/status /v1/agent/traces /v1/agents /v1/agents/{id} /v1/skills /v1/dispatch-jobs/{id}
 		/v1/sessions /v1/sessions/ /v1/sessions/presence /v1/handoffs
-		/v1/channel-sessions /v1/channel-sessions/{id} /v1/channels/{channel_id}/peers /v1/peer-awareness
+		/v1/channel-sessions /v1/channel-sessions/{id} /v1/channels/{channel_id}/peers
 		/v1/claude-code/projects /v1/claude-code/projects/{project}/sessions
 		/v1/bus/list /v1/bus/consumers /v1/bus/ /v1/config /v1/settings/context /v1/resolve
 		/v1/services /v1/services/{name} /v1/cluster/status
-		/debug/vars /debug/pprof/ /debug/pprof/allocs /debug/pprof/block /debug/pprof/cmdline
-		/debug/pprof/goroutine /debug/pprof/heap /debug/pprof/mutex /debug/pprof/profile
-		/debug/pprof/symbol /debug/pprof/threadcreate /debug/pprof/trace
 		/v1/approvals/pending /v1/approvals/{id} /v1/oauth/consent/pending
 		/v1/observatory/coverage
 		/.well-known/oauth-authorization-server /.well-known/oauth-protected-resource/mcp
@@ -82,6 +88,13 @@ func init() {
 		/oauth/clients/dsh /oauth/clients/stage-web /v1/pairing/requests /v1/pairing/requests/{id}
 	`) {
 		reviewedExemptGETs[p] = true
+	}
+	for _, p := range strings.Fields(`
+		/debug/vars /debug/pprof/ /debug/pprof/allocs /debug/pprof/block /debug/pprof/cmdline
+		/debug/pprof/goroutine /debug/pprof/heap /debug/pprof/mutex /debug/pprof/profile
+		/debug/pprof/symbol /debug/pprof/threadcreate /debug/pprof/trace
+	`) {
+		preexistingExemptGETs[p] = true
 	}
 }
 
@@ -232,7 +245,7 @@ func TestGrantGateRouteWalk(t *testing.T) {
 			if g := gateError(st, b); exempt || (g != "missing_grant" && g != "member_grant_required") {
 				if read {
 					exemptGETs[rt.Path] = true
-					if !reviewedExemptGETs[rt.Path] {
+					if !reviewedExemptGETs[rt.Path] && !preexistingExemptGETs[rt.Path] {
 						t.Errorf("GET %s answers with no credential (%d) but is not in reviewedExemptGETs", rt.Path, st)
 					}
 				} else if !selfAuthenticatingMutatingRoutes[pattern] {
@@ -265,9 +278,11 @@ func TestGrantGateRouteWalk(t *testing.T) {
 		t.Fatalf("only %d gated mutating routes walked; enumeration is broken", mutating)
 	}
 	var stale []string
-	for p := range reviewedExemptGETs {
-		if !exemptGETs[p] {
-			stale = append(stale, p)
+	for _, listed := range []map[string]bool{reviewedExemptGETs, preexistingExemptGETs} {
+		for p := range listed {
+			if !exemptGETs[p] {
+				stale = append(stale, p)
+			}
 		}
 	}
 	sort.Strings(stale)
@@ -277,6 +292,81 @@ func TestGrantGateRouteWalk(t *testing.T) {
 	for p := range selfAuthenticatingMutatingRoutes {
 		if !registered[p] {
 			t.Errorf("selfAuthenticatingMutatingRoutes lists %s, which is not registered", p)
+		}
+	}
+
+	// The bus reads sit under the /v1/bus/ subtree, which the walk probes
+	// only as "/v1/bus/"; probe them with a real bus id so the bus:read
+	// rule is exercised on the wired daemon.
+	walkBusReads(t, ctx, base, client, do, node, hook)
+}
+
+// walkBusReads opens a bus, then checks that each bus read (and the
+// peer-awareness packet) refuses no credential (401) and a hook grant (403
+// insufficient_scope), and lets a bus:read grant through.
+func walkBusReads(t *testing.T, ctx context.Context, base string, client *http.Client,
+	do func(method, path, token, body string) (int, []byte), node, hook string) {
+	t.Helper()
+	const busID = "bus_route_walk_fake"
+	if st, b := do(http.MethodPost, "/v1/bus/open", node, `{"bus_id":"`+busID+`"}`); st != http.StatusOK {
+		t.Fatalf("open bus = %d %s", st, b)
+	}
+	if st, b := do(http.MethodPost, "/v1/bus/send", node, `{"bus_id":"`+busID+`","from":"route-walk","type":"walk.fake","message":"m"}`); st >= 300 {
+		t.Logf("bus send = %d %s (the reads are probed either way)", st, b)
+	}
+	st, b := do(http.MethodPost, "/v1/identity/grants", node, `{"surface":"route-walk-bus-read-fake","scope":["bus:read"]}`)
+	var minted struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(b, &minted); st != http.StatusOK || err != nil || minted.Token == "" {
+		t.Fatalf("mint bus:read grant = %d %s", st, b)
+	}
+	busRead := minted.Token
+
+	// stream answers with headers once it is open; a short-lived request
+	// reads only the status.
+	stream := func(path, token string) (int, []byte) {
+		t.Helper()
+		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(sctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if token != "" {
+			req.Header.Set("X-Cogos-Grant", token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return resp.StatusCode, nil
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return resp.StatusCode, body
+	}
+	for _, path := range []string{
+		"/v1/bus/" + busID + "/events",
+		"/v1/bus/" + busID + "/events/1",
+		"/v1/bus/" + busID + "/stats",
+		"/v1/bus/" + busID + "/stream?no_replay=1",
+		"/v1/bus/events?bus_id=" + busID,
+		"/v1/peer-awareness?sid=route-walk-fake",
+	} {
+		get := func(token string) (int, []byte) { return do(http.MethodGet, path, token, "") }
+		if strings.Contains(path, "/stream") {
+			get = func(token string) (int, []byte) { return stream(path, token) }
+		}
+		if st, b := get(""); gateError(st, b) != "missing_grant" {
+			t.Errorf("GET %s with no credential = %d %q; want 401 missing_grant", path, st, gateError(st, b))
+		}
+		if st, b := get(hook); gateError(st, b) != "insufficient_scope" {
+			t.Errorf("GET %s with a hook grant = %d %q; want 403 insufficient_scope", path, st, gateError(st, b))
+		}
+		if st, b := get(busRead); gateError(st, b) != "" {
+			t.Errorf("GET %s with a bus:read grant was refused (%d %q)", path, st, gateError(st, b))
 		}
 	}
 }

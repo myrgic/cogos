@@ -63,6 +63,22 @@ func TestManagedSessionShape_DefaultClassNeedsWriteToChoose(t *testing.T) {
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
+	// root/link-deep/.. cleans to root lexically, but the link points at
+	// outside/deep, so the path names outside itself.
+	deep := filepath.Join(outside, "deep")
+	if err := os.Mkdir(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDeep := filepath.Join(root, "link-deep")
+	if err := os.Symlink(deep, linkDeep); err != nil {
+		t.Fatal(err)
+	}
+	// A link that stays inside the root is fine, and the session runs in
+	// the resolved directory.
+	linkIn := filepath.Join(root, "link-in")
+	if err := os.Symlink(inside, linkIn); err != nil {
+		t.Fatal(err)
+	}
 	bare := mintActorTestGrant(t, srv, "ms-fake", "p-fake", ScopeManagedSessions)
 	write := mintScopedTestGrant(t, srv, "studio-fake", ScopeWrite)
 	node := mintScopedTestGrant(t, srv, nodeRootSurface, nodeRootScopes()...)
@@ -80,12 +96,24 @@ func TestManagedSessionShape_DefaultClassNeedsWriteToChoose(t *testing.T) {
 		{"cwd outside", map[string]any{"cwd": outside}, http.StatusForbidden},
 		{"cwd dot-dot", map[string]any{"cwd": root + "/../" + filepath.Base(outside)}, http.StatusForbidden},
 		{"cwd via link", map[string]any{"cwd": link}, http.StatusForbidden},
+		{"cwd via link then dot-dot", map[string]any{"cwd": linkDeep + "/.."}, http.StatusForbidden},
+		{"cwd under a link out", map[string]any{"cwd": linkDeep}, http.StatusForbidden},
+		{"cwd that does not exist", map[string]any{"cwd": filepath.Join(root, "missing")}, http.StatusForbidden},
 		{"relative cwd", map[string]any{"cwd": "sub"}, http.StatusForbidden},
 	}
 	for _, c := range cases {
 		if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", c.body, nil); got != c.want {
 			t.Errorf("managed-sessions grant, %s: create = %d, want %d", c.name, got, c.want)
 		}
+	}
+	// A link inside the root is accepted, and the session is launched in
+	// the resolved directory, not the spelled one.
+	var viaLink ManagedSessionInfo
+	if got := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{"cwd": linkIn}, &viaLink); got != http.StatusCreated {
+		t.Fatalf("managed-sessions grant, cwd via an inside link: create = %d", got)
+	}
+	if real, _ := filepath.EvalSymlinks(inside); viaLink.Cwd != real {
+		t.Errorf("session cwd = %q, want the resolved %q", viaLink.Cwd, real)
 	}
 	// Write and node-root may choose all three.
 	full := map[string]any{"mcp_servers": fakeMcpServers, "profile": "cog", "cwd": outside}
@@ -123,53 +151,75 @@ func TestManagedSessionShape_ResumeAndForkHeldToo(t *testing.T) {
 	}
 }
 
-func TestManagedSessionShape_ClassGrantsUseTheClassAsDeclared(t *testing.T) {
+// A runtime class's own policy decides a classed session's shape, whoever
+// the caller: the class here accepts request servers and any cwd, so a grant
+// without write may send both.
+func TestManagedSessionShape_ClassPolicyDecidesForClassedSessions(t *testing.T) {
 	srv, ts, _, declared := msShapeServer(t)
 	classTok := mintScopedTestGrant(t, srv, "open-fake", ScopeManagedSessionsClassPrefix+"open")
 	bare := mintActorTestGrant(t, srv, "ms-fake", "p-fake", ScopeManagedSessions)
 	write := mintScopedTestGrant(t, srv, "studio-fake", ScopeWrite)
 	other := t.TempDir()
 
-	for name, tok := range map[string]string{"class-scoped": classTok, "managed-sessions": bare} {
+	for name, tok := range map[string]string{"class-scoped": classTok, "managed-sessions": bare, "write": write} {
 		var info ManagedSessionInfo
 		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open"}, &info); got != http.StatusCreated || info.Cwd != declared {
 			t.Errorf("%s: class create = %d cwd %q, want 201 in %q", name, got, info.Cwd, declared)
 		}
-		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open", "cwd": declared}, nil); got != http.StatusCreated {
-			t.Errorf("%s: class create naming the class's own cwd = %d, want 201", name, got)
+		info = ManagedSessionInfo{}
+		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open", "cwd": other, "mcp_servers": fakeMcpServers}, &info); got != http.StatusCreated || info.Cwd != other {
+			t.Errorf("%s: class create with servers and cwd = %d %+v, want 201 in %q", name, got, info, other)
 		}
-		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open", "mcp_servers": fakeMcpServers}, nil); got != http.StatusForbidden {
-			t.Errorf("%s: class create with mcp_servers = %d, want 403", name, got)
+		// The class still owns the profile.
+		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open", "profile": "cog"}, nil); got != http.StatusBadRequest {
+			t.Errorf("%s: class create with a profile = %d, want 400", name, got)
 		}
-		if got := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"class": "open", "cwd": other}, nil); got != http.StatusForbidden {
-			t.Errorf("%s: class create with another cwd = %d, want 403", name, got)
-		}
-	}
-	// Write keeps the class's request policy.
-	var info ManagedSessionInfo
-	if got := g0Do(t, ts, write, "POST", "/v1/managed-sessions", map[string]any{"class": "open", "cwd": other, "mcp_servers": fakeMcpServers}, &info); got != http.StatusCreated || info.Cwd != other {
-		t.Errorf("write: class create with servers and cwd = %d %+v, want 201", got, info)
 	}
 }
 
 func TestPathUnderRoots(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
-	for p, want := range map[string]bool{
-		root:                      true,
-		root + "/a/b":             true,
-		root + "x":                false,
-		root + "/../x":            false,
-		"relative":                false,
-		filepath.Dir(root):        false,
-		root + "/not-yet/created": true,
-	} {
-		if got := pathUnderRoots(p, []string{root}); got != want {
-			t.Errorf("pathUnderRoots(%q) = %v, want %v", p, got, want)
+	root, outside := t.TempDir(), t.TempDir()
+	for _, d := range []string{filepath.Join(root, "a", "b"), filepath.Join(outside, "deep")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if pathUnderRoots(root, nil) {
+	if err := os.Symlink(outside, filepath.Join(root, "out")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "deep"), filepath.Join(root, "deep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "a"), filepath.Join(root, "in")); err != nil {
+		t.Fatal(err)
+	}
+	realRoot, _ := filepath.EvalSymlinks(root)
+	for p, want := range map[string]string{
+		root:                      realRoot,
+		root + "/a/b":             filepath.Join(realRoot, "a", "b"),
+		root + "/./a":             filepath.Join(realRoot, "a"),
+		root + "/in/b":            filepath.Join(realRoot, "a", "b"),
+		root + "x":                "",
+		root + "/../x":            "",
+		root + "/a/..":            "", // ".." is refused however it resolves
+		root + "/out":             "", // symlink escape
+		root + "/out/deep":        "",
+		root + "/deep/..":         "", // cleans to root, resolves to outside
+		"relative":                "",
+		filepath.Dir(root):        "",
+		root + "/not-yet/created": "", // a cwd must exist
+	} {
+		got, ok := pathUnderRoots(p, []string{root})
+		if ok != (want != "") || got != want {
+			t.Errorf("pathUnderRoots(%q) = %q, %v; want %q", p, got, ok, want)
+		}
+	}
+	if _, ok := pathUnderRoots(root, nil); ok {
 		t.Error("no roots admits a path")
+	}
+	if _, ok := pathUnderRoots(root, []string{filepath.Join(root, "missing-root")}); ok {
+		t.Error("a root that does not exist admits a path")
 	}
 }
 
@@ -206,7 +256,7 @@ func TestSessionPresence_NeedsHookOrWrite(t *testing.T) {
 	}
 }
 
-func TestSessionPresence_RowBoundToRegisteringGrant(t *testing.T) {
+func TestSessionPresence_RowBoundToRegisteringSurface(t *testing.T) {
 	t.Parallel()
 	srv := newScopeRoutesTestServer(t)
 	a := mintScopedTestGrant(t, srv, "hook-a-fake", ScopeHook)
@@ -216,49 +266,72 @@ func TestSessionPresence_RowBoundToRegisteringGrant(t *testing.T) {
 	const id = "bound-sess-fake"
 	hb := "/v1/sessions/" + id + "/heartbeat"
 	end := "/v1/sessions/" + id + "/end"
+	ownerA := presenceOwner{Surface: "hook-a-fake"}
 
 	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", a, presenceBody(id)); w.Code != http.StatusOK {
 		t.Fatalf("A register = %d %s", w.Code, w.Body.String())
 	}
-	row, _ := srv.sessionRegistry.Get(id)
-	ga, _ := srv.identityGrants.VerifyAny(a)
-	if row == nil || row.RegisteredBy != ga.GrantID {
-		t.Fatalf("row registered by %v, want %s", row, ga.GrantID)
+	if row, _ := srv.sessionRegistry.Get(id); row == nil || row.RegisteredBy != ownerA {
+		t.Fatalf("row registered by %+v, want %+v", row, ownerA)
 	}
-	// Another hook grant may not heartbeat, end or overwrite it.
-	for _, c := range []struct{ path, body string }{{hb, `{"status":"active"}`}, {end, `{"reason":"x"}`}, {"/v1/sessions/register", presenceBody(id)}} {
-		if w := sendWithGrant(srv, http.MethodPost, c.path, b, c.body); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "another grant") {
-			t.Errorf("B %s = %d %s, want 403", c.path, w.Code, w.Body.String())
+	// Another surface may not heartbeat, end or overwrite it.
+	refusedB := func(when string) {
+		t.Helper()
+		for _, c := range []struct{ path, body string }{{hb, `{"status":"active"}`}, {end, `{"reason":"x"}`}, {"/v1/sessions/register", presenceBody(id)}} {
+			if w := sendWithGrant(srv, http.MethodPost, c.path, b, c.body); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "this grant's surface") {
+				t.Errorf("%s: B %s = %d %s, want 403", when, c.path, w.Code, w.Body.String())
+			}
 		}
 	}
-	if row, _ := srv.sessionRegistry.Get(id); row.Ended || row.RegisteredBy != ga.GrantID {
+	refusedB("live row")
+	if row, _ := srv.sessionRegistry.Get(id); row.Ended || row.RegisteredBy != ownerA {
 		t.Fatalf("refused writes changed the row: %+v", row)
 	}
-	// The registering grant and a write grant may.
-	for name, tok := range map[string]string{"A": a, "write": write} {
+
+	// A grant re-minted on the same surface (the first one revoked) keeps
+	// the row; so does write.
+	ga, _ := srv.identityGrants.VerifyAny(a)
+	if _, err := srv.identityGrants.Revoke(ga.GrantID); err != nil {
+		t.Fatal(err)
+	}
+	a2 := mintScopedTestGrant(t, srv, "hook-a-fake", ScopeHook)
+	if a2 == a {
+		t.Fatal("re-mint returned the revoked grant")
+	}
+	for name, tok := range map[string]string{"re-minted A": a2, "write": write} {
 		if w := sendWithGrant(srv, http.MethodPost, hb, tok, `{"status":"active"}`); w.Code != http.StatusOK {
 			t.Errorf("%s heartbeat = %d %s, want 200", name, w.Code, w.Body.String())
 		}
 	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", a2, presenceBody(id)); w.Code != http.StatusOK {
+		t.Errorf("re-minted A re-register = %d %s, want 200", w.Code, w.Body.String())
+	}
+	if w := sendWithGrant(srv, http.MethodPost, end, a2, `{"reason":"done"}`); w.Code != http.StatusOK {
+		t.Fatalf("re-minted A end = %d %s", w.Code, w.Body.String())
+	}
+	// An ended row is re-registered only by its own surface (or write).
+	refusedB("ended row")
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", a2, presenceBody(id)); w.Code != http.StatusOK {
+		t.Fatalf("A register after end = %d %s", w.Code, w.Body.String())
+	}
 	if w := sendWithGrant(srv, http.MethodPost, end, node, `{"reason":"done"}`); w.Code != http.StatusOK {
 		t.Fatalf("node-root end = %d %s", w.Code, w.Body.String())
 	}
-	// An ended row starts a fresh lifecycle for any presence grant.
-	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", b, presenceBody(id)); w.Code != http.StatusOK {
-		t.Fatalf("B register after end = %d %s", w.Code, w.Body.String())
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", write, presenceBody(id)); w.Code != http.StatusOK {
+		t.Fatalf("write register after end = %d %s", w.Code, w.Body.String())
 	}
-	gb, _ := srv.identityGrants.VerifyAny(b)
+	ownerW := presenceOwner{Surface: "write-fake"}
 
 	// The binding survives a replay of the bus, and the bus snapshot.
 	reg := NewSessionRegistry()
 	if err := ReplaySessionRegistry(srv.busSessions, reg); err != nil {
 		t.Fatal(err)
 	}
-	if row, _ := reg.Get(id); row == nil || row.RegisteredBy != gb.GrantID {
-		t.Fatalf("after replay: row %+v, want registered by %s", row, gb.GrantID)
+	if row, _ := reg.Get(id); row == nil || row.RegisteredBy != ownerW {
+		t.Fatalf("after replay: row %+v, want registered by %+v", row, ownerW)
 	}
-	if row, _ := reg.Get(id); row != nil && row.Extras["registered_by_grant"] != nil {
-		t.Error("registered_by_grant leaked into the row's extras")
+	if row, _ := reg.Get(id); row != nil && (row.Extras[presencePayloadSurface] != nil || row.Extras[presencePayloadActor] != nil) {
+		t.Error("the registering surface leaked into the row's extras")
 	}
 	events, err := srv.busSessions.ReadEvents(BusSessions)
 	if err != nil {
@@ -270,12 +343,84 @@ func TestSessionPresence_RowBoundToRegisteringGrant(t *testing.T) {
 	}
 	snap := NewSessionRegistry()
 	applySessionEvents(snap, []BusBlock{{Type: EvtBusSnapshot, Payload: map[string]interface{}{"kind": snapshotKindSessionsV1, "state": state}}})
-	if row, _ := snap.Get(id); row == nil || row.RegisteredBy != gb.GrantID {
-		t.Fatalf("after snapshot: row %+v, want registered by %s", row, gb.GrantID)
+	if row, _ := snap.Get(id); row == nil || row.RegisteredBy != ownerW {
+		t.Fatalf("after snapshot: row %+v, want registered by %+v", row, ownerW)
 	}
-	// The presence JSON does not carry the grant id.
-	if w := sendWithGrant(srv, http.MethodGet, "/v1/sessions", a, ""); strings.Contains(w.Body.String(), gb.GrantID) {
-		t.Error("GET /v1/sessions shows the registering grant's id")
+	// The presence JSON does not carry the registering surface.
+	if w := sendWithGrant(srv, http.MethodGet, "/v1/sessions", a2, ""); strings.Contains(w.Body.String(), "write-fake") {
+		t.Error("GET /v1/sessions shows the registering surface")
+	}
+	// An extras key cannot forge the owner.
+	forged := `{"session_id":"forged-sess-fake","workspace":"/tmp/ws-fake","role":"claude-code","extras":{"` + presencePayloadSurface + `":"hook-a-fake"}}`
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", b, forged); w.Code != http.StatusOK {
+		t.Fatalf("B register with forged extras = %d %s", w.Code, w.Body.String())
+	}
+	if row, _ := srv.sessionRegistry.Get("forged-sess-fake"); row == nil || row.RegisteredBy != (presenceOwner{Surface: "hook-b-fake"}) {
+		t.Errorf("forged extras: row owner %+v, want hook-b-fake", row)
+	}
+	if row, _ := srv.sessionRegistry.Get("forged-sess-fake"); row != nil && row.Extras[presencePayloadSurface] != nil {
+		t.Error("forged extras: the owner key stayed in the row's extras")
+	}
+}
+
+// The same surface for another actor is another owner.
+func TestSessionPresence_ActorIsPartOfTheOwner(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	p1 := mintActorTestGrant(t, srv, "hook-shared-fake", "p-one", ScopeHook)
+	const id = "actor-sess-fake"
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", p1, presenceBody(id)); w.Code != http.StatusOK {
+		t.Fatalf("register = %d %s", w.Code, w.Body.String())
+	}
+	if row, _ := srv.sessionRegistry.Get(id); row == nil || row.RegisteredBy != (presenceOwner{Surface: "hook-shared-fake", Actor: "p-one"}) {
+		t.Fatalf("owner = %+v", row)
+	}
+	p2 := mintActorTestGrant(t, srv, "hook-shared-fake", "p-two", ScopeHook) // replaces p1 on the surface
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/"+id+"/heartbeat", p2, `{}`); w.Code != http.StatusForbidden {
+		t.Errorf("another actor on the surface: heartbeat = %d, want 403", w.Code)
+	}
+	reg := NewSessionRegistry()
+	if err := ReplaySessionRegistry(srv.busSessions, reg); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := reg.Get(id); row == nil || row.RegisteredBy.Actor != "p-one" {
+		t.Errorf("after replay: owner %+v, want actor p-one", row)
+	}
+}
+
+// A row no grant owns (the kernel registered it) may be refreshed by a
+// presence grant, but only write or node-root may end or claim it while it
+// is live; once ended, anyone may start a fresh lifecycle on it.
+func TestSessionPresence_UnownedRows(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	hook := mintScopedTestGrant(t, srv, "hook-fake", ScopeHook)
+	write := mintScopedTestGrant(t, srv, "write-fake", ScopeWrite)
+	const id = "kernel-sess-fake"
+	now := time.Now().UTC()
+	if _, _, err := srv.sessionRegistry.ApplyRegister(SessionState{SessionID: id, Workspace: "/tmp/ws-fake", Role: "claude-code"},
+		time.Duration(defaultActiveWithinSeconds)*time.Second, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/"+id+"/heartbeat", hook, `{"status":"active"}`); w.Code != http.StatusOK {
+		t.Errorf("hook heartbeat on an unowned row = %d %s, want 200", w.Code, w.Body.String())
+	}
+	for _, c := range []struct{ path, body string }{{"/v1/sessions/" + id + "/end", `{"reason":"x"}`}, {"/v1/sessions/register", presenceBody(id)}} {
+		if w := sendWithGrant(srv, http.MethodPost, c.path, hook, c.body); w.Code != http.StatusForbidden {
+			t.Errorf("hook %s on a live unowned row = %d %s, want 403", c.path, w.Code, w.Body.String())
+		}
+	}
+	if row, _ := srv.sessionRegistry.Get(id); row.Ended || row.RegisteredBy.owned() {
+		t.Fatalf("refused writes changed the row: %+v", row)
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/"+id+"/end", write, `{"reason":"x"}`); w.Code != http.StatusOK {
+		t.Fatalf("write end = %d %s", w.Code, w.Body.String())
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", hook, presenceBody(id)); w.Code != http.StatusOK {
+		t.Errorf("hook register on an ended unowned row = %d %s, want 200", w.Code, w.Body.String())
+	}
+	if row, _ := srv.sessionRegistry.Get(id); row == nil || row.RegisteredBy != (presenceOwner{Surface: "hook-fake"}) {
+		t.Errorf("fresh lifecycle owner = %+v, want hook-fake", row)
 	}
 }
 
@@ -308,14 +453,20 @@ func TestBlockPut_SizeCap(t *testing.T) {
 	t.Parallel()
 	srv := newGrantAuthTestServer(t)
 	srv.cfg.BlockPutMaxBytes = 1024
-	tok := mintScopedTestGrant(t, srv, "blocks-fake", ScopeBlocksRead)
-	put := func(body []byte, chunked bool) *httptest.ResponseRecorder {
-		sum := sha256.Sum256(body)
+	srv.cfg.BlockPutLargeMaxBytes = 4096
+	anyTok := mintScopedTestGrant(t, srv, "blocks-fake", ScopeBlocksRead)
+	blocksWrite := mintScopedTestGrant(t, srv, "blocks-write-fake", ScopeBlocksWrite)
+	write := mintScopedTestGrant(t, srv, "write-fake", ScopeWrite)
+	put := func(tok string, body []byte, chunked bool, hash string) *httptest.ResponseRecorder {
+		if hash == "" {
+			sum := sha256.Sum256(body)
+			hash = hex.EncodeToString(sum[:])
+		}
 		var rdr io.Reader = bytes.NewReader(body)
 		if chunked {
 			rdr = io.MultiReader(rdr) // hides the length: ContentLength -1
 		}
-		req := httptest.NewRequest(http.MethodPut, "/v1/blocks/"+hex.EncodeToString(sum[:]), rdr)
+		req := httptest.NewRequest(http.MethodPut, "/v1/blocks/"+hash, rdr)
 		if chunked {
 			req.ContentLength = -1
 		}
@@ -324,21 +475,78 @@ func TestBlockPut_SizeCap(t *testing.T) {
 		srv.Handler().ServeHTTP(w, req)
 		return w
 	}
-	over := bytes.Repeat([]byte("a"), 2048)
-	for _, chunked := range []bool{false, true} {
-		if w := put(over, chunked); w.Code != http.StatusRequestEntityTooLarge {
-			t.Errorf("over the cap (chunked=%v) = %d %s, want 413", chunked, w.Code, w.Body.String())
+	bs := NewBlobStore(srv.cfg.WorkspaceRoot)
+	noTemp := func(when string) {
+		t.Helper()
+		entries, _ := os.ReadDir(filepath.Join(bs.root, ".tmp"))
+		if len(entries) != 0 {
+			t.Errorf("%s: %d temp file(s) left under .tmp", when, len(entries))
 		}
 	}
+	over := bytes.Repeat([]byte("a"), 2048)
+	for _, chunked := range []bool{false, true} {
+		if w := put(anyTok, over, chunked, ""); w.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("over the cap (chunked=%v) = %d %s, want 413", chunked, w.Code, w.Body.String())
+		}
+		noTemp("over the cap")
+	}
 	sum := sha256.Sum256(over)
-	if NewBlobStore(srv.cfg.WorkspaceRoot).Exists(hex.EncodeToString(sum[:])) {
+	if bs.Exists(hex.EncodeToString(sum[:])) {
 		t.Error("an oversized block was stored")
 	}
-	if w := put(bytes.Repeat([]byte("b"), 1024), true); w.Code != http.StatusCreated {
+	if w := put(anyTok, bytes.Repeat([]byte("b"), 1024), true, ""); w.Code != http.StatusCreated {
 		t.Errorf("at the cap = %d %s, want 201", w.Code, w.Body.String())
 	}
-	if got := (&Config{}).BlockPutMax(); got != DefaultBlockPutMaxBytes {
-		t.Errorf("default cap = %d, want %d", got, DefaultBlockPutMaxBytes)
+	// A mismatched body leaves nothing behind either.
+	if w := put(anyTok, []byte("bytes that do not match"), true, strings.Repeat("0", 64)); w.Code != http.StatusConflict {
+		t.Errorf("mismatch = %d, want 409", w.Code)
+	}
+	noTemp("hash mismatch")
+
+	// blocks:write (or write) lifts the cap to the large one, and no further.
+	for name, tok := range map[string]string{"blocks:write": blocksWrite, "write": write} {
+		body := bytes.Repeat([]byte(name[:1]), 4096)
+		if w := put(tok, body, true, ""); w.Code != http.StatusCreated {
+			t.Errorf("%s at the large cap = %d %s, want 201", name, w.Code, w.Body.String())
+		}
+		if w := put(tok, bytes.Repeat([]byte("z"), 4097), false, ""); w.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s over the large cap = %d, want 413", name, w.Code)
+		}
+		noTemp(name + " over the large cap")
+	}
+	if got := (&Config{}).BlockPutMax(); got != 64<<20 {
+		t.Errorf("default cap = %d, want 64 MiB", got)
+	}
+	if got := (&Config{}).BlockPutLargeMax(); got != DefaultBlockPutLargeMaxBytes {
+		t.Errorf("default large cap = %d, want %d", got, DefaultBlockPutLargeMaxBytes)
+	}
+	if got := (&Config{BlockPutMaxBytes: 8 << 30, BlockPutLargeMaxBytes: 1 << 30}).BlockPutLargeMax(); got != 8<<30 {
+		t.Errorf("large cap below the cap = %d, want the cap", got)
+	}
+}
+
+// A declared body that would not fit on the store's disk is refused before
+// anything is written.
+func TestBlockPut_DiskHeadroom(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	srv.cfg.BlockPutLargeMaxBytes = 1 << 62
+	bs := NewBlobStore(srv.cfg.WorkspaceRoot)
+	if err := bs.Init(); err != nil {
+		t.Fatal(err)
+	}
+	free, err := diskFreeBytes(bs.root)
+	if err != nil {
+		t.Skip("free space is not readable on this platform")
+	}
+	tok := mintScopedTestGrant(t, srv, "blocks-write-fake", ScopeBlocksWrite)
+	req := httptest.NewRequest(http.MethodPut, "/v1/blocks/"+strings.Repeat("0", 64), strings.NewReader("x"))
+	req.ContentLength = int64(free) // declared larger than what is left after the reserve
+	req.Header.Set(GrantHeaderName, tok)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusInsufficientStorage {
+		t.Errorf("PUT declaring the whole free space = %d %s, want 507", w.Code, w.Body.String())
 	}
 }
 
@@ -366,6 +574,8 @@ func TestGrantGate_FormerlyExemptReads(t *testing.T) {
 		{"/memory/search?query=x", []string{"write", "node-root"}},
 		{"/memory/read?path=x", []string{"write", "node-root"}},
 		{"/v1/kernel-log", []string{"admin", "node-root"}},
+		{"/v1/peer-awareness?sid=x", []string{"bus:read", "write", "node-root"}},
+		{"/v1/bus/bus-fake/stats", []string{"bus:read", "write", "node-root"}},
 	}
 	shapes := map[string]string{"hook": hook, "bus:read": busRead, "write": write, "admin": admin, "node-root": node}
 	for _, c := range cases {
@@ -386,8 +596,8 @@ func TestGrantGate_FormerlyExemptReads(t *testing.T) {
 			}
 		}
 	}
-	// Still exempt: the bus list, the config without the raw file, stats.
-	for _, path := range []string{"/v1/bus/list", "/v1/config", "/v1/config?include_raw_yaml=0", "/v1/bus/bus-fake/stats"} {
+	// Still exempt: the bus list and the config without the raw file.
+	for _, path := range []string{"/v1/bus/list", "/v1/config", "/v1/config?include_raw_yaml=0"} {
 		if !isGrantExemptRequest(httptest.NewRequest(http.MethodGet, path, nil)) {
 			t.Errorf("GET %s is no longer exempt", path)
 		}

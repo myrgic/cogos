@@ -37,11 +37,20 @@ const (
 	// hardcoded limit — agentic workflows push dispatch budgets past any
 	// fixed number.
 	DefaultDispatchTimeoutCapSeconds = 600
-	// DefaultBlockPutMaxBytes caps one PUT /v1/blocks/{hash} body when
-	// kernel.yaml sets no block_put_max_bytes: 64 GiB, above the largest
-	// single model file the weight cache handles (Hugging Face stores files
-	// of at most 50 GB; safetensors shards are usually 2-10 GB).
-	DefaultBlockPutMaxBytes int64 = 64 << 30
+	// DefaultBlockPutMaxBytes caps one PUT /v1/blocks/{hash} body from a
+	// grant that holds no block-write authority (any live grant may PUT a
+	// block), when kernel.yaml sets no block_put_max_bytes: 64 MiB. That is
+	// well above the blocks such grants store (chat items, attachments,
+	// tokenizer and config files of a few MB at most) while one request can
+	// no longer fill the disk; model shards go through the large cap.
+	DefaultBlockPutMaxBytes int64 = 64 << 20
+	// DefaultBlockPutLargeMaxBytes caps one PUT /v1/blocks/{hash} body from a
+	// grant holding blocks:write (or write, or node-root), and every PUT when
+	// the grant gate is off, when kernel.yaml sets no
+	// block_put_large_max_bytes: 64 GiB, above the largest single model file
+	// the weight cache handles (Hugging Face stores files of at most 50 GB;
+	// safetensors shards are usually 2-10 GB).
+	DefaultBlockPutLargeMaxBytes int64 = 64 << 30
 	// DefaultMCPSessionTimeoutSeconds is how long an MCP streamable-HTTP
 	// session may sit with no client request before the kernel closes it,
 	// when kernel.yaml sets no mcp_session_timeout_seconds. Without a bound,
@@ -279,11 +288,16 @@ type Config struct {
 	// for long-running agentic dispatch workloads instead of patching code.
 	DispatchTimeoutCapSeconds int
 
-	// BlockPutMaxBytes caps the body of one PUT /v1/blocks/{hash}; a larger
-	// body is refused with 413 and nothing is stored. 0 means use
-	// DefaultBlockPutMaxBytes. Configurable via block_put_max_bytes in
-	// kernel.yaml.
+	// BlockPutMaxBytes caps the body of one PUT /v1/blocks/{hash} from a
+	// grant without block-write authority; a larger body is refused with 413
+	// and nothing is stored. 0 means use DefaultBlockPutMaxBytes.
+	// Configurable via block_put_max_bytes in kernel.yaml.
 	BlockPutMaxBytes int64
+	// BlockPutLargeMaxBytes is the same cap for a grant holding blocks:write
+	// (or write, or node-root) and for every PUT when the grant gate is off.
+	// 0 means use DefaultBlockPutLargeMaxBytes; it is never below
+	// BlockPutMax. Configurable via block_put_large_max_bytes in kernel.yaml.
+	BlockPutLargeMaxBytes int64
 
 	localModelConfigured bool
 
@@ -428,10 +442,12 @@ type kernelConfigSection struct {
 	// 0 means use DefaultDispatchTimeoutCapSeconds (600).
 	DispatchTimeoutCapSeconds int `yaml:"dispatch_timeout_cap_seconds,omitempty"`
 	// BlockPutMaxBytes caps one PUT /v1/blocks/{hash} body (Config.BlockPutMaxBytes).
-	BlockPutMaxBytes int64             `yaml:"block_put_max_bytes,omitempty"`
-	DigestPaths      map[string]string `yaml:"digest_paths"`
-	KernelLogPath    string            `yaml:"kernel_log_path"`
-	Mod3URL          string            `yaml:"mod3_url"`
+	BlockPutMaxBytes int64 `yaml:"block_put_max_bytes,omitempty"`
+	// BlockPutLargeMaxBytes is Config.BlockPutLargeMaxBytes.
+	BlockPutLargeMaxBytes int64             `yaml:"block_put_large_max_bytes,omitempty"`
+	DigestPaths           map[string]string `yaml:"digest_paths"`
+	KernelLogPath         string            `yaml:"kernel_log_path"`
+	Mod3URL               string            `yaml:"mod3_url"`
 	// CoreInferencePath is an optional override for the core-inference.yaml file path.
 	// When empty, LoadConfig uses workspaceRoot/.cog/config/core-inference.yaml.
 	// Reserved for future use — not yet wired into the loader.
@@ -651,6 +667,9 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	if s.BlockPutMaxBytes > 0 {
 		cfg.BlockPutMaxBytes = s.BlockPutMaxBytes
 	}
+	if s.BlockPutLargeMaxBytes > 0 {
+		cfg.BlockPutLargeMaxBytes = s.BlockPutLargeMaxBytes
+	}
 	if len(s.DigestPaths) > 0 {
 		if cfg.DigestPaths == nil {
 			cfg.DigestPaths = make(map[string]string, len(s.DigestPaths))
@@ -730,6 +749,18 @@ func (c *Config) BlockPutMax() int64 {
 		return DefaultBlockPutMaxBytes
 	}
 	return c.BlockPutMaxBytes
+}
+
+// BlockPutLargeMax returns the effective cap on one PUT /v1/blocks/{hash}
+// body from a caller with block-write authority: BlockPutLargeMaxBytes, or
+// DefaultBlockPutLargeMaxBytes when unset, and never less than BlockPutMax.
+// Nil-receiver-safe.
+func (c *Config) BlockPutLargeMax() int64 {
+	limit := DefaultBlockPutLargeMaxBytes
+	if c != nil && c.BlockPutLargeMaxBytes > 0 {
+		limit = c.BlockPutLargeMaxBytes
+	}
+	return max(limit, c.BlockPutMax())
 }
 
 // DispatchTimeoutCap returns the effective ceiling for dispatch

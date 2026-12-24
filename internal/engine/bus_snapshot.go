@@ -200,7 +200,7 @@ type sessionsSnapshotState struct {
 	Forks    forkSnapshot   `json:"forks"`
 	// RegisteredBy maps session id to SessionState.RegisteredBy, which the
 	// row's own JSON leaves out.
-	RegisteredBy map[string]string `json:"registered_by,omitempty"`
+	RegisteredBy map[string]presenceOwner `json:"registered_by,omitempty"`
 }
 
 func buildSessionsSnapshot(events []BusBlock, now time.Time) (map[string]interface{}, error) {
@@ -214,11 +214,11 @@ func buildSessionsSnapshot(events []BusBlock, now time.Time) (map[string]interfa
 	slog.Info("bus: sessions snapshot pruned",
 		"sessions_in", len(all), "sessions_kept", len(rows),
 		"fork_children_kept", len(forks.ByChild))
-	var by map[string]string
+	var by map[string]presenceOwner
 	for _, row := range rows {
-		if row.RegisteredBy != "" {
+		if row.RegisteredBy.owned() {
 			if by == nil {
-				by = map[string]string{}
+				by = map[string]presenceOwner{}
 			}
 			by[row.SessionID] = row.RegisteredBy
 		}
@@ -239,8 +239,8 @@ func (r *SessionRegistry) exportRows() []SessionState {
 }
 
 // restoreRows replaces the registry contents with rows, putting back each
-// row's registering grant from registeredBy.
-func (r *SessionRegistry) restoreRows(rows []SessionState, registeredBy map[string]string) {
+// row's registering surface from registeredBy.
+func (r *SessionRegistry) restoreRows(rows []SessionState, registeredBy map[string]presenceOwner) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rows = make(map[string]*SessionState, len(rows))

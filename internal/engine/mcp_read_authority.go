@@ -157,8 +157,11 @@ func mcpScopeRefusal(tool, scope string) (*mcp.CallToolResult, any, error) {
 }
 
 func scopeContentKind(scope string) string {
-	if scope == ScopeBlocksRead {
+	switch scope {
+	case ScopeBlocksRead:
 		return "block-store"
+	case ScopeAdmin:
+		return "operator-only"
 	}
 	return "ledger-class"
 }

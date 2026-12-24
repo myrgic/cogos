@@ -468,28 +468,6 @@ const (
 	busSSEWriteDeadline     = 10 * time.Second
 )
 
-// handleBusStream serves GET /v1/bus/{bus_id}/stream — the live SSE endpoint
-// for a per-bus event stream. Subscribers receive:
-//
-//   - `event: connected` on open (one-shot)
-//   - `data: {busSSEEnvelope JSON}` per event (no named event type, so
-//     EventSource fires onmessage)
-//   - `: heartbeat` every 30 s (SSE comment — invisible to EventSource)
-//
-// Replay query params:
-//
-//	no_replay=1   skip historical events (only live from this point forward)
-//	since=<N>     replay only events with seq > N; mutually exclusive with no_replay=1
-//	consumer_id   optional identity for dedup (replaces any prior connection
-//	              with the same ID)
-//
-// since=<N> edge cases:
-//   - N == current highest seq: replay is skipped, stream proceeds live
-//   - N > current highest seq: 416 Range Not Satisfiable (before SSE upgrade)
-//
-// The stream runs until the client disconnects or the server shuts down.
-// There is no max_duration cap on bus streams — they are intended for
-// long-lived dashboard / hook consumers.
 // busStreamConsumerKey is the broker's dedup key for a stream's consumer_id:
 // the id itself, prefixed with the verified grant's id when the request
 // carries one, so a new stream replaces only an earlier stream of the same
@@ -505,6 +483,28 @@ func busStreamConsumerKey(r *http.Request, consumerID string) string {
 	return consumerID
 }
 
+// handleBusStream serves GET /v1/bus/{bus_id}/stream — the live SSE endpoint
+// for a per-bus event stream. Subscribers receive:
+//
+//   - `event: connected` on open (one-shot)
+//   - `data: {busSSEEnvelope JSON}` per event (no named event type, so
+//     EventSource fires onmessage)
+//   - `: heartbeat` every 30 s (SSE comment — invisible to EventSource)
+//
+// Replay query params:
+//
+//	no_replay=1   skip historical events (only live from this point forward)
+//	since=<N>     replay only events with seq > N; mutually exclusive with no_replay=1
+//	consumer_id   optional identity for dedup (replaces any prior connection
+//	              with the same ID under the same grant: busStreamConsumerKey)
+//
+// since=<N> edge cases:
+//   - N == current highest seq: replay is skipped, stream proceeds live
+//   - N > current highest seq: 416 Range Not Satisfiable (before SSE upgrade)
+//
+// The stream runs until the client disconnects or the server shuts down.
+// There is no max_duration cap on bus streams — they are intended for
+// long-lived dashboard / hook consumers.
 func (s *Server) handleBusStream(w http.ResponseWriter, r *http.Request, busID string) {
 	broker := s.busBroker
 	if broker == nil {

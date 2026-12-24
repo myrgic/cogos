@@ -114,22 +114,23 @@ type sessionWriteResponse struct {
 const sessionPresenceMaxBody = 64 << 10
 
 // sessionPresenceActor is the presence writer a request acts as: its
-// verified grant, elevated when that grant holds write or node-root. No
-// grant in the context means the gate is disabled, which acts on any row as
-// before.
+// verified grant's surface and actor, elevated when that grant holds write
+// or node-root. No grant in the context means the gate is disabled, which
+// acts on any row as before.
 func sessionPresenceActor(r *http.Request) presenceActor {
 	g, ok := grantFromContext(r.Context())
 	if !ok {
 		return presenceKernel
 	}
-	return presenceActor{grantID: g.GrantID, elevated: grantHasScope(g, ScopeWrite)}
+	return presenceActor{owner: presenceOwner{Surface: g.Surface, Actor: g.Actor}, elevated: grantHasScope(g, ScopeWrite)}
 }
 
-// writeSessionNotOwner answers a presence write on a row another grant
-// registered.
+// writeSessionNotOwner answers a presence write the grant may not make: the
+// row is another surface's, or no grant owns it and the write needs write
+// or node-root.
 func writeSessionNotOwner(w http.ResponseWriter, id string) {
 	writeJSONError(w, http.StatusForbidden, "forbidden",
-		fmt.Sprintf("session %q is registered by another grant", id))
+		fmt.Sprintf("session %q is not registered by this grant's surface", id))
 }
 
 func (s *Server) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +149,10 @@ func (s *Server) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
 			"workspace and role are required")
 		return
 	}
+	// The registering surface is the verified grant's, never the body's:
+	// extras may not carry its payload keys.
+	delete(req.Extras, presencePayloadSurface)
+	delete(req.Extras, presencePayloadActor)
 	now := time.Now().UTC()
 	state := SessionState{
 		SessionID:    req.SessionID,
@@ -180,12 +185,15 @@ func (s *Server) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
 		"current_task":  req.CurrentTask,
 		"context_usage": req.ContextUsage,
 	}
-	if actor.grantID != "" {
-		payload["registered_by_grant"] = actor.grantID
+	if actor.owner.owned() {
+		payload[presencePayloadSurface] = actor.owner.Surface
+		if actor.owner.Actor != "" {
+			payload[presencePayloadActor] = actor.owner.Actor
+		}
 	}
 	if req.Extras != nil {
 		for k, v := range req.Extras {
-			if _, exists := payload[k]; !exists && k != "registered_by_grant" {
+			if _, exists := payload[k]; !exists {
 				payload[k] = v
 			}
 		}

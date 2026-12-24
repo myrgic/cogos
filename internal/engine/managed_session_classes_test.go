@@ -249,15 +249,15 @@ func classServer(t *testing.T) (*Server, *httptest.Server) {
 
 func TestRuntimeClass_HTTPScopeAuthority(t *testing.T) {
 	srv, ts := classServer(t)
+	cwd := t.TempDir()
 	chatOnly := mintScopedTestGrant(t, srv, "guest-surface", ScopeManagedSessionsClassPrefix+"chat")
 	owner := mintActorTestGrant(t, srv, "discord-chaz", "chaz", ScopeManagedSessions)
 	star := mintScopedTestGrant(t, srv, "class-star", ScopeManagedSessionsClassPrefix+"*")
 	node := mintScopedTestGrant(t, srv, "node-like", nodeRootScope)
 
-	// No cwd: a grant without write uses the class's own (the classes here
-	// declare none).
 	create := func(tok string, body map[string]any) (int, ManagedSessionInfo) {
 		var info ManagedSessionInfo
+		body["cwd"] = cwd
 		return g0Do(t, ts, tok, "POST", "/v1/managed-sessions", body, &info), info
 	}
 	// Scoped surface: its listed class only.
@@ -313,11 +313,13 @@ func TestRuntimeClass_HTTPListFilteredByClassAuthority(t *testing.T) {
 	star := mintScopedTestGrant(t, srv, "class-star", ScopeManagedSessionsClassPrefix+"*")
 	node := mintScopedTestGrant(t, srv, "node-like", nodeRootScope)
 
-	// One session per class, including the default class (class "").
+	// One session per class, including the default class (class "", which
+	// a grant without write creates in the default cwd).
 	for _, c := range []string{"chat", "collab", ""} {
 		body := map[string]any{}
 		if c != "" {
 			body["class"] = c
+			body["cwd"] = t.TempDir()
 		}
 		if code := g0Do(t, ts, owner, "POST", "/v1/managed-sessions", body, nil); code != http.StatusCreated {
 			t.Fatalf("owner create class %q = %d", c, code)
@@ -757,7 +759,7 @@ func TestRuntimeClass_HTTPColdDeleteGated(t *testing.T) {
 	owner := mintActorTestGrant(t, srv, "discord-chaz", "chaz", ScopeManagedSessions)
 	collab := mintScopedTestGrant(t, srv, "collab-surface", ScopeManagedSessionsClassPrefix+"collab")
 	var info ManagedSessionInfo
-	if code := g0Do(t, ts, owner, "POST", "/v1/managed-sessions", map[string]any{"class": "chat"}, &info); code != http.StatusCreated {
+	if code := g0Do(t, ts, owner, "POST", "/v1/managed-sessions", map[string]any{"class": "chat", "cwd": t.TempDir()}, &info); code != http.StatusCreated {
 		t.Fatalf("create = %d", code)
 	}
 	d.drop(info.SessionID) // forget it in memory, keep the record: now cold

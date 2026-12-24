@@ -44,8 +44,9 @@
 //     upgrade), which return prompts, agent text and pending permissions.
 //     Raw workspace file reads and the memory search (GET /v1/cogdoc/read,
 //     GET /memory/read, GET /memory/search: scope write, as /mcp), the bus
-//     event reads (GET /v1/bus/events, /v1/bus/{id}/events, /v1/bus/{id}/stream:
-//     scope bus:read or write), the raw kernel.yaml (GET /v1/config with
+//     event reads (GET /v1/bus/events, /v1/bus/{id}/events, /v1/bus/{id}/stream,
+//     /v1/bus/{id}/stats, and the peer-awareness packet GET /v1/peer-awareness,
+//     which renders bus coordination bodies: scope bus:read or write), the raw kernel.yaml (GET /v1/config with
 //     include_raw_yaml) and the kernel log (GET /v1/kernel-log: scope admin),
 //     the pipeline snapshot (GET /v1/debug/*: scope
 //     ledger:read), conversation transcripts and the tool-call log
@@ -360,18 +361,29 @@ const (
 	ScopeHook = "hook"
 
 	// ScopeBusRead authorizes the bus event reads: GET /v1/bus/events,
-	// /v1/bus/{id}/events[/{seq}] and the /v1/bus/{id}/stream SSE feed. Bus
-	// events carry message bodies (bus_dashboard_chat among them). A grant
-	// holding ScopeWrite satisfies it too (scopeAlternatives).
+	// /v1/bus/{id}/events[/{seq}], the /v1/bus/{id}/stream SSE feed and
+	// /v1/bus/{id}/stats, and the peer-awareness packet
+	// (GET /v1/peer-awareness), which renders coordination bodies read off
+	// the bus. Bus events carry message bodies (bus_dashboard_chat among
+	// them). A grant holding ScopeWrite satisfies it too
+	// (scopeAlternatives).
 	ScopeBusRead = "bus:read"
+
+	// ScopeBlocksWrite lifts the body cap on PUT /v1/blocks/{hash} from
+	// Config.BlockPutMax to Config.BlockPutLargeMax (model shards). The PUT
+	// itself takes any live grant (anyLiveGrantWriteRoutes); this scope only
+	// decides how large a body the handler accepts. A grant holding
+	// ScopeWrite satisfies it too (scopeAlternatives).
+	ScopeBlocksWrite = "blocks:write"
 )
 
 // scopeAlternatives lists, for a required scope, other scopes that satisfy
 // it. A required scope with no entry is satisfied only by itself (and the
 // node-root scope, grantHasScope).
 var scopeAlternatives = map[string][]string{
-	ScopeHook:    {ScopeWrite},
-	ScopeBusRead: {ScopeWrite},
+	ScopeHook:        {ScopeWrite},
+	ScopeBusRead:     {ScopeWrite},
+	ScopeBlocksWrite: {ScopeWrite},
 }
 
 // grantSatisfiesScope reports whether g may act under want: it holds want
@@ -521,15 +533,15 @@ var anyLiveGrantWriteRoutes = []anyLiveGrantRoute{
 	// anything back needs ScopeBlocksRead. scripts/smoke-model-weight-cache.sh
 	// PUTs with whichever grant it is given, documented as node-root or one
 	// minted with blocks:read.
-	{"PUT /v1/blocks/{hash}", "content-addressed, write-once: a block lands only under its own verified hash; reads need blocks:read"},
+	{"PUT /v1/blocks/{hash}", "content-addressed, write-once: a block lands only under its own verified hash, within a body cap that blocks:write raises; reads need blocks:read"},
 }
 
 // sessionPresenceRoutes are the three session-presence calls
 // scripts/hooks/cogos_session_awareness.py makes from Claude Code hooks
 // (SessionStart/SubagentStart register, UserPromptSubmit/SessionEnd
 // heartbeat, SubagentStop end). They take ScopeHook, which ScopeWrite also
-// satisfies. The handlers bind a row to the grant that registered it
-// (serve_sessions_mgmt.go). Fork is not here: it pins and branches session
+// satisfies. The handlers bind a row to the surface of the grant that
+// registered it (serve_sessions_mgmt.go). Fork is not here: it pins and branches session
 // state, so it takes ScopeWrite.
 var sessionPresenceRoutes = []string{
 	"POST /v1/sessions/register",
@@ -1445,13 +1457,14 @@ func isRawConfigRead(r *http.Request) bool {
 		truthyQuery(r.URL.Query().Get("include_raw_yaml"))
 }
 
-// isBusContentRead reports whether path is a bus event read: the cross-bus
-// search GET /v1/bus/events, or /v1/bus/{id}/events[/{seq}] and
-// /v1/bus/{id}/stream, parsed the way handleBusRoute parses them (the action
-// is the second segment), so a trailing slash or extra segment is matched
-// too.
+// isBusContentRead reports whether path is a bus read that needs
+// ScopeBusRead: the cross-bus search GET /v1/bus/events, the peer-awareness
+// packet GET /v1/peer-awareness, or /v1/bus/{id}/events[/{seq}],
+// /v1/bus/{id}/stream and /v1/bus/{id}/stats, parsed the way handleBusRoute
+// parses them (the action is the second segment), so a trailing slash or
+// extra segment is matched too.
 func isBusContentRead(path string) bool {
-	if path == "/v1/bus/events" {
+	if path == "/v1/bus/events" || path == peerAwarenessPath {
 		return true
 	}
 	rest, ok := strings.CutPrefix(path, "/v1/bus/")
@@ -1459,8 +1472,11 @@ func isBusContentRead(path string) bool {
 		return false
 	}
 	parts := strings.SplitN(rest, "/", 3)
-	return len(parts) >= 2 && (parts[1] == "events" || parts[1] == "stream")
+	return len(parts) >= 2 && (parts[1] == "events" || parts[1] == "stream" || parts[1] == "stats")
 }
+
+// peerAwarenessPath is GET /v1/peer-awareness (serve_peer_awareness.go).
+const peerAwarenessPath = "/v1/peer-awareness"
 
 // isDebugSnapshotRead reports whether path is in the /v1/debug family
 // (debug.go: the last chat request's pipeline snapshot and the context
