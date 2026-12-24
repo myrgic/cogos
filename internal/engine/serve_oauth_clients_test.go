@@ -36,7 +36,7 @@ const (
 
 var oauthClientRedirectEnvs = []string{
 	"STAGE_OAUTH_DSH_REDIRECT_URI", "STAGE_OAUTH_COG_DUET_REDIRECT_URI", "STAGE_OAUTH_COG_CODEX_REDIRECT_URI",
-	"STAGE_OAUTH_STAGE_WEB_REDIRECT_URI",
+	"STAGE_OAUTH_STAGE_WEB_REDIRECT_URI", "STAGE_OAUTH_STAGE_ANDROID_REDIRECT_URI",
 }
 
 // clearOAuthClientEnv unsets the redirect env vars for the test.
@@ -60,6 +60,7 @@ func TestOAuthClients_RegistryMirrorsStage(t *testing.T) {
 		{"cog-duet", "/oauth/clients/cog-duet", "STAGE_OAUTH_COG_DUET_REDIRECT_URI"},
 		{"cog-codex", "/oauth/clients/cog-codex", "STAGE_OAUTH_COG_CODEX_REDIRECT_URI"},
 		{"stage-web", "/oauth/clients/stage-web", "STAGE_OAUTH_STAGE_WEB_REDIRECT_URI"},
+		{"stage-android", "/oauth/clients/stage-android", "STAGE_OAUTH_STAGE_ANDROID_REDIRECT_URI"},
 	}
 	if len(oauthStageClients) != len(want) {
 		t.Fatalf("%d clients, want %d", len(oauthStageClients), len(want))
@@ -400,5 +401,28 @@ func TestOAuthClients_StageWebDocumentAndSeat(t *testing.T) {
 	}
 	if !stageOAuthRegistered(stageOAuthStageWebClient) {
 		t.Error("stage-web is not a registered connector client")
+	}
+}
+
+// stage-android is kernel-only too: a public PKCE client whose callback is a
+// private-use URI scheme named after the app id, registered as its own seat.
+func TestOAuthClients_StageAndroidDocumentAndSeat(t *testing.T) {
+	clearOAuthClientEnv(t)
+	_, mux := newOAuthTestServer(true)
+	rec := oauthClientGet(t, mux, "GET", "/oauth/clients/stage-android")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /oauth/clients/stage-android = %d, want 200", rec.Code)
+	}
+	want := `{"client_id":"https://stage.example.test/oauth/clients/stage-android","client_name":"Stage for Android",` +
+		`"redirect_uris":["com.myrgic.stage:/oauth/callback"],"token_endpoint_auth_method":"none",` +
+		`"grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`
+	if got := rec.Body.String(); got != want {
+		t.Errorf("stage-android document:\n got %s\nwant %s", got, want)
+	}
+	if seat := stageOAuthSeats[stageOAuthAndroidClient]; seat != "stage-android" {
+		t.Errorf("stage-android seat = %q", seat)
+	}
+	if !stageOAuthRegistered(stageOAuthAndroidClient) {
+		t.Error("stage-android is not a registered connector client")
 	}
 }
