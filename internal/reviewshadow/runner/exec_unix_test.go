@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,9 @@ import (
 	"testing"
 	"time"
 )
+
+// toolsOffArgv is toolsOff as an argv tail.
+var toolsOffArgv = []string{"-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--restricted"}
 
 // privateDir is a fresh directory, 0700, under t.TempDir.
 func privateDir(t *testing.T, name string, mode os.FileMode) string {
@@ -45,6 +49,13 @@ func realOf(t *testing.T, p string) string {
 		t.Fatal(err)
 	}
 	return r
+}
+
+// markerScript is fakeClaudeScript that first creates marker, with a
+// shell redirection rather than touch (see drainStdin), so that the file
+// shows the program ran whatever the child's PATH holds.
+func markerScript(marker string) string {
+	return "#!/bin/sh\n: >'" + marker + "'\n" + strings.TrimPrefix(fakeClaudeScript, "#!/bin/sh\n")
 }
 
 // childPATHReport says what planCLIExec would give a child as its PATH
@@ -504,6 +515,20 @@ func TestCLIFixedFilesAreChecked(t *testing.T) {
 	if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), "writable by its group or by others") {
 		t.Errorf("a sticky home others could add .claude to: %v", err)
 	}
+	// Config load and review refuse it, before the command starts.
+	_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "claude_oauth_token_from_env": true`+withWorkdir(t))))
+	if err == nil || !strings.Contains(err.Error(), "reads whatever HOME is") {
+		t.Errorf("config: %v", err)
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
+	c := CLIReviewer{Command: append([]string{good}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Workdir: privateWorkdir(t), Timeout: time.Minute}
+	if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "reads whatever HOME is") {
+		t.Errorf("review: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the command started")
+	}
 	os.Chmod(cliFixedHome, 0o755)
 	if os.Getuid() != 0 {
 		t.Log("not root: skipping the other user's home")
@@ -596,6 +621,29 @@ func TestCLIManagedSettingsAreChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	ok("restored")
+
+	// Config load and review refuse it, given the token or not, before the
+	// command starts.
+	os.Chmod(settings, 0o666)
+	for _, extra := range []string{`, "claude_oauth_token_from_env": true`, ``} {
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, extra+withWorkdir(t))))
+		if err == nil || !strings.Contains(err.Error(), "managed settings") {
+			t.Errorf("config %q: %v", extra, err)
+		}
+		noValue(t, "config", err, "FAKE-TOKEN-123")
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
+	for _, pass := range []bool{true, false} {
+		c := CLIReviewer{Command: append([]string{good}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: pass, Workdir: privateWorkdir(t), Timeout: time.Minute}
+		if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "managed settings") {
+			t.Errorf("review, token passed %v: %v", pass, err)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the command started")
+	}
+	os.Chmod(settings, 0o644)
 
 	if os.Getuid() != 0 {
 		t.Log("not root: skipping the other user's files")
