@@ -409,6 +409,8 @@ func (m *MCPServer) registerTools() {
 
 	// ── Plumbing (deferred, trackToolDeferred) ──────────────────────────────
 
+	m.registerMaintenanceTool()
+
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_patch_frontmatter",
 		Description: "Merge description, tags, or type patches into a CogDoc frontmatter block.",

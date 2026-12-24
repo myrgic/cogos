@@ -702,6 +702,16 @@
       "raw": "rcFile"
     },
     {
+      "file": "internal/engine/cli_maintenance.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "recordMaintenance",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/maintenance/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "maintenanceLedgerSession"
+    },
+    {
       "file": "internal/engine/cli_selfupdate_unix.go",
       "primitive": "os.MkdirAll",
       "func": "(*selfUpdater).lockPath",
@@ -2012,6 +2022,26 @@
       "raw": "path"
     },
     {
+      "file": "internal/maintenance/maintenance.go",
+      "primitive": "os.MkdirAll",
+      "func": "Declare",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/config/maintenance",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:maintenance",
+      "raw": "Dir(workspaceRoot)"
+    },
+    {
+      "file": "internal/maintenance/maintenance.go",
+      "primitive": "os.OpenFile",
+      "func": "Declare",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/config/maintenance/{w.Name}.yaml",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:maintenance",
+      "raw": "path(workspaceRoot, w.Name)"
+    },
+    {
       "file": "internal/providers/assets/assets.go",
       "primitive": "os.CreateTemp",
       "func": "writeProjection",
@@ -3053,20 +3083,20 @@
     }
   ],
   "summary": {
-    "total": 305,
-    "cog": 127,
+    "total": 308,
+    "cog": 130,
     "home": 2,
     "elsewhere": 12,
     "unanchored": 115,
     "dynamic": 49,
     "by_primitive": {
-      "engine.AppendEvent(bucket)": 14,
+      "engine.AppendEvent(bucket)": 15,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 14,
-      "os.MkdirAll": 94,
+      "os.MkdirAll": 95,
       "os.MkdirTemp": 4,
-      "os.OpenFile": 38,
+      "os.OpenFile": 39,
       "os.Rename": 46,
       "os.Symlink": 1,
       "os.WriteFile": 72,
