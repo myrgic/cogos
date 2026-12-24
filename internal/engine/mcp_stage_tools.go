@@ -2,7 +2,7 @@
 // on the scoped "stage" tool set (mcp_tool_sets.go).
 //
 // Each tool here keeps the exact name, title, annotations, arguments and
-// result text of its twin on the Python Stage connector (stage-python
+// result text (memory_search: the result's original fields) of its twin on the Python Stage connector (stage-python
 // mcp_connector.py, frozen at 611027f), so an existing seat sees no
 // difference when the door moves to the kernel
 // (docs/rfc-drafts/stage-into-the-kernel.md §9, tool-contract continuity).
@@ -114,9 +114,10 @@ func (m *MCPServer) registerStageTools() {
 	addScopedRawTool(m, &mcp.Tool{
 		Name:  "memory_search",
 		Title: "Search node memory",
-		// The Python docstring, verbatim (FastMCP serves it as the description).
-		Description: "Search this node's memory (delegates to `cog memory search`, == cog-cli cog_query). Returns JSON:\n" +
-			"    {query, count, results: [{path, score, title, uri}, ...]} capped at `limit`.",
+		Description: "Search this node's memory: CogDocs, and conversation turns. Ask in plain words, or put \"a phrase\" in quotes, or join terms with OR. " +
+			"Best match first; `match` is all when a document has every meaningful word and partial when it has only some. " +
+			"Open a result with read_cogdoc when `readable` is true. Returns JSON:\n" +
+			"    {query, count, results: [{path, score, title, uri, kind, match, readable, excerpt?}, ...]} capped at `limit` (default 5, at most 50).",
 		Annotations: &mcp.ToolAnnotations{Title: "Search node memory", ReadOnlyHint: true, DestructiveHint: stageBool(false)},
 		// FastMCP's schema for memory_search(query: str, limit: int = 5).
 		InputSchema: &jsonschema.Schema{
@@ -301,36 +302,49 @@ func pyClampDigits(neg bool, digits string) (int, error) {
 	return max(1, min(n, 50)), nil
 }
 
-// stageMemorySearchFetch is the fixed window GET /memory/search returns
-// (handleMemorySearch, serve_compat.go). The Python tool reached that route
-// through `cog memory search` (scripts/cog) and then cut the result to its
-// own limit, so the kernel tool fetches the same window and cuts it the
-// same way. A limit above 20 therefore still returns at most 20, as today.
-const stageMemorySearchFetch = 20
+// stageMemorySearchWindow is the least the search looks at before it is cut
+// to the caller's limit. Transcript hits get a share of the window
+// (transcriptReserve).
+const stageMemorySearchWindow = 20
 
-// toolStageMemorySearch mirrors mcp_connector.py memory_search.
-func (m *MCPServer) toolStageMemorySearch(_ context.Context, _ *mcp.CallToolRequest, in stageMemorySearchIn) (*mcp.CallToolResult, any, error) {
-	return stageTextResult(stageMemorySearchText(m.cfg.WorkspaceRoot, in))
+// stageExcerptRunes caps a hit's excerpt.
+const stageExcerptRunes = 400
+
+func (m *MCPServer) toolStageMemorySearch(ctx context.Context, _ *mcp.CallToolRequest, in stageMemorySearchIn) (*mcp.CallToolResult, any, error) {
+	return stageTextResult(stageMemorySearchText(m.cfg.WorkspaceRoot, in, stageCallerIsOwner(ctx)))
 }
 
-// stageMemorySearchText is the tool's result text: the same fused
-// cogdoc+transcript search as GET /memory/search, cut to limit (default 5,
-// clamped to 1..50), each hit projected to path, score, title and uri, in
-// Python's json.dumps form.
-func stageMemorySearchText(workspaceRoot string, in stageMemorySearchIn) string {
+// stageMemorySearchText is the tool's result text: the fused
+// cogdoc+transcript search, cut to limit (default 5, clamped to 1..50), in
+// Python's json.dumps form. path, score, title and uri are the Python tool's
+// fields; kind, match, readable, excerpt, role and timestamp are the kernel's
+// own, added after them.
+//
+// An excerpt is document text, so a hit has one only when this caller could
+// open the document with read_cogdoc (stageLocateCogdoc is asked, the rule is
+// not repeated here). Transcripts are the owner's.
+func stageMemorySearchText(workspaceRoot string, in stageMemorySearchIn, owner bool) string {
 	if strings.TrimFunc(in.Query, pyIsSpace) == "" {
 		return "error: query required"
 	}
 	limit := max(1, min(in.Limit, 50))
 
-	out, err := SearchMemory(workspaceRoot, in.Query, stageMemorySearchFetch, "")
+	// The owner can use a transcript hit, so transcripts get their share of
+	// what is returned: the window is the limit (of at least 4, or the share
+	// would be the whole answer). For anyone else they only fill up a short
+	// answer.
+	window := max(limit, stageMemorySearchWindow)
+	if owner {
+		window = max(limit, transcriptReserveDivisor)
+	}
+	out, err := searchMemoryResults(workspaceRoot, in.Query, memorySearchOpts{Limit: window, Excerpts: true})
 	if err != nil {
 		// Python reported a failed daemon call as a non-JSON CLI answer; the
 		// kernel has the real error, and keeps the same envelope.
 		return pyJSON(pyObj{{"query", in.Query}, {"count", 0}, {"results", []any{}},
 			{"error", fmt.Sprintf("memory search failed: %v", err)}})
 	}
-	fused := fuseMemorySearch(in.Query, out, stageMemorySearchFetch, true)
+	fused := fuseMemorySearch(in.Query, out, window, true)
 	hits, _ := fused["results"].([]map[string]any)
 
 	results := make([]pyObj, 0, limit)
@@ -338,14 +352,55 @@ func stageMemorySearchText(workspaceRoot string, in stageMemorySearchIn) string 
 		if len(results) >= limit {
 			break
 		}
-		results = append(results, pyObj{
-			{"path", clipRunes(stageHitString(h, "path"), 300)},
+		if stageHitString(h, "kind") == memSearchKindTranscript {
+			results = append(results, stageTranscriptHit(h, owner))
+			continue
+		}
+		path := stageHitString(h, "path")
+		_, refusal := stageFindCogdoc(workspaceRoot, path, owner)
+		r := pyObj{
+			{"path", clipRunes(path, 300)},
 			{"score", stageScore(h["score"])},
-			{"title", clipRunes(stageHitString(h, "title"), 200)},
+			{"title", stageHitTitle(h, "title")},
 			{"uri", clipRunes(stageHitString(h, "uri"), 300)},
-		})
+			{"kind", memSearchKindCogdoc},
+			{"match", stageHitString(h, "match")},
+			{"readable", refusal == ""},
+		}
+		if x := stageHitString(h, "excerpt"); x != "" && refusal == "" {
+			r = append(r, pyObj{{"excerpt", clipRunes(x, stageExcerptRunes)}}...)
+		}
+		results = append(results, r)
 	}
 	return pyJSON(pyObj{{"query", in.Query}, {"count", len(results)}, {"results", results}})
+}
+
+// stageTranscriptHit is one conversation turn as a memory_search result. It is
+// no document: path is empty and read_cogdoc does not open it, so what the
+// caller may know of it is here.
+func stageTranscriptHit(h map[string]any, owner bool) pyObj {
+	title := "Conversation turn"
+	if owner {
+		if t := stageHitTitle(h, "session_title"); t != "" {
+			title = t
+		}
+	}
+	r := pyObj{
+		{"path", ""}, {"score", nil}, {"title", title},
+		{"uri", clipRunes(stageHitString(h, "uri"), 300)},
+		{"kind", memSearchKindTranscript}, {"match", memoryMatchAll}, {"readable", false},
+		{"role", stageHitString(h, "role")}, {"timestamp", stageHitString(h, "timestamp")},
+	}
+	if x := strings.Join(strings.Fields(stageHitString(h, "excerpt")), " "); x != "" && owner {
+		r = append(r, pyObj{{"excerpt", clipRunes(x, stageExcerptRunes)}}...)
+	}
+	return r
+}
+
+// stageHitTitle is a hit's title on one line. Some indexed titles are the
+// first lines of the document.
+func stageHitTitle(h map[string]any, key string) string {
+	return clipRunes(strings.Join(strings.Fields(stageHitString(h, key)), " "), 200)
 }
 
 // stageScore is the score as the Python tool printed it. The score crossed

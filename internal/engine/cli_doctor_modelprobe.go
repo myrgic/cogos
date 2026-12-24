@@ -12,7 +12,7 @@
 // GET /v1/models (falling back to the compiled intentAliases table, said so),
 // STAGE_MODEL_* in stage.env files, and the CURRENT stage per-room preferences
 // in rooms.json next to each stage.env (rooms[].prefs.model and
-// prefs.model_catalog_choice; never board/work_queue history). Models that
+// prefs.model_catalog_choice; never a room's task history). Models that
 // run outside the kernel (opencode/*, a Hermes profile on another provider)
 // are not probed and are named. The set is capped (modelProbeCap, in
 // source-priority order); skipped models and every source that could not be
@@ -198,12 +198,16 @@ func configuredProbeModels(root string, opts DoctorOptions, catalog []string) ([
 
 // roomModelsFromJSON extracts the models a stage rooms.json CURRENTLY selects,
 // in document order and without duplicates: rooms[].prefs.model and
-// prefs.model_catalog_choice ("custom:cogos:" prefix stripped). Board and
-// work_queue history is ignored. Short aliases (sonnet/opus/haiku, any kernel
+// prefs.model_catalog_choice ("custom:cogos:" prefix stripped). Only
+// prefs is read, so a room's messages and task history never count. Short aliases (sonnet/opus/haiku, any kernel
 // alias) map to their intentAliases target. Ids that run outside the kernel
 // (opencode/*, opencode's own free tier) are returned apart in outside.
 func roomModelsFromJSON(data []byte) (models, outside []string) {
-	var doc any
+	var doc struct {
+		Rooms []struct {
+			Prefs map[string]any `json:"prefs"`
+		} `json:"rooms"`
+	}
 	if json.Unmarshal(data, &doc) != nil {
 		return nil, nil
 	}
@@ -227,31 +231,10 @@ func roomModelsFromJSON(data []byte) (models, outside []string) {
 		}
 		models = append(models, id)
 	}
-	var walk func(v any, parent string)
-	walk = func(v any, parent string) {
-		switch x := v.(type) {
-		case map[string]any:
-			keys := make([]string, 0, len(x))
-			for k := range x {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				if k == "board" || k == "work_queue" {
-					continue // task history, not configuration
-				}
-				if parent == "prefs" && (k == "model" || k == "model_catalog_choice") {
-					emit(x[k])
-				}
-				walk(x[k], k)
-			}
-		case []any:
-			for _, e := range x {
-				walk(e, parent)
-			}
-		}
+	for _, room := range doc.Rooms {
+		emit(room.Prefs["model"])
+		emit(room.Prefs["model_catalog_choice"])
 	}
-	walk(doc, "")
 	return models, outside
 }
 

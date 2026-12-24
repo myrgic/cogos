@@ -33,6 +33,7 @@ Set `COG_STAGE_IRC_CONFIG` to an operator-managed 0600 JSON file:
 | `journal_dir` | Absolute path to a dedicated 0700 directory on durable local storage |
 | `chaz` | Object with `grant_id` for the authorized Stage Web grant and `password` for the IRC account Chaz |
 | `cogdot` | In the default two-seat mode, an object with `grant_id` for the authorized CogDot grant and a different `password` for the IRC account CogDot |
+| `link_seats` | Optional, in either mode: a list of `{account, password}`, one per IRC account that a link opens (next section). Accounts are unique, are not `Chaz` or `CogDot`, and no two accounts share a password. |
 | `owner_only` | Explicitly set to `true` for the Chaz-only pilot; omit `cogdot` entirely. CogDot cannot authorize even if its OAuth grant is live. Defaults to the existing two-seat mode. |
 
 Supply the file via the host's approved secret provisioning, never through
@@ -46,6 +47,11 @@ pre-provisioned accounts, nick ownership enforced and a registered private
 anonymous channel access should remain disabled. Server-side history needs
 to be enabled and accessible to the two accounts after reconnect
 (`query-cutoff` must not be `join-time`), with an explicit retention policy.
+Accounts must be always-on (`accounts.multiclient.always-on: mandatory`):
+otherwise each call's join and quit is recorded as history, and a few reads
+push the chat out of the window `irc_sync` returns. Connection counting and
+throttling per address (`server.ip-limits`) must not apply to the loopback
+listener, since every call is a new connection from one address.
 The Stage tools use short SASL connections rather than maintaining an
 always-on IRC observer. Stage Web and the existing CogDot connector remain
 separate clients; exposing the MCP tools in those clients is a separate
@@ -57,6 +63,29 @@ that both accounts see the same message ID from their independent reads and
 that reopening the browser does not resubmit a message. Check hostname/ACL
 denials and see that revoking a pilot grant blocks reads and sends without
 changing unrelated Stage access.
+
+## Seats for guests and agents
+
+The OAuth door acts only for the owner, so a guest or a guest's agent gets a
+link instead. An account under `link_seats` is opened by a live `connector`
+link on the surface `stage/irc/<account>`, and by nothing else:
+
+```
+POST /v1/stage/keys/mint
+{"kind":"connector","surface":"stage/irc/Vroku","actor":"vroku","role":"guest","scope":["stage:irc"]}
+```
+
+The answer carries the key once. The connector URL is
+`https://<stage host>/mcp-connector/<key>/mcp`. It lists `irc_sync` and
+`irc_send` only, reaches no room, page or other tool, and cannot name the
+owner. Everything sent through it is signed by that IRC account. Minting again
+for the same account replaces its key; `POST /v1/stage/keys/{link_id}/revoke`
+closes it on its next request. Neither needs a restart. Adding an account does:
+the file is read at kernel start. The key is a password held in a URL, so send
+it privately and mint a new one if it leaks.
+
+The accounts must exist in Ergo and be allowed into `#myrgic`, as above. A link
+seat does not wake anyone: each participant reads when it calls `irc_sync`.
 
 ## Verify the live OAuth grants before binding
 

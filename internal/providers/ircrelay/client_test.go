@@ -14,6 +14,11 @@ import (
 
 func fakeIRC(t *testing.T, name string, work func(*bufio.Reader, net.Conn) error) *Client {
 	t.Helper()
+	return fakeIRCJoin(t, name, "@account="+name+" :"+name+"!stage@localhost JOIN #myrgic", work)
+}
+
+func fakeIRCJoin(t *testing.T, name, join string, work func(*bufio.Reader, net.Conn) error) *Client {
+	t.Helper()
 	return &Client{account: name, pass: "synthetic-password", slot: make(chan struct{}, 1),
 		dial: func(context.Context, string) (net.Conn, error) {
 			client, server := net.Pipe()
@@ -21,7 +26,7 @@ func fakeIRC(t *testing.T, name string, work func(*bufio.Reader, net.Conn) error
 				defer server.Close()
 				_ = server.SetDeadline(time.Now().Add(5 * time.Second))
 				r := bufio.NewReader(server)
-				if e := fakeIRCAuth(r, server, name); e != nil {
+				if e := fakeIRCAuth(r, server, name, join); e != nil {
 					t.Errorf("mock registration: %v", e)
 					return
 				}
@@ -47,7 +52,7 @@ func replyIRC(w net.Conn, lines ...string) error {
 	return err
 }
 
-func fakeIRCAuth(r *bufio.Reader, w net.Conn, name string) error {
+func fakeIRCAuth(r *bufio.Reader, w net.Conn, name, join string) error {
 	for _, want := range []string{"CAP LS 302", "NICK " + name, "USER stage 0 * :Stage IRC", "CAP REQ :" + strings.Join(capabilities, " ")} {
 		if err := expectIRC(r, want); err != nil {
 			return err
@@ -77,7 +82,7 @@ func fakeIRCAuth(r *bufio.Reader, w net.Conn, name string) error {
 	if err := expectIRC(r, "JOIN #myrgic"); err != nil {
 		return err
 	}
-	return replyIRC(w, "@account="+name+" :"+name+"!stage@localhost JOIN #myrgic")
+	return replyIRC(w, join)
 }
 
 const mockAt = "2026-12-17T20:12:00.000Z"
@@ -99,6 +104,26 @@ func TestIRCClientUsesTwoSASLAccountsAndCorrelatedEcho(t *testing.T) {
 				t.Fatalf("echo: %q, %v", got, err)
 			}
 		})
+	}
+}
+
+// An always-on account's JOIN is replayed on attach with no account tag. One
+// that names another account is still not this seat's.
+func TestIRCClientAcceptsReplayedJoinOnly(t *testing.T) {
+	empty := func(r *bufio.Reader, w net.Conn) error {
+		if err := expectIRC(r, "CHATHISTORY LATEST #myrgic * 32"); err != nil {
+			return err
+		}
+		return replyIRC(w, ":irc BATCH +h chathistory #myrgic", ":irc BATCH -h")
+	}
+	c := fakeIRCJoin(t, "Rook", "@time="+mockAt+" :Rook!~u@h JOIN #myrgic", empty)
+	if _, err := c.Sync(context.Background(), "#myrgic", ""); err != nil {
+		t.Fatalf("replayed join: %v", err)
+	}
+	refused := func(*bufio.Reader, net.Conn) error { return nil }
+	c = fakeIRCJoin(t, "Rook", "@account=Other :Rook!~u@h JOIN #myrgic", refused)
+	if _, err := c.Sync(context.Background(), "#myrgic", ""); err == nil {
+		t.Fatal("a join tagged with another account was accepted")
 	}
 }
 
