@@ -1074,7 +1074,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Seat grants (seat_grant_ids): counts only, never ids or tokens. A
 	// listed count above the live count means a seat grant was revoked,
 	// expired or re-minted under a new id, and that seat is refused
-	// off-device models until kernel.yaml lists the new id.
+	// off-device models until kernel.yaml lists the new id. seats counts
+	// the live listed grants without kernel authority (the ones a listing
+	// changes); a live count above it means some listed grants hold write
+	// or node-root, where listing changes nothing.
 	if s.cfg != nil && len(s.cfg.SeatGrantIDs) > 0 {
 		st, _ := s.seatGrantStatus()
 		resp["seat_grants"] = st

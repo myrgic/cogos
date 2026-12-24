@@ -728,10 +728,13 @@ func writeResponseNotFound(w http.ResponseWriter, id string) {
 	})
 }
 
-// handleGetResponse is GET /v1/responses/{id}.
+// handleGetResponse is GET /v1/responses/{id}. A request without kernel
+// authority (isPureInferenceRequest) finds only responses stored for such a
+// request, the same rule previous_response_id follows: 404 for any other,
+// even one with the same owner.
 func (s *Server) handleGetResponse(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	obj, err := s.responsesState().object(responsesOwner(r.Context()), id)
+	obj, err := s.responsesState().object(responsesOwner(r.Context()), id, isPureInferenceRequest(r))
 	if err != nil {
 		if !errors.Is(err, errResponseNotFound) {
 			slog.Warn("responses: stored response unreadable", "id", id, "err", err)
@@ -744,10 +747,12 @@ func (s *Server) handleGetResponse(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleDeleteResponse is DELETE /v1/responses/{id}. The ledger is
-// append-only, so this appends a tombstone; the items stay addressable.
+// append-only, so this appends a tombstone; the items stay addressable. A
+// request without kernel authority (isPureInferenceRequest) may delete only
+// a response stored for such a request: any other is 404 and stays live.
 func (s *Server) handleDeleteResponse(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.responsesState().delete(responsesOwner(r.Context()), id); err != nil {
+	if err := s.responsesState().delete(responsesOwner(r.Context()), id, isPureInferenceRequest(r)); err != nil {
 		if !errors.Is(err, errResponseNotFound) {
 			slog.Warn("responses: delete failed", "id", id, "err", err)
 			writeResponsesRequestError(w, &responsesRequestError{

@@ -181,9 +181,11 @@
 //     server, not a CLI-type provider. What the kernel guarantees such a
 //     reviewer (internal/engine/serve_pure_inference.go) holds only under
 //     four conditions: the kernel's grant gate is on (with it off no grant
-//     is verified, so none of this applies); the grant's scope is exactly
-//     ["inference"] (node-root or any wider scope gets none of it); the
-//     grant is not listed in the kernel's seat_grant_ids; and the model is
+//     is verified, so none of this applies); the grant holds inference and
+//     no kernel authority, neither write nor node-root (["inference"], or
+//     inference mixed with other non-write scopes such as relay:send; a
+//     grant carrying write or node-root gets none of it); the grant is not
+//     listed in the kernel's seat_grant_ids; and the model is
 //     "local". Then the kernel runs none of its own MCP or internal tools
 //     that the model's output names and offers the model no tool
 //     definition; it puts no operator memory, nucleus card or other
@@ -196,8 +198,10 @@
 //     CLI-type provider (claude-code, codex, pi) or a remote one such as
 //     claude-oauth, the request fails (403 or 503, error type
 //     inference_only_grant) and no other provider is tried. CLI, remote and
-//     alias model names are refused with 403 for such a grant, and it is
-//     refused on every kernel route other than the model routes. Until a
+//     alias model names are refused with 403 for such a grant, and a grant
+//     scoped exactly ["inference"] is also refused on every kernel route
+//     other than the model routes (a mixed one keeps its other scopes'
+//     routes). Until a
 //     kernel with these guarantees is live on the node, leave grant_env
 //     (and unsafe_grant_before_kernel_fix) unset; removing the flag is a
 //     later change. The grant must never be a

@@ -59,7 +59,10 @@
 //     On /v1/responses, previous_response_id continues only a chain whose
 //     every response was stored for an inference-only request
 //     (responseLog.history), never a broader grant's history, even one with
-//     the same surface and actor;
+//     the same surface and actor; GET and DELETE /v1/responses/{id} follow
+//     the same rule (404 for a response stored for a request with kernel
+//     authority, so a surface re-minted from a write grant to a non-write
+//     one can neither read nor tombstone its write-era output);
 //  5. all of the above on /v1/messages too (which never injects tools).
 //
 // Outside the model routes, a grant scoped only to inference
@@ -111,8 +114,8 @@ var ErrPureInferenceNoLocalProvider = errors.New("no on-device provider is avail
 // checks, the node-root carve-out). Only these widen a grant past
 // inference-only; an empty, unknown, mis-cased or padded scope string does not.
 // Inference-only decides which routes the grant gate lets a grant reach
-// (inferenceOnlyGrantRoute) and which listed grants are seat grants. It does
-// not decide what the model routes do for a grant: that is
+// (inferenceOnlyGrantRoute). It does not decide what the model routes do for
+// a grant, nor which listed grants are seat grants: both are
 // kernelAuthorityGrant, and most of these scopes do not confer it.
 var grantWideningScopes = map[string]bool{
 	nodeRootScope:        true,
@@ -204,9 +207,9 @@ func kernelAuthorityGrant(g *IdentityGrant) bool {
 // inference with other non-write scopes. A request with no verified grant in
 // its context (gate disabled, or a test calling a handler directly) is not
 // pure: it keeps today's behaviour. Nor is a request whose grant the
-// middleware marked as a listed seat grant (seat_grant_ids): the kernel's own
-// front seat gets what an inference-only grant had before the rule, on the
-// model routes only.
+// middleware marked as a listed seat grant (seat_grant_ids, any grant
+// without kernel authority): the kernel's own front seat gets what such a
+// grant had before the rule, on the model routes only.
 func isPureInferenceRequest(r *http.Request) bool {
 	return isPureInferenceContext(r.Context())
 }
@@ -249,9 +252,10 @@ func pureInferenceModelOverride(ctx context.Context, router Router, model string
 	return "", false
 }
 
-// seatGrantContextKey marks a request whose verified grant is an
-// inference-only grant listed in seat_grant_ids. Set only by
-// grantAuthMiddleware, after VerifyAny, on a model route.
+// seatGrantContextKey marks a request whose verified grant has no kernel
+// authority (kernelAuthorityGrant) and is listed in seat_grant_ids. Set only
+// by grantAuthMiddleware (withVerifiedGrant), after VerifyAny; it is read
+// only on the model routes (isPureInferenceRequest).
 type seatGrantContextKey struct{}
 
 func contextWithSeatGrant(ctx context.Context) context.Context {
@@ -279,22 +283,30 @@ func (s *Server) seatGrantListed(grantID string) bool {
 }
 
 // withVerifiedGrant hands a verified grant down to handlers, marking it as a
-// seat grant when it is inference-only and listed in seat_grant_ids.
+// seat grant when it is listed in seat_grant_ids and has no kernel authority
+// (kernelAuthorityGrant): exactly the grants the model routes would otherwise
+// treat as pure inference (isPureInferenceRequest), whether scoped
+// ["inference"] or mixing inference with other non-write scopes. A listed
+// write or node-root grant is not marked; it was never pure.
 func (s *Server) withVerifiedGrant(ctx context.Context, g *IdentityGrant) context.Context {
 	ctx = contextWithGrant(ctx, g)
-	if inferenceOnlyGrant(g) && s.seatGrantListed(g.GrantID) {
+	if g != nil && !kernelAuthorityGrant(g) && s.seatGrantListed(g.GrantID) {
 		ctx = contextWithSeatGrant(ctx)
 	}
 	return ctx
 }
 
 // SeatGrantStatus counts seat_grant_ids for the boot log and /health: how
-// many ids are listed, how many name a live, unexpired grant, and how many
-// of those are inference-only (the only ones a listing changes). Ids and
-// tokens are never returned.
+// many ids are listed, how many name a live, unexpired grant, how many of
+// those have no kernel authority (Seats: the only ones a listing changes,
+// kernelAuthorityGrant), and how many of those are scoped to inference alone
+// (InferenceOnly, a subset of Seats). A live listed grant counted in neither
+// holds write or node-root, and listing it changes nothing. Ids and tokens
+// are never returned.
 type SeatGrantStatus struct {
 	Listed        int `json:"listed"`
 	Live          int `json:"live"`
+	Seats         int `json:"seats"`
 	InferenceOnly int `json:"inference_only"`
 }
 
@@ -318,6 +330,9 @@ func (s *Server) seatGrantStatus() (st SeatGrantStatus, missing []string) {
 			continue
 		}
 		st.Live++
+		if !kernelAuthorityGrant(g) {
+			st.Seats++
+		}
 		if inferenceOnlyGrant(g) {
 			st.InferenceOnly++
 		}
@@ -326,9 +341,9 @@ func (s *Server) seatGrantStatus() (st SeatGrantStatus, missing []string) {
 }
 
 // warnSeatGrants logs, once at boot, every listed seat grant id that does not
-// name a live grant, and every listed id whose grant is broader than
-// inference-only (the listing then changes nothing). Silent when the list is
-// empty.
+// name a live grant, and counts the listed grants that hold write or
+// node-root (kernelAuthorityGrant: the listing then changes nothing, they
+// already get the full kernel). Silent when the list is empty.
 func (s *Server) warnSeatGrants() { s.warnSeatGrantsTo(slog.Default()) }
 
 func (s *Server) warnSeatGrantsTo(log *slog.Logger) {
@@ -340,10 +355,10 @@ func (s *Server) warnSeatGrantsTo(log *slog.Logger) {
 		log.Warn("seat_grant_ids: listed grant is not live (unknown, revoked, expired, or re-minted under a new id); its seat will be refused off-device models",
 			"grant_id", id)
 	}
-	if n := st.Live - st.InferenceOnly; n > 0 {
-		log.Warn("seat_grant_ids: some listed grants are broader than inference-only; listing them changes nothing", "count", n)
+	if n := st.Live - st.Seats; n > 0 {
+		log.Warn("seat_grant_ids: some listed grants hold write or node-root authority; listing them changes nothing", "count", n)
 	}
-	log.Info("seat_grant_ids", "listed", st.Listed, "live", st.Live, "inference_only", st.InferenceOnly)
+	log.Info("seat_grant_ids", "listed", st.Listed, "live", st.Live, "seats", st.Seats, "inference_only", st.InferenceOnly)
 }
 
 // dropToolsForPureInference removes every tool from a PureInference request,

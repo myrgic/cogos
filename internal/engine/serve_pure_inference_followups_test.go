@@ -252,3 +252,160 @@ func TestPureInference_LocalProviderNamedOllama(t *testing.T) {
 		t.Errorf("wide ollama: status = %d; want 200 with kernel tools injected (unchanged); body=%s", w.Code, w.Body.String())
 	}
 }
+
+// ── Review round 1 ──────────────────────────────────────────────────────────
+
+// modelIDs lists the ids GET /v1/models returns for tok, through the gate.
+func modelIDs(t *testing.T, srv *Server, tok string) []string {
+	t.Helper()
+	w := sendWithGrant(srv, http.MethodGet, "/v1/models", tok, "")
+	var list compatModelsResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil {
+		t.Fatalf("/v1/models: status = %d body=%s", w.Code, w.Body.String())
+	}
+	ids := make([]string, 0, len(list.Data))
+	for _, d := range list.Data {
+		ids = append(ids, d.ID)
+	}
+	return ids
+}
+
+// F1: GET /v1/models follows the same predicate as chat. A grant mixing
+// inference with a non-write scope is listed only what chat would serve it
+// (every listed id answers 200 from the local provider), never a CLI or
+// remote model chat would refuse. A write grant still gets the full menu.
+func TestGrantMixedScopes_ModelsListMatchesChat(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	local := NewStubProvider("lmstudio", "local answer")
+	local.model = "primary-fake"
+	cli := newCLIStub("claude-code", "cli")
+	oauth := newCloudStub("claude-oauth", "oauth")
+	router := NewSimpleRouter(RoutingConfig{Default: "claude-code", DefaultLocal: "lmstudio"})
+	for _, p := range []Provider{local, cli, oauth} {
+		router.RegisterProvider(p)
+	}
+	srv.SetRouter(router)
+	mixedTok := mintScopedTestGrant(t, srv, "mixed-relay", ScopeInference, ScopeRelaySend)
+	pureTok := mintScopedTestGrant(t, srv, "review-bot", ScopeInference)
+	wideTok := mintScopedTestGrant(t, srv, "studio", ScopeInference, ScopeWrite)
+
+	mixed := modelIDs(t, srv, mixedTok)
+	if len(mixed) == 0 {
+		t.Fatal("mixed grant: empty model list; want the local provider's ids")
+	}
+	if got, want := strings.Join(mixed, ","), strings.Join(modelIDs(t, srv, pureTok), ","); got != want {
+		t.Errorf("mixed grant list %q differs from the inference-only grant's %q", got, want)
+	}
+	for _, id := range mixed {
+		if strings.Contains(id, "claude-code") || strings.Contains(id, "claude-oauth") {
+			t.Errorf("mixed grant is listed %q, which chat refuses it", id)
+		}
+		local.lastRequest, cli.lastRequest, oauth.lastRequest = nil, nil, nil
+		w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", mixedTok,
+			`{"model":"`+id+`","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+		if w.Code != http.StatusOK || local.lastRequest == nil || !local.lastRequest.PureInference {
+			t.Errorf("listed id %q: chat status = %d, local called = %v; want 200 pure from the local provider; body=%s",
+				id, w.Code, local.lastRequest != nil, w.Body.String())
+		}
+		if cli.lastRequest != nil || oauth.lastRequest != nil {
+			t.Errorf("listed id %q: another provider was called", id)
+		}
+	}
+
+	// The write grant's full menu names models chat would refuse the mixed
+	// grant; the mixed list must not be that menu.
+	full := modelIDs(t, srv, wideTok)
+	if len(full) <= len(mixed) {
+		t.Errorf("write grant list %v is not wider than the mixed list %v; want the full menu (unchanged)", full, mixed)
+	}
+}
+
+// F2: GET and DELETE /v1/responses/{id} hold a request without kernel
+// authority to responses stored for such a request, as previous_response_id
+// does. A surface re-minted from ["inference","write"] to
+// ["inference","relay:send"] keeps its owner (surface/actor) but can
+// neither read nor tombstone what it stored under write; it can still read
+// and delete its own. Re-minted back to write, the write-era response is
+// intact.
+func TestGrantMixedScopes_StoredResponsesStayApartAfterRemint(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	router := NewSimpleRouter(RoutingConfig{Default: "api"})
+	router.RegisterProvider(NewStubProvider("api", "ok"))
+	srv.SetRouter(router)
+	const surface = "remint-bot"
+
+	wideTok := mintScopedTestGrant(t, srv, surface, ScopeInference, ScopeWrite)
+	w := sendWithGrant(srv, http.MethodPost, "/v1/responses", wideTok, `{"model":"local","input":"WRITE-ERA-FAKE"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("write-era POST: status = %d body=%s", w.Code, w.Body.String())
+	}
+	wideID := responseID(t, w)
+	if g := sendWithGrant(srv, http.MethodGet, "/v1/responses/"+wideID, wideTok, ""); g.Code != http.StatusOK {
+		t.Fatalf("write grant GET own response: status = %d body=%s", g.Code, g.Body.String())
+	}
+
+	mixedTok := mintScopedTestGrant(t, srv, surface, ScopeInference, ScopeRelaySend)
+	if mixedTok == wideTok {
+		t.Fatal("re-mint with a new scope reused the write token; the test no longer models a re-mint")
+	}
+	g := sendWithGrant(srv, http.MethodGet, "/v1/responses/"+wideID, mixedTok, "")
+	if g.Code != http.StatusNotFound || strings.Contains(g.Body.String(), "WRITE-ERA-FAKE") {
+		t.Errorf("re-minted grant GET write-era response: status = %d body=%s; want 404", g.Code, g.Body.String())
+	}
+	if d := sendWithGrant(srv, http.MethodDelete, "/v1/responses/"+wideID, mixedTok, ""); d.Code != http.StatusNotFound {
+		t.Errorf("re-minted grant DELETE write-era response: status = %d body=%s; want 404", d.Code, d.Body.String())
+	}
+
+	// Its own responses stay readable and deletable.
+	w = sendWithGrant(srv, http.MethodPost, "/v1/responses", mixedTok, `{"model":"local","input":"MIXED-ERA-FAKE"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("mixed POST: status = %d body=%s", w.Code, w.Body.String())
+	}
+	ownID := responseID(t, w)
+	if g := sendWithGrant(srv, http.MethodGet, "/v1/responses/"+ownID, mixedTok, ""); g.Code != http.StatusOK {
+		t.Errorf("mixed GET own response: status = %d body=%s; want 200", g.Code, g.Body.String())
+	}
+	if d := sendWithGrant(srv, http.MethodDelete, "/v1/responses/"+ownID, mixedTok, ""); d.Code != http.StatusOK {
+		t.Errorf("mixed DELETE own response: status = %d body=%s; want 200", d.Code, d.Body.String())
+	}
+	if g := sendWithGrant(srv, http.MethodGet, "/v1/responses/"+ownID, mixedTok, ""); g.Code != http.StatusNotFound {
+		t.Errorf("mixed GET after delete: status = %d; want 404", g.Code)
+	}
+
+	// The refused DELETE left the write-era response live.
+	backTok := mintScopedTestGrant(t, srv, surface, ScopeInference, ScopeWrite)
+	if g := sendWithGrant(srv, http.MethodGet, "/v1/responses/"+wideID, backTok, ""); g.Code != http.StatusOK || !strings.Contains(g.Body.String(), wideID) {
+		t.Errorf("write grant GET write-era response after the refused delete: status = %d body=%s; want 200", g.Code, g.Body.String())
+	}
+}
+
+// Grants that carry no inference scope at all are still refused on the
+// model routes by the scope check, with insufficient_scope (unchanged).
+func TestGrantNoInferenceScope_RefusedOnModelRoutes(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	router := NewSimpleRouter(RoutingConfig{Default: "api"})
+	stub := NewStubProvider("api", "ok")
+	router.RegisterProvider(stub)
+	srv.SetRouter(router)
+	toks := map[string]string{
+		"hook":       mintScopedTestGrant(t, srv, "hook-fake", "hook"),
+		"relay:send": mintScopedTestGrant(t, srv, "relay-fake", ScopeRelaySend),
+	}
+	bodies := map[string]string{
+		"/v1/chat/completions": `{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":false}`,
+		"/v1/responses":        `{"model":"local","input":"hi"}`,
+		"/v1/messages":         `{"model":"local","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+	}
+	for name, tok := range toks {
+		for path, body := range bodies {
+			stub.lastRequest = nil
+			w := sendWithGrant(srv, http.MethodPost, path, tok, body)
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "insufficient_scope") || stub.lastRequest != nil {
+				t.Errorf("%s %s: status = %d body=%s; want 403 insufficient_scope, no provider call", name, path, w.Code, w.Body.String())
+			}
+		}
+	}
+}
