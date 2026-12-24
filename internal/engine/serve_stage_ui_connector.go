@@ -223,8 +223,11 @@ func (c *connectorAuth) stats() ConnectorAuthStats {
 // Stage it fronts. With noDefault true (no upstream, the native key door's own
 // rule) an unset or malformed actor closes the key door: every key is refused.
 // An actor that names the owner (stageConnectorActorIsOwner) closes it in
-// either case.
-func newConnectorAuth(mode, actor string, noDefault bool, links func() *ShareLinkStore, oauth func() *OAuthStore, resource func() string) *connectorAuth {
+// either case. native is true only where the listener has no upstream (the
+// native key door's own rule): there, and only there, an IRC seat key is
+// admitted whatever connector_actor says, because the door it reaches serves
+// it natively. A listener that proxies never admits one past a closed check.
+func newConnectorAuth(mode, actor string, noDefault, native bool, links func() *ShareLinkStore, oauth func() *OAuthStore, resource func() string) *connectorAuth {
 	actor = strings.TrimSpace(actor)
 	closed := false
 	switch {
@@ -235,7 +238,7 @@ func newConnectorAuth(mode, actor string, noDefault bool, links func() *ShareLin
 	case !validActorID(actor) && noDefault:
 		closed, actor = true, ""
 	}
-	return &connectorAuth{mode: mode, actor: actor, closed: closed, native: noDefault, links: links, oauth: oauth, resource: resource, now: time.Now}
+	return &connectorAuth{mode: mode, actor: actor, closed: closed, native: native, links: links, oauth: oauth, resource: resource, now: time.Now}
 }
 
 // stageConnectorKeySegment returns the first segment under /mcp-connector/.

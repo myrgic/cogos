@@ -19,7 +19,7 @@ import (
 type LocalJournal struct{ Dir string }
 
 func (j LocalJournal) path(e Entry, suffix string) string {
-	part, _ := json.Marshal([4]string{e.Channel, e.Principal, e.Seat, e.RequestID})
+	part, _ := json.Marshal([4]string{foldTarget(e.Channel), e.Principal, e.Seat, e.RequestID})
 	return filepath.Join(j.Dir, fmt.Sprintf("%x.%s", sha256.Sum256(part), suffix))
 }
 
@@ -84,7 +84,7 @@ func readEntry(path string) (e Entry, err error) {
 }
 
 func sameAttempt(a, b Entry) bool {
-	return a.Channel == b.Channel && a.Principal == b.Principal &&
+	return foldTarget(a.Channel) == foldTarget(b.Channel) && a.Principal == b.Principal &&
 		a.Seat == b.Seat && a.RequestID == b.RequestID
 }
 

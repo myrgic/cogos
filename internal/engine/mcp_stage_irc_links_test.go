@@ -212,3 +212,42 @@ func TestStageIRCConfigLinkSeats(t *testing.T) {
 		})
 	}
 }
+
+// A link seat's send is journaled for the key's own actor, never for the
+// owner: the claim and the receipt name the link's actor and the seat.
+func TestIRCSeatKey_SendJournaledUnderKeyActor(t *testing.T) {
+	f, _ := newIRCLinkFixture(t, "")
+	l, ok := f.links.Resolve(ircKeyVroku)
+	if !ok {
+		t.Fatal("the fixture has no Vroku key")
+	}
+	if got, bad := ircCall(t, f.connect(ircKeyVroku), "irc_send", map[string]any{"request_id": "journal-actor-0001", "text": "hello"}); bad {
+		t.Fatalf("irc_send = %s", got)
+	}
+	dir := f.m.stageIRC.journal.(ircrelay.LocalJournal).Dir
+	files, err := filepath.Glob(filepath.Join(dir, "*.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]bool{}
+	for _, p := range files {
+		body, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var e ircrelay.Entry
+		if err := json.Unmarshal(body, &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.RequestID != "journal-actor-0001" {
+			continue
+		}
+		kinds[filepath.Ext(p)] = true
+		if e.Principal != l.Actor || e.Seat != "Vroku" {
+			t.Errorf("%s: journaled for principal %q seat %q, want %q and Vroku", filepath.Base(p), e.Principal, e.Seat, l.Actor)
+		}
+	}
+	if !kinds[".claim"] || !kinds[".receipt"] {
+		t.Fatalf("journal has %v for the send, want a claim and a receipt", kinds)
+	}
+}
