@@ -253,6 +253,9 @@ func TestStageUIListeners_PythonStoppedKeyDoorsOnNone(t *testing.T) {
 	s.cfg.StageUIListeners = []StageUIListenerConfig{{Name: "stage-next", UpstreamSet: true, StageUI: StageUIConfig{
 		Addr: "127.0.0.1:0", Upstream: StageUIUpstreamNone, PublicHost: nextHost, ConnectorAuth: "enforce",
 		OwnedPrefixes: []string{"/r/*/board.json", "/k/*/board.json", "/mcp-connector"},
+		// With upstream: none the edge check has no default actor, as the
+		// native key door has none (TestEdgeCheck_NoUpstreamFailsClosed).
+		ConnectorActor: DefaultStageConnectorActor,
 	}}}
 	s.startStageUI()
 	t.Cleanup(s.stopStageUI)

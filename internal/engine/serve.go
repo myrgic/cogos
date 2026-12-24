@@ -1074,7 +1074,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Seat grants (seat_grant_ids): counts only, never ids or tokens. A
 	// listed count above the live count means a seat grant was revoked,
 	// expired or re-minted under a new id, and that seat is refused
-	// off-device models until kernel.yaml lists the new id.
+	// off-device models until kernel.yaml lists the new id. seats counts
+	// the live listed grants without kernel authority (the ones a listing
+	// changes); a live count above it means some listed grants hold write
+	// or node-root, where listing changes nothing.
 	if s.cfg != nil && len(s.cfg.SeatGrantIDs) > 0 {
 		st, _ := s.seatGrantStatus()
 		resp["seat_grants"] = st
@@ -1162,16 +1165,23 @@ func (s *Server) handleCogDocRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Secret-bearing paths (a vault, key files, env files) and symlinks that
-	// leave the workspace are refused before any read (cogdoc_read_guard.go).
-	if cogdocReadRefused(s.cfg.WorkspaceRoot, res.Path) {
+	// Secret-bearing paths (a vault, key files, env files), anything whose
+	// bytes live outside every registered workspace, and ledger-class content
+	// without ledger:read are refused, judged on the file as opened
+	// (cogdoc_read_guard.go).
+	content, readErr := readGuardedURIContent(s.cfg.WorkspaceRoot, res.Path, s.httpContentReadAuth(r))
+	if msg, refused := contentReadRefusal(readErr); refused {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": cogdocReadRefusedMessage})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 		return
 	}
-
-	content, readErr := os.ReadFile(res.Path)
+	if errors.Is(readErr, errContentReadTooLarge) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": contentReadTooLargeMessage})
+		return
+	}
 	exists := readErr == nil
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1576,6 +1586,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		dropToolsForPureInference(creq)
 	}
 
+	// An inference-only grant may name only the node's local provider
+	// ("local", "", that provider or a model it lists;
+	// pureInferenceModelOverride): every other model string is refused here,
+	// before any alias, provider name or model id is resolved, so none of the
+	// resolution below can steer it to a CLI, a remote provider or a tool
+	// harness.
+	pureOverride := ""
+	if pure {
+		var ok bool
+		if pureOverride, ok = pureInferenceModelOverride(r.Context(), s.router, req.Model); !ok {
+			writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceModelNameMessage)
+			return
+		}
+	}
+
 	// Map client model names to provider routing via the shared resolver.
 	// ResolveModelRequest centralises all alias + router-probe logic so that
 	// the gateway and dispatch tool share a single source of truth. The
@@ -1617,7 +1642,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// this guard an unknown id (e.g. "gpt-4") falls through to the default
 		// provider, which POSTs the bogus id upstream and surfaces an opaque
 		// 500-wrapped 404. "" (default routing) and all known ids pass through.
-		if !IsKnownModel(s.router, req.Model) {
+		//
+		// Not for a PureInference request: pureInferenceModelOverride above
+		// has already decided which model strings it may send, and admitted
+		// this one. A model the local provider lists only in ModelsAvailable
+		// is served (as on /v1/messages), and the menu, which names CLI,
+		// remote and cloud models the grant may not use, is never shown.
+		if !pure && !IsKnownModel(s.router, req.Model) {
 			menu := AvailableModelIDs(s.router)
 			slog.Warn("chat: rejected unknown model id at kernel boundary",
 				"request_id", creq.Metadata.RequestID,
@@ -1674,18 +1705,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 		creq.Metadata.PreferProvider = mres.PreferProvider
 		creq.ModelOverride = mres.ModelOverride
-		if pure && mres.InjectKernelTools {
-			writePureInferenceRefusal(w, http.StatusForbidden, false, fmt.Sprintf(pureInferenceKernelToolsMessage, req.Model))
-			return
-		}
-		// "local" names the node's local provider. For an inference-only
-		// grant the router picks it without the first-by-name guess
-		// (SimpleRouter.pureLocalProvider), unless a provider is literally
-		// registered as "local".
-		if pure && req.Model == "local" {
-			if _, named := s.router.ProviderForName("local"); !named {
-				creq.Metadata.PreferProvider = ""
-			}
+		// For an inference-only grant the router alone picks the provider
+		// (SimpleRouter.pureLocalProvider), without the first-by-name guess,
+		// so the request carries no provider choice of its own, only the
+		// model override pureInferenceModelOverride admitted. The alias
+		// table's kernel tool injection is not applied either: a name that
+		// reaches here was admitted as the local provider's own (for
+		// example a local provider registered as "ollama"), and is served as
+		// plain inference with no tools, like every other admitted name.
+		// "kernel-agent" and "ollama" as aliases for anything else were
+		// already refused by pureInferenceModelOverride.
+		if pure {
+			creq.Metadata.PreferProvider = ""
+			creq.ModelOverride = pureOverride
+			mres.InjectKernelTools = false
 		}
 		// kernel-agent / ollama: auto-inject the kernel's MCP tool registry when
 		// the client did not supply tools of its own. Closes myrgic/cogos#89.

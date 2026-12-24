@@ -152,8 +152,11 @@ type connectorVerdict struct {
 
 // connectorAuth holds the connector_auth state and counters.
 type connectorAuth struct {
-	mode     string
-	actor    string
+	mode  string
+	actor string
+	// closed: no connector_actor the key door may admit (unset with no
+	// default, malformed, or the owner's own identity). Every key is refused.
+	closed   bool
 	links    func() *ShareLinkStore
 	oauth    func() *OAuthStore
 	resource func() string // the kernel's oauth.resource: where the challenge points for metadata
@@ -213,11 +216,25 @@ func (c *connectorAuth) stats() ConnectorAuthStats {
 	return s
 }
 
-func newConnectorAuth(mode, actor string, links func() *ShareLinkStore, oauth func() *OAuthStore, resource func() string) *connectorAuth {
-	if strings.TrimSpace(actor) == "" {
+// newConnectorAuth builds the edge check. actor is connector_actor. With
+// noDefault false (a listener that proxies to the Python Stage) an unset actor
+// is the Stage's own DefaultStageConnectorActor, so the edge agrees with the
+// Stage it fronts. With noDefault true (no upstream, the native key door's own
+// rule) an unset or malformed actor closes the key door: every key is refused.
+// An actor that names the owner (stageConnectorActorIsOwner) closes it in
+// either case.
+func newConnectorAuth(mode, actor string, noDefault bool, links func() *ShareLinkStore, oauth func() *OAuthStore, resource func() string) *connectorAuth {
+	actor = strings.TrimSpace(actor)
+	closed := false
+	switch {
+	case stageConnectorActorIsOwner(actor):
+		closed, actor = true, ""
+	case actor == "" && !noDefault:
 		actor = DefaultStageConnectorActor
+	case !validActorID(actor) && noDefault:
+		closed, actor = true, ""
 	}
-	return &connectorAuth{mode: mode, actor: strings.TrimSpace(actor), links: links, oauth: oauth, resource: resource, now: time.Now}
+	return &connectorAuth{mode: mode, actor: actor, closed: closed, links: links, oauth: oauth, resource: resource, now: time.Now}
 }
 
 // stageConnectorKeySegment returns the first segment under /mcp-connector/.
@@ -302,6 +319,10 @@ func (c *connectorAuth) verdict(r *http.Request, info *stageReqInfo) (v connecto
 	case "":
 		// The Stage refuses an empty key too; nothing to look up.
 		return connectorVerdict{door: "key", known: false, reason: "empty"}, true
+	}
+	if c.closed {
+		// Fail closed: there is no actor a key could resolve to.
+		return connectorVerdict{door: "key", known: false, reason: "no-connector-actor", hash8: hash8(seg)}, true
 	}
 	st := c.links()
 	if st == nil || !mirrorHoldsActor(st, c.actor) {

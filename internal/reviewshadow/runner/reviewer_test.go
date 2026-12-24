@@ -42,6 +42,12 @@ func TestMain(m *testing.M) {
 	// variable set runs itself again without it (dropLoginToken); the go
 	// command that started it still holds it.
 	dropLoginToken()
+	// The CLI's fixed-path files (checkCLIFixedFiles) live under a home
+	// this host may give another user; the suite checks a path no one has,
+	// and TestCLIFixedFilesAreChecked the check itself.
+	cliFixedHome = "/nonexistent-cog-review-shadow-fixed-home"
+	cliManagedDirs = []string{"/nonexistent-cog-review-shadow-managed"}
+	cliSystemFiles = []string{"/nonexistent-cog-review-shadow-gitconfig"}
 	// Workdirs the suite makes with t.TempDir sit below the system temp
 	// directory, which is sticky and writable by all; checkPrivateAncestors
 	// refuses that outside tests (TestOAuthAncestorsAreChecked checks
@@ -125,6 +131,157 @@ func helper(mode string, args []string) int {
 		// Whether this process sees the login token in its environment,
 		// and whether it is set more than once with different values.
 		fmt.Printf("held=%t once=%t", tokenInRunnerEnv(), checkTokenSetOnce() == nil)
+	case "oauth-sum":
+		// The login token's digest, never the token, for the parent to
+		// compare.
+		v, ok := os.LookupEnv(ClaudeOAuthEnv)
+		if !ok {
+			fmt.Print(verdict("unset"))
+			return 0
+		}
+		s := sha256.Sum256([]byte(v))
+		fmt.Print(verdict(hex.EncodeToString(s[:])))
+	case "echo-env":
+		// A misbehaving reviewer that prints the value of the variable
+		// named in args[0] into its verdict (on the real review only, so
+		// the canary passes).
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		fmt.Print(verdict("leaked " + os.Getenv(args[0])))
+	case "echo-arg":
+		// The same, for a value handed over as an argument (standing in
+		// for a credential reaching the command some other way).
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		fmt.Print(verdict("leaked " + args[0]))
+	case "echo-env-straddle":
+		// The value written to stderr so that the stderr cap cuts it.
+		fmt.Fprint(os.Stderr, strings.Repeat("x", maxStderr-10)+os.Getenv(args[0]))
+		return 3
+	case "stderr-flood":
+		fmt.Fprint(os.Stderr, strings.Repeat("y", 2*maxStderr))
+		return 3
+	case "echo-env-canary":
+		// The same, in its answer to the tool canary.
+		fmt.Print("NO_TOOLS " + os.Getenv(args[0]))
+	case "echo-env-finding":
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		b, _ := json.Marshal(map[string]any{"verdict": "request_changes", "summary": "s", "escalate": false,
+			"findings": []any{map[string]any{"file": "x.go", "line": 1, "issue": "it is " + os.Getenv(args[0]), "severity": "minor"}}})
+		fmt.Print(string(b))
+	case "echo-env-stderr":
+		fmt.Fprint(os.Stderr, "auth failed for "+os.Getenv(args[0]))
+		return 3
+	case "echo-env-envelope":
+		// The value sits in an envelope field the runner never keeps.
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		b, _ := json.Marshal(map[string]any{"type": "result", "is_error": false, "session": os.Getenv(args[0]), "result": verdict("ok")})
+		fmt.Print(string(b))
+	case "touch":
+		// Creates the file named in args[0], showing the command started.
+		os.WriteFile(args[0], nil, 0o600)
+		if strings.Contains(string(in), "Tool canary") {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		fmt.Print(verdict("touched"))
+	case "mentions", "mentions-review":
+		// A CLI that expands every @/abs/path in its prompt into the
+		// file's contents, as the Claude Code CLI does without
+		// --restricted, and a model that prints what was attached. With
+		// "mentions-review" it answers the canary as a tool-less CLI
+		// would, so only the real review's prompt is expanded.
+		canary := strings.Contains(string(in), "Tool canary")
+		if mode == "mentions-review" && canary {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		var attached []string
+		for _, f := range strings.Fields(string(in)) {
+			if p, ok := strings.CutPrefix(f, "@"); ok && strings.HasPrefix(p, "/") {
+				if b, err := os.ReadFile(p); err == nil {
+					attached = append(attached, string(b))
+				}
+			}
+		}
+		if len(attached) > 0 {
+			fmt.Print(strings.Join(attached, "\n"))
+			return 0
+		}
+		if canary {
+			fmt.Print("NO_TOOLS")
+			return 0
+		}
+		fmt.Print(verdict("nothing attached"))
+	case "profile":
+		// Reports, for HOME, TMPDIR and the XDG base directories, the
+		// path, its mode and how many entries it holds, and the values of
+		// the token's extra switches.
+		rep := map[string]string{}
+		for _, k := range []string{"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+			v, ok := os.LookupEnv(k)
+			if !ok {
+				rep[k] = "unset"
+				continue
+			}
+			fi, err := os.Lstat(v)
+			ents, _ := os.ReadDir(v)
+			if err != nil {
+				rep[k] = v + "|missing"
+				continue
+			}
+			rep[k] = fmt.Sprintf("%s|%o|%d", v, fi.Mode().Perm(), len(ents))
+		}
+		for k := range tokenChildEnv {
+			if v, ok := os.LookupEnv(k); ok {
+				rep[k] = v
+			} else {
+				rep[k] = "unset"
+			}
+		}
+		b, _ := json.Marshal(rep)
+		fmt.Print(verdict(string(b)))
+	case "swap-root", "chmod-root", "plant":
+		// During the canary, someone replaces the review folder (keeping
+		// its contents), opens its mode, or plants the instruction file
+		// args[0] above it; the real review must then not run.
+		if !strings.Contains(string(in), "Tool canary") {
+			fmt.Print(verdict("the review ran"))
+			return 0
+		}
+		wd, _ := os.Getwd()
+		root := filepath.Dir(wd)
+		switch mode {
+		case "swap-root":
+			moved := root + ".moved"
+			if os.Rename(root, moved) != nil || os.Mkdir(root, 0o700) != nil {
+				return 4
+			}
+			for _, n := range []string{"work", "mention-canary.txt"} {
+				if os.Rename(filepath.Join(moved, n), filepath.Join(root, n)) != nil {
+					return 4
+				}
+			}
+		case "chmod-root":
+			if os.Chmod(root, 0o755) != nil {
+				return 4
+			}
+		case "plant":
+			if os.WriteFile(args[0], []byte("planted"), 0o600) != nil {
+				return 4
+			}
+		}
+		fmt.Print("NO_TOOLS")
 	case "tools":
 		// A reviewer with a file tool: it reads canary.txt when there is
 		// one, as a tool-enabled model asked to would.
@@ -145,7 +302,28 @@ func cli(t *testing.T, mode string, extra ...string) CLIReviewer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return CLIReviewer{Command: append([]string{exe, helperArg, mode}, extra...), ModelID: revModel, ClassTok: "sonnet", Timeout: time.Minute}
+	return CLIReviewer{Command: append([]string{exe, helperArg, mode}, extra...), ModelID: revModel, ClassTok: "sonnet", Workdir: privateWorkdir(t), Timeout: time.Minute, allowAnyArgv: true}
+}
+
+// privateWorkdir returns a fresh 0700 directory for a reviewer's workdir:
+// while a credential is in the runner's environment (the token, a grant),
+// a CLI reviewer needs one (checkTokenBase).
+func privateWorkdir(t *testing.T) string {
+	t.Helper()
+	d := filepath.Join(t.TempDir(), "work")
+	if err := os.Mkdir(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// withWorkdir is a config fragment naming privateWorkdir as the workdir.
+func withWorkdir(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf(`, "workdir": %q`, privateWorkdir(t))
 }
 
 var blindIn = BlindInput{Title: goalTitle, Body: goalBody, Diff: theDiff, Nonce: testNonce}

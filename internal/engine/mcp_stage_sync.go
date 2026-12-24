@@ -236,6 +236,11 @@ func (m *MCPServer) stageAttachRoomText(ctx context.Context, in stageAttachIn) s
 	if !ok {
 		return stageErr(stageNotReady, true)
 	}
+	if stageKeyScopeFromContext(ctx) != nil && strings.TrimFunc(in.Brief, pyIsSpace) != "" {
+		// The brief is posted with a reply turn (below), which a share-key
+		// caller may not start; refused before any binding is minted.
+		return stageErr(stageKeyBriefRefusal, false)
+	}
 	rooms := tbl.StageRooms(ctx)
 	rid := strings.TrimFunc(in.Room, pyIsSpace)
 	ttl := strings.TrimFunc(in.Title, pyIsSpace)
@@ -547,7 +552,8 @@ func stageAttachmentMeta(h stageHistLine) []pyObj {
 }
 
 // stageOriginMeta is a line's origin as the tools show it, nil when it has
-// none.
+// none. A line a share key wrote also shows its link id (origin.link,
+// stageKeyAttribution), so two links of the same actor are told apart.
 func stageOriginMeta(h stageHistLine) pyObj {
 	o, ok := h.get("origin").(map[string]any)
 	if !ok {
@@ -556,6 +562,9 @@ func stageOriginMeta(h stageHistLine) pyObj {
 	origin := pyObj{{"kind", pyValue(o["kind"])}, {"label", pyValue(o["label"])}}
 	if pyTruthy(o["actor"]) {
 		origin = append(origin, pyKV{"actor", pyValue(o["actor"])}, pyKV{"principal", pyValue(o["principal"])})
+	}
+	if link, ok := o["link"].(string); ok && link != "" && o["kind"] == stageKeyOriginKind {
+		origin = append(origin, pyKV{"link", link})
 	}
 	return origin
 }

@@ -11,9 +11,10 @@
 // Why a store of its own, not IdentityGrantRegistry:
 //
 //   - grantAuthMiddleware calls VerifyAny ("does the caller hold SOME live
-//     grant") and requiredScopeForRequest returns "" for most routes, so an
-//     OAuth access token stored as an IdentityGrant would pass every unscoped
-//     route on the :6932 API. Same reasoning as the share-link store
+//     grant") and requiredScopeForRequest returns "" for most reads and for
+//     the listed any-live-grant writes, so an OAuth access token stored as an
+//     IdentityGrant would pass every unscoped route on the :6932 API. Same
+//     reasoning as the share-link store
 //     (serve_share_links.go): bearer leaves live apart from kernel grants. A
 //     later slice adds the matching refusal in the gate via IsToken.
 //

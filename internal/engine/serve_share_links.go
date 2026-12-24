@@ -9,8 +9,9 @@
 // Why separate from IdentityGrantRegistry:
 //
 //   - A grant is a kernel API credential. requiredScopeForRequest returns ""
-//     for most POST routes, and "" passes any live grant, so a share link
-//     stored as a grant would pass every unscoped POST on the kernel API.
+//     for most reads and for the few writes listed in anyLiveGrantWriteRoutes,
+//     and "" passes any live grant, so a share link stored as a grant would
+//     pass every unscoped route on the kernel API.
 //   - The grant registry holds one live record per surface and caps at
 //     maxLiveGrantSurfaces (256). A deployment has hundreds of keys; they must
 //     not compete with surface grants for slots.
@@ -429,6 +430,29 @@ func (st *ShareLinkStore) LiveOnSurface(surface string) (*ShareLink, bool) {
 		return nil, false
 	}
 	return l, true
+}
+
+// LiveRoomsOf is the set of Python room ids for which actor holds a live
+// "share" room key: an owner or member key on stage/room/<room>/..., with
+// that room as its Room. It is the room part of a home key's scope on the
+// native key door (stage_key_scope.go). An empty or invalid actor holds none.
+func (st *ShareLinkStore) LiveRoomsOf(actor string) map[string]bool {
+	out := map[string]bool{}
+	if st == nil || !validActorID(actor) {
+		return out
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, l := range st.byID {
+		if l.Actor != actor || l.Kind != ShareLinkKindShare || l.Room == "" || l.expired(now) {
+			continue
+		}
+		if strings.HasPrefix(l.Surface, stageRoomSurfacePrefix+l.Room+"/") {
+			out[l.Room] = true
+		}
+	}
+	return out
 }
 
 // LiveByAttempt counts the live (unexpired) links tagged with attempt. The

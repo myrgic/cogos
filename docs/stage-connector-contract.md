@@ -7,7 +7,7 @@ What a client can rely on when it takes part in a Stage room through the kernel'
 1. Open an MCP session with your credential.
 2. `attach_room` once. Keep the `binding_id`.
 3. `room_events` from `""` until `more` is false to replay the room, then with the last `cursor` and a `wait_s` to follow it. Fold by `(log, seq)`, and read the board where [the fold says so](#room_events).
-4. Act: `post_message`, `write_board`, `upload_file`, `delegate_task`. See the result in `room_events`, like everyone else.
+4. Act: `post_message`, `write_board`, `upload_file`, `delegate_task`. See the result in `room_events`, like everyone else. On the key door some of these are limited; see [What a share key may do](#what-a-share-key-may-do).
 5. On `unknown binding`, attach again. On a lost MCP session, initialize again. Your cursor survives both.
 
 Keep three things on disk: the credential, the binding and the cursor. All state is in the kernel; you can throw the rest away and replay.
@@ -59,7 +59,7 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 | `/mcp-connector/<key>/mcp` | the key in the path | `link:<id>` |
 | `/mcp` | OAuth bearer token | `client:<client_id>` or `oauth:claude-web` |
 
-**The key door.** A key is a share link the owner made for the connector: a live one, on the Stage, for the connector's own actor (`claude-web` unless configured otherwise). The owner gives it to you; no tool makes one. Any other key is 403.
+**The key door.** A key is a share link the owner made for the connector: a live one, on the Stage, for the listener's configured connector actor (`stage_ui.connector_actor`; with none configured, or one that names the owner, the door admits no key). It must be a room key or a home key. The owner gives it to you; no tool makes one. Any other key is 403. A key-door caller is attributed to its own link, and what it may see and do is limited to that link (see [What a share key may do](#what-a-share-key-may-do)). An owner client that needs to start turns or workers signs in on the OAuth door instead.
 
 **The OAuth door** takes an access token from this kernel's own sign-in, for this resource, with the scope `mcp:connector`, issued to a **registered client**. Registered are claude.ai's own client and one client per named seat (the owner's agents, the Stage page). That is a fixed list in the code (`serve_stage_ui_oauth_door.go`), and there is no dynamic registration.
 
@@ -70,11 +70,23 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 
 An access token lives 1 hour, a refresh token 30 days.
 
+### What a share key may do
+
+A caller on the key door is its link, not a shared name:
+
+- **Rooms.** A room key reaches the room it was issued for. A home key reaches the rooms its actor holds a live room key for, read on every call, so revoking a room key takes that room out of the home key's reach at once. Nothing else is listed, attachable or readable, whatever its privacy setting. A link with neither scope is refused at the door.
+- **No runs.** `delegate_task` and `stop_work` are refused. `post_message` takes only `turn: "none"`, with no `to` and no line that starts with `/` or `!`; the default turn is `"reply"`, so pass `"none"`. `attach_room` takes no `brief`.
+- **Owner tools.** `create_room`, `revoke_keys`, `review_sign_ins`, `irc_sync` and `irc_send` are refused.
+- **Rooms, not the node.** `memory_search`, `research_search` and `read_cogdoc` read across the whole node rather than a room, so they are owner-only by default and refused on the key door.
+- **Listing.** `tools/list` on the key door offers only the tools a key may call. A refused tool named anyway still answers with an MCP error result that says so, and nothing is written.
+- **Attribution.** Every line, card and file a key writes carries `origin: {kind: "share-link", label: <actor>, link: <link id>}`, so two keys of the same actor are told apart; the tools show `origin.link` too.
+- Everything else (the room reads, `write_board`, `upload_file`, `attach_room` without a brief) works as on the OAuth door, behind the same write fence.
+
 An MCP session belongs to the credential that opened it; another credential cannot use it. It ends after 30 idle minutes (the default) and does not survive a kernel restart: the kernel answers 404 for one it does not know. One credential (a key, or one OAuth sign-in) holds at most 32 live sessions: opening another ends the oldest, which answers 404 from then on. So close a session you are done with, and do not open one per call. On a 404, initialize again and carry on with the same binding and cursor.
 
 ### Which rooms
 
-You see every room that is neither archived nor private, and the private rooms made under your own **creator mark**. The mark is `claude-web` for every key link and for claude.ai's OAuth client, and the client id for any other OAuth client.
+On the OAuth door you see every room that is neither archived nor private, and the private rooms made under your own **creator mark**. The mark is `claude-web` for claude.ai's OAuth client, and the client id for any other OAuth client. On the key door you see only your link's rooms ([above](#what-a-share-key-may-do)).
 
 A guest seat sees no room at all yet, so it can attach nothing.
 
@@ -110,7 +122,7 @@ A binding
 | `"none"` | the line is written; `run_id` is null |
 
 - `to` names up to 8 seats to wake; the answer then has `wakes`, a state per seat.
-- `relay` says that the text is the person's own words. It is honoured only for a `claude-web` seat; from any other the line is posted without the mark, and `summary` says so.
+- `relay` says that the text is the person's own words. It is honoured only for claude.ai's OAuth client; from any other caller the line is posted without the mark, and `summary` says so.
 - Text shaped like an answer to an approval is refused.
 - **There is no idempotency key.** If the answer was lost, read `room_events` from your cursor before you send again.
 - `the line was recorded as <id>, but its turn was not queued` means just that. Do not post it again.
@@ -189,7 +201,7 @@ The first two also have `log`, `seq`, `actor` and `hlc`. A `message` is the same
 | `from` | what kind of speaker, see [Who spoke](#who-spoke) |
 | `text` | at most 1500 characters |
 | `ts`, `thread` | Unix seconds, for show; the thread, or null |
-| `origin` | the client it came through: `{kind, label}`, with `actor` (the seat's name) and `principal` for a registered OAuth client. Absent for `claude-web` |
+| `origin` | the client it came through: `{kind, label}`, with `actor` (the seat's name) and `principal` for a registered OAuth client; `{kind: "share-link", label: <the link's actor>}` for a key link. Absent for claude.ai's OAuth client |
 | `truncated` | true when `text` was cut. Absent otherwise |
 | `files` | `{id, name, mime, size}` each, with `digest` when `fetch_attachment` can read it, `w` and `h` for a picture. Absent when there are none |
 
@@ -208,7 +220,7 @@ A cursor is refused, never guessed at, when it is malformed, from another room, 
 
 | `from` | Who |
 |---|---|
-| `claude-web` | a key link, or claude.ai's OAuth client |
+| `claude-web` | claude.ai's OAuth client, or a key link whose actor is `claude-web` (its `origin.kind` is `share-link`) |
 | `connector` | any other registered OAuth client. **Which one is only in `origin.actor`** |
 | `cog` | the room's agent |
 | `work` | a worker's report. `origin.actor`, when there, is the seat that started the worker, not the speaker |
@@ -333,7 +345,7 @@ A call refused before step 8 does not count toward the rate. Neither does one an
 
 | What | Limit | Counted per |
 |---|---|---|
-| `post_message`, `upload_file`, `create_room`, `delegate_task`, `stop_work` together | 20 a minute | creator mark: **all key links and claude.ai share one budget** |
+| `post_message`, `upload_file`, `create_room`, `delegate_task`, `stop_work` together | 20 a minute | client: each key link has its own budget; claude.ai's OAuth client has one |
 | `write_board` | 20 a minute | the same |
 | `create_room` | 10 an hour | seat |
 | `delegate_task` | 20 an hour; 6 running | seat; room |

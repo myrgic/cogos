@@ -113,7 +113,7 @@ func (r *stageMappedBindings) ListStageRooms(ctx context.Context, includeArchive
 		}
 		check := acc
 		check.Archived = false
-		if !stageRoomVisible(ctx, check, known) {
+		if !stageRoomVisible(ctx, py, check, known) {
 			continue
 		}
 		spec, ok := r.rooms.Spec(k)
