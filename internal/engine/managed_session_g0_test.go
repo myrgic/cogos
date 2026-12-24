@@ -145,11 +145,18 @@ func TestManagedSessionRoom_ActorFromGrantAndFork(t *testing.T) {
 		map[string]any{"fork_of": a.SessionID, "room": "elsewhere"}, nil); code != http.StatusForbidden {
 		t.Fatalf("cross-room fork = %d, want 403", code)
 	}
-	// A different actor forking inherits room and the parent's actor.
-	var f2 ManagedSessionInfo
+	// A different actor without write may not fork another actor's
+	// session (actorMayTake); one with write may, and the fork inherits
+	// room and the parent's actor.
 	if code := g0Do(t, ts, vroku, "POST", "/v1/managed-sessions",
+		map[string]any{"fork_of": a.SessionID}, nil); code != http.StatusForbidden {
+		t.Fatalf("cross-actor fork without write = %d, want 403", code)
+	}
+	writer := mintActorTestGrant(t, srv, "studio-writer-fake", "p-writer-fake", ScopeManagedSessions, ScopeWrite)
+	var f2 ManagedSessionInfo
+	if code := g0Do(t, ts, writer, "POST", "/v1/managed-sessions",
 		map[string]any{"fork_of": a.SessionID}, &f2); code != http.StatusCreated {
-		t.Fatalf("cross-actor fork = %d", code)
+		t.Fatalf("cross-actor fork with write = %d", code)
 	}
 	if f2.Room != "den" || f2.Actor != "chaz" {
 		t.Fatalf("cross-actor fork room/actor = %q/%q, want den/chaz", f2.Room, f2.Actor)

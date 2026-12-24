@@ -322,13 +322,15 @@ func TestCogdocRead_OrdinaryDocsAndInWorkspaceLinksStillRead(t *testing.T) {
 	write := mintScopedTestGrant(t, srv, "ordinary-write", ScopeWrite)
 	// A link that stays inside the workspace and away from secrets is fine.
 	mustSymlink(t, filepath.Join(cog, "mem", "semantic", "probe.cog.md"), filepath.Join(cog, "mem", "semantic", "alias.cog.md"))
-	writeProbeFile(t, filepath.Join(cog, "config", "kernel.yaml"), "port: 6931\n")
+	// kernel.yaml itself needs admin (cogdoc_read_guard_admin_test.go); the
+	// other config files are ordinary.
+	writeProbeFile(t, filepath.Join(cog, "config", "providers.yaml"), "port: 6931\n")
 	for uri, want := range map[string]string{
 		"cog:mem/semantic/probe":               stateReadsProbeBody,
 		"cog:mem/semantic/probe.cog.md":        stateReadsProbeBody,
 		"cog:mem/semantic/alias.cog.md":        stateReadsProbeBody,
 		"cog:kernel/mem/semantic/probe.cog.md": stateReadsProbeBody,
-		"cog:conf/kernel.yaml":                 "port: 6931",
+		"cog:conf/providers.yaml":              "port: 6931",
 	} {
 		got, body := doStateRead(t, ts, http.MethodGet, "/v1/cogdoc/read?uri="+url.QueryEscape(uri), write, "", "")
 		if got != http.StatusOK || !strings.Contains(body, want) {
@@ -341,7 +343,7 @@ func TestCogdocReadRefused_Rules(t *testing.T) {
 	t.Parallel()
 	for rel, want := range map[string]contentClass{
 		".cog/mem/semantic/a.cog.md":        contentOrdinary,
-		".cog/config/kernel.yaml":           contentOrdinary,
+		".cog/config/kernel.yaml":           contentAdmin, // the raw kernel config needs admin
 		".cog/config/providers.yaml":        contentOrdinary,
 		".cog/nodes/x.yaml":                 contentOrdinary,
 		".cog/mem/semantic/keys/k.cog.md":   contentOrdinary, // "keys" is secret only directly under .cog/

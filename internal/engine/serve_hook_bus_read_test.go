@@ -1,8 +1,12 @@
 package engine
 
 import (
+	"bufio"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -110,6 +114,13 @@ func TestHookCanaryEventsRead_Shape(t *testing.T) {
 	if !hookCanaryEventsRead(hook, noAE) {
 		t.Error("the shape without Accept-Encoding is refused")
 	}
+	for _, v := range []string{"close", "keep-alive", "Keep-Alive"} {
+		r := base()
+		r.Header.Set("Connection", v)
+		if !hookCanaryEventsRead(hook, r) {
+			t.Errorf("the shape with Connection: %s is refused", v)
+		}
+	}
 
 	cases := map[string]func(r *http.Request){
 		"Authorization instead of the grant header": func(r *http.Request) {
@@ -137,6 +148,14 @@ func TestHookCanaryEventsRead_Shape(t *testing.T) {
 		"prefix of another bus":  func(r *http.Request) { r.URL.Path = "/v1/bus/bus_doc_activity_canary2/events" },
 		"double slash":           func(r *http.Request) { r.URL.Path = "/v1/bus//bus_doc_activity_canary/events" },
 		"no grant header at all": func(r *http.Request) { r.Header.Del(GrantHeaderName) },
+		"connection upgrade":     func(r *http.Request) { r.Header.Set("Connection", "Upgrade") },
+		"connection list":        func(r *http.Request) { r.Header.Set("Connection", "close, Upgrade") },
+		"connection twice": func(r *http.Request) {
+			r.Header.Set("Connection", "close")
+			r.Header.Add("Connection", "keep-alive")
+		},
+		"connection empty":  func(r *http.Request) { r.Header.Set("Connection", "") },
+		"urllib user-agent": func(r *http.Request) { r.Header.Set("User-Agent", "Python-urllib/3.13") },
 	}
 	for name, mutate := range cases {
 		r := base()
@@ -156,6 +175,175 @@ func TestHookCanaryEventsRead_Shape(t *testing.T) {
 	}
 	for name, g := range grants {
 		if hookCanaryEventsRead(g, base()) {
+			t.Errorf("grant %s: allowed; want refused (only the hook grant qualifies)", name)
+		}
+	}
+}
+
+// ─── the session-awareness hook's peer-awareness read ───────────────────────
+
+const peerAwarenessFakeSid = "0b1c2d3e-0000-4000-8000-00000000abcd"
+
+var peerAwarenessHookTarget = peerAwarenessPath + "?sid=" + peerAwarenessFakeSid
+
+// peerAwarenessHookRead sends GET target the way the session-awareness hook's
+// urllib client does once it carries the grant: Accept-Encoding: identity,
+// urllib's User-Agent and Connection: close.
+func peerAwarenessHookRead(srv *Server, method, target, tok string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, nil)
+	req.Header.Set(GrantHeaderName, tok)
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("User-Agent", "Python-urllib/3.13")
+	req.Header.Set("Connection", "close")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	return w
+}
+
+func TestHookGrant_PeerAwarenessRead_Allowed(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	tok := hookTestGrant(t, srv)
+	w := peerAwarenessHookRead(srv, http.MethodGet, peerAwarenessHookTarget, tok)
+	if got := gateRefusal(w); got != "" {
+		t.Fatalf("GET %s as the hook grant refused (%s); want it through", peerAwarenessHookTarget, got)
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("GET %s as the hook grant = %d, want 200 (body %q)", peerAwarenessHookTarget, w.Code, w.Body.String())
+	}
+
+	// Over a real loopback connection, so the Connection header reaches the
+	// gate as net/http leaves it on the request.
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	raw := "GET " + peerAwarenessHookTarget + " HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: 127.0.0.1\r\n" +
+		"User-Agent: Python-urllib/3.13\r\n" + GrantHeaderName + ": " + tok + "\r\nConnection: close\r\n\r\n"
+	if _, err := conn.Write([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("loopback GET as urllib sends it = %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+}
+
+func TestHookGrant_PeerAwarenessRead_Refusals(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	hook := hookTestGrant(t, srv)
+	otherSurface := mintScopedTestGrant(t, srv, "stage-studio", ScopeHook)
+	srv2 := newScopeRoutesTestServer(t)
+	hookNoScope := mintScopedTestGrant(t, srv2, hookGrantSurface, ScopeRelaySend)
+
+	cases := []struct {
+		name, method, target, tok string
+		srv                       *Server
+	}{
+		{"another surface", http.MethodGet, peerAwarenessHookTarget, otherSurface, srv},
+		{"hook surface without the hook scope", http.MethodGet, peerAwarenessHookTarget, hookNoScope, srv2},
+		{"budget", http.MethodGet, peerAwarenessHookTarget + "&budget=100000", hook, srv},
+		{"window", http.MethodGet, peerAwarenessHookTarget + "&window=720h", hook, srv},
+		{"include_peers", http.MethodGet, peerAwarenessHookTarget + "&include_peers=true", hook, srv},
+		{"no query", http.MethodGet, peerAwarenessPath, hook, srv},
+		{"repeated sid", http.MethodGet, peerAwarenessHookTarget + "&sid=abc1", hook, srv},
+		{"escaped sid", http.MethodGet, peerAwarenessPath + "?sid=%61bc1", hook, srv},
+		{"upper-case sid", http.MethodGet, peerAwarenessPath + "?sid=ABC1", hook, srv},
+		{"double hyphen sid", http.MethodGet, peerAwarenessPath + "?sid=ab--cd", hook, srv},
+		{"one-character sid", http.MethodGet, peerAwarenessPath + "?sid=a", hook, srv},
+		{"escaped path", http.MethodGet, "/v1/peer%2Dawareness?sid=" + peerAwarenessFakeSid, hook, srv},
+		{"HEAD", http.MethodHead, peerAwarenessHookTarget, hook, srv},
+		{"POST", http.MethodPost, peerAwarenessHookTarget, hook, srv},
+	}
+	for _, c := range cases {
+		w := peerAwarenessHookRead(c.srv, c.method, c.target, c.tok)
+		if got := gateRefusal(w); got != "insufficient_scope" {
+			t.Errorf("%s: %s %s = %d %q; want 403 insufficient_scope", c.name, c.method, c.target, w.Code, got)
+		}
+	}
+	// The peer-awareness allowance does not open the canary's bus or any
+	// other bus read to an urllib-shaped request.
+	w := peerAwarenessHookRead(srv, http.MethodGet, canaryTarget, hook)
+	if got := gateRefusal(w); got != "insufficient_scope" {
+		t.Errorf("canary read with urllib's User-Agent = %d %q; want 403 insufficient_scope", w.Code, got)
+	}
+}
+
+func TestHookPeerAwarenessRead_Shape(t *testing.T) {
+	t.Parallel()
+	hook := &IdentityGrant{GrantID: "g-fake", Surface: hookGrantSurface, Scope: []string{ScopeHook}}
+	base := func() *http.Request {
+		r := httptest.NewRequest(http.MethodGet, peerAwarenessHookTarget, nil)
+		r.Header.Set(GrantHeaderName, "fake-token")
+		r.Header.Set("Accept-Encoding", "identity")
+		r.Header.Set("User-Agent", "Python-urllib/3.13")
+		r.Header.Set("Connection", "close")
+		return r
+	}
+	if !hookPeerAwarenessRead(hook, base()) {
+		t.Fatal("the hook's own request shape is refused")
+	}
+	for name, mutate := range map[string]func(r *http.Request){
+		"no user-agent":         func(r *http.Request) { r.Header.Del("User-Agent") },
+		"no connection":         func(r *http.Request) { r.Header.Del("Connection") },
+		"keep-alive":            func(r *http.Request) { r.Header.Set("Connection", "keep-alive") },
+		"only the grant header": func(r *http.Request) { r.Header = http.Header{GrantHeaderName: {"fake-token"}} },
+	} {
+		r := base()
+		mutate(r)
+		if !hookPeerAwarenessRead(hook, r) {
+			t.Errorf("%s: refused; want allowed", name)
+		}
+	}
+	cases := map[string]func(r *http.Request){
+		"Authorization instead of the grant header": func(r *http.Request) {
+			r.Header.Del(GrantHeaderName)
+			r.Header.Set("Authorization", "Bearer fake-token")
+		},
+		"grant header twice":     func(r *http.Request) { r.Header.Add(GrantHeaderName, "fake-token-2") },
+		"no grant header at all": func(r *http.Request) { r.Header.Del(GrantHeaderName) },
+		"gzip":                   func(r *http.Request) { r.Header.Set("Accept-Encoding", "gzip") },
+		"another user-agent":     func(r *http.Request) { r.Header.Set("User-Agent", "curl/8.0") },
+		"padded user-agent":      func(r *http.Request) { r.Header.Set("User-Agent", "Python-urllib/3.13 x") },
+		"user-agent twice":       func(r *http.Request) { r.Header.Add("User-Agent", "Python-urllib/3.12") },
+		"connection upgrade":     func(r *http.Request) { r.Header.Set("Connection", "Upgrade") },
+		"connection list":        func(r *http.Request) { r.Header.Set("Connection", "close, Upgrade") },
+		"extra header":           func(r *http.Request) { r.Header.Set("Accept", "text/event-stream") },
+		"a body":                 func(r *http.Request) { r.ContentLength = 3 },
+		"chunked":                func(r *http.Request) { r.TransferEncoding = []string{"chunked"} },
+		"extra parameter":        func(r *http.Request) { r.URL.RawQuery += "&budget=1" },
+		"empty sid":              func(r *http.Request) { r.URL.RawQuery = "sid=" },
+		"sid with slash":         func(r *http.Request) { r.URL.RawQuery = "sid=ab/cd" },
+		"sid too long":           func(r *http.Request) { r.URL.RawQuery = "sid=" + strings.Repeat("a", 129) },
+		"trailing hyphen":        func(r *http.Request) { r.URL.RawQuery = "sid=abc-" },
+		"POST":                   func(r *http.Request) { r.Method = http.MethodPost },
+		"escaped path":           func(r *http.Request) { r.URL.RawPath = "/v1/peer%2Dawareness" },
+		"another path":           func(r *http.Request) { r.URL.Path = "/v1/bus/events" },
+		"trailing slash":         func(r *http.Request) { r.URL.Path = peerAwarenessPath + "/" },
+	}
+	for name, mutate := range cases {
+		r := base()
+		mutate(r)
+		if hookPeerAwarenessRead(hook, r) {
+			t.Errorf("%s: allowed; want refused", name)
+		}
+	}
+	for name, g := range map[string]*IdentityGrant{
+		"nil":                    nil,
+		"another surface":        {GrantID: "g-fake", Surface: "stage-studio", Scope: []string{ScopeHook}},
+		"hook surface, no scope": {GrantID: "g-fake", Surface: hookGrantSurface, Scope: []string{ScopeRelaySend}},
+		"hook-like surface":      {GrantID: "g-fake", Surface: hookGrantSurface + "-fake", Scope: []string{ScopeHook}},
+	} {
+		if hookPeerAwarenessRead(g, base()) {
 			t.Errorf("grant %s: allowed; want refused (only the hook grant qualifies)", name)
 		}
 	}

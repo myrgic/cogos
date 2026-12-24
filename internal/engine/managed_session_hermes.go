@@ -111,6 +111,38 @@ type requestedSessionShape struct {
 	mcp          bool
 }
 
+// actorMayTake reports whether the caller in opts may fork or resume a
+// session whose actor is owner. A caller with write (not Restricted) may; a
+// caller without it may take only its own actor's sessions. A session with
+// no actor (made with the gate off, by a legacy surface grant, or recorded
+// before records kept the actor) is not bound to one, as before.
+func actorMayTake(opts HermesACPOpts, owner string) bool {
+	return !opts.Restricted || owner == "" || owner == opts.Actor
+}
+
+// classForkCwd is the cwd a fork of the classed parent runs in, held to the
+// parent class's policy the way a create is (RuntimeClassRegistry.Resolve):
+// the class owns the profile, so the request may not send one; a cwd other
+// than the parent's is resolved through the class, and cwdPolicy fixed
+// refuses it. MCP servers are refused for every fork before this is asked.
+func (d *HermesACPDriver) classForkCwd(parent *HermesACPSession, req requestedSessionShape) (string, error) {
+	if req.profile != "" {
+		return "", fmt.Errorf("%w: profile comes from the forked session's runtime class and may not be sent", ErrInvalidManagedSession)
+	}
+	if req.cwd == "" || req.cwd == parent.cwd {
+		return parent.cwd, nil
+	}
+	base := d.cfg.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	class, err := d.cfg.Classes.Resolve(parent.class, base, req.cwd)
+	if err != nil {
+		return "", err
+	}
+	return class.Cwd, nil
+}
+
 // roomIDPattern bounds a managed session's room name. 64 characters at
 // most, so a kernel room id (64 lowercase hex, the Stage front turner's
 // room) fits as well as a short Stage room id.
@@ -1569,6 +1601,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			if opts.AllowClass != nil && !opts.AllowClass(existing.class) {
 				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 			}
+			if !actorMayTake(opts, existing.actor) {
+				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+			}
 			// Every resume path (live, crashed, cold, shared load) refuses a
 			// request that names a class other than the session's own.
 			if opts.Class != "" && opts.Class != existing.class {
@@ -1589,6 +1624,13 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 		if opts.AllowClass != nil && !opts.AllowClass(existing.class) {
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+		}
+		if !actorMayTake(opts, existing.actor) {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+		}
+		if existing.actor != "" {
+			opts.Actor = existing.actor // the actor is the creator's, kept across a resume
 		}
 		if opts.Class != "" && opts.Class != existing.class {
 			d.mu.Unlock()
@@ -1626,6 +1668,15 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 		}
+		// Records written before the actor was kept carry none, and any
+		// caller with authority over the class may resume them, as before.
+		if !actorMayTake(opts, rec.Actor) {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+		}
+		if rec.Actor != "" {
+			opts.Actor = rec.Actor
+		}
 		if opts.Class != "" && opts.Class != rec.Class {
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
@@ -1660,6 +1711,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 		case <-claim.done:
 			// Every caller needs authority over the class the load resolved to.
 			if claim.sess != nil && opts.AllowClass != nil && !opts.AllowClass(claim.sess.class) {
+				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+			}
+			if claim.sess != nil && !actorMayTake(opts, claim.sess.actor) {
 				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 			}
 			// Same rule as the resident and cold paths: a resume cannot
@@ -1720,6 +1774,9 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		if opts.AllowClass != nil && !opts.AllowClass(parent.class) {
 			return nil, fmt.Errorf("%w: caller may not fork this session", ErrManagedSessionForbidden)
 		}
+		if !actorMayTake(opts, parent.actor) {
+			return nil, fmt.Errorf("%w: caller may not fork this session", ErrManagedSessionForbidden)
+		}
 		if opts.Room != "" && opts.Room != parent.room {
 			return nil, fmt.Errorf("%w: cross-room fork is not supported", ErrManagedSessionForbidden)
 		}
@@ -1744,9 +1801,17 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 			return nil, fmt.Errorf("%w: mcp_servers come from the forked session's parent and may not be sent", ErrInvalidManagedSession)
 		}
 		// A restricted caller forks a default-class parent into the
-		// parent's own profile and cwd; a classed parent's fork is left to
-		// the class, as for a create.
-		if opts.Restricted && parent.class == "" && ((opts.requested.cwd != "" && opts.requested.cwd != parent.cwd) ||
+		// parent's own profile and cwd. A classed parent's fork is held to
+		// the class's policy, whoever the caller, as a create is: the class
+		// owns the profile, and a cwd other than the parent's is resolved
+		// through the class (cwdPolicy fixed refuses it).
+		if parent.class != "" {
+			cwd, err := d.classForkCwd(parent, opts.requested)
+			if err != nil {
+				return nil, err
+			}
+			opts.Cwd = cwd
+		} else if opts.Restricted && ((opts.requested.cwd != "" && opts.requested.cwd != parent.cwd) ||
 			(opts.requested.profile != "" && opts.requested.profile != parent.profile)) {
 			return nil, fmt.Errorf("%w: choosing a fork's profile or cwd needs the write scope", ErrManagedSessionForbidden)
 		}

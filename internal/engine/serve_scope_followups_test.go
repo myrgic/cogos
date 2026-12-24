@@ -783,3 +783,40 @@ func TestGrantGate_VariantProbe(t *testing.T) {
 		}
 	}
 }
+
+// bus:read and hook widen a grant past inference-only: a grant holding
+// inference and either reaches that scope's routes instead of being confined
+// to the model routes.
+func TestGrantGate_BusReadAndHookWidenInferenceGrant(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	busTok := mintScopedTestGrant(t, srv, "infer-bus-fake", ScopeInference, ScopeBusRead)
+	onlyTok := mintScopedTestGrant(t, srv, "infer-only-fake", ScopeInference)
+	srv2 := newScopeRoutesTestServer(t)
+	hookTok := mintScopedTestGrant(t, srv2, hookGrantSurface, ScopeInference, ScopeHook)
+
+	read := func(s *Server, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, hookCanaryEventsPath+"?after_seq=0", nil)
+		req.Header.Set(GrantHeaderName, tok)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		return w
+	}
+	if w := read(srv, busTok); gateRefusal(w) != "" {
+		t.Errorf("inference+bus:read bus read refused (%s), want it through", gateRefusal(w))
+	}
+	if w := read(srv, onlyTok); gateRefusal(w) != "inference_only_grant" {
+		t.Errorf("inference-only bus read = %d %q, want inference_only_grant", w.Code, gateRefusal(w))
+	}
+	if w := read(srv2, hookTok); gateRefusal(w) != "" {
+		t.Errorf("inference+hook canary read refused (%s), want it through", gateRefusal(w))
+	}
+	for _, g := range []*IdentityGrant{
+		{Scope: []string{ScopeInference, ScopeBusRead}},
+		{Scope: []string{ScopeInference, ScopeHook}},
+	} {
+		if inferenceOnlyGrant(g) {
+			t.Errorf("inferenceOnlyGrant(%v) = true, want false", g.Scope)
+		}
+	}
+}

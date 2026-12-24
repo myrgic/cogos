@@ -133,6 +133,8 @@ var grantWideningScopes = map[string]bool{
 	ScopeLedgerRead:      true,
 	ScopeBlocksRead:      true,
 	ScopeBlocksWrite:     true,
+	ScopeBusRead:         true,
+	ScopeHook:            true,
 	ScopeRelaySend:       true,
 	ScopeStageLocal:      true,
 	ScopeStageKeys:       true,
