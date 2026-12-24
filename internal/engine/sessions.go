@@ -144,6 +144,70 @@ type SessionState struct {
 	// Lifecycle flag, computed from EndedAt. Kept as its own JSON field so
 	// presence responses don't need derivation on the client side.
 	Ended bool `json:"ended"`
+
+	// RegisteredBy is the surface (and actor) of the grant that registered
+	// the row over HTTP (zero when none was verified: the gate disabled, an
+	// MCP or fork registration, or a row from before this field). The row
+	// is bound to the surface, not to one grant id, so a grant re-minted on
+	// the same surface for the same actor keeps it after the old one expires
+	// or is revoked. presenceActor's may* methods say who may write it. Not
+	// part of the presence JSON; it is carried in the bus payload
+	// (registered_by_surface, registered_by_actor) and the bus snapshot.
+	RegisteredBy presenceOwner `json:"-"`
+}
+
+// presenceOwner is who registered a session row: the verified grant's
+// surface and the actor it acts for ("" for a legacy surface grant). The
+// zero value (no surface) is a row no grant owns.
+type presenceOwner struct {
+	Surface string `json:"surface"`
+	Actor   string `json:"actor,omitempty"`
+}
+
+func (o presenceOwner) owned() bool { return o.Surface != "" }
+
+// presenceActor is who writes a session row: the verified grant's surface
+// and actor, and whether that grant holds write or node-root authority,
+// which may act on any row. The kernel's own paths (MCP tools, fork) act as
+// presenceKernel.
+type presenceActor struct {
+	owner    presenceOwner
+	elevated bool
+}
+
+var presenceKernel = presenceActor{elevated: true}
+
+// errSessionNotOwner is returned when the actor may not make this write to
+// the row (presenceActor's may* methods).
+var errSessionNotOwner = errors.New("session is not registered by this grant's surface")
+
+// mayHeartbeat reports whether a may heartbeat row: an elevated actor, the
+// surface that registered it, or anyone when no grant owns it (a row the
+// kernel registered, which a hook still refreshes).
+func (a presenceActor) mayHeartbeat(row *SessionState) bool {
+	return a.elevated || !row.RegisteredBy.owned() || row.RegisteredBy == a.owner
+}
+
+// mayEnd reports whether a may end row: an elevated actor or the surface
+// that registered it. A row no grant owns is ended only with write or
+// node-root.
+func (a presenceActor) mayEnd(row *SessionState) bool {
+	return a.elevated || (row.RegisteredBy.owned() && row.RegisteredBy == a.owner)
+}
+
+// mayRegister reports whether a may register over row: an elevated actor;
+// the surface that registered it, live or ended; and, for a row no grant
+// owns, anyone once it has ended (a fresh lifecycle) but only write or
+// node-root while it is live.
+func (a presenceActor) mayRegister(row *SessionState) bool {
+	switch {
+	case a.elevated:
+		return true
+	case row.RegisteredBy.owned():
+		return row.RegisteredBy == a.owner
+	default:
+		return row.Ended
+	}
 }
 
 // IsActive returns true iff the session has been heard from within the given
@@ -229,6 +293,20 @@ func (r *SessionRegistry) ApplyRegister(
 	now time.Time,
 	appendFn func(canonicalRegisteredAt time.Time) error,
 ) (*SessionState, bool, error) {
+	return r.applyRegisterAs(presenceKernel, state, activeWindow, now, appendFn)
+}
+
+// applyRegisterAs is ApplyRegister on behalf of actor. A row actor may not
+// register over (presenceActor.mayRegister) is refused with
+// errSessionNotOwner, unmutated. The stored row records actor's surface, or
+// keeps the live row's own when actor names none (the kernel).
+func (r *SessionRegistry) applyRegisterAs(
+	actor presenceActor,
+	state SessionState,
+	activeWindow time.Duration,
+	now time.Time,
+	appendFn func(canonicalRegisteredAt time.Time) error,
+) (*SessionState, bool, error) {
 	if err := ValidateSessionID(state.SessionID); err != nil {
 		return nil, false, err
 	}
@@ -241,6 +319,13 @@ func (r *SessionRegistry) ApplyRegister(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	existing, found := r.rows[state.SessionID]
+	if found && !actor.mayRegister(existing) {
+		return nil, false, errSessionNotOwner
+	}
+	state.RegisteredBy = actor.owner
+	if found && !existing.Ended && !actor.owner.owned() {
+		state.RegisteredBy = existing.RegisteredBy
+	}
 	if found && !existing.Ended {
 		// Live prior row — allow re-register only if heartbeat is stale.
 		if existing.IsActive(activeWindow, now) {
@@ -286,11 +371,28 @@ func (r *SessionRegistry) ApplyHeartbeat(
 	now time.Time,
 	appendFn func() error,
 ) (*SessionState, bool, error) {
+	return r.applyHeartbeatAs(presenceKernel, id, contextUsage, status, currentTask, now, appendFn)
+}
+
+// applyHeartbeatAs is ApplyHeartbeat on behalf of actor: a row actor may not
+// heartbeat (presenceActor.mayHeartbeat) is refused with errSessionNotOwner,
+// unmutated.
+func (r *SessionRegistry) applyHeartbeatAs(
+	actor presenceActor,
+	id string,
+	contextUsage float64,
+	status, currentTask string,
+	now time.Time,
+	appendFn func() error,
+) (*SessionState, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	row, ok := r.rows[id]
 	if !ok {
 		return nil, false, nil
+	}
+	if !actor.mayHeartbeat(row) {
+		return nil, true, errSessionNotOwner
 	}
 	if row.Ended {
 		// Return the CURRENT (unmutated) state so the caller can still
@@ -331,11 +433,25 @@ func (r *SessionRegistry) ApplyEnd(
 	now time.Time,
 	appendFn func() error,
 ) (*SessionState, bool, error) {
+	return r.applyEndAs(presenceKernel, id, reason, handoffID, now, appendFn)
+}
+
+// applyEndAs is ApplyEnd on behalf of actor: a row actor may not end
+// (presenceActor.mayEnd) is refused with errSessionNotOwner, unmutated.
+func (r *SessionRegistry) applyEndAs(
+	actor presenceActor,
+	id, reason, handoffID string,
+	now time.Time,
+	appendFn func() error,
+) (*SessionState, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	row, ok := r.rows[id]
 	if !ok {
 		return nil, false, nil
+	}
+	if !actor.mayEnd(row) {
+		return nil, true, errSessionNotOwner
 	}
 	if row.Ended {
 		cp := *row
@@ -727,7 +843,7 @@ func applySessionEvents(reg *SessionRegistry, events []BusBlock) {
 		case EvtBusSnapshot:
 			var st sessionsSnapshotState
 			if snapshotState(&evt, snapshotKindSessionsV1, &st) {
-				reg.restoreRows(st.Sessions)
+				reg.restoreRows(st.Sessions, st.RegisteredBy)
 			}
 
 		case EvtSessionRegister:
@@ -755,8 +871,15 @@ func applySessionEvents(reg *SessionRegistry, events []BusBlock) {
 				}
 			}
 			// Replay bypasses the "refuse re-register when live" check —
-			// we're reconstructing history, not enforcing invariants.
+			// we're reconstructing history, not enforcing invariants. The
+			// registering surface follows applyRegisterAs: the payload's, or
+			// the live row's own when the payload names none.
 			reg.mu.Lock()
+			if by := presenceOwnerFromPayload(evt.Payload); by.owned() {
+				state.RegisteredBy = by
+			} else if prev, ok := reg.rows[state.SessionID]; ok && !prev.Ended {
+				state.RegisteredBy = prev.RegisteredBy
+			}
 			row := *state
 			reg.rows[state.SessionID] = &row
 			reg.mu.Unlock()
@@ -992,6 +1115,7 @@ func parseSessionPayload(fromField string, p map[string]interface{}) *SessionSta
 		"session_id": true, "workspace": true, "role": true, "task": true,
 		"model": true, "hostname": true, "status": true,
 		"current_task": true, "context_usage": true, "content": true,
+		presencePayloadSurface: true, presencePayloadActor: true,
 	}
 	for k, v := range p {
 		if known[k] {
@@ -1083,4 +1207,22 @@ func parseBusTS(ts string) (time.Time, error) {
 		return t, nil
 	}
 	return time.Parse(time.RFC3339, strings.TrimSpace(ts))
+}
+
+// The bus payload keys of a register event that carry SessionState.
+// RegisteredBy. A request's extras never supply them.
+const (
+	presencePayloadSurface = "registered_by_surface"
+	presencePayloadActor   = "registered_by_actor"
+)
+
+// presenceOwnerFromPayload reads the registering surface and actor from a
+// register event's payload (zero when it names none).
+func presenceOwnerFromPayload(p map[string]interface{}) presenceOwner {
+	surface, _ := p[presencePayloadSurface].(string)
+	if surface == "" {
+		return presenceOwner{}
+	}
+	actor, _ := p[presencePayloadActor].(string)
+	return presenceOwner{Surface: surface, Actor: actor}
 }
