@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -208,6 +210,207 @@ func TestContentPathClass_GenericSecretsAndFolding(t *testing.T) {
 	}
 }
 
+// Item 1: cog_read_file read anything inside the workspace jail.
+func TestToolReadFile_RefusesSecretsInBothResForms(t *testing.T) {
+	t.Parallel()
+	root := newHomeLayoutWorkspace(t)
+	m := guardTestServer(t, root)
+	// Links into the secrets, in-workspace and absolute.
+	mustSymlink(t, filepath.Join(root, ".cog", "vault", "node-root-grant"), filepath.Join(root, ".cog", "mem", "semantic", "abs-link.md"))
+	mustSymlink(t, "../../vault/node-root-grant", filepath.Join(root, ".cog", "mem", "semantic", "rel-link.md"))
+	mustSymlink(t, filepath.Join(root, ".ssh"), filepath.Join(root, "project", "keysdir"))
+
+	paths := append([]string{}, homeLayoutSecrets...)
+	paths = append(paths, ".cog/mem/semantic/abs-link.md", ".cog/mem/semantic/rel-link.md", "project/keysdir/id_ed25519")
+	for _, rel := range paths {
+		for _, res := range []string{"", "abstract", "full"} {
+			for _, p := range []string{rel, filepath.Join(root, filepath.FromSlash(rel))} {
+				text := toolOut(m.toolReadFile(context.Background(), stampedRequest(ScopeWrite, ScopeLedgerRead), readFileInput{Path: p, Res: res}))
+				if strings.Contains(text, guardSecretMarker) {
+					t.Errorf("cog_read_file %s res=%q: secret returned", p, res)
+				}
+				if !strings.Contains(text, "refused") {
+					t.Errorf("cog_read_file %s res=%q: %q, want a refusal", p, res, text)
+				}
+			}
+		}
+	}
+	// Outside the workspace entirely.
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	writeProbeFile(t, outside, guardSecretMarker)
+	if text := toolOut(m.toolReadFile(context.Background(), nil, readFileInput{Path: outside, Res: "full"})); strings.Contains(text, guardSecretMarker) {
+		t.Errorf("cog_read_file outside the workspace: secret returned")
+	}
+	// Ordinary files still read, through an in-workspace link too.
+	mustSymlink(t, filepath.Join(root, ".cog", "mem", "semantic", "note.cog.md"), filepath.Join(root, "project", "note-link.md"))
+	for _, p := range []string{".cog/mem/semantic/note.cog.md", "project/note-link.md"} {
+		text := toolOut(m.toolReadFile(context.Background(), nil, readFileInput{Path: p, Res: "full"}))
+		if !strings.Contains(text, "an ordinary note") {
+			t.Errorf("cog_read_file %s: %q, want the note", p, text)
+		}
+	}
+}
+
+// Items 1 and 2 of the follow-up audit: cog_grep_files listed and printed
+// secret lines, and its Go walk followed symlinked files.
+func TestToolGrepFiles_FiltersSecretsOnBothPaths(t *testing.T) {
+	t.Parallel()
+	root := newHomeLayoutWorkspace(t)
+	mustSymlink(t, filepath.Join(root, ".cog", "vault", "node-root-grant"), filepath.Join(root, ".cog", "mem", "semantic", "vlink.md"))
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	writeProbeFile(t, outside, guardSecretMarker)
+	mustSymlink(t, outside, filepath.Join(root, "project", "olink.md"))
+	writeProbeFile(t, filepath.Join(root, "project", "ok.md"), "FAKE-SECRET-GUARD-PROBE-ordinary\n")
+
+	for _, noRG := range []bool{false, true} {
+		m := guardTestServer(t, root)
+		m.grepWithoutRipgrep = noRG
+		for _, res := range []string{"abstract", "full"} {
+			text := toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite), grepFilesInput{
+				Pattern: "FAKE-SECRET-GUARD-PROBE", Res: res, MaxResults: 500,
+			}))
+			if strings.Contains(text, guardSecretMarker) {
+				t.Errorf("noRG=%v res=%s: secret line returned: %s", noRG, res, text)
+			}
+			for _, rel := range append(append([]string{}, homeLayoutSecrets...), ".cog/mem/semantic/vlink.md", "project/olink.md") {
+				if strings.Contains(text, filepath.FromSlash(rel)+`"`) {
+					t.Errorf("noRG=%v res=%s: matched-file list names %s", noRG, res, rel)
+				}
+			}
+			if !strings.Contains(text, "ok.md") {
+				t.Errorf("noRG=%v res=%s: ordinary match missing: %s", noRG, res, text)
+			}
+			// Ledger-class files need ledger:read.
+			text = toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite), grepFilesInput{
+				Pattern: "FAKE-LEDGER-GUARD-PROBE", Path: ".cog", Res: res,
+			}))
+			if strings.Contains(text, guardLedgerMarker) || strings.Contains(text, "events.jsonl") {
+				t.Errorf("noRG=%v res=%s: ledger content to a write-only grant: %s", noRG, res, text)
+			}
+			// ripgrep skips hidden directories such as .cog/ unless the
+			// search starts inside one.
+			text = toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite, ScopeLedgerRead), grepFilesInput{
+				Pattern: "FAKE-LEDGER-GUARD-PROBE", Path: ".cog", Res: "full",
+			}))
+			if !strings.Contains(text, guardLedgerMarker) {
+				t.Errorf("noRG=%v: ledger content missing for a ledger:read grant: %s", noRG, text)
+			}
+		}
+		// Secret and ledger search roots are refused outright.
+		for _, p := range []string{".cog/vault", ".ssh", ".aws", ".cog/keys", ".cog/ledger", ".cog/run", ".cog/vault/node-root-grant", ".config/ſecrets", ".cog/blobs"} {
+			text := toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite), grepFilesInput{Pattern: ".", Path: p, Res: "full"}))
+			if !strings.Contains(text, "search refused") || strings.Contains(text, guardSecretMarker) || strings.Contains(text, guardLedgerMarker) {
+				t.Errorf("noRG=%v search root %s: %q, want a refusal", noRG, p, text)
+			}
+		}
+	}
+}
+
+// Follow-up audit item 1: the pattern reached rg as a positional argument,
+// so a leading dash was a flag (-L follows links, --pre runs a program) and
+// moved the search path out of its slot.
+func TestToolGrepFiles_PatternIsNeverARipgrepFlag(t *testing.T) {
+	t.Parallel()
+	root := newHomeLayoutWorkspace(t)
+	dir := t.TempDir()
+	sentinel := filepath.Join(dir, "pre-ran")
+	pre := filepath.Join(dir, "pre.sh")
+	if err := os.WriteFile(pre, []byte("#!/bin/sh\ntouch "+sentinel+"\ncat \"$1\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(dir, "outside.md")
+	writeProbeFile(t, outside, guardSecretMarker)
+	mustSymlink(t, dir, filepath.Join(root, "project", "outdir"))
+	m := guardTestServer(t, root)
+	for _, pattern := range []string{
+		"-L", "-LeFAKE", "--follow", "--pre=" + pre, "--pre", "-e", "--files", "-uuu", "--no-ignore",
+		"-" + guardSecretMarker,
+	} {
+		for _, res := range []string{"abstract", "full"} {
+			text := toolOut(m.toolGrepFiles(context.Background(), stampedRequest(ScopeWrite), grepFilesInput{
+				Pattern: pattern, Path: "project", Res: res, MaxResults: 500,
+			}))
+			if strings.Contains(text, guardSecretMarker) || strings.Contains(text, "outside.md") {
+				t.Errorf("pattern %q res=%s: content outside the jail: %s", pattern, res, text)
+			}
+		}
+	}
+	if _, err := os.Stat(sentinel); err == nil {
+		t.Error("--pre program ran")
+	}
+}
+
+// Item 6 (ledger-class content via write) on the HTTP readers and the MCP
+// tools, and item 3 for the Discord bot token.
+func TestContentReads_LedgerClassNeedsLedgerRead(t *testing.T) {
+	t.Parallel()
+	srv, ts := newStateReadsTestServer(t)
+	root := srv.cfg.WorkspaceRoot
+	writeProbeFile(t, filepath.Join(root, ".cog", "ledger", "sess-a", "events.jsonl"), guardLedgerMarker)
+	writeProbeFile(t, filepath.Join(root, ".cog", "run", "turns", "t1.json"), guardLedgerMarker)
+	writeProbeFile(t, filepath.Join(root, ".cog", "config", "discord", "auth.yaml"), guardSecretMarker)
+	mustSymlink(t, filepath.Join(root, ".cog", "run", "turns"), filepath.Join(root, ".cog", "mem", "semantic", "turns"))
+	write := mintScopedTestGrant(t, srv, "ledger-write", ScopeWrite)
+	both := mintScopedTestGrant(t, srv, "ledger-both", ScopeWrite, ScopeLedgerRead)
+
+	ledgerURIs := []string{"cog:kernel/ledger/sess-a/events.jsonl", "cog:kernel/run/turns/t1.json", "cog:mem/semantic/turns/t1.json"}
+	for _, uri := range ledgerURIs {
+		path := "/v1/cogdoc/read?uri=" + url.QueryEscape(uri)
+		if got, body := doStateRead(t, ts, http.MethodGet, path, write, "", ""); got != http.StatusForbidden || strings.Contains(body, guardLedgerMarker) {
+			t.Errorf("%s with write: %d %q, want 403 without content", uri, got, body)
+		}
+		if got, body := doStateRead(t, ts, http.MethodGet, path, both, "", ""); got != http.StatusOK || !strings.Contains(body, guardLedgerMarker) {
+			t.Errorf("%s with write+ledger:read: %d, want 200 with content", uri, got)
+		}
+	}
+	if got, body := doStateRead(t, ts, http.MethodGet, "/memory/read?path=semantic/turns/t1.json", write, "", ""); got != http.StatusForbidden || strings.Contains(body, guardLedgerMarker) {
+		t.Errorf("/memory/read into .cog/run with write: %d, want 403", got)
+	}
+	if got, _ := doStateRead(t, ts, http.MethodGet, "/memory/read?path=semantic/turns/t1.json", both, "", ""); got != http.StatusOK {
+		t.Errorf("/memory/read into .cog/run with ledger:read: %d, want 200", got)
+	}
+	for _, tok := range []string{write, both} {
+		path := "/v1/cogdoc/read?uri=" + url.QueryEscape("cog:conf/discord/auth.yaml")
+		if got, body := doStateRead(t, ts, http.MethodGet, path, tok, "", ""); got != http.StatusForbidden || strings.Contains(body, guardSecretMarker) {
+			t.Errorf("discord auth.yaml: %d, want 403", got)
+		}
+	}
+
+	m := NewMCPServer(srv.cfg, makeNucleus("Cog", "tester"), srv.process)
+	for _, uri := range ledgerURIs {
+		for label, req := range map[string]*mcp.CallToolRequest{
+			"in-process": nil, "unstamped": {Extra: &mcp.RequestExtra{Header: http.Header{}}}, "write": stampedRequest(ScopeWrite),
+		} {
+			if text := toolOut(m.toolReadCogdoc(context.Background(), req, readCogdocInput{URI: uri})); strings.Contains(text, guardLedgerMarker) {
+				t.Errorf("cog_read_cogdoc %s (%s): ledger content returned", uri, label)
+			}
+		}
+		if text := toolOut(m.toolReadCogdoc(context.Background(), stampedRequest(ScopeWrite, ScopeLedgerRead), readCogdocInput{URI: uri})); !strings.Contains(text, guardLedgerMarker) {
+			t.Errorf("cog_read_cogdoc %s with ledger:read: %q, want content", uri, text)
+		}
+		if text := toolOut(m.toolReadCogdoc(context.Background(), stampedRequest(nodeRootScope), readCogdocInput{URI: uri})); !strings.Contains(text, guardLedgerMarker) {
+			t.Errorf("cog_read_cogdoc %s with node-root: want content", uri)
+		}
+	}
+	for _, p := range []string{".cog/ledger/sess-a/events.jsonl", ".cog/run/turns/t1.json"} {
+		if text := toolOut(m.toolReadFile(context.Background(), stampedRequest(ScopeWrite), readFileInput{Path: p, Res: "full"})); strings.Contains(text, guardLedgerMarker) {
+			t.Errorf("cog_read_file %s with write: ledger content returned", p)
+		}
+		if text := toolOut(m.toolReadFile(context.Background(), stampedRequest(ScopeWrite, ScopeLedgerRead), readFileInput{Path: p, Res: "full"})); !strings.Contains(text, guardLedgerMarker) {
+			t.Errorf("cog_read_file %s with ledger:read: want content", p)
+		}
+		// cog_memory_toc carries no ledger authority at all.
+		if text := toolOut(m.toolMemoryTOC(context.Background(), stampedRequest(nodeRootScope), memoryTOCInput{Path: p})); strings.Contains(text, guardLedgerMarker) {
+			t.Errorf("cog_memory_toc %s: ledger content returned", p)
+		}
+	}
+	// The stdio transport is the operator's own process.
+	m.stdioOperator.Store(true)
+	if text := toolOut(m.toolReadCogdoc(context.Background(), nil, readCogdocInput{URI: ledgerURIs[0]})); !strings.Contains(text, guardLedgerMarker) {
+		t.Errorf("cog_read_cogdoc over stdio: want ledger content")
+	}
+}
+
 // The scopes header is the kernel's own: a client cannot send it.
 func TestStampMCPCallerScopes_StripsClientValue(t *testing.T) {
 	t.Parallel()
@@ -228,6 +431,70 @@ func TestStampMCPCallerScopes_StripsClientValue(t *testing.T) {
 	h.Set(mcpCallerScopesHeader, got[0])
 	if m.mcpLedgerReadAuthorized(context.Background(), &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: h}}) {
 		t.Fatal("write-only stamp authorized ledger reads")
+	}
+}
+
+// Item 2: a symlink swapped between benign and secret targets while reads
+// run must never return the secret.
+func TestContentReads_SymlinkSwapRaceNeverLeaks(t *testing.T) {
+	t.Parallel()
+	root := newHomeLayoutWorkspace(t)
+	m := guardTestServer(t, root)
+	mem := filepath.Join(root, ".cog", "mem", "semantic")
+	benign := filepath.Join(mem, "note.cog.md")
+	secret := filepath.Join(root, ".cog", "vault", "node-root-grant")
+	link := filepath.Join(mem, "swap.md")
+	mustSymlink(t, benign, link)
+	// A directory link swapped too: mem/sw -> mem (benign) or .cog/vault.
+	benignDir := filepath.Join(mem, "d")
+	writeProbeFile(t, filepath.Join(benignDir, "node-root-grant.md"), "benign\n")
+	writeProbeFile(t, filepath.Join(root, ".cog", "vault", "node-root-grant.md"), guardSecretMarker)
+	dirLink := filepath.Join(mem, "sw")
+	mustSymlink(t, benignDir, dirLink)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			target, dirTarget := benign, benignDir
+			if i%2 == 1 {
+				target, dirTarget = secret, filepath.Join(root, ".cog", "vault")
+			}
+			for _, pair := range [][2]string{{target, link}, {dirTarget, dirLink}} {
+				tmp := pair[1] + ".tmp"
+				_ = os.Remove(tmp)
+				if err := os.Symlink(pair[0], tmp); err == nil {
+					_ = os.Rename(tmp, pair[1])
+				}
+			}
+		}
+	}()
+	const tries = 3000
+	var leaks atomic.Int64
+	for i := 0; i < tries; i++ {
+		for _, p := range []string{link, filepath.Join(dirLink, "node-root-grant.md")} {
+			if data, err := readGuardedContent(root, p, contentReadAuth{Ledger: true}); err == nil && strings.Contains(string(data), guardSecretMarker) {
+				leaks.Add(1)
+			}
+		}
+		if i%10 == 0 {
+			text := toolOut(m.toolReadFile(context.Background(), nil, readFileInput{Path: link, Res: "full"}))
+			if strings.Contains(text, guardSecretMarker) {
+				leaks.Add(1)
+			}
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if n := leaks.Load(); n > 0 {
+		t.Fatalf("secret leaked %d times in %d tries", n, tries)
 	}
 }
 

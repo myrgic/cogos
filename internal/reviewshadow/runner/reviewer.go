@@ -1275,14 +1275,44 @@ func (l *limitedBuffer) String() string { return l.buf.String() }
 // HTTPReviewer asks an OpenAI-compatible chat completions endpoint (a local
 // inference server) for a verdict. PROTOTYPE. Endpoint and model come from
 // node-local config. It sends no Authorization header, so it cannot spend a
-// paid key, and it refuses any GitHub host.
+// paid key, and it refuses any GitHub host. It sends a credential only when
+// GrantEnv is set, and then only to a loopback endpoint (127.0.0.1, ::1 or
+// localhost): the value of that variable as the X-Cogos-Grant header, the
+// CogOS kernel's grant for its OpenAI-compatible route. Redirects are
+// refused, so the header never goes anywhere else, and with no Client a
+// request carrying a grant bypasses any configured proxy and dials loopback
+// addresses only (after resolution). A Client may not be set together with
+// a grant, so a caller cannot replace that transport. With a grant the
+// model must be exactly "local" and the endpoint path exactly
+// /v1/chat/completions (checkGrantTarget), and UnsafeGrantBeforeKernelFix
+// must be set. That is not enough to make a
+// grant reviewer safe; see the package doc, and do not configure a grant
+// until the kernel change it names is live. A response, status or error
+// holding a guarded credential value is refused and kept nowhere.
 type HTTPReviewer struct {
 	Endpoint string // the full chat completions URL
 	ModelID  string
 	ClassTok string
+	// GrantEnv names the variable holding the kernel grant to send, or "".
+	GrantEnv string
+	// UnsafeGrantBeforeKernelFix must be true for GrantEnv to be used (see
+	// Config's unsafe_grant_before_kernel_fix).
+	UnsafeGrantBeforeKernelFix bool
+	// GuardEnv names further variables whose values the response must not
+	// carry (the other reviewers' credentials).
+	GuardEnv []string
 	Timeout  time.Duration
-	Client   *http.Client // nil means http.DefaultClient's transport
+	// Client, when set, is used for the request. It is refused when a
+	// grant is configured: a request carrying a grant uses only the
+	// built-in no-proxy, loopback-only transport.
+	Client *http.Client // nil means http.DefaultClient's transport
+	// allowClientWithGrant lets tests send a grant through Client.
+	allowClientWithGrant bool
 }
+
+// grantHeader is the header the kernel grant travels in; it matches the
+// kernel's own (internal/engine GrantHeaderName).
+const grantHeader = "X-Cogos-Grant"
 
 // Model implements Reviewer.
 func (h HTTPReviewer) Model() string { return h.ModelID }
@@ -1304,7 +1334,7 @@ func checkEndpoint(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("endpoint %q is not an http(s) URL", u.Redacted())
 	}
 	if u.User != nil {
-		return nil, errors.New("endpoint carries credentials; the HTTP reviewer sends none")
+		return nil, errors.New("endpoint carries credentials in the URL; the HTTP reviewer refuses them")
 	}
 	// "api.github.com." is the same host as "api.github.com".
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
@@ -1314,12 +1344,41 @@ func checkEndpoint(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// Review implements Reviewer.
+// Review implements Reviewer. The guard is the last word: no response
+// text, and no error built from it, leaves here holding a guarded
+// credential value.
 func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict, error) {
 	u, err := checkEndpoint(h.Endpoint)
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
 	}
+	if h.GrantEnv != "" {
+		if !h.UnsafeGrantBeforeKernelFix {
+			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", errGrantBeforeKernelFix)
+		}
+		if err := checkGrantEnv(h.GrantEnv); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+		}
+		if err := checkLoopback(u); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+		}
+		if err := checkGrantTarget(h.ModelID, u); err != nil {
+			return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+		}
+		if h.Client != nil && !h.allowClientWithGrant {
+			return ReviewerVerdict{}, errors.New("http reviewer: a Client is set while a grant is configured; a request carrying a grant uses only the built-in loopback, no-proxy transport")
+		}
+	}
+	// The grant is read once, here; the guard holds the value sent.
+	g, grant, err := newGuard(h.GrantEnv, h.GuardEnv)
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+	}
+	v, err := h.review(ctx, in, u, grant, g)
+	return g.check("http reviewer", v, err)
+}
+
+func (h HTTPReviewer) review(ctx context.Context, in BlindInput, u *url.URL, grant string, g secretGuard) (ReviewerVerdict, error) {
 	if strings.TrimSpace(h.ModelID) == "" {
 		return ReviewerVerdict{}, errors.New("http reviewer: no model configured")
 	}
@@ -1346,10 +1405,19 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 		return ReviewerVerdict{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if grant != "" {
+		req.Header.Set(grantHeader, grant)
+	}
 	client := &http.Client{}
 	if h.Client != nil {
 		cp := *h.Client
 		client = &cp
+	} else if grant != "" {
+		// No proxy, whatever the proxy settings say, and no connection to
+		// a non-loopback address, whatever "localhost" resolves to.
+		t := grantTransport()
+		defer t.CloseIdleConnections()
+		client.Transport = t
 	}
 	// A redirect could carry the prompt somewhere the config never named.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -1363,6 +1431,9 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReviewerOutput+1))
 	if err != nil {
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+	}
+	if name := g.hit(raw, []byte(resp.Status)); name != "" {
+		return ReviewerVerdict{}, g.refusal("http reviewer", name)
 	}
 	if len(raw) > maxReviewerOutput {
 		return ReviewerVerdict{}, errors.New("http reviewer: response too large")
@@ -1383,5 +1454,9 @@ func (h HTTPReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdic
 	if len(cc.Choices) != 1 || cc.Choices[0].Message.Content == nil {
 		return ReviewerVerdict{}, fmt.Errorf("http reviewer: want exactly one choice with content, got %d", len(cc.Choices))
 	}
-	return ParseVerdict([]byte(*cc.Choices[0].Message.Content))
+	v, err := ParseVerdict([]byte(*cc.Choices[0].Message.Content))
+	if err != nil {
+		return ReviewerVerdict{}, fmt.Errorf("http reviewer: %w", err)
+	}
+	return v, nil
 }
