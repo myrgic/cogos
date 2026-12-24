@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,48 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// A path in both ledger-class content and the block store needs both
+// scopes: the classification keeps every class it sees.
+func TestContentPathClass_KeepsEveryClass(t *testing.T) {
+	t.Parallel()
+	for rel, want := range map[string]contentClass{
+		".cog/run/x/.cog/blobs/y":             contentLedger | contentBlocks,
+		".cog/blobs/x/.cog/ledger/y":          contentLedger | contentBlocks,
+		".cog/state/assets/x/.cog/run/y":      contentLedger | contentBlocks,
+		".cog/state/conversations/_meta.json": contentLedger,
+		".cog/state/assets/index.jsonl":       contentBlocks,
+		".cog/observatory/ingest/a.jsonl":     contentLedger,
+		".cog/state/eval-baselines.json":      contentOrdinary,
+		".cog/reviews-shadow/x.json":          contentOrdinary,
+		"state/conversations/x":               contentOrdinary,
+		".cog/run/x/.cog/vault/y":             contentSecret,
+	} {
+		if got := contentPathClass(rel, false); got != want {
+			t.Errorf("%s: class %v, want %v", rel, got, want)
+		}
+	}
+	root := makeWorkspace(t)
+	p := filepath.Join(root, ".cog", "run", "x", ".cog", "blobs", "y")
+	writeProbeFile(t, p, guardBlobMarker)
+	for _, c := range []struct {
+		auth contentReadAuth
+		want error
+	}{
+		{contentReadAuth{Ledger: true}, errContentReadNeedsBlocks},
+		{contentReadAuth{Blocks: true}, errContentReadNeedsLedger},
+		{contentReadAuth{}, errContentReadNeedsLedger},
+		{contentReadAuth{Ledger: true, Blocks: true}, nil},
+	} {
+		f, err := openGuardedContent(root, p, c.auth)
+		if f != nil {
+			f.Close()
+		}
+		if !errors.Is(err, c.want) && !(c.want == nil && err == nil) {
+			t.Errorf("auth %+v: err %v, want %v", c.auth, err, c.want)
+		}
+	}
+}
 
 // Scope names holding whitespace are refused at mint, and the MCP stamp
 // cannot be split: a grant scoped "x ledger:read" (minted before the
