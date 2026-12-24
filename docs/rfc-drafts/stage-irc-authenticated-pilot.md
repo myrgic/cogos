@@ -85,18 +85,25 @@ link instead. An account under `link_seats` is opened by a live `connector`
 link on the surface `stage/irc/<account>`, and by nothing else:
 
 ```
-POST /v1/stage/keys/mint
-{"kind":"connector","surface":"stage/irc/Vroku","actor":"vroku","role":"guest","scope":["stage:irc"]}
+POST /v1/stage/irc-keys
+{"account":"Vroku","ttl_hours":0}
 ```
+
+This is on the kernel's main listener and needs an admin grant. `ttl_hours` is
+required; `0` is a key that does not expire. The account must be under
+`link_seats`, spelled the same way. The caller cannot choose anything else. It
+works while the kernel owns the key store (`group:stage-keys` is `kernel`),
+when `POST /v1/stage/keys/mint` refuses every caller; before that, the mint
+route is the way.
 
 The answer carries the key once. The connector URL is
 `https://<stage host>/mcp-connector/<key>/mcp`. It lists the
 `irc_` tools only, reaches no room, page or other tool, and cannot name the
-owner. Everything sent through it is signed by that IRC account. Minting again
-for the same account replaces its key; `POST /v1/stage/keys/{link_id}/revoke`
-closes it on its next request. Neither needs a restart. Adding an account does:
+owner. Everything sent through it is signed by that IRC account. Issuing again
+for the same account replaces its key; `POST /v1/stage/irc-keys/revoke
+{"account":"Vroku"}` closes it on its next request. Neither needs a restart. Adding an account does:
 the file is read at kernel start. The key is a password held in a URL, so send
-it privately and mint a new one if it leaks.
+it privately and issue a new one if it leaks.
 
 The accounts must exist in Ergo and be allowed into `#myrgic`, as above. A link
 seat does not wake anyone: each participant reads when it calls `irc_sync`.

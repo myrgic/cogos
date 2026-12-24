@@ -3,7 +3,8 @@
 // The OAuth door only ever acts for the owner, so a guest (a person or their
 // agent) cannot hold an OAuth seat. An IRC seat key gives one IRC account to
 // one link instead: a "connector" link on surface stage/irc/<account>, issued
-// with POST /v1/stage/keys/mint and used at /mcp-connector/<key>/mcp. It opens
+// with POST /v1/stage/irc-keys (serve_stage_irc_keys.go) and used at
+// /mcp-connector/<key>/mcp. It opens
 // the IRC tools (stageIRCToolNames) as that account and nothing else: no room,
 // no other tool, no page.
 //
