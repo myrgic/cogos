@@ -73,8 +73,8 @@ the window closes. A stale window no longer lists what it allowed.
   removes the guesswork.
 - **Asking wins.** Where two active windows cover the same target, anything
   either one says to ask about still needs asking.
-- **A mistake grants nothing.** A file that cannot be read, has an unknown
-  field, has a time without an offset, or runs longer than 7 days is shown as
+- **A mistake grants nothing.** A file that cannot be read, does not end in
+  `.yaml`, has an unknown field, has a time without an offset, or runs longer than 7 days is shown as
   unreadable. It does not hide the other windows.
 - **Agents get no tool to declare one.** The MCP tool only reads. Declaring and
   clearing with the command is recorded in the ledger.

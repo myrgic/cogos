@@ -110,8 +110,8 @@ Total sites: 308  (cog: 130, home: 2, elsewhere: 12, unanchored: 115, dynamic: 4
 | `{root}/.cog/mem/semantic/inbox/links/<call:fmt.Sprintf>` | pullDiscordLinkFeed (`os.WriteFile`) | internal/linkfeed/linkfeed.go:395 | internal:linkfeed |
 | `{root}/.cog/mem/semantic/inbox/links/basename({p.Filename})` | enrichLink (`os.WriteFile`) | internal/linkfeed/linkfeed.go:538 | internal:linkfeed |
 | `{root}/.cog/mem/semantic/research/link-feed-state.json` | writeLinkFeedState (`os.WriteFile`) | internal/linkfeed/linkfeed.go:672 | internal:linkfeed |
-| `<WorkspaceRoot>/.cog/config/maintenance` | Declare (`os.MkdirAll`) | internal/maintenance/maintenance.go:277 | internal:maintenance |
-| `<WorkspaceRoot>/.cog/config/maintenance/{w.Name}.yaml` | Declare (`os.OpenFile`) | internal/maintenance/maintenance.go:280 | internal:maintenance |
+| `<WorkspaceRoot>/.cog/config/maintenance` | Declare (`os.MkdirAll`) | internal/maintenance/maintenance.go:283 | internal:maintenance |
+| `<WorkspaceRoot>/.cog/config/maintenance/{w.Name}.yaml` | Declare (`os.OpenFile`) | internal/maintenance/maintenance.go:286 | internal:maintenance |
 | `dirname({root}/.cog/state/assets/index.jsonl)` | writeProjection (`os.MkdirAll`) | internal/providers/assets/assets.go:656 | provider:assets |
 | `dirname({root}/.cog/state/assets/index.jsonl)` | writeProjection (`os.CreateTemp`) | internal/providers/assets/assets.go:659 | provider:assets |
 | `{root}/.cog/state/assets/index.jsonl` | writeProjection (`os.Rename`) | internal/providers/assets/assets.go:679 | provider:assets |

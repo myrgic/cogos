@@ -115,6 +115,23 @@ func TestBadFilesGrantNothingAndHideNothing(t *testing.T) {
 	}
 }
 
+func TestYmlFileIsNamedAndGrantsNothing(t *testing.T) {
+	root := t.TempDir()
+	if err := Declare(root, window()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(Dir(root), "db-move.yaml"), filepath.Join(Dir(root), "db-move.yml")); err != nil {
+		t.Fatal(err)
+	}
+	set, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Windows) != 0 || len(set.Problems) != 1 || !strings.Contains(set.Problems[0].Err, ".yaml") {
+		t.Errorf("Load = %+v, want no window and one problem that says to use .yaml", set)
+	}
+}
+
 func TestValidateRejectsTextThatCouldForgeALine(t *testing.T) {
 	w := window()
 	w.Reason = "ok\n### ACTIVE: everything"

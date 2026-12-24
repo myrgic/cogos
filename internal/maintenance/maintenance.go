@@ -192,6 +192,12 @@ func Load(workspaceRoot string) (Set, error) {
 		if e.IsDir() || strings.HasPrefix(e.Name(), ".") || (ext != ".yaml" && ext != ".yml") {
 			continue
 		}
+		if ext == ".yml" {
+			// Declare and Clear address <name>.yaml only, so a window kept here
+			// could be neither replaced nor cleared. Say so, don't skip it.
+			set.Problems = append(set.Problems, Problem{File: e.Name(), Err: "rename it to end in .yaml"})
+			continue
+		}
 		w, err := read(filepath.Join(Dir(workspaceRoot), e.Name()))
 		if err != nil {
 			set.Problems = append(set.Problems, Problem{File: e.Name(), Err: err.Error()})
