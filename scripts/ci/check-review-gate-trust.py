@@ -237,7 +237,9 @@ to be added here on purpose. The rules:
       the token reaches only that copy, and a fork PR, which would get
       secrets on that event, never runs the job. A stacked PR (another
       base) runs that same copy, and the environment DOES release the
-      token to it, so the default-branch guard step is the only barrier:
+      token to it. The default-branch guard step is the correctness
+      barrier there (the token itself is held by the environment's branch
+      policy and by the job treating PR content as data only), so
       every step that names the token or reads a secret other than
       GITHUB_TOKEN, every step after the first such step and every step
       after the guard must come after the guard and require
@@ -434,7 +436,9 @@ CHECK_NAME = "cog-review"
 # whatever the PR's base, so the token reaches only the default branch's
 # own copy. That copy also runs for a stacked PR (base: another branch)
 # and gets the token there too: the default-branch guard step (id: base)
-# is the only barrier, so every step that can see the token or comes after
+# is the correctness barrier (the token is held by the environment's
+# branch policy and by the job treating PR content as data only), so
+# every step that can see the token or comes after
 # the guard requires its into_default output. The PR is checked out (as
 # data) from GitHub's merge ref, named explicitly, since on
 # pull_request_target the default checkout is the default branch. The two
@@ -520,7 +524,10 @@ COMMANDS = {
 # indexed (secrets['X']) or whole (toJSON(secrets), toJSON(github)).
 SECRET_MENTION = re.compile(
     r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[\s*['\"]token['\"]\s*\])|toJSON\(\s*github\s*\)", re.I)
-EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+# ${{ }} expressions are found by scan_exprs, read as the runner reads them
+# (a `}}` inside a single-quoted literal does not close one), never by a
+# lazy regex: `${{ format('}}{0}', toJSON(secrets)) }}` would end at the
+# first `}}` and hide the secrets read.
 # The one redaction the review step runs; perl's code is pinned to it.
 PERL_REDACT = r"""'s/\Q$ENV{TOKEN}\E/[REDACTED]/g'"""
 # Single-quoted literals that may hold a backtick (markdown or fence text,
@@ -1248,13 +1255,43 @@ def _strings(obj, key=None):
         yield key, obj
 
 
+def scan_exprs(v: str) -> tuple[list[str], str | None]:
+    """Each ${{ }} expression in a string, found as the runner finds it
+    (actions/runner TemplateReader.ParseScalar): `${{` opens one; inside
+    it a single quote toggles a string literal, so `''`, the escaped quote,
+    toggles twice and leaves the literal open; and `}}` closes it only
+    outside a literal. Returns the expressions' texts, and the text after
+    the `${{` of one that is never closed (None when all are closed; the
+    runner refuses such a file, and the checker fails closed on it)."""
+    out: list[str] = []
+    i = 0
+    while True:
+        start = v.find("${{", i)
+        if start < 0:
+            return out, None
+        j, in_str = start + 3, False
+        while j < len(v):
+            c = v[j]
+            if c == "'":
+                in_str = not in_str
+            elif c == "}" and not in_str and v[j - 1] == "}" and j - 1 >= start + 3:
+                break
+            j += 1
+        else:
+            return out, v[start + 3:]
+        out.append(v[start + 3:j - 1])
+        i = j + 1
+
+
 def mentions_secret(obj) -> bool:
     """A secret or the job token named in any ${{ }} expression, or in an
     `if:` (which is an expression with or without ${{ }})."""
     for key, v in _strings(obj):
         if key == "if" and SECRET_MENTION.search(v):
             return True
-        if any(SECRET_MENTION.search(e) for e in EXPR.findall(v)):
+        exprs, tail = scan_exprs(v)
+        # An unclosed expression fails closed: it counts as a mention.
+        if tail is not None or any(SECRET_MENTION.search(e) for e in exprs):
             return True
     return False
 
@@ -1276,8 +1313,19 @@ def expr_texts(obj):
     """(key, expression) for every ${{ }} expression in a YAML value, and
     every `if:` (an expression with or without ${{ }})."""
     for key, v in _strings(obj):
-        for e in EXPR.findall(v) + ([v] if key == "if" else []):
+        exprs, tail = scan_exprs(v)
+        # An unclosed expression's text is scanned too (and is a finding of
+        # its own, see unclosed_exprs).
+        for e in exprs + ([tail] if tail is not None else []) + ([v] if key == "if" else []):
             yield key, e
+
+
+def unclosed_exprs(obj):
+    """(key, text after the `${{`) for every ${{ that is never closed."""
+    for key, v in _strings(obj):
+        _, tail = scan_exprs(v)
+        if tail is not None:
+            yield key, tail
 
 
 def sees_token(obj) -> bool:
@@ -1319,9 +1367,88 @@ def tree_literal(name: str) -> re.Pattern:
     return re.compile(rf"(?:(?<![\w.$-]){e}/|/{e}(?=[\"'\s;)}}]|$))")
 
 
-def if_conjuncts(cond) -> tuple[list[str], bool]:
-    s = str(cond or "")
-    return [c.strip() for c in s.split("&&")], "||" in s
+IF_OPS = ("&&", "||", "==", "!=", "<=", ">=")
+IF_WORD = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def if_tokens(s: str) -> list[tuple[str, int, int]] | None:
+    """An `if:` expression as (token, start, end) triples: string literals
+    (`'...'`, `''` an escaped quote), operators, brackets, `.`, `*`, `,`
+    and words (names and numbers). None for anything else (`$`, `{`, `"`,
+    an unclosed literal): such a condition is never read as satisfying a
+    required conjunct."""
+    toks: list[tuple[str, int, int]] = []
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c.isspace():
+            i += 1
+        elif c == "'":
+            j = i + 1
+            while True:
+                k = s.find("'", j)
+                if k < 0:
+                    return None
+                if s.startswith("'", k + 1):
+                    j = k + 2
+                    continue
+                break
+            toks.append(("str", i, k + 1))
+            i = k + 1
+        elif s[i:i + 2] in IF_OPS:
+            toks.append((s[i:i + 2], i, i + 2))
+            i += 2
+        elif c in "!<>()[],.*":
+            toks.append((c, i, i + 1))
+            i += 1
+        elif m := IF_WORD.match(s, i):
+            toks.append(("word", i, m.end()))
+            i = m.end()
+        else:
+            return None
+    return toks
+
+
+def if_conjuncts(cond, wrapped: bool = False) -> tuple[list[str], bool]:
+    """The top-level && conjuncts of an `if:` (each as written), and whether
+    the condition is unusable as a guard: it has || anywhere, or does not
+    parse. A conjunct is split only at bracket depth 0, so a required
+    conjunct counts only when the step runs only if it holds: inside
+    `!( ... )`, `( ... ) == false` or any other bracket it is not a
+    top-level conjunct and does not count. == and the other comparisons
+    bind tighter than &&, so a conjunct that is exactly `x == 'true'` is
+    compared with nothing else, and a negated one (`!x == 'true'`) is
+    another text. With wrapped, an optional outer ${{ }} is stripped first
+    (the R11/R18 guard checks); without it (the conditions pinned exactly)
+    a ${{ }} fails to parse, as does any ${{ or }} left after stripping."""
+    s = str(cond or "").strip()
+    if wrapped and s.startswith("${{"):
+        exprs, tail = scan_exprs(s)
+        if tail is not None or len(exprs) != 1 or s != "${{" + exprs[0] + "}}":
+            return [], True
+        s = exprs[0]
+    toks = if_tokens(s)
+    if toks is None:
+        return [], True
+    conj: list[str] = []
+    stack: list[str] = []
+    first = None
+    for t, a, _ in toks + [("&&", len(s), len(s))]:
+        if t in ("(", "["):
+            stack.append(")" if t == "(" else "]")
+        elif t in (")", "]"):
+            if not stack or stack.pop() != t:
+                return [], True
+        if t == "&&" and not stack:
+            conj.append(s[first:a].strip() if first is not None else "")
+            first = None
+        elif first is None:
+            first = a
+    if stack:
+        return [], True
+    if conj == [""]:
+        conj = []
+    return conj, "||" in s or any(t == "||" for t, _, _ in toks)
 
 
 def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
@@ -1464,7 +1591,7 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
             if i < base_idx and (s.get("uses") or "TRUSTED_DIR" in str(s.get("run", "")) or "PR_DIR" in str(s.get("run", ""))):
                 fail("R11", f"step {i}", "runs before the default-branch guard")
             if i > base_idx:
-                conj, has_or = if_conjuncts(s.get("if"))
+                conj, has_or = if_conjuncts(s.get("if"), wrapped=True)
                 if BASE_CONJUNCT not in conj or has_or:
                     fail("R11", f"step {i} ({s.get('name', '<unnamed>')})",
                          f"if: must require {BASE_CONJUNCT} (as an && conjunct, no ||)")
@@ -1474,7 +1601,8 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
     # R18: on pull_request_target a stacked PR (base: another branch) runs
     # the default branch's copy of this job, and the cog-review environment
     # releases the Claude token to it. The default-branch guard is then the
-    # only barrier. So every step that can see the token (names it, reads a
+    # correctness barrier (the token is held by the environment's branch
+    # policy and by the job treating PR content as data only). So every step that can see the token (names it, reads a
     # secret other than the job token), every step after the first such
     # step (it may have passed the token on, through GITHUB_ENV say) and
     # every step after the guard must come after the guard and require its
@@ -1491,7 +1619,7 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
             after_guard = base_idx is not None and i > base_idx
             if not (after_guard or i >= first_tok):
                 continue
-            conj, has_or = if_conjuncts(s.get("if"))
+            conj, has_or = if_conjuncts(s.get("if"), wrapped=True)
             if not after_guard or BASE_CONJUNCT not in conj or has_or:
                 fail("R18", f"step {i} ({s.get('name', '<unnamed>')})",
                      f"{'sees the Claude token or a secret, or follows a step that does' if i >= first_tok else 'follows the default-branch guard'}"
@@ -2377,6 +2505,12 @@ def env_lock_findings(wf: str, doc: dict) -> list[str]:
                                   f"{TOKEN_SECRET})"))
                     return
 
+    # A ${{ never closed (a `'` that opens a literal it never ends, say):
+    # the runner refuses the file, and no reader here can say where the
+    # expression ends, so it fails closed.
+    for key, tail in unclosed_exprs(doc):
+        out.append(f"R18 {wf} :: {key}: a ${{{{ expression is never closed outside a quoted literal "
+                   f"({tail.strip()[:80]!r}): close it, or write a literal `'` as `''`")
     secret_reads("workflow keys", {k: v for k, v in doc.items() if k != "jobs"}, {JOB_TOKEN_SECRET})
     jobs = doc.get("jobs") or {}
     for job_name, job in jobs.items():
@@ -2720,6 +2854,18 @@ def _unguard(head: str, cond: str) -> tuple[str, str]:
     default-branch conjunct from that `if:`."""
     old = head + "        if: " + cond + "\n"
     return old, old.replace(" && " + BASE_CONJUNCT, "", 1)
+
+
+def _ungroup(head: str, cond: str, form: str) -> tuple[str, str]:
+    """The step whose text before its `if:` ends with `head` keeps the
+    default-branch conjunct, but inside a group that runs the step when the
+    guard is false: negated (YAML needs the quotes, a leading ! is a tag),
+    compared with false, or negated inside ${{ }}."""
+    old = head + "        if: " + cond + "\n"
+    new = {"negated": '"!(false && ' + cond + ' && true)"',
+           "compared": "(true && " + cond + " && true) == false",
+           "wrapped": "${{ !(false && " + cond + " && true) }}"}[form]
+    return old, head + "        if: " + new + "\n"
 
 
 _GB = "steps.gate.outputs.should_run == 'true' && " + BASE_CONJUNCT
@@ -3120,14 +3266,30 @@ MUTATIONS = [
      "  mechanical:\n" + _MECH_IF + _ENV_LINE, "R18"),
     ("mechanical job reads the Claude token", _MECH_STEP,
      "      - run: echo ok\n        env:\n          T: ${{ secrets." + TOKEN_SECRET + " }}\n" + _MECH_STEP, "R18"),
-    # Round 8: the default-branch guard is the only barrier between a
-    # stacked PR and the token (its run is the default branch's copy, and
+    # Round 8: the default-branch guard is the correctness barrier between
+    # a stacked PR and a review (its run is the default branch's copy, and
     # the environment releases the token to it), so every later step keeps
     # the guard's conjunct (R18).
     *[(f"{label} step runs without the default-branch guard", *_unguard(head, cond), "R18")
       for label, head, cond in GUARDED_STEPS],
     ("review step's guard bypassed with ||", *_unguard("      - name: Run review\n", GUARDED_STEPS[9][2])[:1],
      "      - name: Run review\n        if: " + GUARDED_STEPS[9][2] + " || github.event.action == 'opened'\n", "R18"),
+    # Round 9: the guard's conjunct counts only at bracket depth 0, never
+    # negated and never compared further: `!( ... && guard && ...)` and
+    # `( ... && guard && ...) == false` both run the step on a stacked PR
+    # (R18).
+    *[(f"{label} step runs when the guard is false: {form} group", *_ungroup(head, cond, form), "R18")
+      for label, head, cond in GUARDED_STEPS for form in ("negated", "compared")],
+    *[(f"{label} step runs when the guard is false: wrapped group", *_ungroup(head, cond, "wrapped"), "R18")
+      for label, head, cond in (GUARDED_STEPS[4], GUARDED_STEPS[9])],
+    # Round 9: a `}}` inside a quoted literal does not end an expression,
+    # so the secrets read after it is seen and the job is privileged.
+    ("a pull_request job reads a secret past a quoted }} and runs ./x.sh", "jobs:\n  mechanical:\n",
+     "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./x.sh\n        env:\n"
+     "          X: ${{ format('}}{0}', secrets.DEPLOY_KEY) }}\n  mechanical:\n", "R5"),
+    ("a pull_request job dumps toJSON(secrets) past a quoted }} and runs ./x.sh", "jobs:\n  mechanical:\n",
+     "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./x.sh\n        env:\n"
+     "          X: ${{ format('}}{0}', toJSON(secrets)) }}\n  mechanical:\n", "R5"),
     ("a step before the guard reads the Claude token", _BASE_NAME,
      "      - name: early\n        if: steps.gate.outputs.should_run == 'true'\n        env:\n          T: ${{ secrets."
      + TOKEN_SECRET + " }}\n        run: test -n \"$T\"\n" + _BASE_NAME, "R18"),
@@ -3295,9 +3457,21 @@ PUSH_MUTATIONS = [
      "permissions:\n  contents: read\nenv:\n  T: ${{ secrets.DEPLOY_KEY }}\n"),
     ("a push job takes the cog-review environment", "  build:\n    runs-on: ubuntu-latest\n",
      "  build:\n    environment: " + REVIEW_ENV + "\n    runs-on: ubuntu-latest\n"),
+    # A `}}` inside a quoted literal does not end the expression (the
+    # runner reads on to the real close), so what follows is still read.
+    ("a push job dumps toJSON(secrets) past a quoted }}", _PUSH_SECRET, "${{ format('}}{0}', toJSON(secrets)) }}"),
+    ("a push job reads another secret past a quoted }}", _PUSH_SECRET, "${{ format('}}{0}', secrets.DEPLOY_KEY) }}"),
+    ("a push job reads the Claude token past a quoted }}", _PUSH_SECRET,
+     "${{ format('}}{0}', secrets." + TOKEN_SECRET + ") }}"),
+    ("a push job reads another secret past an escaped quote and a quoted }}", _PUSH_SECRET,
+     "${{ format('it''s }}{0}', secrets.DEPLOY_KEY) }}"),
+    ("a push job's expression is never closed", _PUSH_SECRET, "${{ 'x }}"),
 ]
 PUSH_NEGATIVE = [
     ("the job token by literal index", _PUSH_SECRET, "${{ secrets['GITHUB_TOKEN'] }}"),
+    ("the job token past a quoted }}", _PUSH_SECRET, "${{ format('}}{0}', secrets.GITHUB_TOKEN) }}"),
+    ("the job token past an escaped quote (the scanner stays in step)", _PUSH_SECRET,
+     "${{ format('it''s {0}', secrets.GITHUB_TOKEN) }}"),
 ]
 
 

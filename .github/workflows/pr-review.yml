@@ -33,7 +33,10 @@ name: PR Review Gate
 # before its first step. A stacked PR (base: another branch) is NOT one
 # of these: its pull_request_target run is the default branch's copy and
 # gets the token. What keeps that run from reviewing is the "Refuse PRs
-# not into the default branch" step alone (see the trust boundary below).
+# not into the default branch" step (see the trust boundary below): the
+# correctness barrier. What keeps the token itself safe is the
+# environment's branch policy plus this job handling PR content as data
+# only, never running it.
 # The mechanical job stays on `pull_request` (it needs no secret), and the
 # two events never share a concurrency group.
 #
@@ -75,8 +78,9 @@ name: PR Review Gate
 # and nothing that would read as a pass after a retarget. On
 # pull_request_target such a PR's run is the default branch's copy of this
 # file on the default branch's ref, so the environment DOES release the
-# token to it. The default-branch guard step is the only barrier: every
-# step after it requires into_default == 'true' (the trust check pins this,
+# token to it. The default-branch guard step is the correctness barrier
+# (the token is held by the environment's branch policy plus the job
+# handling PR content as data only): every step after it requires into_default == 'true' (the trust check pins this,
 # R18), and the guard posts its one-time comment on such a PR.
 #
 # The reviewer CLI (pinned to 2.1.355; the isolation depends on what these
@@ -127,6 +131,13 @@ on:
   # token lives" above). Same activity types and the same payload as
   # pull_request, so the edited-event gate, the concurrency lanes and the
   # approve guard read it unchanged.
+  #
+  # Since 2026-12-02 GitHub blocks pull_request_target by default in
+  # public repositories unless an Actions event policy allows it. This
+  # repository needs a repo-level policy that targets only
+  # .github/workflows/pr-review.yml and allows pull_request and
+  # pull_request_target. Without it the review-agent job never runs, no
+  # cog-review verdict is posted, and the gate fails closed.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review, edited]
 
@@ -387,10 +398,11 @@ jobs:
       # (the "Skip stale edits" step lets a base change through).
       # The comment is posted on open/reopen/ready/retarget, not on every
       # push, so a stacked PR gets it once per state change, not per commit.
-      # This step is the ONLY barrier between a stacked PR and the Claude
-      # token: on pull_request_target a stacked PR's run is the default
+      # This step is the correctness barrier between a stacked PR and a
+      # review: on pull_request_target a stacked PR's run is the default
       # branch's copy, and the cog-review environment releases the token
-      # to it. Every later step requires into_default == 'true' in its
+      # to it (what holds the token is the environment's branch policy
+      # plus the job handling PR content as data only). Every later step requires into_default == 'true' in its
       # `if:` (the trust check pins it, R18), so none of them runs.
       # Nothing is checked out yet, so nothing from the PR or its base can
       # run here. If this step itself fails, into_default is never "true"
