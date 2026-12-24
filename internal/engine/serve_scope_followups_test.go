@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -671,6 +672,103 @@ func streamEnds(rd *bufio.Reader) bool {
 			return false
 		}
 	}
+}
+
+// ─── admin re-mint ───────────────────────────────────────────────────────────
+
+func TestGrantMint_SelfRemintBoundedByOwnExpiry(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	orig, err := srv.identityGrants.MintOrReuse("admin-remint-fake", []string{ScopeAdmin, ScopeInference}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mint := func(tok, body string) (*httptest.ResponseRecorder, identityGrantMintResponse) {
+		w := sendWithGrant(srv, http.MethodPost, "/v1/identity/grants", tok, body)
+		var out identityGrantMintResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w, out
+	}
+	w, out := mint(orig.Token, `{"surface":"admin-remint-fake","scope":["admin"],"ttl_hours":1000}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("self re-mint = %d %s", w.Code, w.Body.String())
+	}
+	exp, err := time.Parse(time.RFC3339, out.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.After(orig.ExpiresAt) {
+		t.Errorf("re-minted grant expires %s, after the original's %s", exp, orig.ExpiresAt)
+	}
+	g, ok := srv.identityGrants.VerifyAny(out.Token)
+	if !ok || g.ExpiresAt.After(orig.ExpiresAt) {
+		t.Errorf("stored re-minted grant expires %v, after the original's %s", g, orig.ExpiresAt)
+	}
+	// ttl_hours over the cap is refused, for node-root too.
+	node := mintScopedTestGrant(t, srv, nodeRootSurface, nodeRootScopes()...)
+	over := `{"surface":"other-fake","scope":["write"],"ttl_hours":` + jsonNumber(maxGrantMintTTL.Hours()+1) + `}`
+	if w, _ := mint(node, over); w.Code != http.StatusBadRequest {
+		t.Errorf("ttl_hours over the cap = %d, want 400", w.Code)
+	}
+	if w, _ := mint(node, `{"surface":"other-fake","scope":["write"],"ttl_hours":1e300}`); w.Code != http.StatusBadRequest {
+		t.Errorf("huge ttl_hours = %d, want 400", w.Code)
+	}
+	// Node-root is not bounded by its own expiry.
+	w, out = mint(node, `{"surface":"other-fake","scope":["write"],"ttl_hours":1000}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("node-root mint = %d %s", w.Code, w.Body.String())
+	}
+	if exp, _ := time.Parse(time.RFC3339, out.ExpiresAt); time.Until(exp) < 999*time.Hour {
+		t.Errorf("node-root mint expires %s, want about 1000h out", out.ExpiresAt)
+	}
+}
+
+// A bounded re-mint goes on only while the presented grant is still the live
+// grant on its surface. The gate checks the token before the body is read, so
+// a caller can hold a request open across a revoke and a re-mint; the handler
+// must then refuse rather than hand over (or supersede) the replacement.
+func TestGrantMint_SupersededPresentedGrantRefused(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	old, err := srv.identityGrants.MintOrReuse("admin-race-fake", []string{ScopeAdmin}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.identityGrants.Revoke(old.GrantID); err != nil {
+		t.Fatal(err)
+	}
+	repl, err := srv.identityGrants.MintOrReuse("admin-race-fake", []string{ScopeAdmin}, 1000*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"surface":"admin-race-fake","scope":["admin"]}`,               // would reuse the replacement
+		`{"surface":"admin-race-fake","scope":["admin"],"ttl_hours":1}`, // same scope, explicit ttl
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/identity/grants", strings.NewReader(body))
+		req = req.WithContext(contextWithGrant(req.Context(), old))
+		w := httptest.NewRecorder()
+		srv.handleIdentityGrantMint(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("%s with a superseded grant = %d %s, want 401", body, w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), repl.Token) {
+			t.Errorf("%s: the replacement token was handed to the superseded grant", body)
+		}
+	}
+	if g, ok := srv.identityGrants.VerifyAny(repl.Token); !ok || g.GrantID != repl.GrantID {
+		t.Errorf("the replacement grant was superseded by a call on the old grant")
+	}
+	// A negative ttl_hours is refused, not silently treated as the default.
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/identity/grants", repl.Token,
+		`{"surface":"admin-race-fake","scope":["admin"],"ttl_hours":-5}`); w.Code != http.StatusBadRequest {
+		t.Errorf("negative ttl_hours = %d, want 400", w.Code)
+	}
+}
+
+func jsonNumber(f float64) string {
+	b, _ := json.Marshal(f)
+	return string(b)
 }
 
 // ─── route audit: variant spellings ──────────────────────────────────────────
