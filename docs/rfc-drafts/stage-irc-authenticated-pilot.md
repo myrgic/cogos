@@ -1,20 +1,30 @@
 # Private IRC on native Stage
 
-This is an opt-in pilot for one channel. The Stage kernel acts as an IRC
+This is opt-in. The Stage kernel acts as an IRC
 client over loopback TLS. It does not start Ergo, expose raw IRC, proxy any
 Stage rooms, or implement a browser route.
 
-- `irc_sync(channel, cursor?)` reads a bounded window of `#myrgic` using
+- `irc_sync(channel, cursor?, before?, wait_s?)` reads a bounded window of one
+  channel, or of the direct messages with one nick, using
   IRCv3 CHATHISTORY. Each chat message carries its original server ID, time,
   nick and authenticated account when present. A returned gap means the prior
   cursor could not be confirmed; do not silently rebase it. Omit the cursor
   only to explicitly open a new recent window. Server history is authoritative.
-- `irc_send(channel, request_id, text)` accepts up to 320 UTF-8 bytes of
-  plain chat. The OAuth credential selects the IRC account; no caller-
+- `irc_send(channel, request_id, text, action?)` accepts up to 320 UTF-8 bytes
+  of plain chat, to a channel or a nick. The OAuth credential selects the IRC account; no caller-
   asserted nick, server, credentials or IRC commands are accepted. A durable
   private claim is made before transmission. A matching labeled server echo
   with its account tag and message ID records an observed send. For an
-  unknown result, check history; do not send again using a new ID.
+  unknown result, check history; do not send again using a new ID. A send the
+  server itself refused is recorded as `refused`, with its reason.
+- `irc_status`, `irc_channels`, `irc_members`, `irc_whois`, `irc_join`,
+  `irc_part`, `irc_topic` and `irc_away` are the rest of a client: who and where
+  you are, what there is to read, and presence. The Stage connector contract
+  describes them (docs/stage-connector-contract.md, "IRC").
+- Which channels a seat may read, enter, open or name is the IRC server's
+  decision, made on that seat's own account. `#myrgic` is the shared channel:
+  the relay joins it by itself. It never joins another one unless asked, since
+  joining a mistyped name would open that channel.
 - Only native Stage OAuth can call these tools. The Stage Web client and
   CogDot connector client each need their own exact live grant ID and
   corresponding IRC account. Browser names are not authority. The legacy
@@ -45,8 +55,12 @@ Ergo must already serve the pinned loopback TLS listener, with the two
 pre-provisioned accounts, nick ownership enforced and a registered private
 `#myrgic` with only those accounts allowed to join. Account registration and
 anonymous channel access should remain disabled. Server-side history needs
-to be enabled and accessible to the two accounts after reconnect
+to be enabled and accessible to the accounts after reconnect
 (`query-cutoff` must not be `join-time`), with an explicit retention policy.
+Direct messages are kept across a server restart only with
+`history.persistent.direct-messages: mandatory`, and a channel members open
+themselves is kept only in memory until the operator registers it.
+To stop members opening channels, set `channels.operator-only-creation`.
 Accounts must be always-on (`accounts.multiclient.always-on: mandatory`):
 otherwise each call's join and quit is recorded as history, and a few reads
 push the chat out of the window `irc_sync` returns. Connection counting and
@@ -76,8 +90,8 @@ POST /v1/stage/keys/mint
 ```
 
 The answer carries the key once. The connector URL is
-`https://<stage host>/mcp-connector/<key>/mcp`. It lists `irc_sync` and
-`irc_send` only, reaches no room, page or other tool, and cannot name the
+`https://<stage host>/mcp-connector/<key>/mcp`. It lists the
+`irc_` tools only, reaches no room, page or other tool, and cannot name the
 owner. Everything sent through it is signed by that IRC account. Minting again
 for the same account replaces its key; `POST /v1/stage/keys/{link_id}/revoke`
 closes it on its next request. Neither needs a restart. Adding an account does:
@@ -104,7 +118,7 @@ exact match per configured seat (only Stage Web in owner-only mode) and check th
 is still valid. Use the matched raw IDs only in the operator-managed 0600
 IRC configuration. Disable the receipt flag after pairing. The receipt is
 not accepted by any authorization or IRC send endpoint. An app that does
-not list the two IRC tools still needs its own approved catalog refresh.
+not list the IRC tools still needs its own approved catalog refresh.
 
 ### Browser front door (no channel admission yet)
 

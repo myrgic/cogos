@@ -8,7 +8,7 @@
 // actor holds a live room key for (ShareLinkStore.LiveRoomsOf), read live on
 // every check, so revoking a room key takes the room out of the home key's
 // view at once. An IRC seat key (surface stage/irc/<account>) reaches no room:
-// it is served irc_sync and irc_send only. A link with none of these shapes has no scope and is refused at the
+// it is served the IRC tools only (stageIRCToolNames). A link with none of these shapes has no scope and is refused at the
 // door. Room visibility (stageRoomVisible) and so every tool that takes a room
 // (through attach_room, a binding or a room listing) is limited to that scope.
 //
@@ -30,6 +30,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -177,6 +178,14 @@ var stageToolPolicies = map[string]stageToolPolicy{
 	"fetch_attachment": {stageToolRead, stageKeyOpen, "reads one file"},
 	"upload_file":      {stageToolRoomWrite, stageKeyOpen, "adds one file and its line"},
 	"review_sign_ins":  {stageToolOwnerOnly, stageKeyClosed, "answers pending sign-ins"},
+	"irc_status":       {stageToolOwnerOnly, stageKeyClosed, "reads the caller's IRC seat"},
+	"irc_channels":     {stageToolOwnerOnly, stageKeyClosed, "lists IRC channels for a configured seat"},
+	"irc_members":      {stageToolOwnerOnly, stageKeyClosed, "lists an IRC channel's members for a configured seat"},
+	"irc_whois":        {stageToolOwnerOnly, stageKeyClosed, "looks up one IRC account for a configured seat"},
+	"irc_join":         {stageToolOwnerOnly, stageKeyClosed, "enters or opens an IRC channel as a configured seat"},
+	"irc_part":         {stageToolOwnerOnly, stageKeyClosed, "leaves an IRC channel as a configured seat"},
+	"irc_topic":        {stageToolOwnerOnly, stageKeyClosed, "sets an IRC channel's topic as a configured seat"},
+	"irc_away":         {stageToolOwnerOnly, stageKeyClosed, "sets a configured IRC seat's presence"},
 	"irc_sync":         {stageToolOwnerOnly, stageKeyClosed, "reads the IRC bridge for a configured OAuth seat or IRC seat key"},
 	"irc_send":         {stageToolOwnerOnly, stageKeyClosed, "sends on the IRC bridge for a configured OAuth seat or IRC seat key"},
 	"append_log":       {stageToolOwnerOnly, stageKeyClosed, "writes a log on the node's ledger, not in a room"},
@@ -254,10 +263,10 @@ func (s *stageKeyScope) toolRefusal(tool string) string {
 	if s.IRC == "" {
 		return stageKeyToolRefusal(tool)
 	}
-	if tool == "irc_sync" || tool == "irc_send" {
+	if slices.Contains(stageIRCToolNames, tool) {
 		return ""
 	}
-	return tool + " is not available on an IRC seat key, which opens irc_sync and irc_send only; nothing was done"
+	return tool + " is not available on an IRC seat key, which opens the irc_ tools only; nothing was done"
 }
 
 // listedTools is tools without the ones this key is refused. It
