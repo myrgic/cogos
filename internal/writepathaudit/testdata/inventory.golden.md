@@ -51,7 +51,7 @@ Total sites: 308  (cog: 130, home: 2, elsewhere: 12, unanchored: 115, dynamic: 4
 | `<Home>/.cog/vault/node-root-grant` | persistNodeRootGrant (`os.Rename`) | internal/engine/boot_node_root_grant.go:299 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/bus` | (*ConsumerRegistry).persistLocked (`os.MkdirAll`) | internal/engine/bus_consumers.go:161 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/bus/<call:pathsafe.SanitizeComponent>.cursors.jsonl` | (*ConsumerRegistry).persistLocked (`os.OpenFile`) | internal/engine/bus_consumers.go:166 | internal:engine |
-| `{root}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | doctorIndexHealth (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1029 | internal:engine |
+| `{root}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | doctorIndexHealth (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1035 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/maintenance/events.jsonl` | recordMaintenance (`engine.AppendEvent(bucket)`) | internal/engine/cli_maintenance.go:209 | internal:engine |
 | `{home}/.cog/bin/cogos` | (*selfUpdater).runApply (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:299 | internal:engine |
 | `{home}/.cog/bin/cogos` | (*selfUpdater).runApply (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:303 | internal:engine |
@@ -195,7 +195,7 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{path}` | writeFileSynced (`os.OpenFile`) | internal/engine/bus_snapshot_crash.go:77 | internal:engine |
 | `{eventsFile}.snapshot.tmp.corrupt` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:158 | internal:engine |
 | `{eventsFile}` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:161 | internal:engine |
-| `{path}?mode=ro&_busy_timeout=3000` | doctorOneStore (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1414 | internal:engine |
+| `{path}?mode=ro&_busy_timeout=3000` | doctorOneStore (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1420 | internal:engine |
 | `dirname({home}/.zshrc)` | addCogBinToPath (`os.MkdirAll`) | internal/engine/cli_install_unix.go:44 | internal:engine |
 | `{home}/.zshrc` | addCogBinToPath (`os.OpenFile`) | internal/engine/cli_install_unix.go:48 | internal:engine |
 | `{binPath}` | (*selfUpdater).rollback (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:346 | internal:engine |

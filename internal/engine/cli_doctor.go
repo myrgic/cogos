@@ -503,6 +503,9 @@ func doctorInstallIntegrity(report *DoctorReport, root string, opts DoctorOption
 
 	// -- Claude Code CLI (declared prerequisite; drives claude-oauth client version) --
 	doctorClaudeCode(g, root, opts)
+
+	// -- Supervision: declared services sharing one systemd unit (Linux) --
+	doctorServiceSupervision(g, root, opts)
 }
 
 // lookPathAll resolves name against every directory on PATH, returning every
@@ -735,6 +738,9 @@ var mcpServerNameRe = regexp.MustCompile(`mcp__([A-Za-z0-9_-]+)__`)
 func doctorConfigCoherence(report *DoctorReport, root string, opts DoctorOptions) {
 	g := report.addGroup("config coherence")
 	home, _ := os.UserHomeDir()
+
+	// -- Endpoints that depend on a node placement does not declare always_on --
+	doctorPlacementDependencies(g, root, opts)
 
 	var files []string
 	if home != "" {
