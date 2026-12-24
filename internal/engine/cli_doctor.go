@@ -240,6 +240,11 @@ type DoctorOptions struct {
 	// always-loaded context file (context-construction group). Defaults to
 	// 64.
 	ContextBudgetKB int
+
+	// host and kernelEndpoint are test seams (zero value = production
+	// behavior): a fake /proc + OS, and a kernel base URL override.
+	host           *doctorHost
+	kernelEndpoint string
 }
 
 func (o *DoctorOptions) normalize() {
@@ -495,6 +500,12 @@ func doctorInstallIntegrity(report *DoctorReport, root string, opts DoctorOption
 
 	// -- Standalone Syncthing beside the kernel's own BEP engine ----------
 	doctorBEPAndSyncthing(g, root)
+
+	// -- Claude Code CLI (declared prerequisite; drives claude-oauth client version) --
+	doctorClaudeCode(g, root, opts)
+
+	// -- Supervision: declared services sharing one systemd unit (Linux) --
+	doctorServiceSupervision(g, root, opts)
 }
 
 // lookPathAll resolves name against every directory on PATH, returning every
@@ -505,21 +516,7 @@ func lookPathAll(name string) ([]string, error) {
 	if pathEnv == "" {
 		return nil, fmt.Errorf("PATH is empty")
 	}
-	var matches []string
-	for _, dir := range filepath.SplitList(pathEnv) {
-		if dir == "" {
-			dir = "."
-		}
-		cand := filepath.Join(dir, name)
-		info, err := os.Stat(cand)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		if runtime.GOOS != "windows" && info.Mode()&0111 == 0 {
-			continue // not executable
-		}
-		matches = append(matches, cand)
-	}
+	matches := lookPathIn(name, pathEnv)
 	if len(matches) == 0 {
 		return nil, fmt.Errorf("%s: not found on PATH", name)
 	}
