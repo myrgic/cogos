@@ -89,10 +89,10 @@ type OAuthConfig struct {
 	// ElicitationClients is the exact list of connector client ids whose
 	// sessions may show that form. Empty means the claude.ai connector and the
 	// ChatGPT connector (oauthElicitationDefaultClients). Agent seats
-	// (cog-duet, cog-codex) and stage-web are never admitted, listed or not.
+	// (cog-duet, cog-codex), stage-web and stage-android are never admitted, listed or not.
 	ElicitationClients []string
 	// ClientRedirectURIs carries, per stage-hosted CIMD client key (dsh,
-	// cog-duet, cog-codex, stage-web; serve_oauth_clients.go), the redirect URI its
+	// cog-duet, cog-codex, stage-web, stage-android; serve_oauth_clients.go), the redirect URI its
 	// document names. It is the kernel.yaml home of the STAGE_OAUTH_*_REDIRECT_URI
 	// env vars the Python Stage read (amendment two-tracks §6, A3 "redirect-URI
 	// parity"): without it cog-duet, which has no built-in default, answers 404

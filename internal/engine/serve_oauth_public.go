@@ -16,7 +16,7 @@
 //     for the :6932 grant-gate exemption and must not be used here.
 //   - Two more groups are served only where the listener serves the OAuth
 //     door natively (upstream: none, or an owned prefix covering them):
-//     GET /oauth/clients/{dsh,cog-duet,cog-codex,stage-web} (the CIMD documents) and
+//     GET /oauth/clients/{dsh,cog-duet,cog-codex,stage-web,stage-android} (the CIMD documents) and
 //     the paired screen's consent page, GET /oauth/consent and
 //     POST /oauth/consent/{id}/answer. Their exact list is
 //     isOAuthNativeListenerPath (serve_stage_ui_oauth_door.go); a listener

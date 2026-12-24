@@ -341,6 +341,36 @@ func TestOAuthDoor_FreshSignInNoUpstream(t *testing.T) {
 	}
 }
 
+// The phone app signs in with its private-scheme callback once the node lists
+// that callback, posts as its own seat acting for the owner, and is refused at
+// /authorize while the node does not list it.
+func TestOAuthDoor_StageAndroidSignIn(t *testing.T) {
+	t.Setenv("STAGE_OAUTH_STAGE_ANDROID_REDIRECT_URI", "")
+	const callback = "com.myrgic.stage:/oauth/callback"
+	e := newOAuthDoorEnv(t, func(c *Config) {
+		c.OAuth.RedirectURIs = append(c.OAuth.RedirectURIs, callback)
+	})
+	tok := e.signIn(stageOAuthAndroidClient, callback, testVerifier)
+	if _, tools := e.connect(tok.AccessToken); !hasTool(tools, "post_message") || len(tools) != len(stageToolNames) {
+		t.Errorf("tools/list = %d tools, want the stage set (%v)", len(tools), stageToolNames)
+	}
+	a := stageOAuthAttribution(stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthAndroidClient})
+	if a.Legacy || a.By != "connector" || a.Origin["actor"] != "stage-android" || a.Origin["principal"] != oauthActor {
+		t.Errorf("stage-android attribution = %+v", a)
+	}
+
+	unlisted := newOAuthDoorEnv(t, nil)
+	q := url.Values{
+		"response_type": {"code"}, "client_id": {stageOAuthAndroidClient}, "redirect_uri": {callback},
+		"code_challenge": {OAuthPKCEChallengeS256(testVerifier)}, "code_challenge_method": {"S256"},
+		"resource": {doorResource}, "state": {"st"}, "scope": {OAuthScopeMCPConnector},
+	}
+	code, body, _ := unlisted.do("GET", oauthAuthorizePath+"?"+q.Encode(), map[string]string{"Accept": "application/json"}, "")
+	if code != 400 || !strings.Contains(body, "redirect_uri is not registered") {
+		t.Errorf("callback not on the node's list: %d %s, want 400", code, body)
+	}
+}
+
 // Python's 401 and 403 answers, byte for byte: body, status and
 // WWW-Authenticate, for every way a token can fail.
 func TestOAuthDoor_RefusalsMatchPython(t *testing.T) {

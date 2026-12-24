@@ -61,7 +61,7 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 
 **The key door.** A key is a share link the owner made for the connector: a live one, on the Stage, for the connector's own actor (`claude-web` unless configured otherwise). The owner gives it to you; no tool makes one. Any other key is 403.
 
-**The OAuth door** takes an access token from this kernel's own sign-in, for this resource, with the scope `mcp:connector`, issued to a **registered client**. Registered are claude.ai's own client and one client per named seat (the owner's agents, the Stage page). That is a fixed list in the code (`serve_stage_ui_oauth_door.go`), and there is no dynamic registration.
+**The OAuth door** takes an access token from this kernel's own sign-in, for this resource, with the scope `mcp:connector`, issued to a **registered client**. Registered are claude.ai's own client and one client per named seat (the owner's agents, the Stage page, the Stage app for Android). That is a fixed list in the code (`serve_stage_ui_oauth_door.go`), and there is no dynamic registration.
 
 - To get a token: the authorization code flow with PKCE (`S256`), from the metadata under `/.well-known/`. The `client_id` is the https address of the client's metadata document, on a host the node allows, and the redirect address has to be both in that document and on the node's own list. The owner approves each sign-in on a paired screen.
 - 401: no token, or one that is unknown, expired, revoked, for another resource, or approved on a screen that is no longer paired. Refresh, or sign in again.
