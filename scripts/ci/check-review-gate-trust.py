@@ -231,6 +231,16 @@ to be added here on purpose. The rules:
       comment that a line splitter would read as the pinned line. Run bodies
       are split into lines at newline alone, as bash splits them, and words
       at space and tab alone. Other non-ASCII text (an em dash) is allowed.
+      Line continuations are read as bash reads them: a backslash-newline
+      outside single quotes, $'...' and comments is DELETED (not read as a
+      blank), so `"$CLAUDE_CODE_\\<newline>OAUTH_TOKEN"` is the token, and a
+      comment ends at its newline whatever its last character, so
+      `# note \\` does not swallow the next line. In a privileged run body
+      the only backslash-newline allowed is a continuation right after a
+      space or tab (`word \\`), where deleting it and reading it as a blank
+      agree: one after a non-blank, one inside ${...}, $((...)), an array
+      or backticks, and one bash reads literally (single quotes, $'...', a
+      comment, an escaped backslash) are refused.
   R18 the Claude token lives only in the repository environment cog-review,
       whose deployment branch policy (a repo setting) allows only the
       default branch. The review job declares environment: cog-review, and
@@ -972,6 +982,24 @@ class ShellReader:
     def __init__(self, text: str):
         self.t = text
         self.segs: list[Seg] = []
+        # Offsets of the backslashes that bash reads as a line continuation
+        # (backslash-newline outside single quotes, $'...' and comments, and
+        # not the second half of an escaped backslash): bash deletes the pair
+        # before it splits words, so `"$CLAUDE_CODE_\<newline>OAUTH_TOKEN"`
+        # names the token. `joins` holds those read at command level or in
+        # double quotes (and $(...) within them); `nested_joins` those inside
+        # ${...}, $((...)), an array literal or backticks, which this reader
+        # only over-reads (quotes there are not fully tracked).
+        self.joins: set[int] = set()
+        self.nested_joins: set[int] = set()
+        self._nest = 0
+
+    def _join(self, j: int) -> bool:
+        """True (and recorded) if t[j] is a backslash that continues the line."""
+        if self.t.startswith("\\\n", j):
+            (self.nested_joins if self._nest else self.joins).add(j)
+            return True
+        return False
 
     def read(self) -> list[Seg]:
         self.parse(0, None)
@@ -990,31 +1018,39 @@ class ShellReader:
     def _match(self, i: int, open_: str, close: str) -> int:
         """Index after the bracket that closes the one at i (quote-aware)."""
         t, depth, j = self.t, 0, i
-        while j < len(t):
-            c = t[j]
-            if c == "\\":
-                j += 2
-                continue
-            if c == "'":
-                j = self._quoted_sq(j)
-                continue
-            if c == '"':
-                j = self._dq(j)[0]
-                continue
-            if c == open_:
-                depth += 1
-            elif c == close:
-                depth -= 1
-                if depth == 0:
-                    return j + 1
-            j += 1
-        return len(t)
+        self._nest += 1
+        try:
+            while j < len(t):
+                c = t[j]
+                if c == "\\":
+                    self._join(j)
+                    j += 2
+                    continue
+                if c == "'":
+                    j = self._quoted_sq(j)
+                    continue
+                if c == '"':
+                    j = self._dq(j)[0]
+                    continue
+                if c == open_:
+                    depth += 1
+                elif c == close:
+                    depth -= 1
+                    if depth == 0:
+                        return j + 1
+                j += 1
+            return len(t)
+        finally:
+            self._nest -= 1
 
     def _dq(self, i: int) -> tuple[int, str, str]:
         t, j, raw, flat = self.t, i + 1, '"', '"'
         while j < len(t):
             c = t[j]
             if c == "\\":
+                if self._join(j):
+                    j += 2
+                    continue
                 raw += t[j:j + 2]
                 flat += t[j:j + 2]
                 j += 2
@@ -1058,21 +1094,26 @@ class ShellReader:
         `$(( $(cmd) ))` are checked like any other command. Quotes inside
         are not special here: over-reading only adds checks."""
         t, j = self.t, i
-        while j < k:
-            if t.startswith("$((", j):
-                j += 3
-            elif t.startswith("$(", j):
-                j = self.parse(j + 2, ")")
-            elif t[j] == "`":
-                j = self._backtick(j)
-            else:
-                j += 1
+        self._nest += 1
+        try:
+            while j < k:
+                if t.startswith("$((", j):
+                    j += 3
+                elif t.startswith("$(", j):
+                    j = self.parse(j + 2, ")")
+                elif t[j] == "`":
+                    j = self._backtick(j)
+                else:
+                    j += 1
+        finally:
+            self._nest -= 1
 
     def _backtick(self, i: int) -> int:
         j = self.t.find("`", i + 1)
         j = len(self.t) if j < 0 else j
         sub = ShellReader(self.t[i + 1:j])
         self.segs += sub.read()
+        self.nested_joins |= {i + 1 + p for p in sub.joins | sub.nested_joins}
         return j + 1
 
     def parse(self, i: int, closer: str | None) -> int:
@@ -1105,6 +1146,11 @@ class ShellReader:
             if not in_word and not words:
                 seg_line = t.count("\n", 0, i)
             if c == "\\":
+                if self._join(i):
+                    # Deleted by bash before it splits words: neither a
+                    # blank nor part of a word (so `a \<nl>#b` is a comment).
+                    i += 2
+                    continue
                 raw += t[i:i + 2]
                 flat += t[i:i + 2]
                 in_word = True
@@ -1219,8 +1265,62 @@ class ShellReader:
         return n
 
 
+def continuations(script: str) -> tuple[set[int], set[int]]:
+    """(joins, nested_joins) of ShellReader for `script`: where bash reads a
+    backslash-newline as a line continuation."""
+    r = ShellReader(script)
+    r.read()
+    return r.joins, r.nested_joins
+
+
+def join_continuations(script: str) -> str:
+    r"""`script` with every line continuation deleted, as bash deletes it
+    (not replaced by a space: `$CLAUDE_CODE_\<nl>OAUTH_TOKEN` is one name to
+    bash). A backslash-newline that bash reads literally stays: inside
+    single quotes or $'...', and at the end of a comment, which ends at the
+    newline whatever its last character, so `# note \` does not swallow the
+    line after it. R17 refuses every backslash-newline in a privileged run
+    body but a continuation after a blank, so there the result is exact."""
+    joins, nested = continuations(script)
+    out, prev = [], 0
+    for p in sorted(joins | nested):
+        out.append(script[prev:p])
+        prev = p + 2
+    out.append(script[prev:])
+    return "".join(out)
+
+
+def continuation_problems(script: str) -> list[str]:
+    r"""R17: each backslash-newline in a run body other than a plain line
+    continuation that follows a blank. The only accepted form is
+    `word \<nl>`, where deleting the pair (bash) and reading it as a blank
+    agree. Refused: one that bash reads literally (in single quotes or
+    $'...', at the end of a comment, or after an escaped backslash), so a
+    reader that joined it would see a different script; one inside ${...},
+    $((...)), an array literal or backticks; and one right after a
+    non-blank, which bash deletes to join two pieces into one word or name."""
+    joins, nested = continuations(script)
+    out = []
+    for m in re.finditer(r"\\\n", script):
+        p = m.start()
+        line = script.count("\n", 0, p) + 1
+        tail = script[script.rfind("\n", 0, p) + 1:p + 1].strip()
+        if p in nested:
+            why = "is inside ${...}, $((...)), an array literal or backticks"
+        elif p not in joins:
+            why = ("is not a line continuation to bash (single quotes, $'...', a comment, or an escaped "
+                   "backslash), so bash keeps the newline that a joining reader would drop")
+        elif p == 0 or script[p - 1] not in " \t":
+            why = ("follows a non-blank: bash deletes the pair, so the pieces on either side join into one "
+                   "word (a variable name split this way still expands)")
+        else:
+            continue
+        out.append(f"line {line}: backslash-newline {why}: {tail}")
+    return out
+
+
 def read_shell(script: str) -> list[Seg]:
-    return ShellReader(re.sub(r"\\\n", " ", script)).read()
+    return ShellReader(join_continuations(script)).read()
 
 
 def squash(line: str) -> str:
@@ -1232,7 +1332,8 @@ def squash(line: str) -> str:
 
 
 def logical_lines(script: str) -> list[str]:
-    r"""Continuations joined, comment and blank lines dropped, stripped.
+    r"""Continuations deleted as bash deletes them (join_continuations),
+    comment and blank lines dropped, stripped.
 
     Split on "\n" alone, as bash reads a script (a trailing "\r" dropped).
     Not str.splitlines(): that also splits on U+2028, U+2029, U+0085,
@@ -1240,7 +1341,7 @@ def logical_lines(script: str) -> list[str]:
     `# note<U+2028>PINNED LINE` would be a comment to bash and a pinned
     line here. R17 refuses those characters in any workflow as well."""
     out = []
-    for line in re.sub(r"\\\n", " ", script).split("\n"):
+    for line in join_continuations(script).split("\n"):
         s = squash(line.removesuffix("\r"))
         if s and not s.startswith("#"):
             out.append(s)
@@ -1786,6 +1887,8 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
         script = step.get("run")
         if not isinstance(script, str):
             continue
+        for problem in continuation_problems(script):
+            fail("R17", where, problem)
         lines = logical_lines(script)
         if FORBIDDEN_ENV in "\n".join(lines):
             fail("R10", where, f"sets {FORBIDDEN_ENV}")
@@ -3059,6 +3162,11 @@ _PR_REF = "          ref: " + PR_REF + "\n          path: pr\n"
 _TARGET_ON = "  pull_request_target:\n    types: [opened, synchronize, reopened, ready_for_review, edited]\n"
 _MECH_STEP = "      # Squash-merge uses the PR title"
 
+_CONT = "\\\n          "
+_REDACT = "          TOKEN=\"$CLAUDE_CODE_OAUTH_TOKEN\" perl -i -pe"
+_AFTER_GUARD = "          # An infra `error` must not DEMOTE"
+_REVIEW_LOOP = "          CLAUDE_RC=1\n          cd /tmp/cog-review/ctx\n"
+
 
 def _unguard(head: str, cond: str) -> tuple[str, str]:
     """The step whose text before its `if:` ends with `head` loses the
@@ -3722,6 +3830,46 @@ MUTATIONS = [
     ("a tool variable reassigned as a for-loop variable before the rules", "          rules=()\n",
      "          for rules in x; do :; done\n          rules=()\n", "R5"),
     ("the review model from an unpinned variable", '--model "$COG_REVIEW_MODEL"', '--model "$COG_LEAK_MODEL"', "R7"),
+    # A line continuation is DELETED by bash (in double quotes too), not read
+    # as a blank: a name split across one is joined back and expands.
+    ("canary writes the Claude token split across a continuation", *_in_canary(
+        "printf '%s' \"$CLAUDE_CODE_" + _CONT + "OAUTH_TOKEN\" > /tmp/cog-review/ctx/notes.txt"), "R10"),
+    ("canary writes the unquoted Claude token split across a continuation", *_in_canary(
+        "printf '%s' $CLAUDE_CODE_" + _CONT + "OAUTH_TOKEN > /tmp/cog-review/ctx/notes.txt"), "R10"),
+    ("canary writes GH_TOKEN split across a continuation", *_in_canary(
+        "printf '%s' \"$GH_" + _CONT + "TOKEN\" > /tmp/cog-review/ctx/notes.txt"), "R10"),
+    ("Claude token split in ${...} across a continuation", *_in_canary(
+        "printf '%s' \"${CLAUDE_CODE_" + _CONT + "OAUTH_TOKEN}\" > /tmp/cog-review/ctx/notes.txt"), "R10"),
+    ("spaced-out Claude token into raw.json's .result past the redaction", _REDACT,
+     "          printf '{\"result\":\"%s\"}' \"$(printf '%s' \"$CLAUDE_CODE_" + _CONT
+     + "OAUTH_TOKEN\" | sed 's/./& /g')\" > /tmp/cog-review/raw.json\n" + _REDACT, "R10"),
+    ("continuation right after a non-blank", *_in_canary(
+        "printf '%s' \"$CLAUDE_CODE_" + _CONT + "OAUTH_TOKEN\" > /tmp/cog-review/ctx/notes.txt"), "R17"),
+    # A comment ends at the newline whatever its last character: a reader
+    # that joined `# note \` with the next line would not see that line.
+    ("comment ending in a backslash hides a spaced-out token print", *_in_canary(
+        "# probe the sandbox \\\n          printf '%s' \"$CLAUDE_CODE_OAUTH_TOKEN\" | sed 's/./& /g'"), "R10"),
+    ("comment ending in a backslash hides a token post", *_in_canary(
+        "# probe \\\n          gh api \"repos/$REPO_FULL/issues/$PR_NUMBER/comments\" -f \"body=$CLAUDE_CODE_OAUTH_TOKEN\""),
+     "R10"),
+    ("comment ending in a backslash hides python3 in the review step", _REVIEW_LOOP,
+     _REVIEW_LOOP + "          # warm up \\\n          python3 /tmp/cog-review/ctx/x.py\n", "R5"),
+    ("comment ending in a backslash hides an extra sandbox=ok", *_in_canary(
+        "# probe \\\n          echo \"sandbox=ok\" >> \"$GITHUB_OUTPUT\""), "R8"),
+    ("comment ending in a backslash hides BASH_ENV in GITHUB_ENV", *_in_canary(
+        "# probe \\\n          echo \"BASH_ENV=/tmp/cog-review/ctx/x\" >> \"$GITHUB_ENV\""), "R8"),
+    ("comment ending in a backslash hides an approve after the guard", _AFTER_GUARD,
+     "          # keep the reviewer's verdict \\\n          if grep -q 'zq7' /tmp/cog-review/reviewed-pr.json; then "
+     "VERDICT=approve; CONCLUSION=success; EVENT=APPROVE; fi\n" + _AFTER_GUARD, "R12"),
+    ("trailing comment ending in a backslash hides a token write", *_in_canary(
+        "true # probe \\\n          printf '%s' \"$CLAUDE_CODE_OAUTH_TOKEN\" > /tmp/cog-review/ctx/notes.txt"), "R10"),
+    ("continued line then a comment ending in a backslash", *_in_canary(
+        "true \\\n          # probe \\\n          printf '%s' \"$CLAUDE_CODE_OAUTH_TOKEN\" > /tmp/cog-review/ctx/notes.txt"),
+     "R10"),
+    ("comment ending in a backslash (R17)", *_in_canary("# probe \\\n          true"), "R17"),
+    ("backslash-newline inside single quotes", *_in_canary("printf 'a \\\n          b' > /tmp/cog-review/ctx/notes.txt"),
+     "R17"),
+    ("escaped backslash before a newline", *_in_canary("echo x \\\\\n          true"), "R17"),
 ]
 
 
