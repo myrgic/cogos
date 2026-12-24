@@ -18,8 +18,12 @@ import (
 // Config is the node-local configuration of the shadow runner. PROTOTYPE.
 // It lives outside the repository (by default ~/.cog/etc/review-shadow.json)
 // because it names models, commands and endpoints, none of which belong in a
-// public tree. It has no field for an API key: the CLI reviewer relies on the
-// command's own login and the HTTP reviewer sends no credentials.
+// public tree. It has no field for an API key or any other credential value:
+// the CLI reviewer relies on the command's own login (or, with
+// claude_oauth_token_from_env, on the one login token the runner's
+// environment holds), and the HTTP reviewer sends a credential only when
+// grant_env names a variable holding a kernel grant, and then only to a
+// loopback endpoint. Config names variables, never their values.
 type Config struct {
 	// Repo is the default owner/name to read.
 	Repo string `json:"repo,omitempty"`
@@ -137,6 +141,29 @@ type ReviewerConfig struct {
 	// it, /etc/gitconfig, and the .claude/remote key files below the
 	// CLI's fixed home (checkCLIFixedFiles).
 	ClaudeOAuthTokenFromEnv bool `json:"claude_oauth_token_from_env,omitempty"`
+	// GrantEnv (http) names an environment variable of the runner whose
+	// value (trimmed) is sent as the X-Cogos-Grant header: a CogOS kernel
+	// grant for the kernel's OpenAI-compatible route. Do not configure it
+	// yet: a grant reviewer is not safe until a separate kernel change is
+	// live (see the package doc), and it is refused unless
+	// UnsafeGrantBeforeKernelFix is also set. The grant must be inference-only, never
+	// node-root. It is allowed only when Endpoint's host is 127.0.0.1, ::1
+	// or localhost, its path is exactly /v1/chat/completions, and Model is
+	// exactly "local", which the kernel resolves to the node's on-device
+	// provider; that provider must be an inference server, not a CLI-type
+	// provider. Every other model name reaches kernel routes that can run a
+	// tool-enabled agent CLI. The name must
+	// contain GRANT and must not be one env_allow refuses or a base
+	// environment name (PATH, locale and terminal settings); no reviewer's
+	// env_allow may name it. It is refused when the variable is unset or
+	// empty.
+	GrantEnv string `json:"grant_env,omitempty"`
+	// UnsafeGrantBeforeKernelFix (http) must be true for GrantEnv to be
+	// accepted, and is refused without GrantEnv. It states that the
+	// operator knows the kernel change the package doc names is not live,
+	// so a grant reviewer can drive the kernel's own tools and reach other
+	// providers; it exists so that warning cannot be missed.
+	UnsafeGrantBeforeKernelFix bool `json:"unsafe_grant_before_kernel_fix,omitempty"`
 	// Endpoint (http) is the full OpenAI-compatible chat completions URL.
 	Endpoint string `json:"endpoint,omitempty"`
 	// Timeout is how long one review may take (Go duration).
@@ -264,6 +291,21 @@ func (c Config) BuildReviewers() (map[string]Reviewer, error) {
 		if rc.Kind == "cli" && rc.ClaudeOAuthTokenFromEnv {
 			guard = append(guard, ClaudeOAuthEnv)
 		}
+		if rc.GrantEnv != "" {
+			guard = append(guard, rc.GrantEnv)
+		}
+	}
+	// No env_allow may name a reviewer's grant variable: the grant would
+	// reach a CLI command (CheckEnvAllow cannot tell, since a grant name
+	// passes it).
+	for _, n := range names {
+		for _, e := range c.Reviewers[n].EnvAllow {
+			for _, gv := range guard {
+				if strings.EqualFold(e, gv) {
+					errs = append(errs, fmt.Errorf("runner config: reviewer %q: env_allow %q is a reviewer's credential variable", n, e))
+				}
+			}
+		}
 	}
 	// While the runner's environment holds the login token or a
 	// configured grant, any program a CLI reviewer runs could read it, so
@@ -334,6 +376,9 @@ func (rc ReviewerConfig) build(guard, held []string) (Reviewer, error) {
 		if rc.Envelope != "" && rc.Envelope != "result" {
 			return nil, fmt.Errorf("envelope %q: want \"\" or \"result\"", rc.Envelope)
 		}
+		if rc.GrantEnv != "" || rc.UnsafeGrantBeforeKernelFix {
+			return nil, errors.New("a cli reviewer takes no grant_env")
+		}
 		if err := CheckEnvAllow(rc.EnvAllow); err != nil {
 			return nil, err
 		}
@@ -381,10 +426,32 @@ func (rc ReviewerConfig) build(guard, held []string) (Reviewer, error) {
 		if len(rc.Command) != 0 || rc.Envelope != "" || rc.Workdir != "" || rc.Home != "" || len(rc.EnvAllow) != 0 || rc.ClaudeOAuthTokenFromEnv {
 			return nil, errors.New("an http reviewer takes only an endpoint (and, for a loopback endpoint, grant_env)")
 		}
-		if _, err := checkEndpoint(rc.Endpoint); err != nil {
+		u, err := checkEndpoint(rc.Endpoint)
+		if err != nil {
 			return nil, err
 		}
-		return HTTPReviewer{Endpoint: rc.Endpoint, ModelID: rc.Model, ClassTok: rc.Class, Timeout: timeout}, nil
+		if rc.UnsafeGrantBeforeKernelFix && rc.GrantEnv == "" {
+			return nil, errors.New("unsafe_grant_before_kernel_fix is set without grant_env")
+		}
+		if rc.GrantEnv != "" {
+			if !rc.UnsafeGrantBeforeKernelFix {
+				return nil, errGrantBeforeKernelFix
+			}
+			if err := checkGrantEnv(rc.GrantEnv); err != nil {
+				return nil, err
+			}
+			if err := checkLoopback(u); err != nil {
+				return nil, fmt.Errorf("grant_env: %w", err)
+			}
+			if err := checkGrantTarget(rc.Model, u); err != nil {
+				return nil, fmt.Errorf("grant_env: %w", err)
+			}
+			if _, _, err := credentialFromEnv(rc.GrantEnv); err != nil {
+				return nil, fmt.Errorf("grant_env: %w", err)
+			}
+		}
+		return HTTPReviewer{Endpoint: rc.Endpoint, ModelID: rc.Model, ClassTok: rc.Class, GrantEnv: rc.GrantEnv,
+			UnsafeGrantBeforeKernelFix: rc.UnsafeGrantBeforeKernelFix, GuardEnv: guard, Timeout: timeout}, nil
 	}
 	return nil, fmt.Errorf("kind %q: want cli or http", rc.Kind)
 }
