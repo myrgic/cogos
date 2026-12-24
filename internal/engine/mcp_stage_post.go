@@ -108,6 +108,11 @@ type StageAttribution struct {
 	Origin map[string]any
 	// ClientID is the rate-limit bucket of a non-legacy, non-guest caller.
 	ClientID string
+	// Principal, Seat, Client and Grant are the OAuth sign-in as the line's
+	// stamp records it (stageStamp): whom it acts for, the registered client's
+	// seat name ("" for claude.ai's, which has none), the client and the grant.
+	// Empty off the OAuth door.
+	Principal, Seat, Client, Grant string
 	// Key is the scope of the share link that admitted a key-door caller, or
 	// nil off the key door (stage_key_scope.go).
 	Key *stageKeyScope
@@ -138,9 +143,13 @@ func (a StageAttribution) stageRateCap() int {
 	return stagePostRateMax
 }
 
-// stageLineBody is a line from this caller, attributed to it.
-func (a StageAttribution) stageLineBody(mid, text, session string) map[string]any {
+// stageLineBody is a line from this caller, attributed to it. stamp is
+// stageStamp's record of where that attribution came from.
+func (a StageAttribution) stageLineBody(mid, text, session string, stamp map[string]any) map[string]any {
 	body := map[string]any{"mid": mid, "text": text, "by": a.By, "source": a.Source, "via": "typed"}
+	if len(stamp) > 0 {
+		body["stamp"] = stamp
+	}
 	if a.Origin != nil {
 		body["origin"] = a.Origin
 		body["via"] = "connector"
@@ -178,6 +187,7 @@ type StageTurnItem struct {
 	Source    string
 	Origin    map[string]any
 	Session   string
+	Callsign  string // the line's callsign, "" when it has none
 	Note      string // stageRelayNote for a relayed line, else ""
 }
 
@@ -221,6 +231,9 @@ type StageBackend struct {
 	// Wake nudges the seats a post_message names in `to`
 	// (stage_relay_wake.go); nil wakes nobody.
 	Wake StageSeatWaker
+	// Callsigns is the node's callsign list as it stands now
+	// (stage_callsigns.go); nil, or a nil list, names nobody.
+	Callsigns func() *stageCallsignList
 	// Keys is the share-link store revoke_keys plans and revokes through
 	// (mcp_stage_keys.go); nil revokes nothing.
 	Keys StageKeyStore
@@ -822,7 +835,8 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 	}
 
 	mid := "m-" + stageRandHex(4)
-	body := a.stageLineBody(mid, text, binding.Session)
+	stamp := a.stageStamp(binding.Session, b.callsigns())
+	body := a.stageLineBody(mid, text, binding.Session, stamp)
 	relay = relay && a.Legacy
 	relayNote := ""
 	if in.Relay && !relay {
@@ -844,7 +858,7 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 			{"summary", `posted; recorded in the room without waking Cog (turn="none").` + relayNote}}, wakes...))
 	}
 	item := StageTurnItem{RoomID: binding.RoomID, MessageID: mid, Text: text, Who: a.Who,
-		Source: a.Source, Origin: a.Origin, Session: binding.Session}
+		Source: a.Source, Origin: a.Origin, Session: binding.Session, Callsign: stageStampCallsign(stamp)}
 	if relay {
 		item.Note = stageRelayNote
 	}

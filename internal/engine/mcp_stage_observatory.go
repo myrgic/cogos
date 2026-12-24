@@ -534,7 +534,7 @@ func stageObsSearched(event pyObj, f func(string)) {
 	for _, kv := range event {
 		switch kv.K {
 		case "room_id", "run_id", "card_id", "title", "by", "reason", "task", "report", // a run's
-			"id", "from", "text", "label", "name": // a message's, its origin's and its files'
+			"id", "from", "text", "label", "name", "callsign": // a message's, its origin's and its files'
 			stageObsStrings(kv.V, f)
 		case "actor", "principal": // person:x, agent:x or node:x: the name alone
 			if s, ok := kv.V.(string); ok {

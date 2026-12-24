@@ -86,6 +86,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 )
@@ -559,6 +560,28 @@ func (st *ConnectorBindingStore) LiveMintedSeats(room string) map[string]time.Ti
 		if at, ok := out[b.Seat]; !ok || b.LastUsedAt.After(at) {
 			out[b.Seat] = b.LastUsedAt
 		}
+	}
+	return out
+}
+
+// LiveMintedSessions is the sessions that LiveMintedSeats' bindings on room
+// were attached with, by seat, each once and in order. A binding attached with
+// no session adds none.
+func (st *ConnectorBindingStore) LiveMintedSessions(room string) map[string][]string {
+	out := map[string][]string{}
+	if st == nil {
+		return out
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := st.now()
+	for _, b := range st.byHash {
+		if b.Minted && b.Room == room && !b.expired(now) && b.Session != "" && !slices.Contains(out[b.Seat], b.Session) {
+			out[b.Seat] = append(out[b.Seat], b.Session)
+		}
+	}
+	for _, sessions := range out {
+		slices.Sort(sessions)
 	}
 	return out
 }

@@ -338,7 +338,8 @@ func (m *MCPServer) stageDelegateTaskText(ctx context.Context, in stageDelegateT
 		Executor: RunExecutor{Kind: RunExecutorHermesFork},
 		Model:    stageWorkModelPrefix + intentAliases[tier].ModelOverride,
 		Origin:   RunOrigin{By: a.By},
-		Stage:    &RunStage{Seat: seat, Who: a.Who, By: a.By, Source: a.Source, Origin: a.Origin, Session: binding.Session},
+		Stage: &RunStage{Seat: seat, Who: a.Who, By: a.By, Source: a.Source, Origin: a.Origin, Session: binding.Session,
+			Stamp: a.stageStamp(binding.Session, b.callsigns())},
 	}
 	if requestID != "" {
 		open.Stage.Request = sha256Hex(seat + "\x00" + binding.RoomID + "\x00" + requestID)

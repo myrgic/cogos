@@ -512,6 +512,7 @@ func (s *Server) newStageEmptyBackend() *StageBackend {
 	// post_message's `to`: one waker per server, so its caps hold across
 	// native listeners. Off until .cog/config/relay-wake.hcl declares a seat.
 	b.Wake = s.stageSeatWaker()
+	b.Callsigns = s.stageCallsigns
 	// revoke_keys' store: the kernel's own share-link store, written in
 	// process past the group:stage-keys fence (mcp_stage_keys.go). Assigned
 	// only when present: a nil *ShareLinkStore in the interface would read as

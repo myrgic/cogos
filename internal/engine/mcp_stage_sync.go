@@ -296,12 +296,20 @@ func (m *MCPServer) stageAttachRoomText(ctx context.Context, in stageAttachIn) s
 				{"summary", fmt.Sprintf("bound to %s, but the brief turn failed: %s", rtitle, *got.Error)}})
 		}
 	}
-	boundAs := "this connector"
-	if a, ok := w.b.Attribute(ctx); ok && a.Legacy {
-		boundAs = stageClaudeWeb
+	boundAs, callsign := "this connector", ""
+	if a, ok := w.b.Attribute(ctx); ok {
+		if a.Legacy {
+			boundAs = stageClaudeWeb
+		}
+		// What the next line would carry; it is looked up again when written.
+		callsign = w.b.callsigns().name(a.Seat, strings.TrimFunc(in.Session, pyIsSpace))
 	}
-	return pyJSON(pyObj{{"binding_id", bid}, {"room_id", target.PythonID}, {"room_title", rtitle},
-		{"summary", fmt.Sprintf("bound to room %s (%s) as %s", rtitle, target.PythonID, boundAs)}})
+	out := pyObj{{"binding_id", bid}, {"room_id", target.PythonID}, {"room_title", rtitle},
+		{"summary", fmt.Sprintf("bound to room %s (%s) as %s", rtitle, target.PythonID, boundAs)}}
+	if callsign != "" {
+		out = append(out, pyKV{"callsign", callsign})
+	}
+	return pyJSON(out)
 }
 
 // ─── stage_sync ──────────────────────────────────────────────────────────
@@ -553,7 +561,8 @@ func stageAttachmentMeta(h stageHistLine) []pyObj {
 
 // stageOriginMeta is a line's origin as the tools show it, nil when it has
 // none. A line a share key wrote also shows its link id (origin.link,
-// stageKeyAttribution), so two links of the same actor are told apart.
+// stageKeyAttribution), so two links of the same actor are told apart, and one
+// from a listed interface its callsign, from the line's stamp.
 func stageOriginMeta(h stageHistLine) pyObj {
 	o, ok := h.get("origin").(map[string]any)
 	if !ok {
@@ -562,6 +571,9 @@ func stageOriginMeta(h stageHistLine) pyObj {
 	origin := pyObj{{"kind", pyValue(o["kind"])}, {"label", pyValue(o["label"])}}
 	if pyTruthy(o["actor"]) {
 		origin = append(origin, pyKV{"actor", pyValue(o["actor"])}, pyKV{"principal", pyValue(o["principal"])})
+	}
+	if name := stageStampCallsign(h.get("stamp")); name != "" {
+		origin = append(origin, pyKV{"callsign", name})
 	}
 	if link, ok := o["link"].(string); ok && link != "" && o["kind"] == stageKeyOriginKind {
 		origin = append(origin, pyKV{"link", link})
