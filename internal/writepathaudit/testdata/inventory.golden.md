@@ -51,7 +51,7 @@ Total sites: 308  (cog: 130, home: 2, elsewhere: 12, unanchored: 115, dynamic: 4
 | `<Home>/.cog/vault/node-root-grant` | persistNodeRootGrant (`os.Rename`) | internal/engine/boot_node_root_grant.go:299 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/bus` | (*ConsumerRegistry).persistLocked (`os.MkdirAll`) | internal/engine/bus_consumers.go:161 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/bus/<call:pathsafe.SanitizeComponent>.cursors.jsonl` | (*ConsumerRegistry).persistLocked (`os.OpenFile`) | internal/engine/bus_consumers.go:166 | internal:engine |
-| `{root}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | doctorIndexHealth (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1032 | internal:engine |
+| `{root}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | doctorIndexHealth (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1029 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/maintenance/events.jsonl` | recordMaintenance (`engine.AppendEvent(bucket)`) | internal/engine/cli_maintenance.go:209 | internal:engine |
 | `{home}/.cog/bin/cogos` | (*selfUpdater).runApply (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:299 | internal:engine |
 | `{home}/.cog/bin/cogos` | (*selfUpdater).runApply (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:303 | internal:engine |
@@ -195,7 +195,7 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{path}` | writeFileSynced (`os.OpenFile`) | internal/engine/bus_snapshot_crash.go:77 | internal:engine |
 | `{eventsFile}.snapshot.tmp.corrupt` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:158 | internal:engine |
 | `{eventsFile}` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:161 | internal:engine |
-| `{path}?mode=ro&_busy_timeout=3000` | doctorOneStore (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1417 | internal:engine |
+| `{path}?mode=ro&_busy_timeout=3000` | doctorOneStore (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1414 | internal:engine |
 | `dirname({home}/.zshrc)` | addCogBinToPath (`os.MkdirAll`) | internal/engine/cli_install_unix.go:44 | internal:engine |
 | `{home}/.zshrc` | addCogBinToPath (`os.OpenFile`) | internal/engine/cli_install_unix.go:48 | internal:engine |
 | `{binPath}` | (*selfUpdater).rollback (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:346 | internal:engine |
@@ -377,9 +377,9 @@ Total subprocess sites: 97
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "git", args...)` | internal/coherence/coherence.go:95 | internal:coherence |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(vctx, kernelHit, "--version")` | internal/engine/cli_doctor_claudecode.go:79 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, binPath, args...)` | internal/engine/cli_doctor_inference.go:356 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.Command("plutil", "-convert", "xml1", "-o", "-", f)` | internal/engine/cli_doctor_kernelpath.go:204 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.Command("launchctl", "list", label)` | internal/engine/cli_doctor_kernelpath.go:222 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.Command("ps", "-o", "lstart=", "-p", string(m[1]))` | internal/engine/cli_doctor_kernelpath.go:230 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.Command("plutil", "-convert", "xml1", "-o", "-", f)` | internal/engine/cli_doctor_kernelpath.go:216 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.Command("launchctl", "list", label)` | internal/engine/cli_doctor_kernelpath.go:234 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.Command("ps", "-o", "lstart=", "-p", string(m[1]))` | internal/engine/cli_doctor_kernelpath.go:242 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("git", "-C", dir, "ls-files", "--error-unmatch", filepath.Base(path))` | internal/engine/cli_doctor_secrets.go:382 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("git", "-C", dir, "check-ignore", "-q", filepath.Base(path))` | internal/engine/cli_doctor_secrets.go:389 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("tasklist", "/FI", "IMAGENAME eq syncthing.exe", "/FO", "CSV", "/NH")` | internal/engine/cli_doctor_syncthing.go:85 | internal:engine |

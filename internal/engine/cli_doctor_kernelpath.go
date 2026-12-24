@@ -38,14 +38,14 @@ type kernelPathInfo struct {
 	// reads the claude client version once per process, so a binary newer than
 	// this is not what the running kernel is using.
 	Start time.Time
-	// OtherUser is true when the kernel process belongs to a different user
-	// than the one running doctor. Its PATH may then lead to binaries that user
-	// controls, so doctor names them and does not run them.
+	// OtherUser is true unless the kernel is known to run as the user running
+	// doctor. Its PATH may then lead to binaries another user controls, so
+	// doctor names them and does not run them.
 	OtherUser bool
 }
 
 // kernelOtherUserNote follows a binary path doctor resolved but did not run.
-const kernelOtherUserNote = " is what the kernel would run, but the kernel runs as another user, so doctor did not run it. Fix: run doctor as the kernel's user"
+const kernelOtherUserNote = " is what the kernel would run, but the kernel runs, or may run, as another user, so doctor did not run it. Fix: run doctor as the kernel's user"
 
 // kernelPortForDoctor returns the kernel's TCP port as doctor would probe it.
 func kernelPortForDoctor(root string, opts DoctorOptions) int {
@@ -80,7 +80,7 @@ func discoverKernelPATHLinux(root string, opts DoctorOptions, h doctorHost) kern
 		// the unit file still declares the PATH the service gets.
 		const conventionalUnit = "cogos-kernel.service"
 		if p, file := systemdUnitPATH(h.home, conventionalUnit); file != "" {
-			return kernelPathInfo{PATH: p, Found: true, Source: fmt.Sprintf("Environment= in %s (unit %s; no listener pid visible on :%d, so the running process was not inspected)", file, conventionalUnit, port)}
+			return kernelPathInfo{PATH: p, Found: true, OtherUser: !isUserUnit(h.home, file), Source: fmt.Sprintf("Environment= in %s (unit %s; no listener pid visible on :%d, so the running process was not inspected)", file, conventionalUnit, port)}
 		}
 		return kernelPathInfo{Source: fmt.Sprintf("no process visible listening on :%d (kernel not running, or its fds are unreadable by this user)", port)}
 	}
@@ -147,12 +147,22 @@ func procStartTime(procRoot string, pid int) time.Time {
 // "PATH=..." or 'PATH=...' (which may contain spaces), or a bare PATH=...
 var systemdEnvPathRE = regexp.MustCompile(`(?:^|\s)(?:"PATH=([^"]*)"|'PATH=([^']*)'|PATH=([^"'\s]+))`)
 
+func systemdUserUnitDir(home string) string {
+	return filepath.Join(home, ".config", "systemd", "user")
+}
+
+// isUserUnit reports whether a unit file is one of this user's own units, whose
+// service runs as this user. A system unit runs as root or its User=.
+func isUserUnit(home, file string) bool {
+	return filepath.Dir(file) == systemdUserUnitDir(home)
+}
+
 // systemdUnitPATH scans the usual unit directories for unit and returns the
 // PATH from its Environment= lines (last assignment wins) plus the file path.
 // %h is expanded in user units only; in a system unit it is not this user's
 // home. Drop-ins (<unit>.d/*.conf) are not read.
 func systemdUnitPATH(home, unit string) (path, file string) {
-	userDir := filepath.Join(home, ".config", "systemd", "user")
+	userDir := systemdUserUnitDir(home)
 	dirs := []string{
 		userDir,
 		"/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
@@ -185,6 +195,9 @@ func systemdUnitPATH(home, unit string) (path, file string) {
 var plistPathRE = regexp.MustCompile(`(?s)<key>EnvironmentVariables</key>\s*<dict>(.*?)</dict>`)
 var plistPathValRE = regexp.MustCompile(`(?s)<key>PATH</key>\s*<string>(.*?)</string>`)
 
+// launchDaemonsDir is a var so tests can point it at a fixture.
+var launchDaemonsDir = "/Library/LaunchDaemons"
+
 func discoverKernelPATHDarwin(root string, h doctorHost) kernelPathInfo {
 	label := "com.cogos.kernel"
 	if m, err := LoadManifest(DefaultManifestPath(root)); err == nil {
@@ -192,10 +205,9 @@ func discoverKernelPATHDarwin(root string, h doctorHost) kernelPathInfo {
 			label = k.Launchd
 		}
 	}
-	for _, f := range []string{
-		filepath.Join(h.home, "Library", "LaunchAgents", label+".plist"),
-		filepath.Join("/Library", "LaunchDaemons", label+".plist"),
-	} {
+	agent := filepath.Join(h.home, "Library", "LaunchAgents", label+".plist")
+	for _, f := range []string{agent, filepath.Join(launchDaemonsDir, label+".plist")} {
+		other := f != agent // a LaunchDaemon runs as root or its UserName
 		data, err := os.ReadFile(f)
 		if err != nil {
 			continue
@@ -207,10 +219,10 @@ func discoverKernelPATHDarwin(root string, h doctorHost) kernelPathInfo {
 		}
 		if m := plistPathRE.FindSubmatch(data); m != nil {
 			if pm := plistPathValRE.FindSubmatch(m[1]); pm != nil {
-				return kernelPathInfo{PATH: strings.TrimSpace(string(pm[1])), Found: true, Start: kernelStartDarwin(label), Source: fmt.Sprintf("EnvironmentVariables.PATH in %s", f)}
+				return kernelPathInfo{PATH: strings.TrimSpace(string(pm[1])), Found: true, OtherUser: other, Start: kernelStartDarwin(label), Source: fmt.Sprintf("EnvironmentVariables.PATH in %s", f)}
 			}
 		}
-		return kernelPathInfo{PATH: launchdDefaultPATH, Found: true, Start: kernelStartDarwin(label),
+		return kernelPathInfo{PATH: launchdDefaultPATH, Found: true, OtherUser: other, Start: kernelStartDarwin(label),
 			Source: fmt.Sprintf("launchd default PATH (no EnvironmentVariables.PATH in %s)", f)}
 	}
 	return kernelPathInfo{Source: fmt.Sprintf("no launchd plist for label %s under ~/Library/LaunchAgents or /Library/LaunchDaemons", label)}

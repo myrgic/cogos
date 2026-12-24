@@ -1,6 +1,5 @@
 // cli_doctor_procfs.go: read-only /proc introspection shared by the
-// doctor checks that look at running services (kernel runtime PATH,
-// supervision cgroups).
+// doctor checks that look at the running kernel.
 //
 // Every function takes the proc root as a parameter (production: "/proc") so
 // tests can build a fake tree in a temp dir. Nothing here is Linux-only at

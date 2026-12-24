@@ -107,7 +107,7 @@ func TestDiscoverKernelPATH_DarwinPlist(t *testing.T) {
 <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin</string></dict></dict></plist>`, 0o644)
 	h := &doctorHost{procRoot: t.TempDir(), goos: "darwin", home: home, uid: 501}
 	kp := discoverKernelPATH(ws, DoctorOptions{host: h})
-	if !kp.Found || kp.PATH != "/opt/homebrew/bin:/usr/bin" {
+	if !kp.Found || kp.OtherUser || kp.PATH != "/opt/homebrew/bin:/usr/bin" {
 		t.Fatalf("got %+v", kp)
 	}
 
@@ -170,7 +170,7 @@ func TestDiscoverKernelPATH_UnitFileWhenNoPidVisible(t *testing.T) {
 		"[Service]\nEnvironment=\"PATH=/opt/unit/bin:/usr/bin\"\n", 0o644)
 	fp := newFakeProc(t) // nothing listening: kernel runs as another user
 	kp := discoverKernelPATH(t.TempDir(), DoctorOptions{host: fp.host(home), kernelEndpoint: "http://127.0.0.1:6931"})
-	if !kp.Found || kp.PATH != "/opt/unit/bin:/usr/bin" || !strings.Contains(kp.Source, "cogos-kernel.service") {
+	if !kp.Found || kp.OtherUser || kp.PATH != "/opt/unit/bin:/usr/bin" || !strings.Contains(kp.Source, "cogos-kernel.service") {
 		t.Fatalf("got %+v", kp)
 	}
 }
@@ -208,5 +208,41 @@ func TestLookPathInKernel_SkipsRelativeElements(t *testing.T) {
 	got := lookPathInKernel("claude", ":.:rel:"+good+":")
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("got %v, want only %s", got, want)
+	}
+}
+
+// A system unit runs as root or its User=, so with no visible listener its PATH
+// is not known to be this user's.
+func TestIsUserUnit(t *testing.T) {
+	home := t.TempDir()
+	if !isUserUnit(home, filepath.Join(home, ".config", "systemd", "user", "cogos-kernel.service")) {
+		t.Error("a unit in the user's own directory must count as this user's")
+	}
+	for _, f := range []string{"/etc/systemd/system/cogos-kernel.service", "/usr/lib/systemd/system/cogos-kernel.service"} {
+		if isUserUnit(home, f) {
+			t.Errorf("%s must not count as this user's", f)
+		}
+	}
+}
+
+// A LaunchDaemon runs as root or its UserName: name its claude, never run it.
+func TestDoctorClaudeCode_LaunchDaemonIsNotRun(t *testing.T) {
+	home, daemons, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	old := launchDaemonsDir
+	launchDaemonsDir = daemons
+	t.Cleanup(func() { launchDaemonsDir = old })
+	ran := filepath.Join(t.TempDir(), "ran")
+	writeFileMode(t, filepath.Join(bin, "claude"), "#!/bin/sh\ntouch '"+ran+"'\necho 9.8.7\n", 0o755)
+	writeFileMode(t, filepath.Join(daemons, "com.cogos.kernel.plist"),
+		"<plist><dict><key>EnvironmentVariables</key><dict><key>PATH</key><string>"+bin+"</string></dict></dict></plist>", 0o644)
+	g := &DoctorGroup{Name: "t"}
+	doctorClaudeCode(g, t.TempDir(), DoctorOptions{host: &doctorHost{procRoot: t.TempDir(), goos: "darwin", home: home, uid: 501}})
+	if len(g.Checks) != 1 || g.Checks[0].Status != StatusUnknown || !strings.Contains(g.Checks[0].Detail, "another user") {
+		t.Fatalf("want UNKNOWN, got %s", allDetail(g))
+	}
+	if _, err := os.Stat(ran); !os.IsNotExist(err) {
+		t.Fatal("doctor ran a binary from a LaunchDaemon's PATH")
 	}
 }

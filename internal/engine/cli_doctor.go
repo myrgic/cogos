@@ -503,9 +503,6 @@ func doctorInstallIntegrity(report *DoctorReport, root string, opts DoctorOption
 
 	// -- Claude Code CLI (declared prerequisite; drives claude-oauth client version) --
 	doctorClaudeCode(g, root, opts)
-
-	// -- Supervision: declared services sharing one systemd unit (Linux) --
-	doctorServiceSupervision(g, root, opts)
 }
 
 // lookPathAll resolves name against every directory on PATH, returning every
