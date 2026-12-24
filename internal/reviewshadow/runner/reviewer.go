@@ -364,6 +364,9 @@ func CheckEnvAllow(names []string) error {
 	return errors.Join(errs...)
 }
 
+// cliCommand is the only program a command given the login token may run.
+const cliCommand = "claude"
+
 // reviewDirs are one review's private directories.
 type reviewDirs struct{ root, work, home, tmp string }
 
