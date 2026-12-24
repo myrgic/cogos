@@ -498,6 +498,28 @@ func requiredScopeForRequest(r *http.Request) string {
 	return scope
 }
 
+// GrantGateRule reports the grant gate's rule for a request to target (a
+// path, optionally with a query) with method, for route audits outside this
+// package (cmd/cogos's route walk): the scope a grant must carry ("" = any
+// live grant), whether a rule names the request (false = only the
+// fail-closed default covers it), and whether the request is exempt from the
+// gate. The exemptions that depend on configuration (native consent, typed
+// approvals, the disable knob) are not reflected.
+func GrantGateRule(method, target string) (scope string, explicit, exempt bool) {
+	r, err := http.NewRequest(method, target, nil)
+	if err != nil {
+		return ScopeWrite, false, false
+	}
+	if isGrantExemptRequest(r) {
+		return "", true, true
+	}
+	scope, explicit = classifyRequestScope(r)
+	if !explicit && !isReadMethod(method) {
+		scope = ScopeWrite
+	}
+	return scope, explicit, false
+}
+
 // anyLiveGrantRoute is one mutating route that accepts any live grant on
 // purpose. Pattern is the mux pattern as registered ("POST /v1/x/{id}").
 type anyLiveGrantRoute struct {

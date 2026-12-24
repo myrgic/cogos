@@ -126,6 +126,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -146,6 +147,10 @@ const identityGrantsLedgerSession = "identity-grants"
 // OPEN GATE, design §5.4) — 30 days is a reasonable default that outlives any
 // single chat-server.py boot without being "forever."
 const defaultGrantTTL = 30 * 24 * time.Hour
+
+// maxGrantMintTTL caps ttl_hours on POST /v1/identity/grants: three times
+// defaultGrantTTL. A larger (or non-finite) ttl_hours is refused with 400.
+const maxGrantMintTTL = 3 * defaultGrantTTL
 
 // IdentityGrant is the kernel's record of a surface-scoped credential.
 // IntegrityHash (sha256 hex of the raw token) is the durable, ledger-backed
@@ -364,6 +369,13 @@ func (r *IdentityGrantRegistry) MintOrReuse(surface string, scope []string, ttl 
 // wrong person. The registry is still keyed by surface (one live grant per
 // surface), so two actors on one surface need distinct surface names.
 func (r *IdentityGrantRegistry) MintOrReuseActor(surface, actor string, scope []string, ttl time.Duration) (*IdentityGrant, error) {
+	return r.mintOrReuseActorBounded(surface, actor, scope, ttl, time.Time{})
+}
+
+// mintOrReuseActorBounded is MintOrReuseActor with an upper bound on the new
+// grant's expiry: a non-zero notAfter clamps ExpiresAt to it. A reused grant
+// is returned unchanged (its expiry is already its own).
+func (r *IdentityGrantRegistry) mintOrReuseActorBounded(surface, actor string, scope []string, ttl time.Duration, notAfter time.Time) (*IdentityGrant, error) {
 	if surface == "" {
 		return nil, fmt.Errorf("surface is required")
 	}
@@ -406,6 +418,9 @@ func (r *IdentityGrantRegistry) MintOrReuseActor(surface, actor string, scope []
 		IntegrityHash: sha256Hex(token),
 		IssuedAt:      now,
 		ExpiresAt:     now.Add(ttl),
+	}
+	if !notAfter.IsZero() && grant.ExpiresAt.After(notAfter) {
+		grant.ExpiresAt = notAfter.UTC()
 	}
 
 	if tracked {
@@ -1246,11 +1261,22 @@ func (s *Server) handleIdentityGrantMint(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	if math.IsNaN(req.TTLHours) || math.IsInf(req.TTLHours, 0) || req.TTLHours > maxGrantMintTTL.Hours() {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("ttl_hours must be a number no greater than %g", maxGrantMintTTL.Hours()))
+		return
+	}
 	ttl := time.Duration(0)
 	if req.TTLHours > 0 {
 		ttl = time.Duration(req.TTLHours * float64(time.Hour))
 	}
-	grant, err := s.identityGrants.MintOrReuseActor(req.Surface, req.Actor, req.Scope, ttl)
+	// A grant other than node-root re-mints only within its own lifetime:
+	// the new grant expires no later than the presented one.
+	var notAfter time.Time
+	if presented, ok := grantFromContext(r.Context()); ok && !s.grantAuthDisabled() && presented.Surface != nodeRootSurface {
+		notAfter = presented.ExpiresAt
+	}
+	grant, err := s.identityGrants.mintOrReuseActorBounded(req.Surface, req.Actor, req.Scope, ttl, notAfter)
 	if err != nil {
 		if errors.Is(err, ErrGrantStoreAtCapacity) {
 			writeJSONError(w, http.StatusTooManyRequests, "capacity_exceeded", err.Error())
