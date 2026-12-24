@@ -19,7 +19,7 @@ func fakeIRC(t *testing.T, name string, work func(*bufio.Reader, net.Conn) error
 
 func fakeIRCJoin(t *testing.T, name, join string, work func(*bufio.Reader, net.Conn) error) *Client {
 	t.Helper()
-	return &Client{account: name, pass: "synthetic-password", slot: make(chan struct{}, 1),
+	return &Client{account: name, pass: "synthetic-password", slot: make(chan struct{}, 1), waits: make(chan struct{}, 1),
 		dial: func(context.Context, string) (net.Conn, error) {
 			client, server := net.Pipe()
 			go func() {
@@ -79,6 +79,9 @@ func fakeIRCAuth(r *bufio.Reader, w net.Conn, name, join string) error {
 	if err := replyIRC(w, ":irc 001 "+name+" :Welcome"); err != nil {
 		return err
 	}
+	if join == "" { // nothing about the home channel: no JOIN
+		return nil
+	}
 	if err := expectIRC(r, "JOIN #myrgic"); err != nil {
 		return err
 	}
@@ -117,12 +120,12 @@ func TestIRCClientAcceptsReplayedJoinOnly(t *testing.T) {
 		return replyIRC(w, ":irc BATCH +h chathistory #myrgic", ":irc BATCH -h")
 	}
 	c := fakeIRCJoin(t, "Rook", "@time="+mockAt+" :Rook!~u@h JOIN #myrgic", empty)
-	if _, err := c.Sync(context.Background(), "#myrgic", ""); err != nil {
+	if _, err := c.Sync(context.Background(), SyncRequest{Target: "#myrgic"}); err != nil {
 		t.Fatalf("replayed join: %v", err)
 	}
 	refused := func(*bufio.Reader, net.Conn) error { return nil }
 	c = fakeIRCJoin(t, "Rook", "@account=Other :Rook!~u@h JOIN #myrgic", refused)
-	if _, err := c.Sync(context.Background(), "#myrgic", ""); err == nil {
+	if _, err := c.Sync(context.Background(), SyncRequest{Target: "#myrgic"}); err == nil {
 		t.Fatal("a join tagged with another account was accepted")
 	}
 }
@@ -162,7 +165,7 @@ func TestIRCClientHistoryReturnsDistinctAccountsAndDetectsLostCursor(t *testing.
 			"@batch=h;msgid=repeated;time="+mockAt+";account=Other :Other!u@h PRIVMSG #unrelated :hidden",
 			":irc BATCH -h")
 	})
-	h, err := c.Sync(context.Background(), "#myrgic", "")
+	h, err := c.Sync(context.Background(), SyncRequest{Target: "#myrgic"})
 	if err != nil || len(h.Messages) != 2 || h.Messages[0].Account != "Chaz" ||
 		h.Messages[1].Account != "CogDot" || h.Cursor != "second" || h.Gap {
 		t.Fatalf("history: %+v %v", h, err)
@@ -173,7 +176,7 @@ func TestIRCClientHistoryReturnsDistinctAccountsAndDetectsLostCursor(t *testing.
 		}
 		return replyIRC(w, ":irc BATCH +h chathistory #myrgic", ":irc BATCH -h")
 	})
-	h, err = stale.Sync(context.Background(), "#myrgic", "second")
+	h, err = stale.Sync(context.Background(), SyncRequest{Target: "#myrgic", After: "second"})
 	if err != nil || !h.Gap || h.Cursor != "second" || h.More || len(h.Messages) != 0 {
 		t.Fatalf("lost history cursor: %+v %v", h, err)
 	}

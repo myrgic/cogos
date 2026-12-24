@@ -206,6 +206,14 @@ func TestKeyDoor_RoomKeyCannotStartRuns(t *testing.T) {
 		{"review_sign_ins", map[string]any{}},
 		{"irc_sync", map[string]any{"channel": "#myrgic"}},
 		{"irc_send", map[string]any{"channel": "#myrgic", "text": "hi"}},
+		{"irc_status", map[string]any{}},
+		{"irc_channels", map[string]any{}},
+		{"irc_members", map[string]any{"channel": "#myrgic"}},
+		{"irc_whois", map[string]any{"nick": "Rook"}},
+		{"irc_join", map[string]any{"channel": "#myrgic"}},
+		{"irc_part", map[string]any{"channel": "#myrgic"}},
+		{"irc_topic", map[string]any{"channel": "#myrgic", "topic": "hi"}},
+		{"irc_away", map[string]any{}},
 	} {
 		got, isErr := f.callRes(sess, tc.tool, tc.args)
 		if !isErr || !strings.Contains(got, tc.tool+" is not available on a share-key connector") {
