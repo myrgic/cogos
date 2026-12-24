@@ -48,8 +48,11 @@ const stageFetchMessageDescription = "Read one message of the bound room in full
 	"    returned at its latest rev, so when `rev` is not that of the line or part you are reading on from, the message\n" +
 	"    was edited: start again from 0.\n" +
 	"    Read-only: it changes nothing (it does not even refresh the binding).\n" +
-	"    Output JSON: {id, rev, from, by, text, offset?, total?, next_offset?, ts, thread, origin?, files?, room_id}.\n" +
-	"    `by` is the full author record: {role, session} when the message was posted with a session. `files` is the attachments' metadata\n" +
+	"    Output JSON: {id, rev, from, by, text, offset?, total?, next_offset?, ts, thread, origin?, stamp?, files?, room_id}.\n" +
+	"    `by` is the full author record: {role, session} when the message was posted with a session.\n" +
+	"    `stamp` is where the sender's name came from, as recorded when the message was written: how it got in (door),\n" +
+	"    its seat, the session it gave, and its callsign with the list that callsign is from. It does not prove who\n" +
+	"    typed. `files` is the attachments' metadata\n" +
 	"    ({id, name, mime, size, w?, h?}), not their contents."
 
 // registerStageMessageTools adds fetch_message. Called from
@@ -181,6 +184,9 @@ func (m *MCPServer) stageFetchMessageText(ctx context.Context, in stageFetchMess
 	out = append(append(out, part...), pyKV{"ts", pyValue(h.get("ts"))}, pyKV{"thread", pyValue(h.get("thread"))})
 	if origin := stageOriginMeta(h); origin != nil {
 		out = append(out, pyKV{"origin", origin})
+	}
+	if stamp, _ := h.get("stamp").(map[string]any); len(stamp) > 0 {
+		out = append(out, pyKV{"stamp", pyValue(stamp)})
 	}
 	if files := stageAttachmentMeta(h); len(files) > 0 {
 		out = append(out, pyKV{"files", files})

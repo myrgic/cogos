@@ -117,7 +117,8 @@ var stageBoardQuestionStates = []string{"open", "answered"}
 var stageBoardDoneStates = map[string]string{"tasks": "done", "questions": "answered"}
 
 const stageReadBoardDescription = "Read the bound room's board in full. Read-only: it changes nothing (it does not even refresh the\n" +
-	"    binding). With `item_id`, returns that one item with every field (full text, brief, by/set_by).\n" +
+	"    binding). With `item_id`, returns that one item with every field (full text, brief, by/set_by, and `stamp`: how\n" +
+	"    whoever added it signed in, and its callsign).\n" +
 	"    Without it, pages the board's live items in board order: `section` (tasks|questions|decisions|pinned)\n" +
 	"    filters, `limit` (default 50) is capped at 50, `offset` (default 0) skips. Item text is cut at 1500\n" +
 	"    characters here (truncated:true); read the item by id for all of it.\n" +
@@ -562,10 +563,10 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 	if binding.Session != "" {
 		by["session"] = binding.Session
 	}
-	byText := stageBoardJSONText(by)
+	byText, stampText := stageBoardJSONText(by), stageBoardJSONText(a.stageStamp(binding.Session, b.callsigns()))
 	build := func(it *room.Item) (string, map[string]any, error) {
 		if op == stageBoardOpAdd {
-			fields := map[string]any{"section": section, "text": text, stageBoardAuthorField: a.By, "by": byText}
+			fields := map[string]any{"section": section, "text": text, stageBoardAuthorField: a.By, "by": byText, "stamp": stampText}
 			if state != "" {
 				fields["state"] = state
 			} else if section == "tasks" {
@@ -590,12 +591,12 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 		switch op {
 		case stageBoardOpSet:
 			if text != "" {
-				return "set", map[string]any{"field": "text", "value": text, "by": byText}, nil
+				return "set", map[string]any{"field": "text", "value": text, "by": byText, "stamp": stampText}, nil
 			}
 			if !stageBoardStateOK(sec, state) {
 				return "", nil, stageBoardStateRefusal(sec, state)
 			}
-			return "set", map[string]any{"field": "state", "value": state, "by": byText}, nil
+			return "set", map[string]any{"field": "state", "value": state, "by": byText, "stamp": stampText}, nil
 		case stageBoardOpDone:
 			doneState, ok := stageBoardDoneStates[sec]
 			if !ok {
@@ -604,9 +605,9 @@ func (m *MCPServer) stageWriteBoardText(ctx context.Context, in stageWriteBoardI
 			if stageBoardItemStateIs(it, doneState) {
 				return "", nil, stageBoardAlreadyDone(doneState)
 			}
-			return "set", map[string]any{"field": "state", "value": doneState, "by": byText}, nil
+			return "set", map[string]any{"field": "state", "value": doneState, "by": byText, "stamp": stampText}, nil
 		}
-		return "archive", map[string]any{"closure": "killed", "reason": stageBoardRemoveReason, "by": byText}, nil
+		return "archive", map[string]any{"closure": "killed", "reason": stageBoardRemoveReason, "by": byText, "stamp": stampText}, nil
 	}
 	ref := ""
 	if op != stageBoardOpAdd {

@@ -92,6 +92,7 @@ func (r *stageFrontRoomSource) FrontHistory(roomID string) ([]StageFrontLine, er
 		if o, ok := b["origin"].(map[string]any); ok {
 			h.Origin = o
 		}
+		h.Callsign = stageStampCallsign(b["stamp"])
 		out = append(out, h)
 	}
 	return out, nil
