@@ -52,6 +52,197 @@ func TestSessionPresence_NeedsHookOrWrite(t *testing.T) {
 	}
 }
 
+func TestSessionPresence_RowBoundToRegisteringSurface(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	a := mintScopedTestGrant(t, srv, "hook-a-fake", ScopeHook)
+	b := mintScopedTestGrant(t, srv, "hook-b-fake", ScopeHook)
+	write := mintScopedTestGrant(t, srv, "write-fake", ScopeWrite)
+	node := mintScopedTestGrant(t, srv, nodeRootSurface, nodeRootScopes()...)
+	const id = "bound-sess-fake"
+	hb := "/v1/sessions/" + id + "/heartbeat"
+	end := "/v1/sessions/" + id + "/end"
+	ownerA := presenceOwner{Surface: "hook-a-fake"}
+
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", a, presenceBody(id)); w.Code != http.StatusOK {
+		t.Fatalf("A register = %d %s", w.Code, w.Body.String())
+	}
+	if row, _ := srv.sessionRegistry.Get(id); row == nil || row.RegisteredBy != ownerA {
+		t.Fatalf("row registered by %+v, want %+v", row, ownerA)
+	}
+	// Another surface may not heartbeat, end or overwrite it.
+	refusedB := func(when string) {
+		t.Helper()
+		for _, c := range []struct{ path, body string }{{hb, `{"status":"active"}`}, {end, `{"reason":"x"}`}, {"/v1/sessions/register", presenceBody(id)}} {
+			if w := sendWithGrant(srv, http.MethodPost, c.path, b, c.body); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "this grant's surface") {
+				t.Errorf("%s: B %s = %d %s, want 403", when, c.path, w.Code, w.Body.String())
+			}
+		}
+	}
+	refusedB("live row")
+	if row, _ := srv.sessionRegistry.Get(id); row.Ended || row.RegisteredBy != ownerA {
+		t.Fatalf("refused writes changed the row: %+v", row)
+	}
+
+	// A grant re-minted on the same surface (the first one revoked) keeps
+	// the row; so does write.
+	ga, _ := srv.identityGrants.VerifyAny(a)
+	if _, err := srv.identityGrants.Revoke(ga.GrantID); err != nil {
+		t.Fatal(err)
+	}
+	a2 := mintScopedTestGrant(t, srv, "hook-a-fake", ScopeHook)
+	if a2 == a {
+		t.Fatal("re-mint returned the revoked grant")
+	}
+	for name, tok := range map[string]string{"re-minted A": a2, "write": write} {
+		if w := sendWithGrant(srv, http.MethodPost, hb, tok, `{"status":"active"}`); w.Code != http.StatusOK {
+			t.Errorf("%s heartbeat = %d %s, want 200", name, w.Code, w.Body.String())
+		}
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", a2, presenceBody(id)); w.Code != http.StatusOK {
+		t.Errorf("re-minted A re-register = %d %s, want 200", w.Code, w.Body.String())
+	}
+	if w := sendWithGrant(srv, http.MethodPost, end, a2, `{"reason":"done"}`); w.Code != http.StatusOK {
+		t.Fatalf("re-minted A end = %d %s", w.Code, w.Body.String())
+	}
+	// An ended row is re-registered only by its own surface (or write).
+	refusedB("ended row")
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", a2, presenceBody(id)); w.Code != http.StatusOK {
+		t.Fatalf("A register after end = %d %s", w.Code, w.Body.String())
+	}
+	if w := sendWithGrant(srv, http.MethodPost, end, node, `{"reason":"done"}`); w.Code != http.StatusOK {
+		t.Fatalf("node-root end = %d %s", w.Code, w.Body.String())
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", write, presenceBody(id)); w.Code != http.StatusOK {
+		t.Fatalf("write register after end = %d %s", w.Code, w.Body.String())
+	}
+	ownerW := presenceOwner{Surface: "write-fake"}
+
+	// The binding survives a replay of the bus, and the bus snapshot.
+	reg := NewSessionRegistry()
+	if err := ReplaySessionRegistry(srv.busSessions, reg); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := reg.Get(id); row == nil || row.RegisteredBy != ownerW {
+		t.Fatalf("after replay: row %+v, want registered by %+v", row, ownerW)
+	}
+	if row, _ := reg.Get(id); row != nil && (row.Extras[presencePayloadSurface] != nil || row.Extras[presencePayloadActor] != nil) {
+		t.Error("the registering surface leaked into the row's extras")
+	}
+	events, err := srv.busSessions.ReadEvents(BusSessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := buildSessionsSnapshot(events, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := NewSessionRegistry()
+	applySessionEvents(snap, []BusBlock{{Type: EvtBusSnapshot, Payload: map[string]interface{}{"kind": snapshotKindSessionsV1, "state": state}}})
+	if row, _ := snap.Get(id); row == nil || row.RegisteredBy != ownerW {
+		t.Fatalf("after snapshot: row %+v, want registered by %+v", row, ownerW)
+	}
+	// The presence JSON does not carry the registering surface.
+	if w := sendWithGrant(srv, http.MethodGet, "/v1/sessions", a2, ""); strings.Contains(w.Body.String(), "write-fake") {
+		t.Error("GET /v1/sessions shows the registering surface")
+	}
+	// An extras key cannot forge the owner.
+	forged := `{"session_id":"forged-sess-fake","workspace":"/tmp/ws-fake","role":"claude-code","extras":{"` + presencePayloadSurface + `":"hook-a-fake"}}`
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", b, forged); w.Code != http.StatusOK {
+		t.Fatalf("B register with forged extras = %d %s", w.Code, w.Body.String())
+	}
+	if row, _ := srv.sessionRegistry.Get("forged-sess-fake"); row == nil || row.RegisteredBy != (presenceOwner{Surface: "hook-b-fake"}) {
+		t.Errorf("forged extras: row owner %+v, want hook-b-fake", row)
+	}
+	if row, _ := srv.sessionRegistry.Get("forged-sess-fake"); row != nil && row.Extras[presencePayloadSurface] != nil {
+		t.Error("forged extras: the owner key stayed in the row's extras")
+	}
+}
+
+// The same surface for another actor is another owner.
+func TestSessionPresence_ActorIsPartOfTheOwner(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	p1 := mintActorTestGrant(t, srv, "hook-shared-fake", "p-one", ScopeHook)
+	const id = "actor-sess-fake"
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", p1, presenceBody(id)); w.Code != http.StatusOK {
+		t.Fatalf("register = %d %s", w.Code, w.Body.String())
+	}
+	if row, _ := srv.sessionRegistry.Get(id); row == nil || row.RegisteredBy != (presenceOwner{Surface: "hook-shared-fake", Actor: "p-one"}) {
+		t.Fatalf("owner = %+v", row)
+	}
+	p2 := mintActorTestGrant(t, srv, "hook-shared-fake", "p-two", ScopeHook) // replaces p1 on the surface
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/"+id+"/heartbeat", p2, `{}`); w.Code != http.StatusForbidden {
+		t.Errorf("another actor on the surface: heartbeat = %d, want 403", w.Code)
+	}
+	reg := NewSessionRegistry()
+	if err := ReplaySessionRegistry(srv.busSessions, reg); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := reg.Get(id); row == nil || row.RegisteredBy.Actor != "p-one" {
+		t.Errorf("after replay: owner %+v, want actor p-one", row)
+	}
+}
+
+// A row no grant owns (the kernel registered it) may be refreshed by a
+// presence grant, but only write or node-root may end or claim it while it
+// is live; once ended, anyone may start a fresh lifecycle on it.
+func TestSessionPresence_UnownedRows(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	hook := mintScopedTestGrant(t, srv, "hook-fake", ScopeHook)
+	write := mintScopedTestGrant(t, srv, "write-fake", ScopeWrite)
+	const id = "kernel-sess-fake"
+	now := time.Now().UTC()
+	if _, _, err := srv.sessionRegistry.ApplyRegister(SessionState{SessionID: id, Workspace: "/tmp/ws-fake", Role: "claude-code"},
+		time.Duration(defaultActiveWithinSeconds)*time.Second, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/"+id+"/heartbeat", hook, `{"status":"active"}`); w.Code != http.StatusOK {
+		t.Errorf("hook heartbeat on an unowned row = %d %s, want 200", w.Code, w.Body.String())
+	}
+	for _, c := range []struct{ path, body string }{{"/v1/sessions/" + id + "/end", `{"reason":"x"}`}, {"/v1/sessions/register", presenceBody(id)}} {
+		if w := sendWithGrant(srv, http.MethodPost, c.path, hook, c.body); w.Code != http.StatusForbidden {
+			t.Errorf("hook %s on a live unowned row = %d %s, want 403", c.path, w.Code, w.Body.String())
+		}
+	}
+	if row, _ := srv.sessionRegistry.Get(id); row.Ended || row.RegisteredBy.owned() {
+		t.Fatalf("refused writes changed the row: %+v", row)
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/"+id+"/end", write, `{"reason":"x"}`); w.Code != http.StatusOK {
+		t.Fatalf("write end = %d %s", w.Code, w.Body.String())
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", hook, presenceBody(id)); w.Code != http.StatusOK {
+		t.Errorf("hook register on an ended unowned row = %d %s, want 200", w.Code, w.Body.String())
+	}
+	if row, _ := srv.sessionRegistry.Get(id); row == nil || row.RegisteredBy != (presenceOwner{Surface: "hook-fake"}) {
+		t.Errorf("fresh lifecycle owner = %+v, want hook-fake", row)
+	}
+}
+
+func TestSessionPresence_BodyCap(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	hook := mintScopedTestGrant(t, srv, "hook-fake", ScopeHook)
+	big := `{"session_id":"cap-sess-fake","workspace":"/tmp/ws-fake","role":"claude-code","task":"` + strings.Repeat("x", sessionPresenceMaxBody) + `"}`
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", hook, big); w.Code != http.StatusBadRequest {
+		t.Errorf("oversized register = %d, want 400", w.Code)
+	}
+	if _, ok := srv.sessionRegistry.Get("cap-sess-fake"); ok {
+		t.Error("an oversized register created a row")
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/register", hook, presenceBody("cap-sess-fake")); w.Code != http.StatusOK {
+		t.Fatalf("register = %d", w.Code)
+	}
+	bigHB := `{"current_task":"` + strings.Repeat("x", sessionPresenceMaxBody) + `"}`
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/cap-sess-fake/heartbeat", hook, bigHB); w.Code != http.StatusBadRequest {
+		t.Errorf("oversized heartbeat = %d, want 400", w.Code)
+	}
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/sessions/cap-sess-fake/end", hook, bigHB); w.Code != http.StatusBadRequest {
+		t.Errorf("oversized end = %d, want 400", w.Code)
+	}
+}
+
 // ─── block PUT size cap ──────────────────────────────────────────────────────
 
 func TestBlockPut_SizeCap(t *testing.T) {
