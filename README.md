@@ -150,16 +150,6 @@ like `providers.local.yaml`, stay out of git by design.)
 
 ## Install
 
-**Prerequisite: Claude Code.** A node expects a `claude` binary on the kernel's PATH
-(the claude-oauth provider reads its version; a stale or missing one makes Anthropic
-refuse newer models). `scripts/setup.sh` and `scripts/setup-dev.sh` run an idempotent
-"Ensuring Claude Code" step. It checks the release manifest's signature against Anthropic's
-pinned key and the binary's SHA256 against that manifest, and installs nothing if either
-fails. It needs `gpg`, except on macOS, where the binary's code signature is checked if
-`gpg` is missing. To install by hand, or on Windows, see
-[Claude Code setup](https://code.claude.com/docs/en/setup).
-`cog doctor` warns when it is missing.
-
 ```sh
 make build && ./cogos serve --workspace ~/my-project
 # http://localhost:6931/health
