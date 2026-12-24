@@ -181,6 +181,7 @@ func runMCPServeEngine(args []string, defaultWorkspace string, stderr io.Writer)
 // Blocks until ctx is cancelled or the client closes the stream. Returns
 // nil on clean EOF; otherwise the underlying transport error.
 func (m *MCPServer) RunStdio(ctx context.Context) error {
+	m.stdioOperator.Store(true)
 	return m.server.Run(ctx, &mcp.StdioTransport{})
 }
 

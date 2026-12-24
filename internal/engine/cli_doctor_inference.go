@@ -39,6 +39,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -152,7 +153,18 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 		latency, pingErr := prov.Ping(ctx)
 		if pingErr != nil {
 			cancel()
-			g.add("providers.yaml endpoint: "+name, StatusFail, fmt.Sprintf("%s: %v%s", pc.Endpoint, pingErr, authNote))
+			// Severity: a service that is simply not running (connection
+			// refused, timeout, no route) or a 401/403 we could not have
+			// passed because the provider's credential env var is unset in
+			// this environment is a host-state observation, not a defect in
+			// the repo -- WARN, so it reports without blocking the pre-push
+			// gate. A credential that IS present and gets rejected stays
+			// FAIL: that is real drift worth stopping a push for.
+			status := StatusFail
+			if isUnreachableErr(pingErr) || (isAuthRejectedErr(pingErr) && strings.Contains(authNote, "UNSET")) {
+				status = StatusWarn
+			}
+			g.add("providers.yaml endpoint: "+name, status, fmt.Sprintf("%s: %v%s", pc.Endpoint, pingErr, authNote))
 			continue
 		}
 
@@ -575,7 +587,12 @@ func doctorExternalClientsToKernelWithHome(g *DoctorGroup, root string, opts Doc
 		addr := net.JoinHostPort(host, port)
 		conn, derr := net.DialTimeout("tcp", addr, 1*time.Second)
 		if derr != nil {
-			g.add(checkName, StatusFail, fmt.Sprintf("dead port: %s unreachable: %v (target %s)", addr, derr, redactMCPTarget(t.url)))
+			// WARN, not FAIL: a client config pointing at a service that is
+			// not running right now is host state (the service may be
+			// started on demand), not a repo defect, and must not block the
+			// pre-push gate. Auth rejection on a live kernel port below stays
+			// FAIL.
+			g.add(checkName, StatusWarn, fmt.Sprintf("dead port: %s unreachable: %v (target %s)", addr, derr, redactMCPTarget(t.url)))
 			continue
 		}
 		conn.Close()
@@ -968,4 +985,44 @@ func sameHost(a, b string) bool {
 // both files refer to the same package the same way).
 func neturlParseDoctor(raw string) (*neturl.URL, error) {
 	return neturl.Parse(raw)
+}
+
+// isUnreachableErr reports whether err means the remote service could not be
+// reached at all (nothing listening, timed out, no route, unknown host), as
+// opposed to a service that answered with an error.
+func isUnreachableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	var oe *net.OpError
+	if errors.As(err, &oe) {
+		return true
+	}
+	var de *net.DNSError
+	if errors.As(err, &de) {
+		return true
+	}
+	// Providers may flatten the error to text; fall back to the stable
+	// syscall/net phrases.
+	msg := strings.ToLower(err.Error())
+	for _, frag := range []string{"connection refused", "no route to host", "no such host", "i/o timeout", "network is unreachable", "deadline exceeded", "connection reset"} {
+		if strings.Contains(msg, frag) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAuthRejectedErr reports whether err carries an HTTP 401/403 from the
+// provider's ping.
+func isAuthRejectedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403")
 }

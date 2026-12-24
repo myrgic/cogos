@@ -89,6 +89,11 @@ func resolveLocalWorkspace() (string, string, error) {
 //	cog://projection/path            — authority is a known projection; resolves locally
 //	cog:path                         — bare local form; resolved by legacy path
 func (r *uriRegistryImpl) Resolve(ctx context.Context, rawURI string) (*uriContent, error) {
+	depth := uriResolveDepth(ctx)
+	if err := checkResolveURILimits(rawURI, depth); err != nil {
+		return nil, fmt.Errorf("uri_registry: %w", err)
+	}
+
 	// Reject non-cog URIs immediately.
 	if !strings.HasPrefix(rawURI, "cog:") {
 		return nil, fmt.Errorf("uri_registry: unsupported scheme in %q", rawURI)
@@ -104,7 +109,7 @@ func (r *uriRegistryImpl) Resolve(ctx context.Context, rawURI string) (*uriConte
 		}
 		// Normalise to cog:// for the existing resolver.
 		normalised := "cog://" + strings.TrimPrefix(rawURI, "cog:")
-		res, err := ResolveURI(workspaceRoot, normalised)
+		res, err := resolveURIAtDepth(workspaceRoot, normalised, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -154,7 +159,12 @@ func (r *uriRegistryImpl) Resolve(ctx context.Context, rawURI string) (*uriConte
 	}
 
 	// Step 2: if authority is a known projection namespace, resolve locally.
+	// One without a filesystem projection is refused here as well as in
+	// ResolveURI, so neither side can hand it back to the other.
 	if isProjectionNamespace(authority) {
+		if _, ok := projections[authority]; !ok {
+			return nil, fmt.Errorf("uri_registry: projection %q has no filesystem resolver", authority)
+		}
 		workspaceRoot, _, err := resolveLocalWorkspace()
 		if err != nil {
 			return nil, fmt.Errorf("uri_registry: no workspace: %w", err)
@@ -167,7 +177,7 @@ func (r *uriRegistryImpl) Resolve(ctx context.Context, rawURI string) (*uriConte
 		if fragment != "" {
 			localURI += "#" + fragment
 		}
-		res, err := ResolveURI(workspaceRoot, localURI)
+		res, err := resolveURIAtDepth(workspaceRoot, localURI, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -187,12 +197,21 @@ func (r *uriRegistryImpl) Resolve(ctx context.Context, rawURI string) (*uriConte
 		return pathToContent(workspaceRoot, fragment, rawURI), nil
 	}
 
+	// The path inside a workspace must start with a filesystem projection.
+	// A second workspace name or alias there was handed back to ResolveURI,
+	// which delegated it to the registry again, once per name: cog://a/a/a/…
+	// recursed once per segment and grew memory with the square of the URI.
+	// No form needs a workspace name after a workspace, so refuse it here.
+	if first, _, _ := strings.Cut(uriPath, "/"); projections[first] == nil {
+		return nil, fmt.Errorf("uri_registry: path %.64q in workspace %q does not start with a projection", uriPath, authority)
+	}
+
 	// Re-assemble a cog:// URI for the legacy projection resolver.
 	projURI := "cog://" + uriPath
 	if fragment != "" {
 		projURI += "#" + fragment
 	}
-	res, err := ResolveURI(workspaceRoot, projURI)
+	res, err := resolveURIAtDepth(workspaceRoot, projURI, depth)
 	if err != nil {
 		return nil, fmt.Errorf("uri_registry: resolve path %q in workspace %q: %w", uriPath, workspaceRoot, err)
 	}
@@ -333,7 +352,8 @@ func isProjectionNamespace(s string) bool {
 		"spec", "specs", "status", "canonical", "handoff", "handoffs",
 		"crystal", "role", "roles", "skill", "skills", "agent", "agents",
 		"conf", "config", "ontology", "work", "artifact", "artifacts", "docs",
-		"voices": // cog:voices/* — voice profile records (Primitive 3)
+		"voices",                             // cog:voices/* — voice profile records (Primitive 3)
+		"memory", "I", "architecture", "rfc": // registered aliases (URI fix U3)
 		return true
 	}
 	return false

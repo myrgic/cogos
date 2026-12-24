@@ -434,7 +434,7 @@ func (s *Server) handleHandoffOffer(w http.ResponseWriter, r *http.Request) {
 		Reason:      req.Reason,
 		TTLSeconds:  req.TTLSeconds,
 		CreatedAt:   now,
-		ExpiresAt:   now.Add(time.Duration(req.TTLSeconds) * time.Second),
+		ExpiresAt:   handoffExpiry(now, req.TTLSeconds),
 	}
 	// The full payload we put on the bus is the canonical offer — mirror it
 	// to OfferPayload so claimants can read it verbatim.

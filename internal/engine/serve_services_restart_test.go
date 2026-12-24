@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // ctxCapturingSupervisor records the context Restart was called with so the
@@ -101,10 +102,23 @@ func TestServiceMutation_Restart_Async(t *testing.T) {
 	}
 	close(release) // restart was blocked; the response came back anyway
 	<-done
-	sup.mu.Lock()
-	defer sup.mu.Unlock()
-	if !sup.called || sup.errAfter != nil {
-		t.Fatalf("background restart: called=%v ctxErr=%v", sup.called, sup.errAfter)
+	// done closes inside midRestart, before Restart records the call, so
+	// wait for the record rather than reading it straight away.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sup.mu.Lock()
+		called, errAfter := sup.called, sup.errAfter
+		sup.mu.Unlock()
+		if called {
+			if errAfter != nil {
+				t.Fatalf("background restart ran on a cancelled context: %v", errAfter)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background restart: called=false after 5s")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

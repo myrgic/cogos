@@ -147,7 +147,21 @@ func refusedToolNameSet(req *CompletionRequest) map[string]struct{} {
 // Calls the kernel legitimately offered — via injectKernelAgentTools on the
 // kernel-agent path, or any request with no refusals — keep their pre-existing
 // treatment, so the #94 in-process execution contract is unchanged.
+//
+// A PureInference request (serve_pure_inference.go) executes nothing: every
+// kernel-owned call is dropped the same way, whatever the provider emitted.
 func splitToolCallsByOwnershipFor(calls []ToolCall, m *MCPServer, req *CompletionRequest) (internal, external []ToolCall) {
+	if req != nil && req.PureInference {
+		for _, tc := range calls {
+			if m != nil && m.IsInternalTool(tc.Name) {
+				slog.Warn("tools: dropping kernel-owned tool_use on an inference-only grant",
+					"tool", tc.Name, "call_id", tc.ID)
+				continue
+			}
+			external = append(external, tc)
+		}
+		return nil, external
+	}
 	refused := refusedToolNameSet(req)
 	if len(refused) == 0 {
 		return splitToolCallsByOwnership(calls, m)

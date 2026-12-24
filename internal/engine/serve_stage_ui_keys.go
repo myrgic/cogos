@@ -112,6 +112,13 @@ type KeyShadowStats struct {
 	Disagreements      int64  `json:"disagreements"`
 	SkippedPair        int64  `json:"skipped_pair"`
 	SkippedNoStore     int64  `json:"skipped_no_store"`
+
+	// Connector is stage_ui.connector_auth's counters; absent when it is off.
+	Connector *ConnectorAuthStats `json:"connector,omitempty"`
+
+	// Listeners holds each running stage_ui_listeners entry's own counters,
+	// by name; absent when there are none (serve_stage_ui_listeners.go).
+	Listeners map[string]KeyShadowStats `json:"listeners,omitempty"`
 }
 
 func (k *keyShadow) stats(mode string) KeyShadowStats {
@@ -231,11 +238,40 @@ func (s *Server) handleKeyShadowStats(w http.ResponseWriter, r *http.Request) {
 	s.stageUIMu.Lock()
 	g := s.stageUIGuard
 	s.stageUIMu.Unlock()
-	if g == nil || g.shadow == nil {
-		writeJSONResp(w, http.StatusOK, KeyShadowStats{Mode: StageUIKeysOff})
-		return
+	out := KeyShadowStats{Mode: StageUIKeysOff}
+	if g != nil && g.shadow != nil {
+		out = g.shadow.stats(g.keysMode)
 	}
-	writeJSONResp(w, http.StatusOK, g.shadow.stats(g.keysMode))
+	if g != nil && g.connector != nil {
+		cs := g.connector.stats()
+		out.Connector = &cs
+	}
+	// stage_ui_listeners entries each have their own guard (review of #793,
+	// S2). Absent with no entries, so the single-listener body is unchanged.
+	for _, name := range s.stageUIListenerNames() {
+		s.stageUIMu.Lock()
+		var lg *stageGuard
+		if l := s.stageUIListeners[name]; l != nil {
+			lg = l.guard
+		}
+		s.stageUIMu.Unlock()
+		if lg == nil {
+			continue
+		}
+		ls := KeyShadowStats{Mode: StageUIKeysOff}
+		if lg.shadow != nil {
+			ls = lg.shadow.stats(lg.keysMode)
+		}
+		if lg.connector != nil {
+			cs := lg.connector.stats()
+			ls.Connector = &cs
+		}
+		if out.Listeners == nil {
+			out.Listeners = map[string]KeyShadowStats{}
+		}
+		out.Listeners[name] = ls
+	}
+	writeJSONResp(w, http.StatusOK, out)
 }
 
 // stageHomeSurfacePrefix is the surface namespace of home keys (keys_sync.py:

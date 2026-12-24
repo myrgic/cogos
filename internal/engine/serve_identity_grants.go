@@ -370,6 +370,9 @@ func (r *IdentityGrantRegistry) MintOrReuseActor(surface, actor string, scope []
 	if actor != "" && !validActorID(actor) {
 		return nil, fmt.Errorf("actor must match %s", actorIDPattern)
 	}
+	if err := validateGrantScopeNames(scope); err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 
 	r.mu.Lock()
@@ -887,11 +890,10 @@ func RebuildIdentityGrantRegistryFromLedger(workspaceRoot string) (*IdentityGran
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	// Ledger lines can carry sizeable Data payloads; match the default
-	// growth ceiling other ledger scanners in this package tolerate rather
-	// than the bufio.Scanner default (64KiB), which is plenty here but kept
-	// explicit so a future larger scope list doesn't silently truncate.
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	// Ledger lines can carry sizeable Data payloads; use the ledger line cap
+	// rather than the bufio.Scanner default (64KiB), so a future larger scope
+	// list doesn't stop the rebuild with "token too long".
+	scanner.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -1208,6 +1210,12 @@ func (s *Server) handleIdentityGrantMint(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "actor must match "+actorIDPattern)
 		return
 	}
+	// Before attenuation: grantHasScope(presented, "") passes (an empty
+	// requirement), so an empty or malformed scope must be refused here.
+	if err := validateGrantScopeNames(req.Scope); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	if !s.grantAuthDisabled() {
 		presented, ok := grantFromContext(r.Context())
 		if !ok || (presented.Surface != nodeRootSurface && presented.Surface != req.Surface) {
@@ -1311,6 +1319,11 @@ func (s *Server) handleIdentityGrantList(w http.ResponseWriter, r *http.Request)
 // Surface may arrive as a `surface` query param (unchanged from the GET
 // shape, so callers only change the verb) or as {"surface": "..."} in a JSON
 // body. Query param wins when both are present.
+//
+// A caller reads only its own surface's grant (the presented grant's surface
+// must be the one asked for), unless it presents the node-root grant: 403
+// surface_mismatch otherwise, before the registry is consulted, so the answer
+// says nothing about whether another surface has a live grant.
 func (s *Server) handleIdentityGrantCurrent(w http.ResponseWriter, r *http.Request) {
 	surface := r.URL.Query().Get("surface")
 	if surface == "" && r.Body != nil {
@@ -1324,6 +1337,21 @@ func (s *Server) handleIdentityGrantCurrent(w http.ResponseWriter, r *http.Reque
 	if surface == "" {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "surface query param is required")
 		return
+	}
+	// Own surface only, unless the caller is node-root. ScopeAdmin (the gate's
+	// requirement here) is the authority to mint and attenuate, and the mint
+	// route already holds a non-root caller to its own surface; it was never
+	// meant to hand one surface another surface's raw token. Before this
+	// check an ["inference","admin"] grant could read node-root's token
+	// here and act with root authority. Same surface rule, and the same
+	// gate-disabled exception, as handleIdentityGrantMint.
+	if !s.grantAuthDisabled() {
+		presented, ok := grantFromContext(r.Context())
+		if !ok || (presented.Surface != nodeRootSurface && presented.Surface != surface) {
+			writeJSONError(w, http.StatusForbidden, "surface_mismatch",
+				"the presented grant may read only its own surface's grant")
+			return
+		}
 	}
 	grant, ok := s.identityGrants.Current(surface)
 	if !ok {

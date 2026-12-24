@@ -35,6 +35,20 @@ const (
 	metricProvidersSuspended = "providers_suspended"
 	metricAnomalies          = "anomalies"
 	metricAnomaliesTotal     = "anomalies_total"
+
+	// Kernel process vitals (the kernel observing itself, sampled in the same
+	// tick): CPU from cumulative CPU-time deltas between consuming ticks, RSS,
+	// Go runtime heap / allocation rate / GC rate / goroutines, and the bus
+	// read-cache per-bus reset counter. Fed by the snapshot's
+	// "process_vitals" block (internal/engine/process_vitals.go).
+	metricProcessCPUPct          = "process_cpu_pct"
+	metricProcessCPUSecondsTotal = "process_cpu_seconds_total"
+	metricProcessRSSBytes        = "process_rss_bytes"
+	metricGoHeapBytes            = "go_heap_bytes"
+	metricGoAllocBytesPerSec     = "go_alloc_bytes_per_sec"
+	metricGoGCPerMin             = "go_gc_per_min"
+	metricGoroutines             = "goroutines"
+	metricBusReadCacheResets     = "bus_read_cache_resets_total"
 )
 
 // AllMetricNames returns every metric name this recorder knows how to
@@ -49,6 +63,8 @@ func AllMetricNames() []string {
 		metricDiskFreeBytes, metricMemFreeBytes, metricLoad1, metricUptimeSeconds,
 		metricProvidersHealthy, metricProvidersDegraded, metricProvidersMissing, metricProvidersSuspended,
 		metricAnomalies, metricAnomaliesTotal,
+		metricProcessCPUPct, metricProcessCPUSecondsTotal, metricProcessRSSBytes, metricGoHeapBytes,
+		metricGoAllocBytesPerSec, metricGoGCPerMin, metricGoroutines, metricBusReadCacheResets,
 	}
 }
 
@@ -75,6 +91,16 @@ func extractMetrics(payload map[string]any) map[string]float64 {
 	}
 	putNumeric(out, metricAnomalies, payload["anomalies"])
 	putNumeric(out, metricAnomaliesTotal, payload["anomalies_total"])
+	if pv, ok := payload["process_vitals"].(map[string]any); ok {
+		putNumeric(out, metricProcessCPUPct, pv["cpu_pct"])
+		putNumeric(out, metricProcessCPUSecondsTotal, pv["cpu_seconds_total"])
+		putNumeric(out, metricProcessRSSBytes, pv["rss_bytes"])
+		putNumeric(out, metricGoHeapBytes, pv["go_heap_bytes"])
+		putNumeric(out, metricGoAllocBytesPerSec, pv["go_alloc_bytes_per_sec"])
+		putNumeric(out, metricGoGCPerMin, pv["go_gc_per_min"])
+		putNumeric(out, metricGoroutines, pv["goroutines"])
+		putNumeric(out, metricBusReadCacheResets, pv["bus_read_cache_resets_total"])
+	}
 
 	return out
 }
@@ -122,6 +148,7 @@ func (r *Recorder) HandleBusEvent(busID string, block *Block) {
 	r.recordEventDay(ts)
 
 	nodeKey := currentNodeKey()
+	ensureNodeMarkers(base, nodeKey)
 	metrics := extractMetrics(block.Payload)
 
 	var firstErr error

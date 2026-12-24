@@ -7,6 +7,21 @@ import (
 	"testing"
 )
 
+// corsTestMod3Origin is the mod3 dashboard origin the CORS tests configure as
+// mod3_url, mirroring LoadConfig's production default.
+const corsTestMod3Origin = "http://localhost:7860"
+
+// newCORSTestServer is newTestServer with mod3_url set, so the mod3 dashboard
+// origin is a trusted cross-origin consumer as it is in production.
+func newCORSTestServer(t *testing.T) *Server {
+	t.Helper()
+	root := makeWorkspace(t)
+	cfg := makeConfig(t, root)
+	cfg.Mod3URL = corsTestMod3Origin
+	nucleus := makeNucleus("Test", "unit-tester")
+	return NewServer(cfg, nucleus, NewProcess(cfg, nucleus))
+}
+
 // TestCORSPreflight_OKStatus verifies that an OPTIONS preflight returns
 // 204 No Content with the expected Access-Control-* headers. The handler
 // under test is the wrapped server handler (mux + CORS middleware).
@@ -49,7 +64,7 @@ func TestCORSPreflight_OKStatus(t *testing.T) {
 // preflight failed at the browser and the real write never left the client.
 func TestCORSPreflight_AllowsGrantHeader(t *testing.T) {
 	t.Parallel()
-	srv := newTestServer(t)
+	srv := newCORSTestServer(t)
 
 	req := httptest.NewRequest(http.MethodOptions, "/v1/identity/grants", nil)
 	req.Header.Set("Origin", "http://localhost:7860")
@@ -63,7 +78,7 @@ func TestCORSPreflight_AllowsGrantHeader(t *testing.T) {
 		t.Fatalf("preflight status = %d; want 204", w.Code)
 	}
 	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:7860" {
-		t.Errorf("Allow-Origin = %q; want the echoed loopback origin", got)
+		t.Errorf("Allow-Origin = %q; want the echoed mod3 origin", got)
 	}
 	allowHeaders := w.Header().Get("Access-Control-Allow-Headers")
 	if !strings.Contains(strings.ToLower(allowHeaders), "x-cogos-grant") {
@@ -72,29 +87,37 @@ func TestCORSPreflight_AllowsGrantHeader(t *testing.T) {
 }
 
 // TestCORSPreflight_AllowsBrowserOrigin verifies that a preflight from a
-// loopback dashboard origin echoes the Origin header (not "*") so
-// credentialed requests can round-trip, and sets Allow-Credentials.
+// trusted origin echoes the Origin header (not "*") so credentialed requests
+// can round-trip, and sets Allow-Credentials. Trusted: the configured mod3
+// origin (and its other loopback spellings on the same port) and the kernel's
+// own origin for the request's Host.
 func TestCORSPreflight_AllowsBrowserOrigin(t *testing.T) {
 	t.Parallel()
-	srv := newTestServer(t)
+	srv := newCORSTestServer(t)
 
-	for _, origin := range []string{
-		"http://localhost:7860",
-		"http://127.0.0.1:6931",
-		"http://localhost",
+	for _, tc := range []struct{ origin, host string }{
+		{"http://localhost:7860", "127.0.0.1:6931"}, // mod3_url
+		{"http://127.0.0.1:7860", "127.0.0.1:6931"}, // mod3_url, other loopback spelling
+		{"http://[::1]:7860", "127.0.0.1:6931"},     // mod3_url, IPv6 loopback
+		{"http://127.0.0.1:6931", "127.0.0.1:6931"}, // own origin
+		{"http://localhost:6931", "127.0.0.1:6931"}, // own origin, other loopback spelling
+		{"http://[::1]:6931", "[::1]:6931"},         // own origin over IPv6
+		{"http://localhost", "localhost"},           // own origin, default port
+		{"http://example.com", "example.com"},       // own origin, listed name
 	} {
-		origin := origin
-		t.Run(origin, func(t *testing.T) {
+		tc := tc
+		t.Run(tc.origin+"@"+tc.host, func(t *testing.T) {
 			t.Parallel()
 			req := httptest.NewRequest(http.MethodOptions, "/v1/manifest", nil)
-			req.Header.Set("Origin", origin)
+			req.Host = tc.host
+			req.Header.Set("Origin", tc.origin)
 			req.Header.Set("Access-Control-Request-Method", "GET")
 
 			w := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(w, req)
 
-			if got := w.Header().Get("Access-Control-Allow-Origin"); got != origin {
-				t.Errorf("Allow-Origin = %q; want %q (echo for loopback)", got, origin)
+			if got := w.Header().Get("Access-Control-Allow-Origin"); got != tc.origin {
+				t.Errorf("Allow-Origin = %q; want %q (echo for a trusted origin)", got, tc.origin)
 			}
 			if got := w.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
 				t.Errorf("Allow-Credentials = %q; want %q (echo origin enables credentials)", got, "true")
@@ -103,6 +126,100 @@ func TestCORSPreflight_AllowsBrowserOrigin(t *testing.T) {
 				t.Errorf("Vary = %q; want %q", got, "Origin")
 			}
 		})
+	}
+}
+
+// TestCORS_OtherLocalhostPortsNotEchoed is the regression test for the
+// credentialed echo: corsMiddleware used to echo ANY http://localhost:PORT or
+// 127.0.0.1:PORT origin with Access-Control-Allow-Credentials: true, so any
+// page served from any local port could read the content tier. An untrusted
+// loopback origin now gets nothing on a content route and "*" without
+// credentials on a permissive one, on the preflight and the real request.
+func TestCORS_OtherLocalhostPortsNotEchoed(t *testing.T) {
+	t.Parallel()
+	srv := newCORSTestServer(t)
+
+	for _, origin := range []string{
+		"http://localhost:5173",
+		"http://127.0.0.1:8000",
+		"http://[::1]:3000",
+		"https://localhost:7860", // mod3's port, wrong scheme
+		"http://localhost",
+		"http://127.0.0.2:6931", // loopback, but not the port the request arrived on
+	} {
+		for _, method := range []string{http.MethodOptions, http.MethodGet} {
+			// Content route: no Allow-Origin at all.
+			req := httptest.NewRequest(method, "/v1/ledger", nil)
+			req.Host = "127.0.0.1:6932"
+			req.RemoteAddr = "127.0.0.1:9999"
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Access-Control-Request-Method", "GET")
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+			if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Errorf("%s /v1/ledger from %s: Allow-Origin = %q; want empty", method, origin, got)
+			}
+			if got := w.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+				t.Errorf("%s /v1/ledger from %s: Allow-Credentials = %q; want empty", method, origin, got)
+			}
+
+			// Permissive route: "*" and never credentials.
+			req2 := httptest.NewRequest(method, "/v1/manifest", nil)
+			req2.Host = "127.0.0.1:6932"
+			req2.Header.Set("Origin", origin)
+			req2.Header.Set("Access-Control-Request-Method", "GET")
+			w2 := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w2, req2)
+			if got := w2.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+				t.Errorf("%s /v1/manifest from %s: Allow-Origin = %q; want %q", method, origin, got, "*")
+			}
+			if got := w2.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+				t.Errorf("%s /v1/manifest from %s: Allow-Credentials = %q; want empty with *", method, origin, got)
+			}
+		}
+	}
+}
+
+// TestCORS_ConfiguredOriginTrusted pins cors_origins: a listed origin is
+// echoed with credentials on the content tier; its loopback twins on the same
+// port match, other ports and schemes do not.
+func TestCORS_ConfiguredOriginTrusted(t *testing.T) {
+	t.Parallel()
+	root := makeWorkspace(t)
+	cfg := makeConfig(t, root)
+	cfg.CORSOrigins = []string{"https://dash.example.internal", "http://127.0.0.1:5173/", "not an origin"}
+	nucleus := makeNucleus("Test", "unit-tester")
+	srv := NewServer(cfg, nucleus, NewProcess(cfg, nucleus))
+
+	for _, tc := range []struct {
+		origin string
+		want   bool
+	}{
+		{"https://dash.example.internal", true},
+		{"https://DASH.example.internal", true},
+		{"http://dash.example.internal", false},
+		{"https://dash.example.internal:8443", false},
+		{"http://localhost:5173", true},
+		{"http://[::1]:5173", true},
+		{"http://localhost:5174", false},
+		{"http://evil.example.com", false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/ledger", nil)
+		req.Host = "127.0.0.1:6931"
+		req.RemoteAddr = "127.0.0.1:9999"
+		req.Header.Set("Origin", tc.origin)
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		got := w.Header().Get("Access-Control-Allow-Origin")
+		if tc.want && got != tc.origin {
+			t.Errorf("%s: Allow-Origin = %q; want echo", tc.origin, got)
+		}
+		if !tc.want && got != "" {
+			t.Errorf("%s: Allow-Origin = %q; want empty", tc.origin, got)
+		}
+		if gotC := w.Header().Get("Access-Control-Allow-Credentials"); (gotC == "true") != tc.want {
+			t.Errorf("%s: Allow-Credentials = %q; want credentials only when trusted", tc.origin, gotC)
+		}
 	}
 }
 
@@ -134,7 +251,7 @@ func TestCORSPreflight_NonLoopbackOriginGetsStar(t *testing.T) {
 // header is present. Uses /v1/manifest which is known to return 200.
 func TestCORSHeaders_OnRealGET(t *testing.T) {
 	t.Parallel()
-	srv := newTestServer(t)
+	srv := newCORSTestServer(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/manifest", nil)
 	req.Header.Set("Origin", "http://localhost:7860")
@@ -146,7 +263,7 @@ func TestCORSHeaders_OnRealGET(t *testing.T) {
 		t.Fatalf("status = %d; want 200", w.Code)
 	}
 	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:7860" {
-		t.Errorf("Allow-Origin = %q; want echo of loopback origin", got)
+		t.Errorf("Allow-Origin = %q; want echo of the mod3 origin", got)
 	}
 	if !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
 		t.Errorf("Content-Type = %q; want application/json (handler must still run)",
@@ -175,37 +292,35 @@ func TestCORSHeaders_NoOriginNoChange(t *testing.T) {
 	}
 }
 
-// TestIsLoopbackOrigin_Table unit-tests the pure helper so any future
-// change to the allow-policy is easy to catch.
-func TestIsLoopbackOrigin_Table(t *testing.T) {
+// TestParseOrigin_Table unit-tests the Origin parser corsMiddleware's trust
+// decision rests on.
+func TestParseOrigin_Table(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		origin string
-		want   bool
+		ok     bool
+		want   parsedOrigin
 	}{
-		{"http://localhost", true},
-		{"http://localhost:7860", true},
-		{"http://127.0.0.1", true},
-		{"http://127.0.0.1:6931", true},
-		{"https://localhost:8443", true},
-		{"https://127.0.0.1:8443", true},
-		// IPv6 loopback — browsers serialize the bracketed canonical form.
-		{"http://[::1]", true},
-		{"http://[::1]:6931", true},
-		{"https://[::1]:8443", true},
-		{"http://[::2]", false},
-		{"http://[::1]evil.example.com", false},
-		{"http://[2001:db8::1]:6931", false},
-		{"http://[0:0:0:0:0:0:0:1]", false}, // non-canonical; Origin is canonical
-		{"http://evil.example.com", false},
-		{"http://192.168.1.2:7860", false},
-		{"", false},
-		{"null", false},
-		{"file://", false},
+		{"http://localhost", true, parsedOrigin{"http", "localhost", "80"}},
+		{"http://localhost:7860", true, parsedOrigin{"http", "localhost", "7860"}},
+		{"https://127.0.0.1", true, parsedOrigin{"https", "127.0.0.1", "443"}},
+		{"http://[::1]:6931", true, parsedOrigin{"http", "::1", "6931"}},
+		{"HTTP://Dash.Example.Internal.", true, parsedOrigin{"http", "dash.example.internal", "80"}},
+		{"http://dash.example.internal/", true, parsedOrigin{"http", "dash.example.internal", "80"}},
+		{"http://[::1]evil.example.com", false, parsedOrigin{}},
+		{"http://[127.0.0.1]", false, parsedOrigin{}},
+		{"http://user@localhost", false, parsedOrigin{}},
+		{"http://localhost/path", false, parsedOrigin{}},
+		{"http://localhost:port", false, parsedOrigin{}},
+		{"", false, parsedOrigin{}},
+		{"null", false, parsedOrigin{}},
+		{"file://", false, parsedOrigin{}},
+		{"ftp://localhost", false, parsedOrigin{}},
 	}
 	for _, tc := range cases {
-		if got := isLoopbackOrigin(tc.origin); got != tc.want {
-			t.Errorf("isLoopbackOrigin(%q) = %v; want %v", tc.origin, got, tc.want)
+		got, ok := parseOrigin(tc.origin)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("parseOrigin(%q) = %+v, %v; want %+v, %v", tc.origin, got, ok, tc.want, tc.ok)
 		}
 	}
 }
@@ -252,9 +367,15 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/v1/skills/foo/exec", true},
 		{"/mcp", true},
 		{"/v1/chat/completions", true},
+		{"/v1/managed-sessions", true},
+		{"/v1/managed-sessions/s1/events", true},
 		{"/v1/messages", true},
+		{"/v1/responses", true},
+		{"/v1/responses/resp_x", true},
 		{"/v1/context/foveated", true},
 		{"/v1/peer-awareness", true},
+		{"/v1/assets", true},
+		{"/v1/assets/abc", true},
 		// Round 6: run-log surfaces whose rows carry model-emitted content
 		// (ToolArgs in proprioceptive.jsonl, prompt/query previews in the
 		// kernel slog; /v1/traces includes the proprioceptive source via
@@ -262,6 +383,18 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/v1/proprioceptive", true},
 		{"/v1/traces", true},
 		{"/v1/kernel-log", true},
+		// Private-state routes that had defaulted to permissive.
+		{"/v1/rooms", true},
+		{"/v1/rooms/r1/entries", true},
+		{"/v1/runs", true},
+		{"/v1/runs/events", true},
+		{"/v1/pairing/requests", true},
+		{"/v1/stage/keys/list", true},
+		{"/v1/stage/import/x", true},
+		{"/ui/name/", true},
+		{"/v1/ui/artifacts", true},
+		{"/v1/stage-ui/stats", false},
+		{"/uix", false},
 		// The tier edge inside /v1/context.
 		{"/v1/context", false},
 		{"/v1/context/", false},
@@ -269,13 +402,13 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/v1/manifest", false},
 		{"/metrics", false},
 		{"/v1/vitals", false},
-		{"/v1/hud/state", false},
+		{"/v1/hud/state", true}, // field view / transcript resolver: LOOP
 		{"/v1/resolve", false},
-		{"/v1/uri/resolve", false},
+		{"/v1/uri/resolve", true}, // field view / transcript resolver: LOOP
 		{"/v1/channel-sessions", false},
 		{"/v1/channels/ch1/peers", false},
-		{"/v1/constellation/fovea", false},
-		{"/v1/observer/state", false},
+		{"/v1/constellation/fovea", true}, // field view / transcript resolver: LOOP
+		{"/v1/observer/state", true},      // field view / transcript resolver: LOOP
 		{"/v1/services", false},
 		{"/health", false},
 		// Separator discipline: string-prefixed but different routes.
@@ -410,30 +543,34 @@ func TestSessionDataRoutes_PreflightRemoteOriginGetsNoAllowOrigin(t *testing.T) 
 }
 
 // TestSessionDataRoutes_LoopbackOriginStillAllowed is the other half of the
-// contract: the fix must not weaken the loopback allowance that local UIs on
-// other ports (mod3 on :7860, the constellation surfaces) rely on. A loopback
-// Origin is still echoed, credentials are still advertised, and the handler
-// still runs.
+// contract: the fix must not break the trusted consumers — the mod3 dashboard
+// (mod3_url) on another port, and the kernel's own pages. Their Origin is
+// still echoed, credentials are still advertised, and the handler still runs.
 func TestSessionDataRoutes_LoopbackOriginStillAllowed(t *testing.T) {
 	t.Parallel()
-	srv := newTestServer(t)
+	srv := newCORSTestServer(t)
 
 	for _, path := range sessionDataTestRoutes {
-		for _, origin := range []string{"http://localhost:7860", "http://127.0.0.1:6931", "http://[::1]:6931"} {
+		for _, tc := range []struct{ origin, host string }{
+			{"http://localhost:7860", "127.0.0.1:6931"},
+			{"http://127.0.0.1:6931", "127.0.0.1:6931"},
+			{"http://[::1]:6931", "localhost:6931"},
+		} {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Host = tc.host
 			req.RemoteAddr = "127.0.0.1:9999"
-			req.Header.Set("Origin", origin)
+			req.Header.Set("Origin", tc.origin)
 			w := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(w, req)
 
-			if got := w.Header().Get("Access-Control-Allow-Origin"); got != origin {
-				t.Errorf("%s from %s: Allow-Origin = %q; want the echoed loopback origin", path, origin, got)
+			if got := w.Header().Get("Access-Control-Allow-Origin"); got != tc.origin {
+				t.Errorf("%s from %s: Allow-Origin = %q; want the echoed trusted origin", path, tc.origin, got)
 			}
 			if got := w.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
-				t.Errorf("%s from %s: Allow-Credentials = %q; want %q", path, origin, got, "true")
+				t.Errorf("%s from %s: Allow-Credentials = %q; want %q", path, tc.origin, got, "true")
 			}
 			if w.Code == http.StatusForbidden {
-				t.Errorf("%s from %s: got 403 — the loopback-only CORS tier must not gate the handler", path, origin)
+				t.Errorf("%s from %s: got 403 — the loopback-only CORS tier must not gate the handler", path, tc.origin)
 			}
 		}
 	}
@@ -476,7 +613,7 @@ func TestSessionDataRoutes_SameOriginAndCLIUnaffected(t *testing.T) {
 // middleware sets its headers before the handler runs either way.
 func TestLoopbackOnlyTier_AllPrefixes(t *testing.T) {
 	t.Parallel()
-	srv := newTestServer(t)
+	srv := newCORSTestServer(t)
 
 	for _, prefix := range loopbackOnlyPrefixes {
 		// Remote origin: no allow-origin, ever.
@@ -492,14 +629,24 @@ func TestLoopbackOnlyTier_AllPrefixes(t *testing.T) {
 			t.Errorf("%s from remote origin: Vary = %q; want %q", prefix, got, "Origin")
 		}
 
-		// Loopback origin: still echoed.
+		// Untrusted loopback origin (another local port): no allow-origin.
+		req3 := httptest.NewRequest(http.MethodGet, prefix, nil)
+		req3.RemoteAddr = "127.0.0.1:9999"
+		req3.Header.Set("Origin", "http://localhost:5173")
+		w3 := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w3, req3)
+		if got := w3.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("%s from an untrusted local port: Allow-Origin = %q; want empty", prefix, got)
+		}
+
+		// Trusted origin (mod3_url): still echoed.
 		req2 := httptest.NewRequest(http.MethodGet, prefix, nil)
 		req2.RemoteAddr = "127.0.0.1:9999"
-		req2.Header.Set("Origin", "http://localhost:7860")
+		req2.Header.Set("Origin", corsTestMod3Origin)
 		w2 := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(w2, req2)
-		if got := w2.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:7860" {
-			t.Errorf("%s from loopback origin: Allow-Origin = %q; want the echoed origin", prefix, got)
+		if got := w2.Header().Get("Access-Control-Allow-Origin"); got != corsTestMod3Origin {
+			t.Errorf("%s from the mod3 origin: Allow-Origin = %q; want the echoed origin", prefix, got)
 		}
 	}
 }

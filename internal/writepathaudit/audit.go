@@ -218,9 +218,9 @@ const maxChaseDepth = 16
 
 // Site is one filesystem-write call site found in the repo.
 type Site struct {
-	File      string `json:"file"` // repo-relative, forward-slash normalized
-	Line      int    `json:"line"`
-	Column    int    `json:"column"`
+	File      string `json:"file"`             // repo-relative, forward-slash normalized
+	Line      int    `json:"line,omitempty"`   // omitted (0) in the golden view; see GoldenView
+	Column    int    `json:"column,omitempty"` // omitted (0) in the golden view; see GoldenView
 	Primitive string `json:"primitive"`
 	Func      string `json:"func"` // enclosing function/method/closure label
 	Pattern   string `json:"pattern"`
@@ -262,8 +262,8 @@ type Report struct {
 // comment. None of these counts toward Summary.
 type SubprocessSite struct {
 	File      string `json:"file"`
-	Line      int    `json:"line"`
-	Column    int    `json:"column"`
+	Line      int    `json:"line,omitempty"`   // omitted (0) in the golden view; see GoldenView
+	Column    int    `json:"column,omitempty"` // omitted (0) in the golden view; see GoldenView
 	Func      string `json:"func"`
 	Subsystem string `json:"subsystem"`
 	Raw       string `json:"raw"`       // the exec.Command(...)/exec.CommandContext(...) call, rendered as source

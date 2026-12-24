@@ -324,25 +324,12 @@ func TestRuntimeClass_HTTPListFilteredByClassAuthority(t *testing.T) {
 			t.Fatalf("owner create class %q = %d", c, code)
 		}
 	}
-	// GET reads bypass grantAuthMiddleware today (isGrantExemptRequest), so no
-	// grant reaches the handler over HTTP. Call the handler with the verified
-	// grant in context, as the middleware does for gated routes.
 	classes := func(tok string) string {
-		grant, ok := srv.identityGrants.VerifyAny(tok)
-		if !ok {
-			t.Fatal("grant did not verify")
-		}
-		req := httptest.NewRequest("GET", "/v1/managed-sessions", nil).WithContext(contextWithGrant(context.Background(), grant))
-		rec := httptest.NewRecorder()
-		srv.handleManagedSessionList(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("list = %d", rec.Code)
-		}
 		var out struct {
 			Sessions []ManagedSessionInfo `json:"sessions"`
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
+		if code := g0Do(t, ts, tok, "GET", "/v1/managed-sessions", nil, &out); code != http.StatusOK {
+			t.Fatalf("list = %d", code)
 		}
 		var got []string
 		for _, s := range out.Sessions {
@@ -882,5 +869,35 @@ func TestRuntimeClass_ForkRefusesRequestMcpServers(t *testing.T) {
 		if rec := parent.Info().Receipt; rec == nil || len(rec.McpServers) != 0 {
 			t.Fatalf("%s parent receipt = %+v, want no recorded servers", class, rec)
 		}
+	}
+}
+
+// A resume keeps the room the session was created in: naming another room is
+// refused (live attach of a stopped session and cold load alike), and naming
+// none comes back in the recorded room. A standing approval grant is per
+// room, so a reaped session must not reappear in another one.
+func TestManagedSession_ResumeCannotChangeRoom(t *testing.T) {
+	rec := t.TempDir()
+	d1, _ := classDriverAt(t, rec)
+	s, err := d1.Create(context.Background(), HermesACPOpts{Class: "chat", Cwd: t.TempDir(), Room: "room-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := s.ID()
+	d1.Close()
+	d2, _ := classDriverAt(t, rec)
+	allow := func(string) bool { return true }
+	if _, err := d2.Create(context.Background(), HermesACPOpts{Load: id, Room: "room-b", AllowClass: allow}); !errors.Is(err, ErrManagedSessionForbidden) {
+		t.Fatalf("cold resume into another room: err = %v, want forbidden", err)
+	}
+	if d2.Get(id) != nil {
+		t.Fatal("refused resume must not register a session")
+	}
+	s2, err := d2.Create(context.Background(), HermesACPOpts{Load: id, AllowClass: allow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s2.Info().Room; got != "room-a" {
+		t.Fatalf("resumed room = %q, want room-a", got)
 	}
 }

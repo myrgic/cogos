@@ -139,7 +139,9 @@ func readLedgerEvents(workspaceRoot string) ([]consolidationEvent, map[consolida
 	var events []consolidationEvent
 	summaries := make(map[consolidationGroupKey]time.Time)
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		// A log stream is its writer's own log, not a session to summarise
+		// into shared memory.
+		if !entry.IsDir() || isLedgerStreamBucket(entry.Name()) {
 			continue
 		}
 
@@ -153,7 +155,7 @@ func readLedgerEvents(workspaceRoot string) ([]consolidationEvent, map[consolida
 		}
 
 		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 1024*1024), 16*1024*1024) // raise token cap: ledger events can hold large payloads
+		scanner.Buffer(make([]byte, 0, 1024*1024), ledgerLineMaxBytes) // ledger events can hold large payloads
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			if len(line) == 0 {
@@ -367,7 +369,7 @@ func ArchivedSessions(workspaceRoot, sessionID string) (map[string]struct{}, err
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 1024*1024), 16*1024*1024) // raise token cap: ledger events can hold large payloads
+	scanner.Buffer(make([]byte, 0, 1024*1024), ledgerLineMaxBytes) // ledger events can hold large payloads
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {

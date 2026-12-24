@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/myrgic/cogos/internal/acprpc"
+	"github.com/myrgic/cogos/internal/approval"
 )
 
 // DriverHermesACP is the driver name accepted by POST /v1/managed-sessions.
@@ -54,6 +55,10 @@ var (
 	ErrTurnInFlight           = errors.New("managed session: a turn is already in flight")
 	ErrInvalidManagedSession  = errors.New("managed session: invalid request")
 	ErrPermissionNotFound     = errors.New("managed session: no such pending permission request")
+	// ErrPermissionTypedOnly: an allow (any option id) was sent to the untyped
+	// permission route. Approval is a typed approval.Response from the owner
+	// on a paired device; the route only cancels. See PermissionTypedOnlyError.
+	ErrPermissionTypedOnly = errors.New("managed session: permission answers other than cancel are typed approvals")
 	// ErrManagedSessionForbidden: the request is well-formed but the caller
 	// may not do it (today: a fork naming a room other than its parent's).
 	ErrManagedSessionForbidden = errors.New("managed session: forbidden")
@@ -77,14 +82,42 @@ type HermesACPOpts struct {
 	// Actor is the person acting, taken from the authenticated grant by the
 	// HTTP layer. json:"-" so a request body can never supply it.
 	Actor string `json:"-"`
+	// Owner and LeaseTTLSecs are the optional client lease (session-eol.md):
+	// Owner labels who holds the session ("stage:room:8a3e29"); a positive
+	// LeaseTTLSecs makes the reaper detach the session once that long passes
+	// with no renewal (POST {id}/lease or any write on the session). On a
+	// resume of a resident session they replace the held lease.
+	Owner        string `json:"owner,omitempty"`
+	LeaseTTLSecs int    `json:"lease_ttl_secs,omitempty"`
 }
 
-// roomIDPattern bounds a managed session's room name.
-const roomIDPattern = `^[a-z0-9][a-z0-9-]{0,62}$`
+// roomIDPattern bounds a managed session's room name. 64 characters at
+// most, so a kernel room id (64 lowercase hex, the Stage front turner's
+// room) fits as well as a short Stage room id.
+const roomIDPattern = `^[a-z0-9][a-z0-9-]{0,63}$`
 
 var roomIDRe = regexp.MustCompile(roomIDPattern)
 
 func validRoomID(s string) bool { return roomIDRe.MatchString(s) }
+
+// stageRoomOwnerPrefix is the owner label a Stage room's front session
+// carries ("stage:room:<room>"): stage-python creates its front sessions
+// with that owner and no room, and sessions made before kernel room ids fit
+// roomIDPattern carry it with no room too.
+const stageRoomOwnerPrefix = "stage:room:"
+
+// roomFromOwner is the room an owner label names: only the exact form
+// "stage:room:<room>" with a valid room id, else "". It is used only where
+// the same request could already name that room itself (a fresh create, or
+// a cold load of a record that has no room), so it gives a caller no room it
+// could not already declare; an explicit room always wins.
+func roomFromOwner(owner string) string {
+	r, ok := strings.CutPrefix(owner, stageRoomOwnerPrefix)
+	if !ok || !validRoomID(r) {
+		return ""
+	}
+	return r
+}
 
 // HermesACPDriverConfig tunes the driver. Zero values pick defaults.
 type HermesACPDriverConfig struct {
@@ -101,6 +134,10 @@ type HermesACPDriverConfig struct {
 	// request's. "" = no durable records: every cold resume reads as the
 	// legacy default class.
 	RecordDir string
+	// DrainDir is where drain-cancel records go (managed_session_drain.go).
+	// "" = a drain-cancelled sibling of RecordDir; "" with no RecordDir = no
+	// durable record (logged as an error when a turn is cancelled).
+	DrainDir string
 	// JournalDir is where this driver's session journals are written —
 	// <workspace>/.cog/run/sessions for the kernel's own workspace. Per driver,
 	// never a process global: two kernels in one process each keep their own
@@ -109,10 +146,27 @@ type HermesACPDriverConfig struct {
 	JournalDir string
 	// RingSize bounds each session's replay buffer.
 	RingSize int
+	// Approvals is the typed approval broker (serve_approval_native.go). When
+	// set, every session/request_permission becomes a broker hold, answered
+	// only by the owner's typed approval.Response. Nil (approval.native off):
+	// no request can be allowed; it waits until it is cancelled or
+	// PermissionTimeout passes, then resolves cancelled (a deny).
+	Approvals *approval.Broker
 	// PermissionTimeout is how long a permission request waits in the kernel
-	// for an answer before resolving as cancelled. Default 30 minutes — long
-	// enough to survive a stage restart, short enough not to wedge a turn.
+	// for an answer before resolving as cancelled. Default approval.DefaultTTL
+	// (5 minutes), the same as the broker's hold, so a hold the owner sees is
+	// one the agent still waits on. kernel.yaml approval.wait sets both.
 	PermissionTimeout time.Duration
+	// OnHeld is called once a permission request is held in Approvals, with
+	// the session's room and the hold. It may answer the hold under a
+	// standing grant (room autonomy) and returns what answered it ("" when
+	// it did not), which the ring records as "by". Nil: nothing answers
+	// automatically.
+	OnHeld func(sessionID, room string, h approval.Hold) string
+	// WaitFromHold makes a held request wait until its hold's own deadline
+	// (the broker's TTL when it was raised, which developer mode on the
+	// owner's page can change) instead of PermissionTimeout.
+	WaitFromHold bool
 	// InitTimeout bounds initialize + session/new|fork|load. Default 3 min.
 	InitTimeout time.Duration
 	// CrashWindow, MaxRestarts, RestartBackoff: ADR-093 §4 restart policy.
@@ -124,6 +178,18 @@ type HermesACPDriverConfig struct {
 	// from a successful create) is served before the class is probed again.
 	// Default 60s.
 	ProbeCacheTTL time.Duration
+
+	// IdleTimeout is ADR-093 §4's abandonment bound: Reap detaches a session
+	// with no activity for this long (managed_session_reaper.go). Default 1 h;
+	// negative = never for idleness (an expired lease still reaps).
+	IdleTimeout time.Duration
+	// ReapInterval is how often the serving loop calls Reap. Default 60 s.
+	ReapInterval time.Duration
+	// Retention is how long the per-session files of a session the driver no
+	// longer holds (its journal in JournalDir, its record in RecordDir) are
+	// kept after their last write (SweepRetention). 0 = forever (the default:
+	// the operator turns it on; nothing already on disk is removed unasked).
+	Retention time.Duration
 
 	// now is a test seam for the readiness cache clock; nil = time.Now.
 	now func() time.Time
@@ -158,7 +224,7 @@ func (c *HermesACPDriverConfig) defaults() {
 		c.RingSize = DefaultManagedEventRingSize
 	}
 	if c.PermissionTimeout <= 0 {
-		c.PermissionTimeout = 30 * time.Minute
+		c.PermissionTimeout = approval.DefaultTTL
 	}
 	if c.InitTimeout <= 0 {
 		c.InitTimeout = 3 * time.Minute
@@ -175,6 +241,12 @@ func (c *HermesACPDriverConfig) defaults() {
 	if c.ProbeCacheTTL <= 0 {
 		c.ProbeCacheTTL = 60 * time.Second
 	}
+	if c.IdleTimeout == 0 {
+		c.IdleTimeout = DefaultManagedSessionIdleTimeout
+	}
+	if c.ReapInterval <= 0 {
+		c.ReapInterval = DefaultManagedSessionReapInterval
+	}
 }
 
 // HermesACPDriver owns Hermes ACP processes and the sessions inside them.
@@ -186,9 +258,17 @@ type HermesACPDriver struct {
 	loads    map[string]*loadClaim // in-flight Create{Load: id}, one per id
 	closed   bool
 
+	// draining is set by BeginDrain before any record or cancel; drainRecorded
+	// holds the turns already recorded ("session/turn" -> record path).
+	draining      atomic.Bool
+	drainRecorded map[string]string
+
 	classProbeMu       sync.Mutex
 	classProbeCache    map[string]ManagedSessionClassStatus
 	classProbeInflight map[string]*classProbeFlight
+
+	reaps reapLog       // what the reaper detached (managed_session_reaper.go)
+	procs procTreeCache // agent process-tree stats (managed_session_procs.go)
 }
 
 // classProbeFlight is one in-flight class probe. The leader stores res before
@@ -579,6 +659,9 @@ type HermesACPSession struct {
 	proc      *hermesProcess
 	ring      *EventRing
 	permTO    time.Duration
+	approvals *approval.Broker // nil = approval.native off: nothing can allow
+	onHeld    func(sessionID, room string, h approval.Hold) string
+	waitHold  bool
 	mcp       []json.RawMessage
 
 	mu         sync.Mutex
@@ -592,19 +675,56 @@ type HermesACPSession struct {
 	turnSeq    atomic.Uint64
 	fwdPending int // forwarded prompts (Redirect) not yet answered or adopted; Prompt refuses (409) until they resolve
 	detached   bool
+
+	// End of life (managed_session_reaper.go). lastActivity is the client
+	// side of the idle clock (the ring's newest event is the agent side);
+	// a lease is held while leaseTTL > 0. reaped is the reason the reaper
+	// took the session ("" = not reaped): once set, every call refuses
+	// with ErrManagedSessionNotFound so the client resumes it.
+	lastActivity time.Time
+	owner        string
+	leaseTTL     time.Duration
+	leaseExpires time.Time
+	reaped       string
+
+	recMu sync.Mutex // orders this session's record rewrites (persistSettings)
 }
 
 type hermesTurn struct {
 	id        string
 	startedAt time.Time
+	prompt    json.RawMessage   // the ACP content blocks the turn was started with (drain record)
+	forwards  []json.RawMessage // prompts forwarded into it (Redirect) that may not have landed; guarded by HermesACPSession.mu
 }
 
 type pendingPermission struct {
 	ID        string          `json:"request_id"`
 	Params    json.RawMessage `json:"params"`
 	CreatedAt time.Time       `json:"created_at"`
-	answer    chan string
+	// HoldID and ContentHash name the broker hold (approval.native on): the
+	// owner answers it at /v1/approvals/<hold_id>. Empty when off.
+	HoldID      string `json:"hold_id,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+	answer      chan string
 }
+
+// PermissionTypedOnlyError is ResolvePermission's refusal of an allow sent to
+// the untyped route. errors.Is(err, ErrPermissionTypedOnly) holds.
+type PermissionTypedOnlyError struct {
+	RequestID string
+	HoldID    string
+}
+
+func (e *PermissionTypedOnlyError) Error() string {
+	if e.HoldID != "" {
+		return fmt.Sprintf("approval is a typed answer: the owner answers %s on a paired device at /v1/approvals/%s; "+
+			"this route only cancels (option_id \"\"); nothing was approved", e.RequestID, e.HoldID)
+	}
+	return fmt.Sprintf("approval is a typed answer from the owner's paired device, and approval.native is off, so %s "+
+		"cannot be allowed: it resolves as a deny when cancelled (option_id \"\") or when it times out; nothing was approved", e.RequestID)
+}
+
+func (e *PermissionTypedOnlyError) Is(target error) bool { return target == ErrPermissionTypedOnly }
 
 // ManagedSessionInfo is the JSON view of a session (GET routes).
 type ManagedSessionInfo struct {
@@ -625,6 +745,24 @@ type ManagedSessionInfo struct {
 	LastSeq            uint64               `json:"last_seq"`
 	TurnInFlight       string               `json:"turn_in_flight,omitempty"`
 	PendingPermissions []*pendingPermission `json:"pending_permissions"`
+
+	// End of life and cost (session-eol.md). LastActivityAt/IdleSecs are the
+	// reaper's clock; TurnRunning is true while a turn or a forwarded prompt
+	// is running. The process fields describe the agent process this session
+	// runs in (its whole tree: the agent plus its MCP servers); a fork shares
+	// its parent's process, so SharedProcess counts the sessions on it and
+	// the tree's cost is not this session's alone. They are filled by the
+	// list/get handlers (ProcessStats), and are absent when unknown.
+	LastActivityAt time.Time  `json:"last_activity_at"`
+	IdleSecs       int64      `json:"idle_secs"`
+	Owner          string     `json:"owner,omitempty"`
+	LeaseTTLSecs   int64      `json:"lease_ttl_secs,omitempty"`
+	LeaseExpiresAt *time.Time `json:"lease_expires_at,omitempty"`
+	TurnRunning    bool       `json:"turn_running"`
+	PID            int        `json:"pid,omitempty"`
+	ProcCount      int        `json:"proc_count,omitempty"`
+	RSSBytes       int64      `json:"rss_bytes,omitempty"`
+	SharedProcess  int        `json:"shared_process,omitempty"`
 }
 
 func (s *HermesACPSession) ID() string         { return s.id }
@@ -658,7 +796,12 @@ func (s *HermesACPSession) setState(st ManagedSessionState, err error) {
 		data["error"] = err.Error()
 	}
 	s.ring.Append(MSEventState, data)
-	if st == StateCrashed || st == StateDetached {
+	// A parked permission belongs to the agent process that asked. It is
+	// cancelled (and its approval hold ended) whenever that process is gone:
+	// a crash (terminal), a detach, and a restart (Starting with the exit
+	// error), where the reloaded session never re-sends the request, so an
+	// owner answer to the old hold would reach nobody.
+	if st == StateCrashed || st == StateDetached || (st == StateStarting && err != nil) {
 		s.cancelAllPermissions("session " + st.String())
 	}
 }
@@ -681,12 +824,119 @@ func (s *HermesACPSession) Info() ManagedSessionInfo {
 	for _, p := range s.perms {
 		info.PendingPermissions = append(info.PendingPermissions, p)
 	}
+	now := time.Now()
+	last := s.lastActivityLocked()
+	info.LastActivityAt = last.UTC()
+	if idle := now.Sub(last); idle > 0 {
+		info.IdleSecs = int64(idle / time.Second)
+	}
+	info.Owner = s.owner
+	if s.leaseTTL > 0 {
+		info.LeaseTTLSecs = int64(s.leaseTTL / time.Second)
+		exp := s.leaseExpires.UTC()
+		info.LeaseExpiresAt = &exp
+	}
+	info.TurnRunning = s.turn != nil || s.fwdPending > 0
 	return info
+}
+
+// lastActivityLocked is the session's idle clock: the later of the last client
+// activity and the newest event on its ring (agent output, a permission ask, a
+// turn's start or end). Caller holds s.mu; the ring's own lock nests inside it,
+// the order Info already uses.
+func (s *HermesACPSession) lastActivityLocked() time.Time {
+	last := s.lastActivity
+	if s.ring != nil {
+		if at := s.ring.LastEventAt(); at.After(last) {
+			last = at
+		}
+	}
+	if last.IsZero() {
+		last = s.createdAt
+	}
+	return last
+}
+
+// touch records client activity that is not a write: a new event subscription
+// (attach/follow). It resets the idle clock and leaves a lease alone.
+func (s *HermesACPSession) touch() {
+	now := time.Now()
+	s.mu.Lock()
+	s.lastActivity = now
+	s.mu.Unlock()
+}
+
+// noteActivity records a client write on the session (prompt, cancel, mode,
+// model, permission answer, resume): it resets the idle clock and renews a
+// held lease.
+func (s *HermesACPSession) noteActivity() {
+	now := time.Now()
+	s.mu.Lock()
+	s.lastActivity = now
+	if s.leaseTTL > 0 {
+		s.leaseExpires = now.Add(s.leaseTTL)
+	}
+	s.mu.Unlock()
+}
+
+// setLease sets the session's owner (when given) and lease. ttl > 0 holds a
+// lease of that length from now; ttl == 0 renews a held lease at its own
+// length (a no-op without one); clear drops the lease. It is not activity:
+// an owner that renews its leases must not keep an idle session warm.
+func (s *HermesACPSession) setLease(owner string, ttl time.Duration, clear bool) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if owner != "" {
+		s.owner = owner
+	}
+	switch {
+	case clear:
+		s.leaseTTL, s.leaseExpires = 0, time.Time{}
+	case ttl > 0:
+		s.leaseTTL, s.leaseExpires = ttl, now.Add(ttl)
+	case s.leaseTTL > 0:
+		s.leaseExpires = now.Add(s.leaseTTL)
+	}
+}
+
+// RenewLease is POST /v1/managed-sessions/{id}/lease: renew (or set, or clear)
+// the session's lease. A session the reaper already took is not found.
+//
+// active is the owner reporting that the session is in use even though no
+// call reaches it: work running inside the agent process after the turn ended
+// (a Hermes background delegation). It counts as activity, so it resets the
+// idle clock; a plain renewal does not. An owner sends it only while it can
+// name that work.
+func (s *HermesACPSession) RenewLease(owner string, ttl time.Duration, clear, active bool) error {
+	if ttl < 0 {
+		return fmt.Errorf("%w: ttl_secs must not be negative", ErrInvalidManagedSession)
+	}
+	s.mu.Lock()
+	reaped := s.reaped
+	s.mu.Unlock()
+	if reaped != "" {
+		return fmt.Errorf("%w: session %s was detached (%s); resume it", ErrManagedSessionNotFound, s.id, reaped)
+	}
+	s.setLease(owner, ttl, clear)
+	if active {
+		s.noteActivity()
+	}
+	return nil
 }
 
 func (s *HermesACPSession) live() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.liveLocked()
+}
+
+// liveLocked is live() with s.mu held. A session the reaper took reads as
+// gone, not as a conflict: the client's answer to a 404 is to resume it.
+func (s *HermesACPSession) liveLocked() error {
+	if s.reaped != "" {
+		return fmt.Errorf("%w: session %s was detached (%s); resume it", ErrManagedSessionNotFound, s.id, s.reaped)
+	}
 	if s.state != StateLive {
 		return fmt.Errorf("%w: session %s is %s", ErrSessionNotLive, s.id, s.state)
 	}
@@ -706,10 +956,9 @@ func (s *HermesACPSession) Prompt(content json.RawMessage) (string, error) {
 		blocks, _ = json.Marshal([]map[string]any{{"type": "text", "text": text}})
 	}
 	s.mu.Lock()
-	if s.state != StateLive { // re-check under the lock that registers the turn: it may have changed since live()
-		st := s.state
+	if err := s.liveLocked(); err != nil { // re-check under the lock that registers the turn: it may have changed since live()
 		s.mu.Unlock()
-		return "", fmt.Errorf("%w: session %s is %s", ErrSessionNotLive, s.id, st)
+		return "", err
 	}
 	// A forward not yet answered may still turn out to be a turn of its own (see Redirect): starting one now
 	// would run two on the session and leave the forward untracked.
@@ -717,8 +966,21 @@ func (s *HermesACPSession) Prompt(content json.RawMessage) (string, error) {
 		s.mu.Unlock()
 		return "", ErrTurnInFlight
 	}
-	turn := &hermesTurn{id: "t" + strconv.FormatUint(s.turnSeq.Add(1), 10), startedAt: time.Now()}
+	// Checked under the lock that registers the turn: BeginDrain sets the flag
+	// first and then snapshots every session under this same lock, so a turn
+	// that registers here is either refused or seen by the drain record.
+	if s.proc.d.draining.Load() {
+		s.mu.Unlock()
+		return "", ErrDraining
+	}
+	turn := &hermesTurn{id: "t" + strconv.FormatUint(s.turnSeq.Add(1), 10), startedAt: time.Now(), prompt: blocks}
 	s.turn = turn
+	// Registered under the same lock the reaper decides under (reapVerdict):
+	// a session with a turn is never reaped, and one already reaped refused above.
+	s.lastActivity = turn.startedAt
+	if s.leaseTTL > 0 {
+		s.leaseExpires = turn.startedAt.Add(s.leaseTTL)
+	}
 	s.mu.Unlock()
 
 	s.ring.Append(MSEventTurnStart, map[string]any{"turn_id": turn.id, "prompt": blocks})
@@ -820,10 +1082,9 @@ func (s *HermesACPSession) Redirect(content json.RawMessage) (string, error) {
 		blocks, _ = json.Marshal([]map[string]any{{"type": "text", "text": text}})
 	}
 	s.mu.Lock()
-	if s.state != StateLive {
-		st := s.state
+	if err := s.liveLocked(); err != nil {
 		s.mu.Unlock()
-		return "", fmt.Errorf("%w: session %s is %s", ErrSessionNotLive, s.id, st)
+		return "", err
 	}
 	turn := s.turn
 	if turn == nil {
@@ -838,7 +1099,16 @@ func (s *HermesACPSession) Redirect(content json.RawMessage) (string, error) {
 		s.mu.Unlock()
 		return "", ErrTurnInFlight
 	}
+	if s.proc.d.draining.Load() {
+		s.mu.Unlock()
+		return "", ErrDraining
+	}
 	s.fwdPending++ // released below, in the same critical section that adopts or resolves the forward
+	turn.forwards = append(turn.forwards, blocks)
+	s.lastActivity = time.Now()
+	if s.leaseTTL > 0 {
+		s.leaseExpires = s.lastActivity.Add(s.leaseTTL)
+	}
 	s.mu.Unlock()
 	fid := "f" + strconv.FormatUint(s.turnSeq.Add(1), 10)
 	conn := s.proc.currentConn()
@@ -867,12 +1137,17 @@ func (s *HermesACPSession) Redirect(content json.RawMessage) (string, error) {
 			// is somehow still running; then the call is just slow, and we keep waiting for it.
 			s.mu.Lock()
 			if s.turn == nil {
-				adopted = &hermesTurn{id: fid, startedAt: time.Now()}
+				adopted = &hermesTurn{id: fid, startedAt: time.Now(), prompt: blocks}
 				s.turn = adopted
 			}
 			s.mu.Unlock()
 			if adopted != nil {
 				s.ring.Append(MSEventTurnStart, map[string]any{"turn_id": adopted.id, "prompt": blocks})
+				// A forward adopted as a turn while the kernel drains is a turn the
+				// drain snapshot never saw: record it before Close cancels it.
+				if s.proc.d.draining.Load() {
+					s.proc.d.recordDrainCancel(s, time.Now().Add(drainBudget))
+				}
 			}
 			o = <-done
 		}
@@ -916,21 +1191,73 @@ func (s *HermesACPSession) Cancel() error {
 	if err := s.live(); err != nil {
 		return err
 	}
+	s.noteActivity()
 	s.cancelAllPermissions("turn cancelled")
-	return s.proc.currentConn().Notify("session/cancel", map[string]any{"sessionId": s.id})
+	conn, sent := s.proc.currentConn(), make(chan error, 1)
+	go func() { sent <- conn.Notify("session/cancel", map[string]any{"sessionId": s.id}) }()
+	select {
+	case err := <-sent:
+		return err
+	case <-time.After(cancelWriteWait):
+		return errAgentNotReading
+	}
 }
 
-// SetMode calls session/set_mode (Hermes: default | accept_edits | dont_ask).
+// cancelWriteWait bounds the write of a session/cancel. An agent that stopped
+// reading leaves the write waiting behind its full pipe, and whoever stops the
+// turn has to get as far as stopping the process, which also ends that write.
+const cancelWriteWait = time.Second
+
+var errAgentNotReading = errors.New("managed session: the agent is not reading its input")
+
+// permissionKeepingModes are the session modes known to keep every guarded
+// action behind session/request_permission. Hermes offers default |
+// accept_edits | dont_ask: accept_edits applies file edits without asking and
+// dont_ask asks nothing, so either would take an action around the typed
+// approval. "plan" (no actions at all) is allowed for agents that offer it.
+// Anything not listed is refused, so a new or renamed bypass mode
+// (bypassPermissions, yolo, auto-approve, ...) fails closed.
+var permissionKeepingModes = map[string]bool{"default": true, "plan": true}
+
+// ErrModeBypassesApproval: the mode would let the agent act without asking.
+var ErrModeBypassesApproval = errors.New("managed session: mode would bypass permission requests")
+
+// ModeRefusedError is SetMode's refusal of a mode outside
+// permissionKeepingModes. errors.Is(err, ErrModeBypassesApproval) holds.
+type ModeRefusedError struct{ Mode string }
+
+func (e *ModeRefusedError) Error() string {
+	return fmt.Sprintf("mode %q is refused: only modes that keep every action behind a permission request "+
+		"(default, plan) may be set; approval is a typed answer from the owner, and a mode may not skip it", e.Mode)
+}
+
+func (e *ModeRefusedError) Is(target error) bool { return target == ErrModeBypassesApproval }
+
+func checkPermissionMode(modeID string) error {
+	if permissionKeepingModes[modeID] {
+		return nil
+	}
+	return &ModeRefusedError{Mode: modeID}
+}
+
+// SetMode calls session/set_mode with a mode from permissionKeepingModes;
+// any other mode is refused (typed, logged) before it reaches the agent.
 func (s *HermesACPSession) SetMode(ctx context.Context, modeID string) error {
+	if err := checkPermissionMode(modeID); err != nil {
+		log.Printf("managed session %s: set_mode refused: %v", s.id, err)
+		return err
+	}
 	if err := s.live(); err != nil {
 		return err
 	}
+	s.noteActivity()
 	if err := s.proc.currentConn().Call(ctx, "session/set_mode", map[string]any{"sessionId": s.id, "modeId": modeID}, nil); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.mode = modeID
 	s.mu.Unlock()
+	s.proc.d.persistSettings(s)
 	return nil
 }
 
@@ -943,12 +1270,14 @@ func (s *HermesACPSession) SetModel(ctx context.Context, modelID string) error {
 	if err := s.live(); err != nil {
 		return err
 	}
+	s.noteActivity()
 	if err := callSetModel(ctx, s.proc.currentConn(), s.id, modelID); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.model = modelID
 	s.mu.Unlock()
+	s.proc.d.persistSettings(s)
 	return nil
 }
 
@@ -981,6 +1310,16 @@ func (s *HermesACPSession) reapplySettings(ctx context.Context, conn *acprpc.Con
 		}
 	}
 	if mode != "" {
+		if err := checkPermissionMode(mode); err != nil {
+			// A mode recorded before the allowlist (or edited on disk) is not
+			// put back: the agent restarts in its default mode.
+			log.Printf("managed session %s: restart: recorded mode not re-applied: %v", s.id, err)
+			s.ring.Append(MSEventState, map[string]any{"state": s.State().String(), "error": "restart: re-apply mode: " + err.Error()})
+			s.mu.Lock()
+			s.mode = ""
+			s.mu.Unlock()
+			return
+		}
 		if err := conn.Call(ctx, "session/set_mode", map[string]any{"sessionId": s.id, "modeId": mode}, nil); err != nil {
 			s.ring.Append(MSEventState, map[string]any{"state": s.State().String(), "error": "restart: re-apply mode: " + err.Error()})
 		}
@@ -989,6 +1328,11 @@ func (s *HermesACPSession) reapplySettings(ctx context.Context, conn *acprpc.Con
 
 // parkPermission records a request, emits it, and blocks until answered,
 // cancelled or timed out. Returns the chosen option id ("" = cancelled).
+//
+// With an approval broker (approval.native on) the request is also a broker
+// hold, and the only answer that can select an option is the owner's typed
+// approval.Response on that hold. Without one, nothing can select an option:
+// the request resolves cancelled when cancelled or at the timeout.
 func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 	pp := &pendingPermission{
 		ID:        "perm-" + strconv.FormatUint(s.permSeq.Add(1), 10),
@@ -996,26 +1340,104 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 		CreatedAt: time.Now().UTC(),
 		answer:    make(chan string, 1),
 	}
+	broker := s.approvals
+	var held approval.Hold
+	if broker != nil {
+		h, err := broker.Raise(params)
+		if err != nil {
+			// A request the broker cannot hold (no options, duplicate ids, not
+			// JSON) cannot be answered by anyone: deny it now.
+			log.Printf("managed session %s: permission request not held, denied: %v", s.id, err)
+			s.ring.Append(MSEventPermissionRequest, map[string]any{"request_id": pp.ID, "params": params})
+			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "unholdable"})
+			return ""
+		}
+		pp.HoldID, pp.ContentHash = string(h.ID), h.ContentHash
+		held = h
+	}
 	s.mu.Lock()
 	if s.perms == nil {
 		s.perms = map[string]*pendingPermission{}
 	}
 	s.perms[pp.ID] = pp
 	s.mu.Unlock()
-	s.ring.Append(MSEventPermissionRequest, map[string]any{"request_id": pp.ID, "params": params})
+	ev := map[string]any{"request_id": pp.ID, "params": params}
+	if pp.HoldID != "" {
+		ev["hold_id"], ev["content_hash"], ev["answer_at"] = pp.HoldID, pp.ContentHash, "/v1/approvals/"+pp.HoldID
+	}
+	s.ring.Append(MSEventPermissionRequest, ev)
 
-	timer := time.NewTimer(s.permTO)
+	var typed chan acpOutcome
+	if broker != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		typed = make(chan acpOutcome, 1)
+		go func() {
+			r := broker.Await(ctx, approval.HoldID(pp.HoldID))
+			if r.Outcome.Selected != nil {
+				typed <- acpOutcome{option: string(r.Outcome.Selected.OptionId)}
+				return
+			}
+			typed <- acpOutcome{}
+		}()
+	}
+	// The wait is the driver's, or with WaitFromHold the hold's own
+	// deadline (the broker's TTL when it was raised).
+	wait := s.permTO
+	if broker != nil && s.waitHold && !held.ExpiresAt.IsZero() {
+		wait = time.Until(held.ExpiresAt)
+	}
+	// A standing grant (room autonomy) may answer it now; the broker records
+	// that answer as such, and the select below releases it as usual.
+	answeredBy := "owner"
+	if broker != nil && s.onHeld != nil {
+		if by := s.onHeld(s.id, s.room, held); by != "" {
+			answeredBy = by
+		}
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
-	case opt := <-pp.answer:
+	case opt := <-pp.answer: // cancelled (ResolvePermission "", cancelAllPermissions)
+		if broker != nil {
+			broker.Cancel(approval.HoldID(pp.HoldID))
+			// An owner answer accepted in the same instant lost the race: the
+			// agent is told cancelled, and the record says so.
+			broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request was cancelled before the answer reached the agent")
+		}
 		return opt
+	case o := <-typed:
+		if s.takePermission(pp.ID) == nil {
+			// Cancelled at the same moment: the cancel path already answered
+			// the ring, and the agent is told cancelled.
+			if o.option != "" {
+				broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request was cancelled before the answer reached the agent")
+			}
+			return ""
+		}
+		if o.option == "" {
+			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "timeout", "hold_id": pp.HoldID})
+			return ""
+		}
+		s.noteActivity()
+		s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "selected", "option_id": o.option,
+			"by": answeredBy, "hold_id": pp.HoldID})
+		return o.option
 	case <-timer.C:
+		if broker != nil {
+			broker.Expire(approval.HoldID(pp.HoldID))
+			broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request timed out before the answer reached the agent")
+		}
 		if s.takePermission(pp.ID) != nil {
 			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "timeout"})
 		}
 		return ""
 	}
 }
+
+// acpOutcome is a broker hold's result as the driver needs it: the selected
+// option id, or "" for cancelled.
+type acpOutcome struct{ option string }
 
 func (s *HermesACPSession) takePermission(id string) *pendingPermission {
 	s.mu.Lock()
@@ -1025,12 +1447,29 @@ func (s *HermesACPSession) takePermission(id string) *pendingPermission {
 	return pp
 }
 
-// ResolvePermission answers a parked request. optionID "" means cancelled.
+// ResolvePermission answers a parked request through the untyped route. Only
+// a cancel (optionID "") is accepted: it resolves the request as cancelled, a
+// deny, and ends its broker hold. Any option id is an allow (or a choice the
+// agent would act on) and is refused with *PermissionTypedOnlyError, which
+// names the hold the owner answers at /v1/approvals/<id>; the request stays
+// parked.
 func (s *HermesACPSession) ResolvePermission(requestID, optionID string) error {
-	pp := s.takePermission(requestID)
+	s.mu.Lock()
+	pp := s.perms[requestID]
+	s.mu.Unlock()
 	if pp == nil {
 		return ErrPermissionNotFound
 	}
+	if optionID != "" {
+		err := &PermissionTypedOnlyError{RequestID: requestID, HoldID: pp.HoldID}
+		log.Printf("managed session %s: untyped permission answer refused (option %q): %v", s.id, optionID, err)
+		return err
+	}
+	pp = s.takePermission(requestID)
+	if pp == nil {
+		return ErrPermissionNotFound
+	}
+	s.noteActivity()
 	outcome := "selected"
 	if optionID == "" {
 		outcome = "cancelled"
@@ -1065,10 +1504,17 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 	if opts.Room != "" && !validRoomID(opts.Room) {
 		return nil, fmt.Errorf("%w: room must match %s", ErrInvalidManagedSession, roomIDPattern)
 	}
+	if opts.LeaseTTLSecs < 0 {
+		return nil, fmt.Errorf("%w: lease_ttl_secs must not be negative", ErrInvalidManagedSession)
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
 		return nil, errors.New("hermes-acp: driver closed")
+	}
+	if d.draining.Load() {
+		d.mu.Unlock()
+		return nil, ErrDraining
 	}
 	var parent *HermesACPSession
 	if opts.ForkOf != "" {
@@ -1080,8 +1526,14 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 	}
 	if opts.Load == "" {
 		d.mu.Unlock()
-		return d.create(ctx, opts, parent)
+		if parent == nil && opts.Room == "" {
+			opts.Room = roomFromOwner(opts.Owner)
+		}
+		return d.create(ctx, opts, parent, nil)
 	}
+	// resume is the durable record of a cold load (the id is not resident):
+	// its recorded mode and model are put back once the load succeeds.
+	var resume *managedSessionRecord
 	// Decided under d.mu so two resumes of one id cannot both start a
 	// process. Live: return it. Starting: the driver's own crash-restart is
 	// in flight; return it too (the caller sees state=starting and tails
@@ -1096,6 +1548,12 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			// request that names a class other than the session's own.
 			if opts.Class != "" && opts.Class != existing.class {
 				return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
+			}
+			// An attach is a client using the session: it resets the idle
+			// clock, renews a held lease, and may set (or move) the lease.
+			existing.noteActivity()
+			if opts.Owner != "" || opts.LeaseTTLSecs > 0 {
+				existing.setLease(opts.Owner, time.Duration(opts.LeaseTTLSecs)*time.Second, false)
 			}
 			return existing, nil
 		}
@@ -1112,6 +1570,20 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
 		}
 		opts.Class = existing.class
+		if opts.Room != "" && opts.Room != existing.room {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: a resume cannot change a session's room", ErrManagedSessionForbidden)
+		}
+		opts.Room = existing.room
+		// Same resume shape as a cold load, from the registered session.
+		rec := existing.sessionRecord()
+		if opts.Class == "" && opts.Profile == "" {
+			opts.Profile = rec.Profile
+		}
+		if opts.Cwd == "" {
+			opts.Cwd = rec.Cwd
+		}
+		resume = &rec
 	}
 	if d.sessions[opts.Load] == nil && d.loads[opts.Load] == nil {
 		// Cold load: the id is not resident (kernel restart). The recorded
@@ -1134,6 +1606,28 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
 		}
 		opts.Class = rec.Class
+		if rec.Room != "" {
+			if opts.Room != "" && opts.Room != rec.Room {
+				d.mu.Unlock()
+				return nil, fmt.Errorf("%w: a resume cannot change a session's room", ErrManagedSessionForbidden)
+			}
+			opts.Room = rec.Room
+		} else if opts.Room == "" {
+			// A record with no room accepts the request's room, so the
+			// owner label may name it the same way.
+			opts.Room = roomFromOwner(opts.Owner)
+		}
+		// The recorded creation shape fills what the request left out: a
+		// default-class session comes back under the profile it was created
+		// with (a class owns its profile, so a classed one never takes it
+		// from here), in its cwd.
+		if opts.Class == "" && opts.Profile == "" {
+			opts.Profile = rec.Profile
+		}
+		if opts.Cwd == "" {
+			opts.Cwd = rec.Cwd
+		}
+		resume = &rec
 	}
 	if claim := d.loads[opts.Load]; claim != nil { // a load of this id is in flight: share it
 		d.mu.Unlock()
@@ -1157,7 +1651,7 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 	d.loads[opts.Load] = claim
 	d.mu.Unlock()
 
-	claim.sess, claim.err = d.create(ctx, opts, parent)
+	claim.sess, claim.err = d.create(ctx, opts, parent, resume)
 
 	d.mu.Lock()
 	delete(d.loads, opts.Load)
@@ -1174,8 +1668,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 }
 
 // create does the spawning for Create; callers have already resolved the
-// fork parent and (for loads) claimed the id.
-func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent *HermesACPSession) (*HermesACPSession, error) {
+// fork parent and (for loads) claimed the id. resume, for a load, is the
+// session's recorded shape: its mode and model are put back after the load.
+func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent *HermesACPSession, resume *managedSessionRecord) (*HermesACPSession, error) {
 	mcp := opts.McpServers
 	if mcp == nil {
 		mcp = []json.RawMessage{}
@@ -1281,8 +1776,12 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 	// session/update notifications, which must land in the ring.
 	sess := &HermesACPSession{
 		profile: opts.Profile, cwd: opts.Cwd, forkOf: opts.ForkOf, room: opts.Room, class: opts.Class, receipt: receipt, actor: opts.Actor, createdAt: time.Now().UTC(),
-		proc: proc, permTO: d.cfg.PermissionTimeout, mcp: opts.McpServers, state: StateStarting,
+		proc: proc, permTO: d.cfg.PermissionTimeout, approvals: d.cfg.Approvals, onHeld: d.cfg.OnHeld, waitHold: d.cfg.WaitFromHold, mcp: opts.McpServers, state: StateStarting,
 		perms: map[string]*pendingPermission{},
+	}
+	sess.lastActivity = sess.createdAt
+	if opts.Owner != "" || opts.LeaseTTLSecs > 0 {
+		sess.setLease(opts.Owner, time.Duration(opts.LeaseTTLSecs)*time.Second, false)
 	}
 	switch {
 	case parent != nil:
@@ -1300,13 +1799,37 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		if hook := d.cfg.afterRingCreate; hook != nil {
 			hook(sess.ring)
 		}
-		if j := newSessionJournalForSession(sess, d.cfg.JournalDir); j != nil {
+		// session/load replays the whole conversation as session/update
+		// events. A session the kernel has never journaled gets that replay
+		// as the start of its record; one it already has (the usual case once
+		// idle sessions are reaped and resumed, session-eol.md) would get a
+		// full copy of its history appended on every resume, so its journal
+		// attaches after the load and records only what happens from here.
+		j := newSessionJournalForSession(sess, d.cfg.JournalDir)
+		if j != nil && !j.HasRecord() {
 			sess.ring.SetJournal(j)
+			j = nil
 		}
 		proc.mu.Lock()
 		proc.sessions[sid] = sess
 		proc.mu.Unlock()
 		err = proc.currentConn().Call(cctx, "session/load", map[string]any{"sessionId": sid, "cwd": opts.Cwd, "mcpServers": mcp}, nil)
+		if j != nil {
+			if err == nil {
+				sess.ring.SetJournal(j)
+			} else {
+				j.Close()
+			}
+		}
+		if err == nil && resume != nil && (resume.Mode != "" || resume.Model != "") {
+			// session/load rebuilds the session on the agent's defaults: put
+			// back the mode and model it had when it was reaped (or crashed),
+			// before anyone can prompt it. Best effort, like a crash-restart.
+			sess.mu.Lock()
+			sess.mode, sess.model = resume.Mode, resume.Model
+			sess.mu.Unlock()
+			sess.reapplySettings(cctx, proc.currentConn())
+		}
 	default:
 		var r struct {
 			SessionID string `json:"sessionId"`
@@ -1356,7 +1879,7 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		return nil, fmt.Errorf("hermes-acp: create session: agent process exited during session setup")
 	}
 
-	if err := d.saveRecord(managedSessionRecord{SessionID: sid, Class: sess.class, CreatedAt: sess.createdAt}); err != nil && sess.class != "" {
+	if err := d.saveRecord(sess.sessionRecord()); err != nil && sess.class != "" {
 		d.detach(sess)
 		return nil, fmt.Errorf("hermes-acp: persist session class: %w", err)
 	}
@@ -1426,6 +1949,38 @@ func (d *HermesACPDriver) DeleteAuthorized(id string, allow func(class string) b
 	return d.Delete(id)
 }
 
+// DetachAuthorized is ADR-093 §2's Detach for a client (POST {id}/detach):
+// the session's process is let go (stopped once no session runs in it) and
+// the session stays resumable, its durable record kept, unlike Delete. A
+// client that holds a session it is not using right now (an idle room front)
+// detaches it this way; the next resume reloads the conversation with its
+// recorded profile, mode and model. Idempotent: an unknown id is not an error.
+func (d *HermesACPDriver) DetachAuthorized(id string, allow func(class string) bool) error {
+	sess := d.Get(id)
+	if sess == nil {
+		return nil
+	}
+	if allow != nil && !allow(sess.class) {
+		return fmt.Errorf("%w: caller may not detach this session", ErrManagedSessionForbidden)
+	}
+	const why = "detached by client"
+	sess.mu.Lock()
+	if sess.reaped == "" {
+		sess.reaped = why // every later call on it is "not found: resume it"
+	}
+	sess.mu.Unlock()
+	d.mu.Lock()
+	if d.sessions[id] == sess {
+		delete(d.sessions, id)
+	}
+	if claim := d.loads[id]; claim != nil {
+		claim.cancelled = true
+	}
+	d.mu.Unlock()
+	d.detachWith(sess, errors.New(why+"; resume to continue"))
+	return nil
+}
+
 // drop unregisters and detaches a session but keeps its durable record (Close
 // at kernel shutdown must not forget which class a session belongs to).
 func (d *HermesACPDriver) drop(id string) error {
@@ -1445,9 +2000,13 @@ func (d *HermesACPDriver) drop(id string) error {
 
 // detach ends a session that is no longer in (or never made it into) the
 // registry: cancels its turn, leaves its process, and closes its ring.
-func (d *HermesACPDriver) detach(s *HermesACPSession) {
+func (d *HermesACPDriver) detach(s *HermesACPSession) { d.detachWith(s, nil) }
+
+// detachWith is detach with a reason on the final detached state event (the
+// reaper says why it let the session go; nil for a client's DELETE).
+func (d *HermesACPDriver) detachWith(s *HermesACPSession, why error) {
 	if s.State() == StateLive {
-		_ = s.Cancel()
+		_ = s.Cancel() // a reaped session refuses (nothing runs in it to cancel)
 	}
 	p := s.proc
 	p.mu.Lock()
@@ -1456,7 +2015,7 @@ func (d *HermesACPDriver) detach(s *HermesACPSession) {
 	}
 	empty := len(p.sessions) == 0
 	p.mu.Unlock()
-	s.setState(StateDetached, nil)
+	s.setState(StateDetached, why)
 	if empty {
 		p.stop()
 	}
@@ -1688,16 +2247,33 @@ func (d *HermesACPDriver) TurnsInFlight() int {
 	return n
 }
 
-// Close detaches every session and stops every process.
+// Close detaches every session and stops every process, a few at a time:
+// each stop waits up to 3 s for its process to exit, and a kernel holding
+// dozens of sessions (62 on one busy node, 2026-10-24) must not take minutes to
+// shut down.
 func (d *HermesACPDriver) Close() {
+	d.draining.Store(true)
 	d.mu.Lock()
 	d.closed = true
 	ids := make([]string, 0, len(d.sessions))
-	for id := range d.sessions {
+	all := make([]*HermesACPSession, 0, len(d.sessions))
+	for id, s := range d.sessions {
 		ids = append(ids, id)
+		all = append(all, s)
 	}
 	d.mu.Unlock()
+	// Record before cancelling (managed_session_drain.go): a no-op for turns
+	// BeginDrain already recorded, the record for the rest.
+	d.recordDrainCancels(all)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, reapConcurrency)
 	for _, id := range ids {
-		_ = d.drop(id)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(id string) {
+			defer func() { <-sem; wg.Done() }()
+			_ = d.drop(id)
+		}(id)
 	}
+	wg.Wait()
 }

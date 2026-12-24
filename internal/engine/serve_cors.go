@@ -16,22 +16,35 @@
 //   - Short-circuits OPTIONS preflight with 204 No Content + the required
 //     Access-Control-* headers.
 //   - On every response, sets Access-Control-Allow-Origin based on the
-//     request Origin header (echo for loopback origins, otherwise "*").
+//     request Origin header (echo for trusted origins, otherwise "*" or
+//     nothing depending on the route's tier).
 //   - Declares a permissive method/header set sufficient for the mod3
 //     dashboard, MCP /mcp endpoint, and anything else currently calling
 //     the kernel. Include Mcp-Session-Id because the MCP streamable-HTTP
 //     transport relies on it.
 //
-// Policy choice — echo-for-loopback with star fallback:
+// Policy choice — echo only trusted origins:
 //
-// The kernel binds 127.0.0.1:6931 by default (loopback-only), so
-// Allow-Origin: * is not a security boundary — any local process can hit
-// the socket regardless. But echoing the Origin header when it matches
-// a loopback scheme (http://localhost:* or http://127.0.0.1:*) is friendly
-// to credentialed requests (if Allow-Origin is "*" the browser refuses to
-// send cookies). Future auth layers may want that, so we do the echo now.
-// For non-loopback origins we fall back to "*" so the middleware stays
-// compatible with pod / Tailnet deployments when cfg.BindAddr widens.
+// An echoed Origin with Access-Control-Allow-Credentials: true lets that page
+// read the response with the browser's credentials attached, so only trusted
+// origins get it: the kernel's own origin (the Origin's host and port match the
+// request's Host, with the loopback spellings treated as one host), every
+// origin listed under cors_origins in kernel.yaml, and the origin of mod3_url
+// (the mod3 dashboard, this middleware's first consumer). Rules and parsing
+// live in serve_host_allow.go (originTrust).
+//
+// This used to echo ANY http(s)://localhost:PORT or 127.0.0.1:PORT origin with
+// credentials, on every route. "Another port on localhost" is not a trust
+// boundary — any local dev server, any browser extension page served there,
+// any tool that opens a port — so that rule handed every such page read access
+// to the content tier below. Untrusted origins, loopback or not, now get "*"
+// without credentials on permissive routes and nothing on content routes.
+//
+// The Host header itself is checked one layer further out, before this
+// middleware runs: hostAllowMiddleware (serve_host_allow.go) answers 421 to a
+// request whose Host is not an IP literal, localhost or an allowed_hosts name,
+// which is what stops a DNS-rebinding page from making SAME-origin requests
+// that never involve CORS at all.
 //
 // Request whose Origin header is missing (same-origin fetches, curl, the
 // MCP CLI, etc.) are untouched — the middleware only adds headers when an
@@ -103,11 +116,12 @@
 // Tiered routes do NOT get the /v1/debug treatment of dropping CORS entirely,
 // because they have legitimate CROSS-origin browser consumers on other
 // loopback ports (the mod3 dashboard on :7860, the constellation surfaces).
-// Dropping every Access-Control-* header would break them. What goes is only
-// the "*" widening for non-loopback origins: corsLoopbackOnly echoes a
-// loopback Origin exactly as before, and emits no Access-Control-Allow-Origin
-// at all for anything else, so a remote page's fetch() still reaches the
-// handler but the browser refuses to hand it the body. Same-origin clients
+// Dropping every Access-Control-* header would break them. What goes is the
+// "*" widening: corsLoopbackOnly echoes a TRUSTED Origin (see "Policy choice"
+// above; a cross-origin consumer on another port is trusted by listing it in
+// cors_origins) and emits no Access-Control-Allow-Origin at all for anything
+// else, so an untrusted page's fetch() still reaches the handler but the
+// browser refuses to hand it the body. Same-origin clients
 // (no Origin header) and non-browser clients (curl, the MCP CLI) are
 // unaffected in either direction.
 //
@@ -178,7 +192,7 @@
 // s.route()-registered paths appear there. Classes:
 //
 //	NONE  — corsNone: middleware fully bypassed, no Access-Control-* ever
-//	LOOP  — corsLoopbackOnly: loopback Origin echoed, no header otherwise.
+//	LOOP  — corsLoopbackOnly: trusted Origin echoed, no header otherwise.
 //	        Blocks the cross-origin READ only; a mutating POST under one of
 //	        these prefixes still executes (see the section above)
 //	TELEM — corsPermissive, documented: telemetry/log/attention-score
@@ -218,6 +232,9 @@
 //	                              (local_agent_harness.go), full build output
 //	                              (providers/site); err strings are unvetted
 //	LOOP  /v1/ledger              hash-chained cross-session history (round 4)
+//	LOOP  /v1/managed-sessions/*  agent sessions: prompts, agent text and
+//	                              pending permission content. Grant-gated too;
+//	                              this holds when the gate is off
 //	LOOP  /v1/messages            Anthropic-compat twin of /v1/chat
 //	LOOP  /v1/peer-awareness      packet rendered from channel activity
 //	LOOP  /v1/proprioceptive      raw JSONL rows: logRejectedToolCall
@@ -231,26 +248,43 @@
 //	                              moment it is wired — this placement
 //	                              anticipates that; do not treat today's
 //	                              payload as the ceiling
+//	LOOP  /v1/assets              every digest in the blob store, with content
+//	                              types and refs (same exposure as
+//	                              /v1/blocks/manifest)
 //	LOOP  /v1/sessions/*          {id}[/context] embeds SessionBlock.Content
 //	                              (raw context-block text); presence rides
 //	LOOP  /v1/skills/*            exec returns skill output; list rides
+//	LOOP  /v1/stage/*             import/*: an import attempt's report (Stage
+//	                              room ids, per-room refusals; stageimportop,
+//	                              an extension route); keys/*: share-link
+//	                              keys (mint/list/resolve carry key material)
+//	LOOP  /v1/rooms/*             room entries: conversation text, boards,
+//	                              archives
+//	LOOP  /v1/runs/*              run records and their event stream
+//	LOOP  /v1/pairing/*           pairing requests and their codes
+//	LOOP  /ui/*, /v1/ui/*         ui artifacts, including local-only ones and
+//	                              (for local callers) their filesystem paths
 //	LOOP  /v1/tool-calls          args+outputs across all ledgers (round 4)
 //	LOOP  /v1/traces              source defaults to "all" (traces_query.go),
 //	                              which includes the proprioceptive source;
 //	                              TraceResult.Line is the same raw passthrough
+//	LOOP  /v1/uri/resolve         cog:conversations/... returns transcript
+//	                              turns (other cog: URIs: path + exists)
+//	LOOP  /v1/constellation/*, /v1/hud/state, /v1/observer/state
+//	                              the attentional field /v1/context serves:
+//	                              documents in focus, sessions, predictions
 //
 //	TELEM /metrics, /v1/vitals   host/provider gauges and counters only
 //	TELEM /v1/context (GET)      fovea paths+scores only — the rendered-text
 //	                             sibling /v1/context/foveated is LOOP
-//	TELEM /v1/attention, /v1/constellation/*, /v1/observer/state,
-//	      /v1/lightcone          attention scores, doc paths/titles, cones
+//	TELEM /v1/attention, /v1/lightcone  attention signals (POST), cones
 //	TELEM /v1/reconcile/coherence, /v1/kernel/rates, /v1/cluster/status,
-//	      /coherence/check, /v1/hud/state  status snapshots, session ids
+//	      /coherence/check       status snapshots
 //
 //	META  GET /, /canvas         embedded dashboard HTML (fetches same-origin)
 //	META  /health, /v1/manifest, /v1/models, /v1/card, /v1/providers,
 //	      /v1/taa, /v1/settings/context, /v1/services/*
-//	META  /v1/resolve, /v1/uri/resolve  cog: URI → path + exists; discloses
+//	META  /v1/resolve            cog: URI → path + exists; discloses
 //	                             layout, never content
 //	META  /v1/channel-sessions/*, /v1/channels/{id}/peers  session-identity
 //	      records: ids, participant prefs, opaque metadata — no credential
@@ -292,7 +326,11 @@ import (
 // request, so a cross-origin loopback consumer (the mod3 dashboard on
 // :7860, canvas, THESEUS) attaching it must be allowed through preflight or
 // the browser blocks the real request before it ever reaches the gate.
-func corsMiddleware(next http.Handler) http.Handler {
+//
+// trust decides which Origins are echoed with credentials (the kernel's own
+// origin, cors_origins, mod3_url's origin; see serve_host_allow.go). A nil
+// trust still recognises the kernel's own origin.
+func corsMiddleware(trust *originTrust, next http.Handler) http.Handler {
 	const allowMethods = "GET, POST, PATCH, PUT, DELETE, OPTIONS"
 	const allowHeaders = "Content-Type, Mcp-Session-Id, X-Workspace-Root, Authorization, X-Cogos-Grant, x-api-key, anthropic-version"
 	const maxAge = "86400"
@@ -312,9 +350,10 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 		// allow is "" whenever the response must carry no
 		// Access-Control-Allow-Origin: no Origin header at all (same-origin
-		// fetch, curl, the MCP CLI — nothing to add), or a remote origin on a
-		// corsLoopbackOnly route.
-		allow := allowOriginFor(policy, origin)
+		// fetch, curl, the MCP CLI — nothing to add), or an untrusted origin
+		// on a corsLoopbackOnly route. It is "*" for an untrusted origin on a
+		// permissive route, and the Origin itself only when trusted.
+		allow := allowOriginFor(policy, origin, r.Host, trust)
 
 		// Vary: Origin whenever the emitted headers depend on the request's
 		// Origin. On a corsLoopbackOnly route that includes the no-Origin
@@ -337,10 +376,10 @@ func corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Methods", allowMethods)
 			w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
 			w.Header().Set("Access-Control-Max-Age", maxAge)
-			// If the request asked to send credentials (Cookie, auth
-			// header), advertise support when we're echoing a specific
-			// origin. Star-origin + credentials is not legal per spec.
-			if allow != "" && allow == origin && origin != "*" {
+			// Credentials only for a trusted, echoed origin. "*" never
+			// carries them (illegal per spec, and an untrusted origin must
+			// not get them anyway).
+			if allow != "" && allow != "*" {
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -352,7 +391,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if allow != "" {
 			w.Header().Set("Access-Control-Allow-Methods", allowMethods)
 			w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
-			if allow == origin && origin != "*" {
+			if allow != "*" {
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 			}
 		}
@@ -370,13 +409,12 @@ type corsPolicy int
 
 const (
 	// corsPermissive is the default for every route not named below: echo
-	// loopback origins, widen to "*" for anything else so the middleware
-	// keeps working if cfg.BindAddr widens to a pod / Tailnet address.
+	// trusted origins, "*" without credentials for anything else.
 	corsPermissive corsPolicy = iota
 
-	// corsLoopbackOnly echoes loopback origins and emits NO
+	// corsLoopbackOnly echoes trusted origins and emits NO
 	// Access-Control-Allow-Origin for anything else, so the browser will not
-	// hand the response body to a remote page.
+	// hand the response body to an untrusted page.
 	//
 	// This withholds permission to READ; it does not reject the request. The
 	// handler still runs, and the routes in this tier are NOT all
@@ -406,22 +444,23 @@ func corsPolicyForPath(path string) corsPolicy {
 }
 
 // allowOriginFor returns the Access-Control-Allow-Origin value for a
-// (policy, Origin) pair, or "" when the response must carry no such header.
-func allowOriginFor(policy corsPolicy, origin string) string {
-	if origin == "" {
+// (policy, Origin) pair on a request to reqHost, or "" when the response must
+// carry no such header. A trusted origin (originTrust.trusted: the kernel's
+// own origin or a configured one) is echoed on every tier but corsNone. An
+// untrusted origin, which includes every other port on localhost, gets
+// nothing on a corsLoopbackOnly route and "*" (never with credentials) on a
+// permissive one.
+func allowOriginFor(policy corsPolicy, origin, reqHost string, trust *originTrust) string {
+	if origin == "" || policy == corsNone {
 		return ""
 	}
-	switch policy {
-	case corsNone:
-		return ""
-	case corsLoopbackOnly:
-		if isLoopbackOrigin(origin) {
-			return origin
-		}
-		return ""
-	default:
-		return originAllowValue(origin)
+	if trust.trusted(origin, reqHost) {
+		return origin
 	}
+	if policy == corsLoopbackOnly {
+		return ""
+	}
+	return "*"
 }
 
 // isDebugPath reports whether a request path belongs to one of the kernel's
@@ -447,8 +486,10 @@ func isDebugPath(path string) bool {
 var loopbackOnlyPrefixes = []string{
 	"/mcp",
 	"/memory",
+	"/ui",
 	"/v1/agent",
 	"/v1/agents",
+	"/v1/assets",
 	"/v1/blobs",
 	"/v1/blocks",
 	"/v1/bus",
@@ -464,19 +505,41 @@ var loopbackOnlyPrefixes = []string{
 	"/v1/identity",
 	"/v1/kernel-log",
 	"/v1/ledger",
+	"/v1/managed-sessions",
 	"/v1/messages",
+	"/v1/oauth",
+	"/v1/pairing",
 	"/v1/peer-awareness",
 	"/v1/proprioceptive",
+	"/v1/responses",
+	"/v1/rooms",
+	"/v1/runs",
 	"/v1/sessions",
 	"/v1/skills",
+	"/v1/stage",
 	"/v1/tool-calls",
 	"/v1/traces",
+	"/v1/ui",
 }
 
 // isLoopbackOnlyPath reports whether a request path serves content or
 // credential data, i.e. belongs to the corsLoopbackOnly tier.
 func isLoopbackOnlyPath(path string) bool {
-	return matchesAnyRoutePrefix(path, loopbackOnlyPrefixes...)
+	return matchesAnyRoutePrefix(path, loopbackOnlyPrefixes...) ||
+		matchesAnyRoutePrefix(path, loopbackOnlyFieldPrefixes...)
+}
+
+// loopbackOnlyFieldPrefixes are corsLoopbackOnly too: the cog: URI resolver
+// that answers cog:conversations/... with transcript turns, and the views of
+// the attentional field that GET /v1/context serves (they moved out of META
+// and TELEM together, when the grant gate started covering them). Kept apart
+// from loopbackOnlyPrefixes only to keep that list's edits independent.
+// Sorted.
+var loopbackOnlyFieldPrefixes = []string{
+	"/v1/constellation",
+	"/v1/hud",
+	"/v1/observer",
+	"/v1/uri",
 }
 
 // matchesAnyRoutePrefix reports whether path equals one of the given route
@@ -492,58 +555,4 @@ func matchesAnyRoutePrefix(path string, prefixes ...string) bool {
 		}
 	}
 	return false
-}
-
-// originAllowValue returns the value to place in Access-Control-Allow-Origin
-// for a given request Origin. Loopback schemes echo; anything else gets "*".
-//
-// Accepted loopback shapes:
-//
-//	http://localhost          http://localhost:PORT
-//	http://127.0.0.1          http://127.0.0.1:PORT
-//	http://[::1]              http://[::1]:PORT
-//	https:// twins of all of the above
-//
-// Anything else (null origin, file://, remote) is widened to "*". We do not
-// attempt to parse the URL in full — a cheap prefix check is enough because
-// the Origin header is a serialized tuple defined by the Fetch spec and has
-// no path/query component.
-func originAllowValue(origin string) string {
-	if isLoopbackOrigin(origin) {
-		return origin
-	}
-	return "*"
-}
-
-func isLoopbackOrigin(origin string) bool {
-	// Strip scheme so we can do a simple host check.
-	var rest string
-	switch {
-	case strings.HasPrefix(origin, "http://"):
-		rest = strings.TrimPrefix(origin, "http://")
-	case strings.HasPrefix(origin, "https://"):
-		rest = strings.TrimPrefix(origin, "https://")
-	default:
-		return false
-	}
-	// rest is "host[:port]" (no path — Fetch spec forbids it on Origin).
-	//
-	// IPv6 hosts are bracketed in the serialized Origin ("http://[::1]:8080"),
-	// and the colons inside the brackets would confuse the port split below,
-	// so handle the one recognized IPv6 loopback form first. A browser on an
-	// IPv6-loopback page serializes exactly "[::1]" — an origin is already in
-	// canonical form, so no expansion ("[0:0:0:0:0:0:0:1]") handling is
-	// needed, and non-loopback IPv6 hosts fall through to false.
-	if strings.HasPrefix(rest, "[") {
-		after, ok := strings.CutPrefix(rest, "[::1]")
-		if !ok {
-			return false
-		}
-		return after == "" || strings.HasPrefix(after, ":")
-	}
-	host := rest
-	if i := strings.IndexByte(rest, ':'); i >= 0 {
-		host = rest[:i]
-	}
-	return host == "localhost" || host == "127.0.0.1"
 }

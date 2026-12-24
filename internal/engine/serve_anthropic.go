@@ -312,11 +312,15 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 
 	clientMsgs := block.Messages
 
+	// An inference-only grant gets plain inference and nothing else
+	// (serve_pure_inference.go). Mirrors handleChat.
+	pure := isPureInferenceRequest(r)
+
 	// Resolve any pending client-ownership tool calls whose results are
 	// arriving on this turn (tool_result blocks translated to role=tool
 	// messages by anthropicToOpenAIRequest). Mirrors handleChat.
 	for _, msg := range clientMsgs {
-		if msg.Role == "tool" && msg.ToolCallID != "" {
+		if !pure && msg.Role == "tool" && msg.ToolCallID != "" {
 			s.process.resolvePendingToolCall(msg.ToolCallID, msg.Content)
 		}
 	}
@@ -346,6 +350,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	creq := &CompletionRequest{
 		MaxTokens:     oaiReq.MaxTokens,
 		InteractionID: block.ID,
+		PureInference: pure,
 		Metadata: RequestMetadata{
 			RequestID:    uuid.New().String(),
 			ProcessState: "active",
@@ -383,6 +388,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	creq.ToolChoice = anthropicToolChoiceString(anthropicReq.ToolChoice)
+	if pure {
+		dropToolsForPureInference(creq)
+	}
 
 	// Per-provider deny policy: enforced on THIS endpoint's own model-routing
 	// decision below, not by swapping in the OpenAI-compat handler's shared
@@ -422,6 +430,20 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// An inference-only grant may name only the node's local provider
+	// (pureInferenceModelOverride), refused before the switch below can map
+	// "claude" or "codex" to a CLI provider or pass another model id
+	// through. The router alone picks the provider; only the admitted model
+	// override reaches it.
+	pureOverride := ""
+	if pure {
+		var ok bool
+		if pureOverride, ok = pureInferenceModelOverride(r.Context(), s.router, oaiReq.Model); !ok {
+			writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceModelNameMessage)
+			return
+		}
+	}
+
 	switch oaiReq.Model {
 	case "", "local":
 	case "claude":
@@ -435,6 +457,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		creq.Metadata.PreferProvider = ResolveModelRequest(s.router, oaiReq.Model, creq.Metadata.RequestID).PreferProvider
 	default:
 		creq.ModelOverride = oaiReq.Model
+	}
+	if pure {
+		creq.Metadata.PreferProvider = ""
+		creq.ModelOverride = pureOverride
 	}
 
 	// Post-resolution: reject the (provider, model) pair the switch above
@@ -486,8 +512,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if s.nucleus != nil {
 		nucleusName = s.nucleus.Name
 	}
-	useFullEmbodiment := !s.cfg.IdentityNakedDefault ||
-		(bound.Bound && bound.Subject == nucleusName)
+	useFullEmbodiment := !pure && (!s.cfg.IdentityNakedDefault ||
+		(bound.Bound && bound.Subject == nucleusName))
 
 	// G3 Part A: spawn embodiment — mirrors handleChat exactly.
 	// flag OFF → WorkDir empty (today's behavior).
@@ -565,6 +591,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 
 	provider, _, err := s.router.Route(r.Context(), creq)
+	if errors.Is(err, ErrPureInferenceModelRefused) {
+		writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceModelMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceProviderRefused) || (err == nil && pureInferenceProviderRefused(r.Context(), creq, provider)) {
+		writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceProviderMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceNoLocalProvider) {
+		writePureInferenceRefusal(w, http.StatusServiceUnavailable, true, pureInferenceNoLocalMessage)
+		return
+	}
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -606,6 +644,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		turn.Usage.RequestID = creq.Metadata.RequestID
 		turn.Usage.WallMS = turn.DurationMs
 	}
+	turn.TokenSpendModel = tokenSpendModelLabel(s.router, turn.Model)
 	if err := s.process.RecordTurn(turn); err != nil {
 		slog.Warn("anthropic: RecordTurn failed", "err", err, "session", turn.SessionID)
 	}

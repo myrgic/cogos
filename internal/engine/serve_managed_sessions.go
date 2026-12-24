@@ -1,26 +1,34 @@
 // serve_managed_sessions.go — ADR-093 §7 HTTP surface + event WebSocket for
 // kernel-managed agent sessions (today: the hermes-acp driver).
 //
-//	GET    /v1/managed-sessions[?room=<r>]         list (optionally one room)
-//	POST   /v1/managed-sessions                    create / fork / load  {driver, class, profile, cwd, room, fork_of, load, mcp_servers}
+//	GET    /v1/managed-sessions[?room=<r>]         list (optionally one room), with idle time, owner/lease and process cost
+//	GET    /v1/managed-sessions/summary            count, by state/owner/class, processes, RSS, reaper settings, recent reaps
+//	POST   /v1/managed-sessions                    create / fork / load  {driver, class, profile, cwd, room, fork_of, load, mcp_servers, owner, lease_ttl_secs}
 //	GET    /v1/managed-sessions/{id}               one session
 //	DELETE /v1/managed-sessions/{id}               detach (idempotent)
-//	POST   /v1/managed-sessions/{id}/resume        attach an on-disk session (session/load; idempotent)
+//	POST   /v1/managed-sessions/{id}/resume        attach an on-disk session (session/load; idempotent)  {cwd, mcp_servers, owner, lease_ttl_secs}
+//	POST   /v1/managed-sessions/{id}/lease         renew / set / clear the client lease  {owner, ttl_secs, clear, active}
+//	POST   /v1/managed-sessions/{id}/detach        stop the process, keep the session resumable (record kept; DELETE forgets it)
 //	POST   /v1/managed-sessions/{id}/prompt        {prompt: "text" | [ACP content blocks]} -> 202 {turn_id}
 //	POST   /v1/managed-sessions/{id}/cancel        session/cancel
 //	POST   /v1/managed-sessions/{id}/mode          {mode_id}
 //	POST   /v1/managed-sessions/{id}/model         {model_id}  (ACP session/set_model, else set_config_option "model"; re-applied after a crash-restart)
-//	POST   /v1/managed-sessions/{id}/permission    {request_id, option_id}  ("" option_id = cancelled)
+//	POST   /v1/managed-sessions/{id}/permission    {request_id, option_id}  (only "" option_id = cancelled; any option id is
+//	                                                  refused 403 typed_approval_required: the owner answers at /v1/approvals/<hold_id>)
 //	GET    /v1/managed-sessions/{id}/events?since=N
 //	       WebSocket when the request is an upgrade: a "hello" frame, then
 //	       every retained event with seq > N, then the live tail. A plain
 //	       GET returns the same replay as JSON (no live tail).
 //
-// Writes go through the same grant-auth gate as every other POST/DELETE and
-// additionally require scope managed-sessions (requiredScopeForRequest); a
-// session records the creating grant's actor and an optional room. GETs
-// (including the WS upgrade) are reads and exempt, matching the rest of the
-// kernel.
+// Every route, reads and the WS upgrade included, goes through the grant-auth
+// gate and requires scope managed-sessions (requiredScopeForRequest): a
+// session's events are its prompts and its agent's text. A grant holding only
+// managed-sessions:class:<name> reads and drives sessions of that class; the
+// summary spans classes and refuses it. GET .../classes needs any live grant
+// and shows a grant the classes it may use. A session records the creating
+// grant's actor and an optional room.
+//
+//	curl -H "X-Cogos-Grant: <grant with managed-sessions>" http://localhost:6931/v1/managed-sessions
 package engine
 
 import (
@@ -28,6 +36,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +47,9 @@ import (
 func (s *Server) registerManagedSessionRoutes(mux *http.ServeMux) {
 	s.route(mux, "GET /v1/managed-sessions", s.handleManagedSessionList)
 	s.route(mux, "GET /v1/managed-sessions/classes", s.handleManagedSessionClasses)
+	s.route(mux, "GET /v1/managed-sessions/summary", s.handleManagedSessionSummary)
+	s.route(mux, "POST /v1/managed-sessions/{id}/lease", s.handleManagedSessionLease)
+	s.route(mux, "POST /v1/managed-sessions/{id}/detach", s.handleManagedSessionDetach)
 	s.route(mux, "POST /v1/managed-sessions", s.handleManagedSessionCreate)
 	s.route(mux, "GET /v1/managed-sessions/{id}", s.handleManagedSessionGet)
 	s.route(mux, "DELETE /v1/managed-sessions/{id}", s.handleManagedSessionDelete)
@@ -59,6 +71,10 @@ func managedSessionStatus(err error) (int, string) {
 		return http.StatusBadRequest, "invalid_request"
 	case errors.Is(err, ErrManagedSessionForbidden):
 		return http.StatusForbidden, "forbidden"
+	case errors.Is(err, ErrPermissionTypedOnly):
+		return http.StatusForbidden, "typed_approval_required"
+	case errors.Is(err, ErrModeBypassesApproval):
+		return http.StatusForbidden, "mode_bypasses_approval"
 	case errors.Is(err, ErrTurnInFlight), errors.Is(err, ErrSessionNotLive):
 		return http.StatusConflict, "conflict"
 	default:
@@ -71,11 +87,74 @@ func writeManagedSessionError(w http.ResponseWriter, err error) {
 	writeJSONError(w, status, kind, err.Error())
 }
 
+// managedSessionVisible returns the test for which sessions the caller may see
+// or act on. A worker started from a Stage room holds that room's text, so its
+// session goes by the room's rule, as its run does (runVisible). Every other
+// session is open to any caller the grant gate let through.
+func (s *Server) managedSessionVisible(r *http.Request) func(id, owner string) bool {
+	workerOf := s.managedSessionWorkers()
+	_, known := grantFromContext(r.Context())
+	known = known || s.grantAuthDisabled()
+	return func(id, owner string) bool {
+		run := workerOf(id, owner)
+		return run == nil || (known && s.runVisible(r, run))
+	}
+}
+
+// managedSessionWorkers returns the lookup from a session to the run started
+// from a Stage room that it belongs to, nil for every other session.
+func (s *Server) managedSessionWorkers() func(id, owner string) *Run {
+	runs := map[string]*Run{} // by session id
+	if s.runBoard != nil {
+		for _, run := range s.runBoard.StageRuns(func(run *Run) bool { return run.Executor.Ref != nil }) {
+			runs[*run.Executor.Ref] = run
+		}
+	}
+	return func(id, owner string) *Run {
+		run := runs[id]
+		if runID, ok := strings.CutPrefix(owner, stageWorkOwnerPrefix); ok && run == nil && s.runBoard != nil {
+			run, _ = s.runBoard.Get(runID) // its session was made a moment ago
+		}
+		if run == nil || run.Stage == nil {
+			return nil
+		}
+		return run
+	}
+}
+
+// managedSessionOwner is the live session's owner, "" for a cold or unknown id.
+func (s *Server) managedSessionOwner(id string) string {
+	if s.managedSessions != nil {
+		if sess := s.managedSessions.Get(id); sess != nil {
+			return sess.Info().Owner
+		}
+	}
+	return ""
+}
+
+// managedSessionWorker reports whether the session is a Stage room's worker.
+func (s *Server) managedSessionWorker(id string) bool {
+	return id != "" && s.managedSessionWorkers()(id, s.managedSessionOwner(id)) != nil
+}
+
+// managedSessionHidden answers 404 and reports true for a session the caller
+// may not see.
+func (s *Server) managedSessionHidden(w http.ResponseWriter, r *http.Request, id string) bool {
+	if id == "" || s.managedSessionVisible(r)(id, s.managedSessionOwner(id)) {
+		return false
+	}
+	writeJSONError(w, http.StatusNotFound, "not_found", "no managed session "+id)
+	return true
+}
+
 func (s *Server) managedSession(w http.ResponseWriter, r *http.Request) *HermesACPSession {
 	id := r.PathValue("id")
 	sess := s.managedSessions.Get(id)
 	if sess == nil {
 		writeJSONError(w, http.StatusNotFound, "not_found", "no managed session "+id)
+		return nil
+	}
+	if s.managedSessionHidden(w, r, id) {
 		return nil
 	}
 	if allow := managedSessionClassAuthority(r); allow != nil && !allow(sess.class) {
@@ -94,7 +173,9 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 
 func (s *Server) handleManagedSessionList(w http.ResponseWriter, r *http.Request) {
-	sessions := s.managedSessions.List()
+	sessions := s.managedSessions.ListDetailed(r.Context())
+	visible := s.managedSessionVisible(r)
+	sessions = slices.DeleteFunc(sessions, func(info ManagedSessionInfo) bool { return !visible(info.SessionID, info.Owner) })
 	if allow := managedSessionClassAuthority(r); allow != nil {
 		kept := sessions[:0:0]
 		for _, info := range sessions {
@@ -152,6 +233,14 @@ func (s *Server) handleManagedSessionCreate(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "fork_of and load are mutually exclusive")
 		return
 	}
+	if s.managedSessionHidden(w, r, req.ForkOf) || s.managedSessionHidden(w, r, req.Load) {
+		return
+	}
+	if s.managedSessionWorker(req.ForkOf) {
+		// The fork would hold the room's text and answer to no room.
+		writeJSONError(w, http.StatusConflict, "conflict", "a session started from a Stage room cannot be forked")
+		return
+	}
 	req.Actor = actorFromRequest(r)
 	req.AllowClass = managedSessionClassAuthority(r)
 	// The session outlives this request: only the handshake is bounded by it.
@@ -179,6 +268,9 @@ func (s *Server) handleManagedSessionResume(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	req.Load, req.ForkOf = r.PathValue("id"), ""
+	if s.managedSessionHidden(w, r, req.Load) {
+		return
+	}
 	req.Actor = actorFromRequest(r)
 	req.AllowClass = managedSessionClassAuthority(r)
 	sess, err := s.managedSessions.Create(r.Context(), req)
@@ -191,11 +283,69 @@ func (s *Server) handleManagedSessionResume(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleManagedSessionGet(w http.ResponseWriter, r *http.Request) {
 	if sess := s.managedSession(w, r); sess != nil {
-		writeJSONResp(w, http.StatusOK, sess.Info())
+		writeJSONResp(w, http.StatusOK, s.managedSessions.InfoDetailed(r.Context(), sess))
 	}
 }
 
+// handleManagedSessionSummary reports what the driver holds and costs. The
+// counts cover every runtime class, so a grant restricted to some of them is
+// refused and may list its sessions instead.
+func (s *Server) handleManagedSessionSummary(w http.ResponseWriter, r *http.Request) {
+	if s.managedSessions == nil {
+		writeJSONResp(w, http.StatusOK, ManagedSessionSummary{ByState: map[string]int{}, ByOwner: map[string]int{}, ByClass: map[string]int{}, RecentReaps: []ReapRecord{}})
+		return
+	}
+	if managedSessionClassAuthority(r) != nil {
+		writeJSONError(w, http.StatusForbidden, "forbidden", "the summary covers every runtime class; a class-scoped grant may list its sessions instead")
+		return
+	}
+	sum := s.managedSessions.Summary(r.Context())
+	visible := s.managedSessionVisible(r)
+	sum.RecentReaps = slices.DeleteFunc(sum.RecentReaps, func(rec ReapRecord) bool { return !visible(rec.SessionID, rec.Owner) })
+	writeJSONResp(w, http.StatusOK, sum)
+}
+
+// handleManagedSessionLease renews the session's lease (no body or {}), sets
+// or moves it ({owner, ttl_secs}), or drops it ({clear: true}). Renewing is
+// not activity: it does not reset the idle clock (managed_session_reaper.go).
+func (s *Server) handleManagedSessionLease(w http.ResponseWriter, r *http.Request) {
+	sess := s.managedSession(w, r)
+	if sess == nil {
+		return
+	}
+	var req struct {
+		Owner   string `json:"owner"`
+		TTLSecs int    `json:"ttl_secs"`
+		Clear   bool   `json:"clear"`
+		Active  bool   `json:"active"` // the owner reports work in the session (a background delegation): activity
+	}
+	if r.ContentLength != 0 && !decodeBody(w, r, &req) {
+		return
+	}
+	if err := sess.RenewLease(req.Owner, time.Duration(req.TTLSecs)*time.Second, req.Clear, req.Active); err != nil {
+		writeManagedSessionError(w, err)
+		return
+	}
+	writeJSONResp(w, http.StatusOK, sess.Info())
+}
+
+// handleManagedSessionDetach is ADR-093 Detach for a client: the process goes,
+// the session stays resumable (its record is kept, unlike DELETE).
+func (s *Server) handleManagedSessionDetach(w http.ResponseWriter, r *http.Request) {
+	if s.managedSessionHidden(w, r, r.PathValue("id")) {
+		return
+	}
+	if err := s.managedSessions.DetachAuthorized(r.PathValue("id"), managedSessionClassAuthority(r)); err != nil {
+		writeManagedSessionError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleManagedSessionDelete(w http.ResponseWriter, r *http.Request) {
+	if s.managedSessionHidden(w, r, r.PathValue("id")) {
+		return
+	}
 	// Resident or cold, the caller needs authority over the session's class.
 	if err := s.managedSessions.DeleteAuthorized(r.PathValue("id"), managedSessionClassAuthority(r)); err != nil {
 		writeJSONError(w, http.StatusForbidden, "forbidden", "grant does not permit sessions of this runtime class")
@@ -374,6 +524,9 @@ func (s *Server) handleManagedSessionEvents(w http.ResponseWriter, r *http.Reque
 	}
 	defer c.CloseNow()
 	ctx := c.CloseRead(r.Context()) // the stream is server→client only
+	// Attaching is activity; holding the stream open afterwards is not
+	// (a client keeps one per session for its whole life).
+	sess.touch()
 
 	sub := sess.Events().Subscribe(since, 1024)
 	defer sess.Events().Unsubscribe(sub)

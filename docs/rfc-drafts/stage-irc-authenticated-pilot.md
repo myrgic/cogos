@@ -1,0 +1,96 @@
+# Private IRC on native Stage
+
+This is an opt-in pilot for one channel. The Stage kernel acts as an IRC
+client over loopback TLS. It does not start Ergo, expose raw IRC, proxy any
+Stage rooms, or implement a browser route.
+
+- `irc_sync(channel, cursor?)` reads a bounded window of `#myrgic` using
+  IRCv3 CHATHISTORY. Each chat message carries its original server ID, time,
+  nick and authenticated account when present. A returned gap means the prior
+  cursor could not be confirmed; do not silently rebase it. Omit the cursor
+  only to explicitly open a new recent window. Server history is authoritative.
+- `irc_send(channel, request_id, text)` accepts up to 320 UTF-8 bytes of
+  plain chat. The OAuth credential selects the IRC account; no caller-
+  asserted nick, server, credentials or IRC commands are accepted. A durable
+  private claim is made before transmission. A matching labeled server echo
+  with its account tag and message ID records an observed send. For an
+  unknown result, check history; do not send again using a new ID.
+- Only native Stage OAuth can call these tools. The Stage Web client and
+  CogDot connector client each need their own exact live grant ID and
+  corresponding IRC account. Browser names are not authority. The legacy
+  key door, internal operator catalog, wrong clients and other grants cannot
+  access the channel. No IRC content is executable or an instruction.
+
+## Deployment contract
+
+Set `COG_STAGE_IRC_CONFIG` to an operator-managed 0600 JSON file:
+
+| Field | Meaning |
+| --- | --- |
+| `address` | Literal IPv4 or IPv6 loopback TLS listener, with port |
+| `server_name` | TLS certificate DNS name |
+| `ca_cert_pem` | PEM private CA certificate for this listener |
+| `journal_dir` | Absolute path to a dedicated 0700 directory on durable local storage |
+| `chaz` | Object with `grant_id` for the authorized Stage Web grant and `password` for the IRC account Chaz |
+| `cogdot` | In the default two-seat mode, an object with `grant_id` for the authorized CogDot grant and a different `password` for the IRC account CogDot |
+| `owner_only` | Explicitly set to `true` for the Chaz-only pilot; omit `cogdot` entirely. CogDot cannot authorize even if its OAuth grant is live. Defaults to the existing two-seat mode. |
+
+Supply the file via the host's approved secret provisioning, never through
+the connector or the browser. Omit it to disable the pilot. This file is
+loaded at kernel start; a different OAuth grant ID needs a reviewed config
+update, while access-token rotation within the same grant does not.
+
+Ergo must already serve the pinned loopback TLS listener, with the two
+pre-provisioned accounts, nick ownership enforced and a registered private
+`#myrgic` with only those accounts allowed to join. Account registration and
+anonymous channel access should remain disabled. Server-side history needs
+to be enabled and accessible to the two accounts after reconnect
+(`query-cutoff` must not be `join-time`), with an explicit retention policy.
+The Stage tools use short SASL connections rather than maintaining an
+always-on IRC observer. Stage Web and the existing CogDot connector remain
+separate clients; exposing the MCP tools in those clients is a separate
+step. A private browser URL requires a dedicated Chaz-authenticated view,
+not the shared Stage Web instance or a new public listener.
+
+Before enabling production, use one explicit marker per account. Verify
+that both accounts see the same message ID from their independent reads and
+that reopening the browser does not resubmit a message. Check hostname/ACL
+denials and see that revoking a pilot grant blocks reads and sends without
+changing unrelated Stage access.
+
+## Verify the live OAuth grants before binding
+
+Temporarily enable `COG_STAGE_IRC_PAIRING_RECEIPT=1` on an authorized node.
+Each pilot caller can then run the existing read-only `list_rooms` tool.
+Its own native OAuth session receives an additive `irc_pairing_receipt` with
+the seat and a purpose-separated SHA-256 fingerprint of the admitted grant.
+The raw grant ID and token are not returned. The legacy key door, local
+operator calls and other OAuth clients receive no receipt. If an expected
+seat does not receive the field, do not select a grant by date or client alone.
+
+The operator matches the fingerprint against their local, authoritative
+inventory of live grants for that exact client. The fingerprint input is
+`cogos-stage-irc-pairing/v1`, one NUL byte, then the grant ID. Require one
+exact match per configured seat (only Stage Web in owner-only mode) and check that the paired-device approval
+is still valid. Use the matched raw IDs only in the operator-managed 0600
+IRC configuration. Disable the receipt flag after pairing. The receipt is
+not accepted by any authorization or IRC send endpoint. An app that does
+not list the two IRC tools still needs its own approved catalog refresh.
+
+### Browser front door (no channel admission yet)
+
+On an isolated native Stage listener, `app_landing: true` opts in to
+two exact GET/HEAD routes. It requires `native_doors: true` and
+`upstream: none`; it does not claim a legacy proxy's homepage. The default
+is off. The public root is a quiet information page listing no rooms,
+channels, identities or apps. A direct visit to `/irc` uses only this
+browser's existing paired-device cookie. For a trusted owner it says the
+IRC app is not yet available (503); other screens see the public information
+page (404). Neither route starts a relay, mints credentials or approves
+anything. There is intentionally no generic OAuth or command approval button.
+
+The remaining gate is an IRC-specific, revocable admission bound to the
+authenticated browser and the exact live Stage Web seat grant. The homepage
+should list IRC only when the app can enforce that admission; the page must not
+borrow the adapter's sign-in for everyone who can reach the URL. This slice
+does not publish a host, add a channel grant or verify live chat.

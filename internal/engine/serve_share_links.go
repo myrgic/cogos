@@ -9,8 +9,9 @@
 // Why separate from IdentityGrantRegistry:
 //
 //   - A grant is a kernel API credential. requiredScopeForRequest returns ""
-//     for most POST routes, and "" passes any live grant, so a share link
-//     stored as a grant would pass every unscoped POST on the kernel API.
+//     for most reads and for the few writes listed in anyLiveGrantWriteRoutes,
+//     and "" passes any live grant, so a share link stored as a grant would
+//     pass every unscoped route on the kernel API.
 //   - The grant registry holds one live record per surface and caps at
 //     maxLiveGrantSurfaces (256). A deployment has hundreds of keys; they must
 //     not compete with surface grants for slots.
@@ -35,10 +36,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +50,10 @@ import (
 // shareLinksLedgerSession is the ledger bucket for share-link events, at
 // .cog/ledger/identity-share-links/events.jsonl.
 const shareLinksLedgerSession = "identity-share-links"
+
+// ShareLinksLedgerBucket is that bucket's name, for readers outside the
+// package (the Stage importer's G2 counts its events, T-g).
+const ShareLinksLedgerBucket = shareLinksLedgerSession
 
 // ScopeStageKeys authorizes importing, resolving, listing and revoking share
 // links under the "stage/" surface prefix. The Stage service's own grant
@@ -72,11 +79,38 @@ const maxShareLinkImportBatch = 2000
 // pairing flow issues for a link token (pairingTokenBytes, serve_pairing.go).
 const shareLinkTokenBytes = pairingTokenBytes
 
-// Link kinds. "share" is a room/home key, "device" a trusted-device cookie.
+// Link kinds. "share" is a room/home key, "device" a trusted-device cookie,
+// "connector" the credential of a connector door that opens no web page: a
+// guest connector key (surface stage/guest/<person>). Amendment 1 §6 to
+// rfc-stage-into-the-kernel. Enroll tokens are deliberately NOT a connector
+// surface (§6 draft 6: they are dead in Python, single-use is not
+// expressible here, and a link imported without ttl_hours never expires).
+//
+// The kinds do not cross. Every web door (/r/, /k/, /h/, board.json, the
+// role gate) and the key door /mcp-connector/<key> admit only "share"; the
+// OAuth approver check admits only "device"; a pairing approver must be
+// "share" or "device". So a connector key resolves only where a caller asks
+// for it by kind (ResolveConnector), and a share or device key never resolves
+// there. Surfaces enforce the same split: a connector link lives only under
+// connectorLinkSurfacePrefixes, and nothing else may.
 const (
-	ShareLinkKindShare  = "share"
-	ShareLinkKindDevice = "device"
+	ShareLinkKindShare     = "share"
+	ShareLinkKindDevice    = "device"
+	ShareLinkKindConnector = "connector"
 )
+
+// connectorLinkSurfacePrefixes are the only surfaces a connector link may
+// hold, and no other kind may hold them.
+var connectorLinkSurfacePrefixes = []string{"stage/guest/"}
+
+func isConnectorLinkSurface(surface string) bool {
+	for _, p := range connectorLinkSurfacePrefixes {
+		if strings.HasPrefix(surface, p) {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	// ErrShareLinkStoreAtCapacity maps to 429.
@@ -113,6 +147,9 @@ type ShareLink struct {
 	IssuedAt      time.Time
 	ExpiresAt     time.Time // zero = does not expire
 	Confessed     string    // e.g. "pre-B0": a recorded deviation, empty if none
+	// Attempt is the Stage import attempt that wrote the link (§5.6 part 1),
+	// empty for every other writer. RetireAttempt revokes by it.
+	Attempt string
 }
 
 func (l *ShareLink) expired(now time.Time) bool {
@@ -130,14 +167,26 @@ type ShareLinkImport struct {
 	IntegrityHash string   `json:"integrity_hash"`
 	TTLHours      float64  `json:"ttl_hours,omitempty"`
 	Confessed     string   `json:"confessed,omitempty"`
+	// Attempt tags an in-process Stage import write with its attempt id. It
+	// is never read from a request body (json "-"): only the importer sets it.
+	Attempt string `json:"-"`
 }
 
 func (in *ShareLinkImport) validate() error {
-	if in.Kind != ShareLinkKindShare && in.Kind != ShareLinkKindDevice {
-		return fmt.Errorf("kind must be %q or %q", ShareLinkKindShare, ShareLinkKindDevice)
+	if in.Attempt != "" && !connectorBindingAttemptRe.MatchString(in.Attempt) {
+		return fmt.Errorf("attempt must be 8 to 64 lowercase hex characters")
+	}
+	switch in.Kind {
+	case ShareLinkKindShare, ShareLinkKindDevice, ShareLinkKindConnector:
+	default:
+		return fmt.Errorf("kind must be %q, %q or %q", ShareLinkKindShare, ShareLinkKindDevice, ShareLinkKindConnector)
 	}
 	if !shareLinkSurfaceRe.MatchString(in.Surface) {
 		return fmt.Errorf("surface must match %s", shareLinkSurfaceRe)
+	}
+	if (in.Kind == ShareLinkKindConnector) != isConnectorLinkSurface(in.Surface) {
+		return fmt.Errorf("a %q link lives only under %s, and only a %q link may",
+			ShareLinkKindConnector, strings.Join(connectorLinkSurfacePrefixes, " or "), ShareLinkKindConnector)
 	}
 	if !validActorID(in.Actor) {
 		return fmt.Errorf("actor must match %s", actorIDPattern)
@@ -174,10 +223,17 @@ func (in *ShareLinkImport) validate() error {
 // Surface: importing a different hash for a surface that already has a live
 // link supersedes it atomically (one ledger event).
 type ShareLinkStore struct {
-	mu            sync.RWMutex
-	byID          map[string]*ShareLink
-	bySurface     map[string]*ShareLink
-	byHash        map[string]*ShareLink
+	mu        sync.RWMutex
+	byID      map[string]*ShareLink
+	bySurface map[string]*ShareLink
+	byHash    map[string]*ShareLink
+	// revoked holds every integrity hash a revoke event has ended, live
+	// and on replay, so an import can refuse to bring one back.
+	revoked map[string]bool
+	// revokedIDs holds every link id a revoke event has ended, live and on
+	// replay, so the native revoke can report an id as already revoked
+	// rather than unknown (serve_share_links_native_revoke.go).
+	revokedIDs    map[string]bool
 	workspaceRoot string
 	appendEvent   identityGrantAppendFunc
 }
@@ -189,6 +245,8 @@ func NewShareLinkStoreWithLedger(workspaceRoot string) *ShareLinkStore {
 		byID:          make(map[string]*ShareLink),
 		bySurface:     make(map[string]*ShareLink),
 		byHash:        make(map[string]*ShareLink),
+		revoked:       make(map[string]bool),
+		revokedIDs:    make(map[string]bool),
 		workspaceRoot: workspaceRoot,
 		appendEvent:   AppendEvent,
 	}
@@ -239,6 +297,7 @@ func (st *ShareLinkStore) Import(in ShareLinkImport, parent string) (*ShareLink,
 		Parent:        parent,
 		IssuedAt:      now,
 		Confessed:     in.Confessed,
+		Attempt:       in.Attempt,
 	}
 	if in.TTLHours > 0 {
 		link.ExpiresAt = now.Add(time.Duration(in.TTLHours * float64(time.Hour)))
@@ -306,6 +365,20 @@ func (st *ShareLinkStore) ResolveHash(hash string) (*ShareLink, bool) {
 	return l, true
 }
 
+// ResolveConnector is the connector doors' lookup: the live link for token
+// only when it is a "connector" link on a connector surface. Any other kind
+// (a room, home or device key) answers not-found here, exactly as a connector
+// key answers not-found on every share and device door, which each check
+// Kind themselves. The door's own rules (the guest allowlist, the gk_ prefix,
+// rate limits) belong to the caller.
+func (st *ShareLinkStore) ResolveConnector(token string) (*ShareLink, bool) {
+	l, ok := st.Resolve(token)
+	if !ok || l.Kind != ShareLinkKindConnector || !isConnectorLinkSurface(l.Surface) {
+		return nil, false
+	}
+	return l, true
+}
+
 // HasLiveSurface reports whether surface currently holds an unexpired link.
 func (st *ShareLinkStore) HasLiveSurface(surface string) bool {
 	st.mu.RLock()
@@ -334,7 +407,101 @@ func (st *ShareLinkStore) Revoke(linkID string) (*ShareLink, error) {
 		return nil, fmt.Errorf("%w: %w", ErrShareLinkLedgerAppendFailed, err)
 	}
 	st.dropLocked(l)
+	st.revoked[l.IntegrityHash] = true
+	st.revokedIDs[l.LinkID] = true
 	return l, nil
+}
+
+// WasRevoked reports whether a revoke event has ended a link with this
+// integrity hash (live or on replay). An importer refuses such a hash rather
+// than bringing a revoked key back.
+func (st *ShareLinkStore) WasRevoked(hash string) bool {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.revoked[hash]
+}
+
+// LiveOnSurface returns the unexpired link that holds surface, if any.
+func (st *ShareLinkStore) LiveOnSurface(surface string) (*ShareLink, bool) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	l, ok := st.bySurface[surface]
+	if !ok || l.expired(time.Now().UTC()) {
+		return nil, false
+	}
+	return l, true
+}
+
+// LiveRoomsOf is the set of Python room ids for which actor holds a live
+// "share" room key: an owner or member key on stage/room/<room>/..., with
+// that room as its Room. It is the room part of a home key's scope on the
+// native key door (stage_key_scope.go). An empty or invalid actor holds none.
+func (st *ShareLinkStore) LiveRoomsOf(actor string) map[string]bool {
+	out := map[string]bool{}
+	if st == nil || !validActorID(actor) {
+		return out
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, l := range st.byID {
+		if l.Actor != actor || l.Kind != ShareLinkKindShare || l.Room == "" || l.expired(now) {
+			continue
+		}
+		if strings.HasPrefix(l.Surface, stageRoomSurfacePrefix+l.Room+"/") {
+			out[l.Room] = true
+		}
+	}
+	return out
+}
+
+// LiveByAttempt counts the live (unexpired) links tagged with attempt. The
+// empty attempt counts nothing: untagged links are no attempt's.
+func (st *ShareLinkStore) LiveByAttempt(attempt string) int {
+	if attempt == "" {
+		return 0
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := time.Now().UTC()
+	n := 0
+	for _, l := range st.byID {
+		if l.Attempt == attempt && !l.expired(now) {
+			n++
+		}
+	}
+	return n
+}
+
+// RetireAttempt revokes every live link the Stage import attempt wrote
+// (§5.6 part 2, retire by attempt id), one revoke event each, and returns how
+// many. The empty attempt is refused: untagged links are never an attempt's.
+func (st *ShareLinkStore) RetireAttempt(attempt string) (int, error) {
+	if !connectorBindingAttemptRe.MatchString(attempt) {
+		return 0, fmt.Errorf("attempt must be 8 to 64 lowercase hex characters")
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var ids []string
+	for id, l := range st.byID {
+		if l.Attempt == attempt {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	n := 0
+	now := time.Now().UTC()
+	for _, id := range ids {
+		l := st.byID[id]
+		if err := st.appendRevokedLocked(l, now); err != nil {
+			return n, fmt.Errorf("%w: %w", ErrShareLinkLedgerAppendFailed, err)
+		}
+		st.dropLocked(l)
+		st.revoked[l.IntegrityHash] = true
+		st.revokedIDs[l.LinkID] = true
+		n++
+	}
+	return n, nil
 }
 
 // Snapshot returns the live links (no tokens exist in the store to leak).
@@ -411,6 +578,9 @@ func (st *ShareLinkStore) linkData(l *ShareLink) map[string]interface{} {
 	if !l.ExpiresAt.IsZero() {
 		d["expires_at"] = l.ExpiresAt.Format(time.RFC3339)
 	}
+	if l.Attempt != "" {
+		d["attempt"] = l.Attempt
+	}
 	return d
 }
 
@@ -461,7 +631,7 @@ func RebuildShareLinkStoreFromLedger(workspaceRoot string) (*ShareLinkStore, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -501,6 +671,7 @@ func (st *ShareLinkStore) applyLedgerEvent(env *EventEnvelope) {
 			Parent:        str("parent"),
 			IssuedAt:      parseRFC3339Lenient(d["issued_at"]),
 			Confessed:     str("confessed"),
+			Attempt:       str("attempt"),
 		}
 		if _, has := d["expires_at"]; has {
 			l.ExpiresAt = parseRFC3339Lenient(d["expires_at"])
@@ -518,6 +689,10 @@ func (st *ShareLinkStore) applyLedgerEvent(env *EventEnvelope) {
 		if l, ok := st.byID[id]; ok {
 			st.dropLocked(l)
 		}
+		if h, _ := d["integrity_hash"].(string); h != "" {
+			st.revoked[h] = true
+		}
+		st.revokedIDs[id] = true
 	}
 }
 
@@ -571,6 +746,59 @@ func (s *Server) shareLinkStoreOr503(w http.ResponseWriter) *ShareLinkStore {
 	return s.shareLinks
 }
 
+// StageKeysSubject is the ownership subject that fences the three mutating
+// key routes (amendment §5.1 item 1, group:stage-keys).
+const StageKeysSubject = "group:stage-keys"
+
+// stageKeysFenceOpen is the group:stage-keys fence on the import, mint and
+// revoke routes. When the record names the kernel as the owner, every caller
+// is refused with 409 kernel_owns_keys and nothing is written: from then on
+// the kernel is the only writer of the key store, and its own importer and
+// stage tools call the store in-process, past this check. When the record
+// cannot be read (the log failed to replay, or a write to it failed), the
+// route answers 503 and writes nothing, and the refusal is logged at error
+// level with a fixed marker, because it means the fence itself may be broken
+// and no key write can be admitted until it is repaired. A subject never
+// written is python's, so the routes stay open. list and resolve do not call
+// this: they stay open under the fence.
+//
+// Deliberate exemption: pairing (serve_pairing.go) writes the key store
+// in-process, not through these routes. POST /v1/pairing/requests/{code}/approve
+// calls ShareLinkStore.Import, and Revoke when its own ledger append fails;
+// pairing expiry (pruneLocked) revokes an uncollected link. Pairing is a
+// kernel-native writer, so it stays open under the fence, as the importer and
+// the native stage tools do.
+func (s *Server) stageKeysFenceOpen(w http.ResponseWriter, r *http.Request) bool {
+	var (
+		rec StageOwnership
+		err error
+	)
+	if s.stageOwnership == nil {
+		err = errors.New("the stage ownership record is not loaded (its log failed to replay at boot)")
+	} else {
+		rec, err = s.stageOwnership.Get(StageKeysSubject)
+	}
+	if err != nil {
+		slog.Error("STAGE KEY FENCE UNREADABLE: refusing a key-store write because the ownership record for "+
+			StageKeysSubject+" cannot be read; the fence itself may be broken, nothing was written, "+
+			"and every import, mint and revoke will be refused until the record is repaired and the kernel restarted",
+			"alert", "stage_key_fence_unreadable",
+			"subject", StageKeysSubject,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"err", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "ownership_unavailable",
+			"the "+StageKeysSubject+" ownership record cannot be read; nothing was written: "+err.Error())
+		return false
+	}
+	if rec.Owner == StageOwnerKernel {
+		writeJSONError(w, http.StatusConflict, "kernel_owns_keys",
+			"the kernel owns the key store ("+StageKeysSubject+" is kernel); this route writes nothing")
+		return false
+	}
+	return true
+}
+
 type shareLinkImportRequest struct {
 	Links []ShareLinkImport `json:"links"`
 }
@@ -578,6 +806,9 @@ type shareLinkImportRequest struct {
 // handleShareLinkImport imports one or many links by hash. The batch is
 // validated whole before anything is written, so a bad record imports nothing.
 func (s *Server) handleShareLinkImport(w http.ResponseWriter, r *http.Request) {
+	if !s.stageKeysFenceOpen(w, r) {
+		return
+	}
 	st := s.shareLinkStoreOr503(w)
 	if st == nil {
 		return
@@ -635,6 +866,9 @@ type shareLinkMintResponse struct {
 // regenerated here. The value comes back once, with the same record fields
 // import returns; capacity and supersede errors map exactly as import's do.
 func (s *Server) handleShareLinkMint(w http.ResponseWriter, r *http.Request) {
+	if !s.stageKeysFenceOpen(w, r) {
+		return
+	}
 	st := s.shareLinkStoreOr503(w)
 	if st == nil {
 		return
@@ -707,6 +941,9 @@ func (s *Server) handleShareLinkList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleShareLinkRevoke(w http.ResponseWriter, r *http.Request) {
+	if !s.stageKeysFenceOpen(w, r) {
+		return
+	}
 	st := s.shareLinkStoreOr503(w)
 	if st == nil {
 		return

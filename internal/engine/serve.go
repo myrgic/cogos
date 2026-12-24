@@ -39,6 +39,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/myrgic/cogos/internal/providers/vitalsretention"
 	"log/slog"
 	"net"
 	"net/http"
@@ -52,6 +53,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/myrgic/cogos/internal/providers/relaywake"
 	"github.com/myrgic/cogos/ui/canvas"
 	"github.com/myrgic/cogos/ui/dashboard"
 	"go.opentelemetry.io/otel"
@@ -69,11 +71,47 @@ type Server struct {
 	// reaperStop ends the session reaper started by Start (nil until then).
 	reaperMu   sync.Mutex
 	reaperStop context.CancelFunc
+	// bgWG is a PER-GENERATION WaitGroup (k4-delta-review4: a single shared sync.WaitGroup reused across
+	// restarts panics -- "WaitGroup is reused before previous Wait has returned" -- if a startBackground
+	// races a stopBackground still waiting on the prior generation's loops). startBackground allocates a
+	// fresh *sync.WaitGroup under reaperMu each time it (re)starts the background loops; stopBackground
+	// reads it under the lock, releases the lock, then Waits on THAT instance only -- never on whatever a
+	// concurrent restart might allocate next. Joined so a shutdown waits for the OAuth journal flusher's
+	// final flush before returning (k4-followups-review S1) -- NOT every background loop: the session
+	// reaper, run executor and managed-session reaper only get their context cancelled (k4-delta-review6
+	// nit) and are not waited on, since none of them has a final write that must land before exit.
+	bgWG *sync.WaitGroup
 	// Stage UI listener (serve_stage_ui.go); nil unless stage_ui.addr is set.
 	stageUIMu    sync.Mutex
 	stageUISrv   *http.Server
 	stageUIGuard *stageGuard
 	stageUIAddr  string
+	// stageUIOwned is the running listener's reloadable owned-prefix list and
+	// stageUIKernelMux its own Stage mux (serve_stage_ui_kernel_routes.go).
+	stageUIOwned     *stageUIOwnedSet
+	stageUIKernelMux *http.ServeMux
+	// stageRoomMap is the Python room id to kernel room map the native Stage
+	// doors read (stage_room_map.go); opened lazily by StageRoomMap, guarded
+	// by stageUIMu.
+	stageRoomMap *StageRoomMap
+	// stageFront is the one front turner every native Stage backend shares
+	// (stage_front_backend.go); built on first use, closed by Shutdown.
+	stageFrontMu sync.Mutex
+	stageFront   *KernelStageFrontTurner
+
+	// stageWork is the worker runs started from Stage rooms
+	// (stage_work_projector.go); nil without a run board or a room board.
+	stageWorkOnce sync.Once
+	stageWork     *stageWork
+
+	// relayWaker nudges the seats a Stage line names (stage_relay_wake.go).
+	relayWakeOnce sync.Once
+	relayWaker    *relaywake.Waker
+	// stageEvents is the MCP Events service (stage_mcp_events.go) the OAuth
+	// door and the front turner share; built on first use.
+	stageEventsMu   sync.Mutex
+	stageEvents     *stageMCPEvents
+	stageUIReloadMu sync.Mutex // serialises POST /v1/stage-ui/reload
 	// stageUISup is the Stage upstream supervisor (stage_ui_supervisor.go);
 	// nil unless stage_ui.supervise is configured.
 	stageUISup      *stageUISupervisor
@@ -81,6 +119,25 @@ type Server struct {
 	attentionLog    *attentionLog   // per-server log (avoids global write race)
 	agentController AgentController // nil until SetAgentController is called
 	mcpServer       *MCPServer      // so SetAgentController can propagate to tools
+
+	// stageUpstream counts the kernel's requests toward the Python Stage
+	// (serve_stage_ui_upstream_counter.go, the G3-P counter). Built lazily by
+	// stageUpstreamCounter(); one per Server, never reset by a listener restart.
+	stageUpstream     *stageUpstreamCounter
+	stageUpstreamOnce sync.Once
+
+	// stageUIListeners are the running stage_ui_listeners entries by name,
+	// stageUIListenerCounters their G3-P counters (kept across a stop and
+	// start of the entry, like the primary's), and stageGuardLocks the
+	// key-guess lockout table every listener shares
+	// (serve_stage_ui_listeners.go). All under stageUIMu.
+	stageUIListeners        map[string]*stageUIListener
+	stageUIListenerCounters map[string]*stageUpstreamCounter
+	stageGuardLocks         *stageGuardLockouts
+	// oauthTokenLim is the /oauth/token rate limiter, one per Server so every
+	// stage_ui listener shares its budget (serve_oauth_public.go).
+	oauthTokenLim     *oauthPublicLimiter
+	oauthTokenLimOnce sync.Once
 
 	// reconcileDaemon backs GET /v1/reconcile/coherence (First Instruments
 	// Module B, M1-B). nil until SetReconcileDaemon is called — the daemon is
@@ -124,6 +181,26 @@ type Server struct {
 	// serve_share_links.go.
 	shareLinks *ShareLinkStore
 
+	// responses is the /v1/responses conversation index over the
+	// content-addressed log (serve_responses_store.go), built on first use.
+	responses     *responseLog
+	ledgerStreams ledgerStreamStore
+	responsesOnce sync.Once
+
+	// oauth is the ledger-backed OAuth grant/token store (serve_oauth_store.go),
+	// bucket identity-oauth. Separate from identityGrants on purpose: an OAuth
+	// token must never satisfy the :6932 grant gate. Non-nil after NewServer;
+	// the routes that use it are opt-in (oauth.enabled, serve_oauth.go).
+	oauth *OAuthStore
+	// oauthAS holds the in-memory authorization-endpoint state (pending
+	// consent requests, CIMD fetcher; serve_oauth_authorize.go). Built lazily
+	// via asState(); oauthASOnce guards that.
+	oauthAS     *oauthASState
+	oauthASOnce sync.Once
+
+	// approvals is the typed approval surface's broker (serve_approval_native.go).
+	approvals approvalNativeState
+
 	// runBoard is the ledger-backed kernel run board (run_board.go), served at
 	// /v1/runs. Non-nil after NewServer.
 	runBoard *RunBoardStore
@@ -131,6 +208,25 @@ type Server struct {
 	// roomBoard is the ledger-backed room board store (room_board.go), served
 	// at /v1/rooms. Non-nil after NewServer.
 	roomBoard *RoomBoardStore
+
+	// roomFiles is the room metadata store's files index, read-only
+	// (room_meta.go), read by the Stage connector's list_files; the
+	// in-process Stage import (ServerStageImportMeta) and upload_file
+	// (serverRoomFilesWriter) write through the same store. Nil when the
+	// metadata log failed to replay (list_files then answers that the files
+	// cannot be read).
+	roomFiles RoomFilesReader
+
+	// stageOwnership is the record of which side (python or kernel) writes
+	// each Stage room and stateful group (stage_ownership.go), served at
+	// /v1/stage/ownership. Nil when its log failed to replay (fail closed).
+	stageOwnership *StageOwnershipStore
+
+	// connectorBindings is the Stage connector binding table
+	// (connector_bindings.go), built at boot from the vaulted binding-HMAC
+	// key (stage_connector_bindings_boot.go). Nil when no key was loaded:
+	// every binding then answers "unknown binding".
+	connectorBindings *ConnectorBindingStore
 
 	// pairing holds open pairing requests (serve_pairing.go): in-memory, with
 	// hash-only ledger events. pairingLimiter bounds unauthenticated creation;
@@ -143,6 +239,12 @@ type Server struct {
 	// bootstrap-exempt path of the write-route grant-auth gate (see
 	// serve_grant_auth.go). Always non-nil after NewServer.
 	grantMintLimiter *grantMintLimiter
+
+	// hookAttention and hookBusSends bound the hook grant's POST
+	// /v1/attention signals and POST /v1/bus/send lines, each in its own
+	// bucket (serve_hook_scope.go). The zero values are ready.
+	hookAttention hookRateLimiter
+	hookBusSends  hookRateLimiter
 
 	// mod3Client is the HTTP client used to forward channel-session calls
 	// to mod3. Nil in production (falls back to the package-level
@@ -200,6 +302,14 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// handlers don't need nil-safety for the common case; tests can
 	// override via the exported fields if they want an isolated fixture.
 	s.busSessions = NewBusSessionManager(cfg.WorkspaceRoot)
+	setProcessVitalsBus(s.busSessions)
+	// RFC-040: key vitals files by this machine's node_id instead of the
+	// hostname, which a laptop changes with the network (nodemarker.go in
+	// vitalsretention folds the old hostname directories in at read time).
+	if process != nil && process.NodeID != "" {
+		nodeID := process.NodeID
+		vitalsretention.SetNodeKeySource(vitalsretention.NodeKeyFunc(func() string { return nodeID }))
+	}
 	s.spanEmitter = &serverSpanEmitter{bus: s.busSessions}
 
 	// Piece 1: install the dashboard chat inlet handler on the engine's bus
@@ -252,12 +362,19 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 		identityGrants = NewIdentityGrantRegistryWithLedger(cfg.WorkspaceRoot)
 	}
 	s.identityGrants = identityGrants
+	s.warnSeatGrants()
 	shareLinks, err := RebuildShareLinkStoreFromLedger(cfg.WorkspaceRoot)
 	if err != nil {
 		slog.Warn("serve: share-link ledger rebuild failed; starting with an empty share-link store", "err", err)
 		shareLinks = NewShareLinkStoreWithLedger(cfg.WorkspaceRoot)
 	}
 	s.shareLinks = shareLinks
+	oauthStore, err := RebuildOAuthStoreFromLedger(cfg.WorkspaceRoot)
+	if err != nil {
+		slog.Warn("serve: oauth ledger rebuild failed; starting with an empty oauth store", "err", err)
+		oauthStore = NewOAuthStoreWithLedger(cfg.WorkspaceRoot)
+	}
+	s.oauth = oauthStore
 	// The run board folds from the `runs` ledger bucket; a partial store from
 	// a failed replay is kept (dropping it would hide recorded runs).
 	runBoard, err := RebuildRunBoardStoreFromLedger(cfg.WorkspaceRoot)
@@ -279,6 +396,25 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 			"cert_dir", nodeIDCertDir(), "err", keyErr)
 	}
 	s.roomBoard = roomBoard
+	// The Stage ownership record (stage_ownership.go) replays strictly: a
+	// corrupt log leaves s.stageOwnership nil rather than defaulting every
+	// subject back to python, so its routes answer 503 and the kernel owns
+	// nothing until the log is repaired.
+	stageOwnership, err := OpenStageOwnershipStore(cfg.WorkspaceRoot)
+	if err != nil {
+		slog.Error("serve: stage ownership log failed to replay; the ownership record is unavailable and the kernel owns no stage state", "err", err)
+		stageOwnership = nil
+	}
+	s.stageOwnership = stageOwnership
+	// The room metadata store (room_meta.go) replays strictly too: a corrupt
+	// log leaves roomFiles nil; the files index is then unreadable, never
+	// read as empty.
+	if files, metaErr := openServerRoomMeta(cfg.WorkspaceRoot); metaErr != nil {
+		slog.Error("serve: room metadata log failed to replay; the room files index is unavailable", "err", metaErr)
+	} else {
+		s.roomFiles = files
+	}
+	s.connectorBindings = openServerConnectorBindings(cfg.WorkspaceRoot, loadStageRefsHMACKey())
 	s.pairing = newPairingStore(cfg.WorkspaceRoot)
 	s.pairingLimiter = newGrantMintLimiter(pairingCreateLimit, pairingCreateWindow)
 	s.grantMintLimiter = newGrantMintLimiter(defaultGrantMintRateLimit, defaultGrantMintRateWindow)
@@ -288,7 +424,11 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 		// is refused; the default (no class) path is unaffected.
 		slog.Error("serve: managedSessions.runtimeClasses invalid; named runtime classes disabled", "err", err)
 	}
-	s.managedSessions = NewHermesACPDriver(HermesACPDriverConfig{Classes: classes, RecordDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "managed-sessions"), JournalDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "sessions")})
+	idleTimeout, reapInterval := cfg.ManagedSessions.reaperSettings()
+	s.managedSessions = NewHermesACPDriver(HermesACPDriverConfig{Classes: classes, RecordDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "managed-sessions"), JournalDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "sessions"),
+		IdleTimeout: idleTimeout, ReapInterval: reapInterval, Retention: cfg.ManagedSessions.retention(),
+		Approvals: s.ApprovalBroker(), PermissionTimeout: s.approvalWait(), OnHeld: s.approvalOnHeld,
+		WaitFromHold: true})
 
 	mux := http.NewServeMux()
 	s.routeH(mux, "GET /", dashboard.Handler())
@@ -309,9 +449,15 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.route(mux, "PATCH /v1/settings/context", s.handlePatchContextSettings)
 	s.route(mux, "POST /v1/chat/completions", s.handleChat)
 	s.route(mux, "POST /v1/messages", s.handleAnthropicMessages)
+	s.route(mux, "POST /v1/responses", s.handleResponses)
+	s.route(mux, "GET /v1/responses/{id}", s.handleGetResponse)
+	s.route(mux, "DELETE /v1/responses/{id}", s.handleDeleteResponse)
 	s.route(mux, "GET /v1/hud/state", s.handleHUDState)
 	s.route(mux, "GET /v1/proprioceptive", s.handleProprioceptive)
 	s.route(mux, "GET /v1/ledger", s.handleLedger)
+	s.route(mux, "POST /v1/ledger/append", s.handleLedgerAppend)
+	s.route(mux, "GET /v1/ledger/entry", s.handleLedgerEntry)
+	s.route(mux, "GET /v1/ledger/entries", s.handleLedgerEntries)
 	s.route(mux, "GET /v1/traces", s.handleTraces)
 	s.route(mux, "GET /v1/lightcone", s.handleLightCone)
 	s.route(mux, "POST /v1/context/foveated", s.handleFoveatedContext)
@@ -334,6 +480,12 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// (window(metric, since, resolution) — N2) over /v1/vitals. See
 	// serve_vitals.go.
 	s.route(mux, "GET /v1/vitals", s.handleVitals)
+
+	// Asset observatory (RFC asset-observatory-and-kernel-managed-stores
+	// A2): read-only listing of the content-addressed store. See
+	// serve_assets.go.
+	s.route(mux, "GET /v1/assets", s.handleAssetsList)
+	s.route(mux, "GET /v1/assets/{hash}", s.handleAssetGet)
 	s.registerAgentRoutes(mux)
 	s.registerSkillRoutes(mux)
 
@@ -371,7 +523,13 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.registerShareLinkRoutes(mux)
 	s.registerRunRoutes(mux)
 	s.registerRoomRoutes(mux)
+	s.registerStageUIRoutes(mux)
+	s.registerStageAppShellRoutes()
+	s.registerStageBoardJSONRoutes()
+	s.registerStageOwnershipRoutes(mux)
 	s.registerPairingRoutes(mux)
+	s.registerOAuthRoutes(mux)
+	s.registerApprovalRoutes(mux)
 
 	// Phase 1B: peer-awareness packet endpoint (READ side of the 4E
 	// ambient-awareness loop; Phase 1A populates channel.<sid>.activity).
@@ -437,8 +595,11 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// header forces that preflight in the first place — see
 	// serve_grant_auth.go's CSRF threat-model note for why that's the actual
 	// fix) and grant-auth only ever sees requests CORS has already decided
-	// to forward past OPTIONS handling.
-	handler := corsMiddleware(s.grantAuthMiddleware(mux))
+	// to forward past OPTIONS handling. The Host allowlist wraps all of it
+	// (serve_host_allow.go): a rebound name gets 421 before CORS decides
+	// anything, and CORS trusts only the kernel's own and configured origins.
+	handler := hostAllowMiddleware(newServerHostAllowList(cfg, bindAddr),
+		corsMiddleware(newServerOriginTrust(cfg), s.grantAuthMiddleware(mux)))
 
 	s.srv = &http.Server{
 		Addr:         fmt.Sprintf("%s:%d", bindAddr, cfg.Port),
@@ -644,8 +805,17 @@ func (s *Server) Serve(ln net.Listener) error {
 // cancelling it there ends the host loop of every run in flight (bounded: the
 // loop stops waiting for a turn and closes the run).
 func (s *Server) Shutdown(ctx context.Context) error {
+	// Drain before anything else stops: stopBackground ends the run executor's
+	// host loops, which can end a run's turn on their own, and the record of
+	// that turn must be written while it is still in flight.
+	if s.managedSessions != nil {
+		s.managedSessions.BeginDrain()
+	}
 	s.stopBackground()
 	s.stopStageUI()
+	// The front turner holds managed sessions: stop its room loops (no
+	// listener can queue a turn any more) before the driver closes them.
+	s.closeStageFrontTurner()
 	if s.managedSessions != nil {
 		s.managedSessions.Close()
 	}
@@ -661,8 +831,19 @@ func (s *Server) startBackground() {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	s.reaperStop = stop
+	wg := new(sync.WaitGroup) // this generation's WaitGroup; see bgWG's doc comment
+	s.bgWG = wg
 	s.startSessionReaper(ctx, defaultSessionReapTTL, defaultSessionReapInterval)
 	s.startRunExecutorLocked(ctx)
+	s.startStageWorkProjector(ctx, wg) // after the boot sweep: its first pass reports what that closed
+	s.startOAuthJournalFlusher(ctx, wg, oauthJournalFlushInterval)
+	// ADR-093 §4: the managed-session reaper (idle_timeout + client leases),
+	// the kernel's backstop for session end-of-life (managed_session_reaper.go).
+	if s.managedSessions != nil {
+		idle, every := s.managedSessions.ReaperSettings()
+		slog.Info("serve: managed-session reaper on", "idle_timeout", idle.String(), "interval", every.String())
+		go s.managedSessions.RunReaper(ctx)
+	}
 }
 
 // startRunExecutor wires the Hermes-fork run executor (idempotent): once
@@ -718,13 +899,22 @@ func (s *Server) backgroundRunning() bool {
 
 // stopBackground stops what startBackground started (idempotent): cancelling
 // reaperStop ends the serving-lifetime context, so both the session reaper and
-// every run host loop stop.
+// every run host loop stop. It then WAITS for the OAuth journal flusher's final
+// flush specifically (k4-delta-review S1) -- so a revocation queued right
+// before shutdown reaches the ledger before this call returns, instead of
+// racing process exit. The other background loops (session reaper, run
+// executor, managed-session reaper) are only cancelled, not joined (k4-delta-
+// review6 nit): none of them has a final write that needs to land before exit.
 func (s *Server) stopBackground() {
 	s.reaperMu.Lock()
-	defer s.reaperMu.Unlock()
+	wg := s.bgWG
 	if s.reaperStop != nil {
 		s.reaperStop()
 		s.reaperStop = nil
+	}
+	s.reaperMu.Unlock()
+	if wg != nil {
+		wg.Wait() // waits on THIS generation only -- a concurrent restart's new WaitGroup is untouched
 	}
 }
 
@@ -880,6 +1070,26 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			resp["node"] = summary
 		}
 	}
+	// Kernel-managed agent sessions: how many, how busy, how idle, what their
+	// process trees cost, and how many the reaper has let go (session-eol.md:
+	// 62 sessions / ~11 GB went unseen for days). The process stats come from
+	// one cached ps snapshot (managed_session_procs.go), never one per call.
+	if s.managedSessions != nil {
+		mctx, cancel := context.WithTimeout(r.Context(), procStatsTimeout)
+		resp["managed_sessions"] = s.managedSessions.HealthBlock(mctx)
+		cancel()
+	}
+	// Seat grants (seat_grant_ids): counts only, never ids or tokens. A
+	// listed count above the live count means a seat grant was revoked,
+	// expired or re-minted under a new id, and that seat is refused
+	// off-device models until kernel.yaml lists the new id. seats counts
+	// the live listed grants without kernel authority (the ones a listing
+	// changes); a live count above it means some listed grants hold write
+	// or node-root, where listing changes nothing.
+	if s.cfg != nil && len(s.cfg.SeatGrantIDs) > 0 {
+		st, _ := s.seatGrantStatus()
+		resp["seat_grants"] = st
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -963,7 +1173,23 @@ func (s *Server) handleCogDocRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	content, readErr := os.ReadFile(res.Path)
+	// Secret-bearing paths (a vault, key files, env files), anything whose
+	// bytes live outside every registered workspace, and ledger-class content
+	// without ledger:read are refused, judged on the file as opened
+	// (cogdoc_read_guard.go).
+	content, readErr := readGuardedURIContent(s.cfg.WorkspaceRoot, res.Path, s.httpContentReadAuth(r))
+	if msg, refused := contentReadRefusal(readErr); refused {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+		return
+	}
+	if errors.Is(readErr, errContentReadTooLarge) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": contentReadTooLargeMessage})
+		return
+	}
 	exists := readErr == nil
 
 	w.Header().Set("Content-Type", "application/json")
@@ -998,6 +1224,16 @@ type oaiChatRequest struct {
 	User                string              `json:"user,omitempty"`
 	N                   *int                `json:"n,omitempty"`
 	StreamOptions       *oaiStreamOpts      `json:"stream_options,omitempty"`
+	// ReasoningEffort is an OpenAI-compatible reasoning-model knob ("none", "minimal", "low",
+	// "medium", "high", ...; accepted values vary by backend). Forwarded verbatim to the provider
+	// with NO default and NO validation here: an absent field changes nothing for any existing
+	// caller, and a caller that sends "none" gets exactly that through to the backend (see
+	// buildOpenAIRequest and OpenAICompatProvider.marshalRequest's defaultOptions merge, which
+	// still applies when this field is absent). Added 2026-12-07: a per-request reasoning toggle
+	// was previously only available as a provider-level default_options.reasoning_effort override
+	// (provider_openai.go), which is all-callers-or-none; this lets one caller ask for it without
+	// changing every other caller's behavior.
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 }
 
 // oaiStreamOpts carries OpenAI stream_options (e.g. include_usage).
@@ -1243,12 +1479,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	clientMsgs := block.Messages
 
+	// An inference-only grant gets plain inference and nothing else
+	// (serve_pure_inference.go).
+	pure := isPureInferenceRequest(r)
+
 	// Resolve any pending client-ownership tool calls whose results are
 	// arriving on this turn. Each role=tool message carries a tool_call_id
 	// that matches a previously-forwarded tool.call; emitting the paired
-	// tool.result closes the ledger pair.
+	// tool.result closes the ledger pair. Not for an inference-only grant:
+	// its tool messages are text, not results of calls the kernel forwarded.
 	for _, msg := range clientMsgs {
-		if msg.Role == "tool" && msg.ToolCallID != "" {
+		if !pure && msg.Role == "tool" && msg.ToolCallID != "" {
 			s.process.resolvePendingToolCall(msg.ToolCallID, msg.Content)
 		}
 	}
@@ -1277,17 +1518,22 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	creq := &CompletionRequest{
-		MaxTokens:     maxToks,
-		Temperature:   req.Temperature,
-		TopP:          req.TopP,
-		Stop:          req.Stop,
-		InteractionID: block.ID,
+		MaxTokens:       maxToks,
+		Temperature:     req.Temperature,
+		TopP:            req.TopP,
+		Stop:            req.Stop,
+		ReasoningEffort: req.ReasoningEffort,
+		InteractionID:   block.ID,
+		PureInference:   pure,
 		Metadata: RequestMetadata{
 			RequestID:    uuid.New().String(),
 			ProcessState: "active", // chat requests are always active interactions
 			Priority:     PriorityNormal,
 			Source:       "http",
 		},
+	}
+	if isResponsesSurface(r.Context()) {
+		creq.Metadata.Source = "http-responses"
 	}
 
 	// Convert OpenAI-format tool definitions to internal ToolDefinition and
@@ -1344,6 +1590,24 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if pure {
+		dropToolsForPureInference(creq)
+	}
+
+	// An inference-only grant may name only the node's local provider
+	// ("local", "", that provider or a model it lists;
+	// pureInferenceModelOverride): every other model string is refused here,
+	// before any alias, provider name or model id is resolved, so none of the
+	// resolution below can steer it to a CLI, a remote provider or a tool
+	// harness.
+	pureOverride := ""
+	if pure {
+		var ok bool
+		if pureOverride, ok = pureInferenceModelOverride(r.Context(), s.router, req.Model); !ok {
+			writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceModelNameMessage)
+			return
+		}
+	}
 
 	// Map client model names to provider routing via the shared resolver.
 	// ResolveModelRequest centralises all alias + router-probe logic so that
@@ -1386,7 +1650,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// this guard an unknown id (e.g. "gpt-4") falls through to the default
 		// provider, which POSTs the bogus id upstream and surfaces an opaque
 		// 500-wrapped 404. "" (default routing) and all known ids pass through.
-		if !IsKnownModel(s.router, req.Model) {
+		//
+		// Not for a PureInference request: pureInferenceModelOverride above
+		// has already decided which model strings it may send, and admitted
+		// this one. A model the local provider lists only in ModelsAvailable
+		// is served (as on /v1/messages), and the menu, which names CLI,
+		// remote and cloud models the grant may not use, is never shown.
+		if !pure && !IsKnownModel(s.router, req.Model) {
 			menu := AvailableModelIDs(s.router)
 			slog.Warn("chat: rejected unknown model id at kernel boundary",
 				"request_id", creq.Metadata.RequestID,
@@ -1443,6 +1713,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 		creq.Metadata.PreferProvider = mres.PreferProvider
 		creq.ModelOverride = mres.ModelOverride
+		// For an inference-only grant the router alone picks the provider
+		// (SimpleRouter.pureLocalProvider), without the first-by-name guess,
+		// so the request carries no provider choice of its own, only the
+		// model override pureInferenceModelOverride admitted. The alias
+		// table's kernel tool injection is not applied either: a name that
+		// reaches here was admitted as the local provider's own (for
+		// example a local provider registered as "ollama"), and is served as
+		// plain inference with no tools, like every other admitted name.
+		// "kernel-agent" and "ollama" as aliases for anything else were
+		// already refused by pureInferenceModelOverride.
+		if pure {
+			creq.Metadata.PreferProvider = ""
+			creq.ModelOverride = pureOverride
+			mres.InjectKernelTools = false
+		}
 		// kernel-agent / ollama: auto-inject the kernel's MCP tool registry when
 		// the client did not supply tools of its own. Closes myrgic/cogos#89.
 		// "kernel-agent" is the canonical alias for "the same harness the dispatch
@@ -1526,8 +1811,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if s.nucleus != nil {
 		nucleusName = s.nucleus.Name
 	}
-	useFullEmbodiment := !s.cfg.IdentityNakedDefault ||
-		(bound.Bound && bound.Subject == nucleusName)
+	// An inference-only grant always takes the clean transport path: no
+	// operator memory or nucleus card beside text an outsider may have written.
+	useFullEmbodiment := !pure && (!s.cfg.IdentityNakedDefault ||
+		(bound.Bound && bound.Subject == nucleusName))
 
 	// G3 Part A: spawn embodiment — set the claude-code working directory.
 	//
@@ -1641,6 +1928,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	provider, _, err := s.router.Route(r.Context(), creq)
+	if errors.Is(err, ErrPureInferenceModelRefused) {
+		writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceModelMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceProviderRefused) || (err == nil && pureInferenceProviderRefused(r.Context(), creq, provider)) {
+		writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceProviderMessage)
+		return
+	}
+	if errors.Is(err, ErrPureInferenceNoLocalProvider) {
+		writePureInferenceRefusal(w, http.StatusServiceUnavailable, false, pureInferenceNoLocalMessage)
+		return
+	}
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1778,6 +2077,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		turn.Usage.RequestID = creq.Metadata.RequestID
 		turn.Usage.WallMS = turn.DurationMs
 	}
+	// Bound the metric label to the live router's known ids (anything else folds into "other"). Set
+	// before RecordTurn; the raw client model stays on turn.Model for the sidecar and ledger only.
+	turn.TokenSpendModel = tokenSpendModelLabel(s.router, turn.Model)
 	if err := s.process.RecordTurn(turn); err != nil {
 		slog.Warn("chat: RecordTurn failed", "err", err, "session", turn.SessionID)
 	}
@@ -2759,6 +3061,7 @@ func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
 		SessionID:      q.Get("session_id"),
 		EventType:      q.Get("event_type"),
 		SinceTimestamp: q.Get("since_timestamp"),
+		StreamContent:  true, // the route takes ScopeLedgerRead
 	}
 	if v := q.Get("after_seq"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)

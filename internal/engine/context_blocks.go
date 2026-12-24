@@ -110,7 +110,7 @@ func buildEventsBlock(workspaceRoot string) *ContextBlock {
 	var lines []string
 	scanner := bufio.NewScanner(f)
 	// Increase buffer for potentially large JSONL lines.
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if strings.TrimSpace(line) == "" {

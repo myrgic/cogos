@@ -138,8 +138,25 @@ func ReplayForkRegistry(mgr *BusSessionManager, fr *ForkRegistry) error {
 	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].Seq < events[j].Seq
 	})
+	replayed := applyForkEvents(fr, events)
+	slog.Info("session.fork: replay complete", "forks", replayed, "events", len(events))
+	return nil
+}
+
+// applyForkEvents folds bus_sessions events (sorted ascending by Seq) into fr
+// and returns how many session.fork events it applied. A rotation snapshot
+// replaces the registry with the lineage it carries.
+func applyForkEvents(fr *ForkRegistry, events []BusBlock) int {
 	replayed := 0
-	for _, evt := range events {
+	for i := range events {
+		evt := events[i]
+		if evt.Type == EvtBusSnapshot {
+			var st sessionsSnapshotState
+			if snapshotState(&evt, snapshotKindSessionsV1, &st) {
+				fr.restore(st.Forks)
+			}
+			continue
+		}
 		if evt.Type != string(KindSessionFork) {
 			continue
 		}
@@ -154,8 +171,7 @@ func ReplayForkRegistry(mgr *BusSessionManager, fr *ForkRegistry) error {
 		fr.Record(*body, forkTime)
 		replayed++
 	}
-	slog.Info("session.fork: replay complete", "forks", replayed, "events", len(events))
-	return nil
+	return replayed
 }
 
 // Record adds a fork relationship to the registry.
