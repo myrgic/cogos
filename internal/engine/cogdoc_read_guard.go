@@ -569,6 +569,49 @@ func readGuardedContentIn(roots contentRootSet, path string, auth contentReadAut
 	return data, nil
 }
 
+// guardedSearchRoot judges a directory (or regular file) a search starts
+// from and returns its real path. A search may not start outside the
+// serving root, inside a secret location, or inside ledger-class content or
+// the block store without the scope for it; what it then visits is judged
+// directory by directory (guardedSearchSkipsDir) and file by file
+// (openGuardedContentIn), against the same roots, computed once per search.
+// Anything but a directory or a regular file (a FIFO, a socket, a device,
+// or a symlink to one) is refused: ripgrep opens an explicit path whatever
+// its type, and a FIFO blocks the open until a writer appears.
+func guardedSearchRoot(roots contentRootSet, path string, auth contentReadAuth) (string, error) {
+	p, err := filepath.Abs(path)
+	if err != nil {
+		return "", errContentReadRefused
+	}
+	p = filepath.Clean(p)
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		return "", errContentReadRefused
+	}
+	info, err := os.Stat(real)
+	if err != nil {
+		return "", errContentReadRefused
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return "", errContentReadNotRegular
+	}
+	for _, q := range []string{p, filepath.Clean(real)} {
+		if err := judgeContentPath(roots, q, info.IsDir(), auth); err != nil {
+			return "", err
+		}
+	}
+	return filepath.Clean(real), nil
+}
+
+// guardedSearchSkipsDir reports whether a search walk must not descend into
+// dir (a path found while walking).
+func guardedSearchSkipsDir(roots contentRootSet, dir string, auth contentReadAuth) bool {
+	return judgeContentPath(roots, dir, true, auth) != nil
+}
+
 // cogdocRelWithin returns p relative to dir, and false when p is not dir or
 // below it.
 func cogdocRelWithin(dir, p string) (string, bool) {
