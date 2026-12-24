@@ -79,3 +79,93 @@ func TestLedgerFamilyTools_NeedLedgerRead(t *testing.T) {
 		t.Errorf("stdio operator cog_read_events: %.300q, want the ledger content", text)
 	}
 }
+
+// Item 3: the narrowed rules, and the false positives the blind review found.
+func TestContentPathClass_DenyListNarrowing(t *testing.T) {
+	t.Parallel()
+	for rel, want := range map[string]contentClass{
+		// Directory names refused only inside .cog or a dot-directory.
+		"project/secrets/readme.md":     contentOrdinary,
+		"pkg/vault/client.go":           contentOrdinary,
+		"docs/credentials/howto.md":     contentOrdinary,
+		".cog/secrets/x":                contentSecret,
+		".cog/mem/vault/x.md":           contentSecret,
+		".config/app/secrets/x":         contentSecret,
+		"project/.github/credentials/x": contentSecret,
+		"project/credentials":           contentSecret, // a file named credentials still is
+		// .pem: a key name is refused; any other .pem is judged by content.
+		"certs/fulcio_roots.pem": contentOrdinary,
+		"certs/ca-bundle.pem":    contentOrdinary,
+		"tls/private.pem":        contentSecret,
+		"tls/server-key.pem":     contentSecret,
+		"tls/privkey.pem":        contentSecret,
+		"tls/server.key":         contentSecret,
+		// Committed env templates read; real env files don't.
+		".env.example":           contentOrdinary,
+		"deploy/prod.env.sample": contentOrdinary,
+		".env.template":          contentOrdinary,
+		"deploy/prod.env":        contentSecret,
+		".env.local":             contentSecret,
+		// .cog/config token files by exact name.
+		".cog/config/tokenizer.yaml":    contentOrdinary,
+		".cog/config/token-budget.yaml": contentOrdinary,
+		".cog/config/token":             contentSecret,
+		".cog/config/slack/token.txt":   contentSecret,
+		".cog/config/slack/tokens.yaml": contentSecret,
+		"docs/token.json":               contentOrdinary, // only under .cog/config
+		// Sequences anchor on the trailing components.
+		"docs/git/config":                         contentOrdinary,
+		".kube/cache/discovery.json":              contentOrdinary,
+		".kube/config.bak":                        contentSecret,
+		"vendor/x/.hermes/profiles/a/config.yaml": contentSecret,
+		".hermes/profiles/a/notes.md":             contentOrdinary,
+		".claude/settings.json":                   contentOrdinary,
+		// The block store.
+		".cog/blobs/ab/abcdef": contentBlocks,
+		".cog/mem/blobs/x.md":  contentOrdinary,
+	} {
+		if got := contentPathClass(rel, false); got != want {
+			t.Errorf("%s: class %v, want %v", rel, got, want)
+		}
+	}
+	for rel, want := range map[string]contentClass{
+		".cog/blobs":             contentBlocks,
+		"project/secrets":        contentOrdinary,
+		".config/secrets":        contentSecret,
+		".config/github-copilot": contentSecret,
+		".local/share/keyrings":  contentSecret,
+		"library/keychains":      contentSecret,
+		".oci":                   contentSecret,
+	} {
+		if got := contentPathClass(rel, true); got != want {
+			t.Errorf("dir %s: class %v, want %v", rel, got, want)
+		}
+	}
+}
+
+// Item 4: NTFS alternate data streams and 8.3 short names. Not parallel: it
+// flips the package-wide switch, and parallel tests resume only after every
+// sequential test has finished.
+func TestContentPathClass_WindowsNames(t *testing.T) {
+	prev := contentGuardWindowsNames
+	contentGuardWindowsNames = true
+	t.Cleanup(func() { contentGuardWindowsNames = prev })
+	for rel, want := range map[string]contentClass{
+		"docs/note.md:hidden":    contentSecret,
+		"docs/note.md::$DATA":    contentSecret,
+		".cog/VAULT~1/node-root": contentSecret,
+		"PROGRA~2/x.md":          contentSecret,
+		"docs/SECRET~1.YAM":      contentSecret,
+		"docs/notes-2.md":        contentOrdinary,
+		"docs/approx~value.md":   contentOrdinary,
+		"src/main.go":            contentOrdinary,
+	} {
+		if got := contentPathClass(rel, false); got != want {
+			t.Errorf("%s: class %v, want %v", rel, got, want)
+		}
+	}
+	contentGuardWindowsNames = false
+	if got := contentPathClass("docs/note.md:hidden", false); got != contentOrdinary {
+		t.Errorf("off Windows a colon is an ordinary name byte: class %v", got)
+	}
+}

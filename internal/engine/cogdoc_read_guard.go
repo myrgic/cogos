@@ -62,15 +62,20 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 )
 
 // cogdocReadRefusedMessage is what a refused read answers. It names the rule,
@@ -417,8 +422,80 @@ func openGuardedContentIn(roots contentRootSet, path string, auth contentReadAut
 	if err := judgeContentPath(roots, real, false, auth); err != nil {
 		return nil, err
 	}
+	// Last, after every cheap check: a file whose name suggests key material
+	// but doesn't settle it (a .pem or .crt not named as a key, a .json, an
+	// armored PGP file, an extensionless *key name) is judged by its content.
+	if kind := contentKeySniffKind(p) | contentKeySniffKind(real); kind != sniffNone {
+		if holdsPrivateKey(f, info.Size(), kind) {
+			return nil, errContentReadRefused
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, errContentReadRefused
+		}
+	}
 	keep = true
 	return f, nil
+}
+
+// privateKeyMarkers end every PEM private-key header ("-----BEGIN PRIVATE
+// KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE
+// KEY-----", "-----BEGIN ENCRYPTED PRIVATE KEY-----" and the rest; a
+// service-account .json carries the same header inside its "private_key"
+// string) and the armored PGP secret key ("-----BEGIN PGP PRIVATE KEY
+// BLOCK-----").
+var privateKeyMarkers = [][]byte{[]byte("PRIVATE KEY-----"), []byte("PRIVATE KEY BLOCK-----")}
+
+// contentKeySniffMaxBytes caps the content sniff. A PEM bundle can put a key
+// after its certificates, so a PEM-family file (.pem, .crt, .cer) larger
+// than the cap is refused rather than read past it; any other sniffed file
+// (a service-account .json puts its key in the first few KB) is judged on
+// its first contentKeySniffMaxBytes.
+const contentKeySniffMaxBytes = 1 << 20
+
+// holdsPrivateKey reports whether f holds a private-key block within the
+// sniff cap. size is f's size; kind says whether f is PEM-family. A read
+// error counts as holding one.
+func holdsPrivateKey(f *os.File, size int64, kind keySniffKind) bool {
+	if kind&sniffPEM != 0 && size > contentKeySniffMaxBytes {
+		return true
+	}
+	keep := 0
+	for _, m := range privateKeyMarkers {
+		if len(m)-1 > keep {
+			keep = len(m) - 1
+		}
+	}
+	buf := make([]byte, 64*1024)
+	var carry []byte
+	var read int64
+	for read < contentKeySniffMaxBytes {
+		want := int64(len(buf))
+		if rest := contentKeySniffMaxBytes - read; rest < want {
+			want = rest
+		}
+		n, err := f.Read(buf[:want])
+		if n > 0 {
+			read += int64(n)
+			chunk := append(carry, buf[:n]...)
+			for _, m := range privateKeyMarkers {
+				if bytes.Contains(chunk, m) {
+					return true
+				}
+			}
+			if len(chunk) > keep {
+				carry = append([]byte(nil), chunk[len(chunk)-keep:]...)
+			} else {
+				carry = chunk
+			}
+		}
+		if err == io.EOF {
+			return false
+		}
+		if err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // openWithinContentRoot opens p through os.Root at the workspace root it
@@ -502,22 +579,34 @@ func cogdocRelWithin(dir, p string) (string, bool) {
 	return rel, true
 }
 
-// contentPathClass is glue for piece 3a of the split: it answers the guard
-// from the deny list already on main (cogdocSecretPath below). Piece 3b
-// replaces it, and that deny list, with the rule tables, which add the
-// ledger-class and block-store classes, folding and the narrowed rules.
-func contentPathClass(rel string, _ bool) contentClass {
-	if cogdocSecretPath(rel) {
-		return contentSecret
-	}
-	return contentOrdinary
+// ── The rules ──────────────────────────────────────────────────────────────
+
+// cogdocSecretDirs are directory names that hold secrets wherever they sit:
+// key-material, cloud-credential and password-store homes.
+var cogdocSecretDirs = map[string]bool{
+	".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".password-store": true,
+	".oci": true,
 }
 
-// cogdocSecretDirs are directory names that hold secrets wherever they sit.
-// The same names memory_read refuses (stageCogdocPrivate), plus the usual
-// key-material homes.
-var cogdocSecretDirs = map[string]bool{
-	"vault": true, "secrets": true, "credentials": true, ".ssh": true, ".gnupg": true,
+// cogdocGuardedDirNames hold secrets when they sit inside .cog/ or inside a
+// dot-directory (a home-rooted workspace's ~/.config/..., ~/.local/...):
+// the names memory_read refuses (stageCogdocPrivate). Elsewhere (a project's
+// own docs/secrets/ or a vault/ package) they are ordinary.
+var cogdocGuardedDirNames = map[string]bool{"vault": true, "secrets": true, "credentials": true}
+
+// cogdocSecretDirSeqs are directory runs that hold secrets wherever they
+// sit: cloud SDK and editor credential stores, and the desktop keyrings.
+var cogdocSecretDirSeqs = [][]string{
+	{".config", "gcloud"},
+	{".config", "github-copilot"},
+	{".local", "share", "keyrings"},
+	{".local", "share", "kwalletd"},
+	{".gnome2", "keyrings"},
+	{"library", "keychains"},
+	// A linked worktree's admin directory (gitdir, commondir, its own
+	// config.worktree): git internals that point at and configure the main
+	// repository.
+	{".git", "worktrees"},
 }
 
 // cogdocSecretCogDirs are directory names that hold secrets when they sit
@@ -526,53 +615,355 @@ var cogdocSecretDirs = map[string]bool{
 // node identity cache (node).
 var cogdocSecretCogDirs = map[string]bool{"keys": true, "etc": true, "node": true}
 
-// cogdocSecretPath reports whether rel (relative to an anchor) names a
-// secret-bearing location. Case-insensitive, so a case-insensitive filesystem
-// cannot be used to step round it.
-func cogdocSecretPath(rel string) bool {
-	parts := strings.Split(strings.ToLower(filepath.ToSlash(rel)), "/")
-	if len(parts) == 0 {
-		return false
+// cogdocLedgerCogSeqs are the runs directly under .cog/ that hold
+// ledger-class content, each with what is there:
+//
+//   - ledger: the hash-chained ledger, every bucket (conversation turns,
+//     tool calls, approvals, identity grants);
+//   - run: turn records, tool-call and kernel logs, session state, the bus;
+//   - state/conversations: the conversation index (_meta.json) and the
+//     transcripts it holds (internal/conversations);
+//   - observatory: transcript ingest and its quarantine (raw transcript
+//     lines), the ontology built from them, and the host vitals series;
+//   - var: the kernel's own logs (var/logs), the observer's cycle traces
+//     (var/observer) and the Stage MCP event store (var/stage);
+//   - approvals: imported approval holds (stageimportop);
+//   - sync: bridge envelopes dropped into sync/inbox.
+//
+// The rest of .cog/state (eval baselines and dispatch triggers, the
+// projection compiler's state, the ingest watermarks) holds no content and
+// stays ordinary, as do .cog/reviews and .cog/reviews-shadow (PR review
+// records), .cog/handoffs, .cog/work and the other document directories.
+var cogdocLedgerCogSeqs = [][]string{
+	{"ledger"}, {"run"}, {"state", "conversations"}, {"observatory"}, {"var"},
+	{"approvals"}, {"sync"},
+}
+
+// cogdocBlocksCogSeqs are the runs directly under .cog/ that hold the block
+// store: the blobs themselves (blobstore.go: stored Responses API items,
+// conversations and every other blob) and the asset index over them
+// (.cog/state/assets/index.jsonl, internal/providers/assets), which
+// cog_assets_list serves behind blocks:read.
+var cogdocBlocksCogSeqs = [][]string{{"blobs"}, {"state", "assets"}}
+
+// cogdocSecretFileNames are file names that carry a secret wherever they sit.
+var cogdocSecretFileNames = map[string]bool{
+	nodeRootVaultFileName: true, ".env": true, ".envrc": true, ".netrc": true, ".npmrc": true,
+	".pypirc": true, ".pgpass": true, ".git-credentials": true, "credentials": true,
+	".credentials.json": true, "credentials.json": true, "secret-reveals.json": true,
+	".mcp.json": true, ".vault-token": true, ".claude.json": true, ".s3cfg": true, ".boto": true,
+	"api_key": true, "deploy_key": true,
+	// Git configuration: credential helpers, url.insteadOf rewrites with
+	// tokens, http.extraHeader.
+	".gitconfig": true,
+	"id_rsa":     true, "id_dsa": true, "id_ecdsa": true, "id_ed25519": true,
+	"id_ecdsa_sk": true, "id_ed25519_sk": true, "id_xmss": true,
+	// Browser password stores (Firefox logins.json, key3.db, key4.db;
+	// Chromium "Login Data").
+	"logins.json": true, "key3.db": true, "key4.db": true, "login data": true,
+	// Shell and REPL histories: commands typed with tokens in them.
+	".bash_history": true, ".zsh_history": true, ".zhistory": true, ".histfile": true,
+	".sh_history": true, ".history": true, "fish_history": true, ".python_history": true,
+	".node_repl_history": true, ".psql_history": true, ".mysql_history": true,
+	".sqlite_history": true, ".rediscli_history": true, ".irb_history": true,
+}
+
+// cogdocSecretFileSeqs are file paths, matched on the trailing components
+// ("*" matches any one), that carry a secret wherever they sit.
+var cogdocSecretFileSeqs = [][]string{
+	{".git", "config"}, // remote URLs with embedded tokens, credential helpers
+	{".claude", "settings.local.json"},
+	{".cache", "huggingface", "token"},
+	{".codex", "auth.json"},
+	{".gemini", "oauth_creds.json"},
+	{".hermes", "profiles", "*", "config.yaml"},
+	{".terraform.d", "credentials.tfrc.json"},
+	{".cargo", "credentials.toml"},
+	{".config", "rclone", "rclone.conf"},
+	{".config", "gh", "hosts.yml"},
+	{".config", "gh", "hosts.yaml"},
+	{".config", "git", "config"},
+	{".config", "git", "credentials"},
+	{".docker", "config.json"},
+	// Relay and bot configs under .cog/config carry tokens and webhooks.
+	{".cog", "config", "mail-relay.yaml"},
+	{".cog", "config", "slack-relay.yaml"},
+	{".cog", "config", "discord", "server.yaml"},
+}
+
+// cogdocSecretFileSuffixes are extensions that mark key material, keystores
+// and env files. .pem is judged by name and content instead
+// (cogdocPEMIsKeyName, holdsPrivateKey): a certificate bundle is public.
+// Other names that suggest a key without settling it are judged by content
+// too (contentKeySniffKind).
+var cogdocSecretFileSuffixes = []string{".key", ".p12", ".pfx", ".kdbx", ".jks", ".keystore", ".env"}
+
+// cogdocEnvSampleSuffixes mark committed env templates, which carry no
+// secret: .env.example, prod.env.sample and the like.
+var cogdocEnvSampleSuffixes = []string{".env.example", ".env.sample", ".env.template"}
+
+// cogdocCogConfigTokenNames are the token files directly or deeper under
+// .cog/config. Exact names: tokenizer.yaml and token-budget.yaml are config.
+var cogdocCogConfigTokenNames = map[string]bool{
+	"token": true, ".token": true, "token.json": true, "token.yaml": true, "token.yml": true,
+	"token.txt": true, "tokens.json": true, "tokens.yaml": true, "tokens.yml": true,
+}
+
+// contentGuardWindowsNames turns on the Windows-only name rules: a component
+// holding ':' (an NTFS alternate data stream, file:stream) and an 8.3 short
+// name (SECRET~1) both open a file under a name the rules don't see. A
+// variable so tests can exercise them on any platform.
+var contentGuardWindowsNames = runtime.GOOS == "windows"
+
+// shortNamePattern matches the ~N of an 8.3 short name.
+var shortNamePattern = regexp.MustCompile(`~[0-9]`)
+
+// contentPathClass reports what rel (relative to a workspace root) holds,
+// as the union of every class a rule gives it. isDir says rel names a
+// directory (a search root), so its last component is judged as a directory
+// too. Components are folded (foldPathComponent), so a case-insensitive
+// filesystem cannot be used to step round a rule.
+func contentPathClass(rel string, isDir bool) contentClass {
+	rel = filepath.ToSlash(rel)
+	var parts []string
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if contentGuardWindowsNames && (strings.ContainsRune(part, ':') || shortNamePattern.MatchString(part)) {
+			return contentSecret
+		}
+		parts = append(parts, foldPathComponent(part))
 	}
-	underCogConfig := false
-	for i, part := range parts[:len(parts)-1] {
+	if len(parts) == 0 {
+		return contentOrdinary
+	}
+	dirs, file := parts[:len(parts)-1], parts[len(parts)-1]
+	if isDir {
+		dirs, file = parts, ""
+	}
+	class := contentOrdinary
+	underCogConfig, inCog, inDot, inGit := false, false, false, false
+	for i, part := range dirs {
 		if cogdocSecretDirs[part] {
-			return true
+			return contentSecret
+		}
+		if cogdocGuardedDirNames[part] && (inCog || inDot) {
+			return contentSecret
+		}
+		for _, seq := range cogdocSecretDirSeqs {
+			if i+len(seq) <= len(dirs) && componentsMatch(dirs[i:i+len(seq)], seq) {
+				return contentSecret
+			}
+		}
+		if !isDir && part == ".kube" && i == len(dirs)-1 && strings.HasPrefix(file, "config") {
+			return contentSecret // .kube/config, config.bak, config-prod...
 		}
 		if i > 0 && parts[i-1] == ".cog" {
 			if cogdocSecretCogDirs[part] {
-				return true
+				return contentSecret
 			}
 			if part == "config" {
 				underCogConfig = true
 			}
 		}
+		if part == ".cog" {
+			inCog = true
+		}
+		if part == ".git" {
+			inGit = true
+		}
+		if strings.HasPrefix(part, ".") {
+			inDot = true
+		}
 	}
-	return cogdocSecretFileName(parts[len(parts)-1], underCogConfig)
+	// Ledger-class content and the block store, wherever a .cog/ sits in the
+	// path. Every match counts: .cog/run/x/.cog/blobs/y is both.
+	for i := 1; i < len(parts); i++ {
+		if parts[i-1] != ".cog" {
+			continue
+		}
+		for _, seq := range cogdocLedgerCogSeqs {
+			if i+len(seq) <= len(parts) && componentsMatch(parts[i:i+len(seq)], seq) {
+				class |= contentLedger
+			}
+		}
+		for _, seq := range cogdocBlocksCogSeqs {
+			if i+len(seq) <= len(parts) && componentsMatch(parts[i:i+len(seq)], seq) {
+				class |= contentBlocks
+			}
+		}
+	}
+	if file != "" {
+		if cogdocSecretFileName(file, underCogConfig) {
+			return contentSecret
+		}
+		// Any config of a repository's git directory: .git/config, a
+		// submodule's .git/modules/<name>/config, a worktree's
+		// config.worktree.
+		if inGit && (file == "config" || file == "config.worktree") {
+			return contentSecret
+		}
+		for _, seq := range cogdocSecretFileSeqs {
+			if len(seq) <= len(parts) && componentsMatch(parts[len(parts)-len(seq):], seq) {
+				return contentSecret
+			}
+		}
+	}
+	return class
 }
 
-// cogdocSecretFileName reports whether a file name is one that carries a
-// secret: the node-root grant, key and certificate-bundle files, env files,
-// credential files, and, under .cog/config/, secrets.* and the node-local
-// *.local.yaml overrides that hold provider API keys.
+// componentsMatch reports whether got equals want component by component,
+// "*" in want matching any one component.
+func componentsMatch(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if want[i] != "*" && got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// cogdocSecretFileName reports whether a (folded) file name carries a secret:
+// the node-root grant, key, keystore and key-named .pem files, env files
+// (not their committed templates), credential and token files, shell
+// histories, browser password stores and, anywhere under .cog/config/,
+// provider auth files (auth.*, the exact token file names, *secret*,
+// *credential*, so secrets.* too) and the node-local *.local.yaml overrides
+// that hold provider API keys.
 func cogdocSecretFileName(name string, underCogConfig bool) bool {
-	switch name {
-	case nodeRootVaultFileName, ".env", ".netrc", ".credentials.json", "credentials.json",
-		"id_rsa", "id_ecdsa", "id_ed25519", "id_dsa":
+	if cogdocSecretFileNames[name] {
 		return true
 	}
-	for _, ext := range []string{".pem", ".key", ".p12", ".pfx", ".env"} {
+	if strings.HasPrefix(name, "terraform.tfstate") {
+		return true // terraform.tfstate, terraform.tfstate.backup
+	}
+	if strings.HasSuffix(name, ".pem") && cogdocPEMIsKeyName(name) {
+		return true
+	}
+	envSample := false
+	for _, ext := range cogdocEnvSampleSuffixes {
 		if strings.HasSuffix(name, ext) {
+			envSample = true
+		}
+	}
+	if !envSample {
+		for _, ext := range cogdocSecretFileSuffixes {
+			if strings.HasSuffix(name, ext) {
+				return true
+			}
+		}
+		if strings.HasPrefix(name, ".env.") {
 			return true
 		}
 	}
-	if strings.HasPrefix(name, ".env.") {
-		return true
-	}
 	if underCogConfig {
-		if strings.HasPrefix(name, "secrets.") || strings.HasSuffix(name, ".local.yaml") || strings.HasSuffix(name, ".local.yml") {
+		switch {
+		case strings.HasPrefix(name, "auth."), cogdocCogConfigTokenNames[name],
+			strings.Contains(name, "secret"), strings.Contains(name, "credential"),
+			strings.HasSuffix(name, ".local.yaml"), strings.HasSuffix(name, ".local.yml"):
 			return true
 		}
 	}
 	return false
+}
+
+// cogdocPEMIsKeyName reports whether a (folded) .pem name says it holds a
+// key: private.pem, key.pem, server-key.pem, privkey.pem.
+func cogdocPEMIsKeyName(name string) bool {
+	return strings.Contains(name, "key") || strings.Contains(name, "private")
+}
+
+// keySniffKind says whether a file's content decides if it holds a key, and
+// whether it is PEM-family (holdsPrivateKey refuses an over-cap one).
+type keySniffKind uint8
+
+const (
+	sniffNone keySniffKind = 0
+	sniffAny  keySniffKind = 1 << iota
+	sniffPEM
+)
+
+// cogdocKeySniffPEMSuffixes are the PEM-family extensions sniffed when the
+// name doesn't already mark a key: certificates and bundles, which may carry
+// a key block too.
+var cogdocKeySniffPEMSuffixes = []string{".pem", ".crt", ".cer"}
+
+// cogdocKeySniffSuffixes are the other extensions sniffed: service-account
+// and other credential .json (the key sits in a "private_key" string), and
+// armored PGP files (.asc, .pgp), which can be a secret key block.
+var cogdocKeySniffSuffixes = []string{".json", ".asc", ".pgp"}
+
+// contentKeySniffKind reports whether the file at p must be judged by its
+// content (holdsPrivateKey): a PEM-family file not named as a key, a .json,
+// an armored PGP file, or an extensionless name ending in "key" (my_key,
+// server-key, deploy-key, privkey). Names that already mark a key (.key,
+// key-named .pem, deploy_key, id_*) are refused by name before this.
+func contentKeySniffKind(p string) keySniffKind {
+	name := foldPathComponent(filepath.Base(p))
+	for _, ext := range cogdocKeySniffPEMSuffixes {
+		if strings.HasSuffix(name, ext) {
+			return sniffAny | sniffPEM
+		}
+	}
+	for _, ext := range cogdocKeySniffSuffixes {
+		if strings.HasSuffix(name, ext) {
+			return sniffAny
+		}
+	}
+	if !strings.Contains(strings.TrimPrefix(name, "."), ".") && strings.HasSuffix(name, "key") {
+		return sniffAny
+	}
+	return sniffNone
+}
+
+// foldPathComponent maps a path component to the form the rules compare:
+// every rune that some filesystem treats as the same letter as another is
+// mapped to one representative, and trailing dots and spaces (which Windows
+// drops from a name) are removed.
+//
+// Why not strings.ToLower or strings.EqualFold alone: a case-insensitive
+// filesystem matches by its own folding table, under which U+017F (ſ) is "s",
+// U+212A (the Kelvin sign) is "k" and, on an upcase-table filesystem such as
+// NTFS, U+0131 (dotless ı) is "I". "ſecrets" does not lowercase to
+// "secrets", yet would open .cog/secrets on such a filesystem. foldRune takes
+// the smallest rune in the simple-fold orbits of the rune, its upper case and
+// its lower case, and lower-cases that, so every rune Unicode relates to an
+// ASCII letter compares as that letter. This needs only the standard library
+// (golang.org/x/text is not a direct dependency). Normalization (NFC/NFD) is
+// not applied: every rule name is ASCII and no ASCII letter has a canonical
+// decomposition, so a normalization-insensitive filesystem (APFS) cannot make
+// another spelling open a rule's name.
+func foldPathComponent(s string) string {
+	s = strings.TrimRight(s, ". ")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(foldRune(r))
+	}
+	return b.String()
+}
+
+func foldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		return unicode.ToLower(r)
+	}
+	best := r
+	orbit := func(x rune) {
+		if x < best {
+			best = x
+		}
+		for y := unicode.SimpleFold(x); y != x; y = unicode.SimpleFold(y) {
+			if y < best {
+				best = y
+			}
+		}
+	}
+	orbit(r)
+	orbit(unicode.ToUpper(r))
+	orbit(unicode.ToLower(r))
+	return unicode.ToLower(best)
 }
