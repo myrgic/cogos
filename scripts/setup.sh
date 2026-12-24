@@ -7,7 +7,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/myrgic/cogos/main/scripts/setup.sh | sh
 #
 # Steps: detect platform, download release, install cogos + cog, set PATH,
-# install Claude Code if missing (official native installer), verify.
+# install Claude Code if missing (download verified first), verify.
 #
 # Or clone and run locally:
 #   ./scripts/setup.sh
@@ -207,7 +207,7 @@ elif curl -fsSL -o "$TMPDIR/ensure-claude-code.sh" \
 else
     ensure_claude_code() {
         command -v claude >/dev/null 2>&1 && return 0
-        warn "Claude Code not found; install: curl -fsSL https://claude.ai/install.sh | bash"
+        warn "Claude Code not found; install: https://code.claude.com/docs/en/setup"
     }
 fi
 info "Ensuring Claude Code (claude binary)..."

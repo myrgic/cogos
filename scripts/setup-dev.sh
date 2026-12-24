@@ -12,7 +12,7 @@
 #   3. Installs cogos binary to ~/.cog/bin/cogos
 #   4. Installs cog CLI wrapper to ~/.cog/bin/cog
 #   5. Adds ~/.cog/bin to PATH (shell profile)
-#   6. Installs Claude Code (official native installer) if `claude` is missing
+#   6. Installs Claude Code if `claude` is missing (download verified first)
 #   7. Verifies the install
 
 set -euo pipefail
