@@ -21,7 +21,7 @@ secrets:
     command: %q
     override_existing: %s
 model:
-  default: some-model
+  default: claude-opus-5-5
   provider: cogos
 `
 
