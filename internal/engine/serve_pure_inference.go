@@ -12,11 +12,21 @@
 // persistent 429, and context assembly that puts the nucleus and operator
 // memory into the prompt beside the outside text.
 //
-// A request whose only authority is an inference-scoped grant is marked
-// CompletionRequest.PureInference by the two model routes, and then:
+// A request whose verified grant holds no write authority (neither
+// ScopeWrite nor node-root; kernelAuthorityGrant) and is not a listed seat
+// grant is marked CompletionRequest.PureInference by the model routes. That
+// covers a grant scoped exactly ["inference"] and equally one that mixes
+// inference with other non-write scopes (relay:send, pairing:approve,
+// oauth:introspect, blocks:read, ...): none of those scopes lets a caller run
+// kernel MCP tools or read operator memory anywhere else (/mcp and the raw
+// memory reads take ScopeWrite), so the model routes must not hand that out
+// either. Such a request, then:
 //
 //  1. the kernel-agent / ollama aliases (kernel tool injection) are refused
-//     with 403 on /v1/chat/completions;
+//     with 403 on /v1/chat/completions, by the model-name check in item 3
+//     (a provider that "local" resolves to is admitted under its own name
+//     even when that name is "ollama", and is then served without kernel
+//     tools: none are injected for a PureInference request);
 //  2. every tool is dropped from the request sent to the provider, and a
 //     provider-emitted call to a kernel-owned tool is never executed nor
 //     rendered (splitToolCallsByOwnershipFor);
@@ -27,8 +37,10 @@
 //     model string (CLI and remote provider names such as claude-code,
 //     codex, pi or claude-oauth, aliases such as claude or kernel-agent,
 //     another provider's name or model, composites) is refused with 403
-//     before any model resolution, so the unknown-model menu is not shown
-//     either. Whatever was named, the provider is the one "local" names
+//     before any model resolution. That check alone decides: the
+//     unknown-model guard (and its available_models menu) is skipped for a
+//     PureInference request, so a model the provider lists only in
+//     ModelsAvailable is served on every route. Whatever was named, the provider is the one "local" names
 //     (SimpleRouter.pureLocalProvider): a provider registered under the
 //     name "local", else routing.default_local, else the one on-device
 //     provider. The router takes no provider from the request
@@ -50,13 +62,16 @@
 //     the same surface and actor;
 //  5. all of the above on /v1/messages too (which never injects tools).
 //
-// Outside the model routes, such a grant is refused with 403 by the grant
-// gate itself (inferenceOnlyGrantRoute in serve_grant_auth.go): an allowlist
-// of POST /v1/chat/completions, /v1/messages, /v1/responses and GET
-// /v1/models, deny by default.
+// Outside the model routes, a grant scoped only to inference
+// (inferenceOnlyGrant) is refused with 403 by the grant gate itself
+// (inferenceOnlyGrantRoute in serve_grant_auth.go): an allowlist of POST
+// /v1/chat/completions, /v1/messages, /v1/responses and GET /v1/models, deny
+// by default. A grant that mixes inference with other scopes keeps those
+// scopes' routes; only its model-route treatment is the one above.
 //
-// The node-root credential, any grant carrying a scope beyond inference, and
-// a request with no verified grant (the grant gate disabled) are unchanged.
+// The node-root credential, any grant carrying ScopeWrite, a listed seat
+// grant, and a request with no verified grant (the grant gate disabled) are
+// unchanged.
 package engine
 
 import (
@@ -95,6 +110,10 @@ var ErrPureInferenceNoLocalProvider = errors.New("no on-device provider is avail
 // check grants authority for (requiredScopeForRequest, the handlers' own
 // checks, the node-root carve-out). Only these widen a grant past
 // inference-only; an empty, unknown, mis-cased or padded scope string does not.
+// Inference-only decides which routes the grant gate lets a grant reach
+// (inferenceOnlyGrantRoute) and which listed grants are seat grants. It does
+// not decide what the model routes do for a grant: that is
+// kernelAuthorityGrant, and most of these scopes do not confer it.
 var grantWideningScopes = map[string]bool{
 	nodeRootScope:        true,
 	ScopeWrite:           true,
@@ -167,13 +186,27 @@ func validateGrantScopeNames(scope []string) error {
 	return nil
 }
 
-// isPureInferenceRequest reports whether r's only authority is an
-// inference-only grant, as verified by grantAuthMiddleware. A request with no
-// verified grant in its context (gate disabled, or a test calling a handler
-// directly) is not pure: it keeps today's behaviour. Nor is a request whose
-// grant the middleware marked as a listed seat grant (seat_grant_ids): the
-// kernel's own front seat gets what an inference-only grant had before the
-// rule, on the model routes only.
+// kernelAuthorityGrant reports whether g may have the kernel act for it on
+// the model routes: execute kernel MCP and internal tools, and assemble
+// operator memory, the nucleus and context into the prompt. That is the
+// authority /mcp and the raw memory reads require, ScopeWrite, or node-root
+// (grantHasScope treats node-root as every scope). No other scope confers
+// it: inference, relay:send, pairing:approve, oauth:introspect, blocks:read,
+// ledger:read and the rest each authorise their own routes and nothing on
+// these.
+func kernelAuthorityGrant(g *IdentityGrant) bool {
+	return g != nil && grantHasScope(g, ScopeWrite)
+}
+
+// isPureInferenceRequest reports whether r reached a model route on a
+// verified grant without kernel authority (kernelAuthorityGrant), as verified
+// by grantAuthMiddleware: a grant scoped exactly ["inference"], or one mixing
+// inference with other non-write scopes. A request with no verified grant in
+// its context (gate disabled, or a test calling a handler directly) is not
+// pure: it keeps today's behaviour. Nor is a request whose grant the
+// middleware marked as a listed seat grant (seat_grant_ids): the kernel's own
+// front seat gets what an inference-only grant had before the rule, on the
+// model routes only.
 func isPureInferenceRequest(r *http.Request) bool {
 	return isPureInferenceContext(r.Context())
 }
@@ -181,7 +214,7 @@ func isPureInferenceRequest(r *http.Request) bool {
 // isPureInferenceContext is isPureInferenceRequest for a request context.
 func isPureInferenceContext(ctx context.Context) bool {
 	g, ok := grantFromContext(ctx)
-	return ok && inferenceOnlyGrant(g) && !seatGrantFromContext(ctx)
+	return ok && !kernelAuthorityGrant(g) && !seatGrantFromContext(ctx)
 }
 
 // pureInferenceModel is the model alias that names the node's on-device
@@ -432,11 +465,10 @@ func cloudHostedModelName(model string) bool {
 
 // Refusal messages, shared by both routes.
 const (
-	pureInferenceKernelToolsMessage = "model %q injects kernel tools, which an inference-only grant may not use"
-	pureInferenceProviderMessage    = "an inference-only grant may use only an on-device model; the resolved provider is a CLI agent, a remote API, or not on this machine"
-	pureInferenceNoLocalMessage     = "no on-device model is available for an inference-only grant"
-	pureInferenceModelMessage       = "an inference-only grant may use only a model the on-device provider lists, and no cloud-hosted model"
-	pureInferenceModelNameMessage   = "an inference-only grant may name only the model \"local\" (the node's on-device inference provider), that provider, or a model it lists"
+	pureInferenceProviderMessage  = "an inference-only grant may use only an on-device model; the resolved provider is a CLI agent, a remote API, or not on this machine"
+	pureInferenceNoLocalMessage   = "no on-device model is available for an inference-only grant"
+	pureInferenceModelMessage     = "an inference-only grant may use only a model the on-device provider lists, and no cloud-hosted model"
+	pureInferenceModelNameMessage = "an inference-only grant may name only the model \"local\" (the node's on-device inference provider), that provider, or a model it lists"
 )
 
 // writePureInferenceRefusal answers a refused PureInference request with

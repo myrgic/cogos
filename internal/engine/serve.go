@@ -1639,7 +1639,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// this guard an unknown id (e.g. "gpt-4") falls through to the default
 		// provider, which POSTs the bogus id upstream and surfaces an opaque
 		// 500-wrapped 404. "" (default routing) and all known ids pass through.
-		if !IsKnownModel(s.router, req.Model) {
+		//
+		// Not for a PureInference request: pureInferenceModelOverride above
+		// has already decided which model strings it may send, and admitted
+		// this one. A model the local provider lists only in ModelsAvailable
+		// is served (as on /v1/messages), and the menu, which names CLI,
+		// remote and cloud models the grant may not use, is never shown.
+		if !pure && !IsKnownModel(s.router, req.Model) {
 			menu := AvailableModelIDs(s.router)
 			slog.Warn("chat: rejected unknown model id at kernel boundary",
 				"request_id", creq.Metadata.RequestID,
@@ -1696,17 +1702,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 		creq.Metadata.PreferProvider = mres.PreferProvider
 		creq.ModelOverride = mres.ModelOverride
-		if pure && mres.InjectKernelTools {
-			writePureInferenceRefusal(w, http.StatusForbidden, false, fmt.Sprintf(pureInferenceKernelToolsMessage, req.Model))
-			return
-		}
 		// For an inference-only grant the router alone picks the provider
 		// (SimpleRouter.pureLocalProvider), without the first-by-name guess,
 		// so the request carries no provider choice of its own, only the
-		// model override pureInferenceModelOverride admitted.
+		// model override pureInferenceModelOverride admitted. The alias
+		// table's kernel tool injection is not applied either: a name that
+		// reaches here was admitted as the local provider's own (for
+		// example a local provider registered as "ollama"), and is served as
+		// plain inference with no tools, like every other admitted name.
+		// "kernel-agent" and "ollama" as aliases for anything else were
+		// already refused by pureInferenceModelOverride.
 		if pure {
 			creq.Metadata.PreferProvider = ""
 			creq.ModelOverride = pureOverride
+			mres.InjectKernelTools = false
 		}
 		// kernel-agent / ollama: auto-inject the kernel's MCP tool registry when
 		// the client did not supply tools of its own. Closes myrgic/cogos#89.
