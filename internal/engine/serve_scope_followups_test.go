@@ -329,6 +329,49 @@ func TestGrantMint_SelfRemintBoundedByOwnExpiry(t *testing.T) {
 	}
 }
 
+// A bounded re-mint goes on only while the presented grant is still the live
+// grant on its surface. The gate checks the token before the body is read, so
+// a caller can hold a request open across a revoke and a re-mint; the handler
+// must then refuse rather than hand over (or supersede) the replacement.
+func TestGrantMint_SupersededPresentedGrantRefused(t *testing.T) {
+	t.Parallel()
+	srv := newGrantAuthTestServer(t)
+	old, err := srv.identityGrants.MintOrReuse("admin-race-fake", []string{ScopeAdmin}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.identityGrants.Revoke(old.GrantID); err != nil {
+		t.Fatal(err)
+	}
+	repl, err := srv.identityGrants.MintOrReuse("admin-race-fake", []string{ScopeAdmin}, 1000*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"surface":"admin-race-fake","scope":["admin"]}`,               // would reuse the replacement
+		`{"surface":"admin-race-fake","scope":["admin"],"ttl_hours":1}`, // same scope, explicit ttl
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/identity/grants", strings.NewReader(body))
+		req = req.WithContext(contextWithGrant(req.Context(), old))
+		w := httptest.NewRecorder()
+		srv.handleIdentityGrantMint(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("%s with a superseded grant = %d %s, want 401", body, w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), repl.Token) {
+			t.Errorf("%s: the replacement token was handed to the superseded grant", body)
+		}
+	}
+	if g, ok := srv.identityGrants.VerifyAny(repl.Token); !ok || g.GrantID != repl.GrantID {
+		t.Errorf("the replacement grant was superseded by a call on the old grant")
+	}
+	// A negative ttl_hours is refused, not silently treated as the default.
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/identity/grants", repl.Token,
+		`{"surface":"admin-race-fake","scope":["admin"],"ttl_hours":-5}`); w.Code != http.StatusBadRequest {
+		t.Errorf("negative ttl_hours = %d, want 400", w.Code)
+	}
+}
+
 func jsonNumber(f float64) string {
 	b, _ := json.Marshal(f)
 	return string(b)

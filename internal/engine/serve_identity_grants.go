@@ -369,13 +369,22 @@ func (r *IdentityGrantRegistry) MintOrReuse(surface string, scope []string, ttl 
 // wrong person. The registry is still keyed by surface (one live grant per
 // surface), so two actors on one surface need distinct surface names.
 func (r *IdentityGrantRegistry) MintOrReuseActor(surface, actor string, scope []string, ttl time.Duration) (*IdentityGrant, error) {
-	return r.mintOrReuseActorBounded(surface, actor, scope, ttl, time.Time{})
+	return r.mintOrReuseActorBounded(surface, actor, scope, ttl, time.Time{}, "")
 }
 
+// ErrPresentedGrantSuperseded is returned by a bounded re-mint when the grant
+// that authorised it is no longer the live grant on its surface: it was
+// revoked or replaced between the gate and the mint.
+var ErrPresentedGrantSuperseded = errors.New("the presented grant is no longer the live grant on its surface")
+
 // mintOrReuseActorBounded is MintOrReuseActor with an upper bound on the new
-// grant's expiry: a non-zero notAfter clamps ExpiresAt to it. A reused grant
-// is returned unchanged (its expiry is already its own).
-func (r *IdentityGrantRegistry) mintOrReuseActorBounded(surface, actor string, scope []string, ttl time.Duration, notAfter time.Time) (*IdentityGrant, error) {
+// grant's expiry: a non-zero notAfter clamps ExpiresAt to it. presentedID,
+// when set, names the grant that authorised the call; the call then goes on
+// only while that grant is still the live grant on the surface, checked under
+// the registry lock. That keeps a caller holding a revoked or replaced grant
+// from receiving (or knocking out) its replacement, and means a reused grant
+// is the presented one, whose expiry is already notAfter.
+func (r *IdentityGrantRegistry) mintOrReuseActorBounded(surface, actor string, scope []string, ttl time.Duration, notAfter time.Time, presentedID string) (*IdentityGrant, error) {
 	if surface == "" {
 		return nil, fmt.Errorf("surface is required")
 	}
@@ -391,6 +400,9 @@ func (r *IdentityGrantRegistry) mintOrReuseActorBounded(surface, actor string, s
 	defer r.mu.Unlock()
 
 	existing, tracked := r.bySurface[surface]
+	if presentedID != "" && (!tracked || existing.GrantID != presentedID || existing.expired(now)) {
+		return nil, ErrPresentedGrantSuperseded
+	}
 	if tracked && !existing.expired(now) && existing.Token != "" && existing.Actor == actor && scopeSetEqual(existing.Scope, scope) {
 		return existing, nil
 	}
@@ -1261,9 +1273,9 @@ func (s *Server) handleIdentityGrantMint(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	if math.IsNaN(req.TTLHours) || math.IsInf(req.TTLHours, 0) || req.TTLHours > maxGrantMintTTL.Hours() {
+	if math.IsNaN(req.TTLHours) || math.IsInf(req.TTLHours, 0) || req.TTLHours < 0 || req.TTLHours > maxGrantMintTTL.Hours() {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request",
-			fmt.Sprintf("ttl_hours must be a number no greater than %g", maxGrantMintTTL.Hours()))
+			fmt.Sprintf("ttl_hours must be a number from 0 to %g (0 or absent means the default)", maxGrantMintTTL.Hours()))
 		return
 	}
 	ttl := time.Duration(0)
@@ -1273,11 +1285,17 @@ func (s *Server) handleIdentityGrantMint(w http.ResponseWriter, r *http.Request)
 	// A grant other than node-root re-mints only within its own lifetime:
 	// the new grant expires no later than the presented one.
 	var notAfter time.Time
+	var presentedID string
 	if presented, ok := grantFromContext(r.Context()); ok && !s.grantAuthDisabled() && presented.Surface != nodeRootSurface {
 		notAfter = presented.ExpiresAt
+		presentedID = presented.GrantID
 	}
-	grant, err := s.identityGrants.mintOrReuseActorBounded(req.Surface, req.Actor, req.Scope, ttl, notAfter)
+	grant, err := s.identityGrants.mintOrReuseActorBounded(req.Surface, req.Actor, req.Scope, ttl, notAfter, presentedID)
 	if err != nil {
+		if errors.Is(err, ErrPresentedGrantSuperseded) {
+			writeJSONError(w, http.StatusUnauthorized, "grant_superseded", err.Error())
+			return
+		}
 		if errors.Is(err, ErrGrantStoreAtCapacity) {
 			writeJSONError(w, http.StatusTooManyRequests, "capacity_exceeded", err.Error())
 			return
