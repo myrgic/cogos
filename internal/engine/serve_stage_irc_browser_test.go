@@ -28,7 +28,7 @@ func newBrowserIRCFixture(t *testing.T) *browserIRCFixture {
 	t.Helper()
 	s := newNativeConsentEnv(t, true)
 	owner := s.importLink(t, nativeOtherToken, ShareLinkImport{Kind: ShareLinkKindDevice, Surface: "stage/device/adapter-fixture", Actor: oauthActor, Role: "owner"})
-	g, err := s.srv.oauth.CreateGrant(OAuthGrantInput{ClientID: stageOAuthStageWebClient, Actor: oauthActor, Delegate: "stage-web", Scope: []string{OAuthScopeMCPConnector}, Resource: s.srv.oauthSettings().Resource,
+	g, err := s.srv.oauth.CreateGrant(OAuthGrantInput{ClientID: stageOAuthStageWebClient, Actor: oauthActor, Delegate: oauthDelegate, Scope: []string{OAuthScopeMCPConnector}, Resource: s.srv.oauthSettings().Resource,
 		Consent: OAuthConsent{RequestID: "req-0123456789abcdef", ApprovedVia: OAuthApprovedViaPairedDevice, ApproverDevice: owner.IntegrityHash}})
 	if err != nil {
 		t.Fatal(err)
@@ -215,13 +215,14 @@ func TestStageIRCBrowserRejectsUnconfiguredGrantAndWiderModes(t *testing.T) {
 	}
 	delete(p.seats, stageOAuthDotClient)
 
-	for _, tc := range []struct{ name, client, scope, resource string }{
-		{"other client", stageOAuthDotClient, OAuthScopeMCPConnector, f.g.Resource},
-		{"not connector scope", stageOAuthStageWebClient, "fixture:profile", f.g.Resource},
-		{"another resource", stageOAuthStageWebClient, OAuthScopeMCPConnector, "https://other.example/mcp"},
+	for _, tc := range []struct{ name, client, delegate, scope, resource string }{
+		{"other client", stageOAuthDotClient, oauthDelegate, OAuthScopeMCPConnector, f.g.Resource},
+		{"not connector scope", stageOAuthStageWebClient, oauthDelegate, "fixture:profile", f.g.Resource},
+		{"another delegate", stageOAuthStageWebClient, oauthGeminiSeat, OAuthScopeMCPConnector, f.g.Resource},
+		{"another resource", stageOAuthStageWebClient, oauthDelegate, OAuthScopeMCPConnector, "https://other.example/mcp"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g, err := f.srv.oauth.CreateGrant(OAuthGrantInput{ClientID: tc.client, Actor: oauthActor, Delegate: "stage-web", Scope: []string{tc.scope}, Resource: tc.resource, Consent: f.g.Consent})
+			g, err := f.srv.oauth.CreateGrant(OAuthGrantInput{ClientID: tc.client, Actor: oauthActor, Delegate: tc.delegate, Scope: []string{tc.scope}, Resource: tc.resource, Consent: f.g.Consent})
 			if err != nil {
 				t.Fatal(err)
 			}
