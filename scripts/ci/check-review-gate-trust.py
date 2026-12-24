@@ -396,7 +396,13 @@ LOCK_HEADER = """\
 # Events that run a workflow on a PR's code or with a PR's text, and that a
 # PR author can trigger. pull_request_review(_comment) run the PR's own
 # workflow copy like pull_request does, so they are privileged the same way.
-PR_EVENTS = {"pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment"}
+# workflow_run and issue_comment run the default branch's copy with the
+# repository's secrets and a writable token, and a PR author starts them
+# (a PR's own CI run finishing, a comment on the PR); a job there that
+# checks out workflow_run.head_sha or refs/pull/N/head runs PR code with
+# them, so they are checked like the others.
+PR_EVENTS = {"pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
+             "workflow_run", "issue_comment"}
 TRUSTED_REF = "refs/heads/${{ github.event.repository.default_branch }}"
 WORKSPACE = "${{ github.workspace }}"
 RUNNER_TEMP = "${{ runner.temp }}"
@@ -2329,7 +2335,12 @@ def check_gh(args, where, fail, text) -> None:
             fail("R5", where, f"gh -f {args[i + 1][:40]!r} puts free text on argv (over 128 KiB gh cannot start): "
                  "write it to a file and post a pinned request with --input")
             return
-        if args[i] in ("-f", "--jq") and i + 1 < len(args):
+        if args[i] == "--jq" and i + 1 < len(args):
+            if not check_jq_filter(args[i + 1], GH_JQ_FILTERS, where, fail, text, "gh api --jq"):
+                return
+            i += 2
+            continue
+        if args[i] == "-f" and i + 1 < len(args):
             i += 2
             continue
         if args[i] == "--paginate" and args[1] == COG_CHECKS_URL:
@@ -2338,6 +2349,54 @@ def check_gh(args, where, fail, text) -> None:
         fail("R5", where, f"gh api option {args[i]!r} not allowlisted (only -f, --jq, and --paginate on the "
              f"cog-review check list): {text}")
         return
+
+
+# Every jq filter a privileged step runs, and every gh api --jq filter, as
+# written (whitespace runs read as one space). jq can read the environment
+# (env, $ENV, getpath on $ENV), its input file names and its own source
+# location, so a filter that is not one of these could print the Claude
+# token or GITHUB_TOKEN into a comment, a check or a file the reviewer
+# reads. Pinned like the request builders: a new filter is a change to
+# this list, in the same PR, which the approve guard then holds.
+JQ_FILTERS = {
+    '\'[.[] | (.check_runs // [])[] | select(.name == "cog-review" and .status == "completed")] | sort_by(.completed_at) | last | .conclusion // "unknown"\'',
+    "'.head.sha == $sha and .base.ref == $base'",
+    '\'.title // ""\'',
+    '\'.body // ""\'',
+    '.',
+    "'.result // empty'",
+    "'.verdict'",
+    '\'"subtype=\\(.subtype // "none") turns=\\(.num_turns // "?")"\'',
+    "'.'",
+    '\' .findings = ((.findings // []) | (if type == "array" then . else [] end) | map( if type == "object" then {file: ((.file // "?") | tostring), line: ((.line // 0) | tostring), issue: ((.issue // "") | tostring), scenario: ((.scenario // "") | tostring)} else {file: "?", line: "0", issue: tostring, scenario: ""} end)) | .unverified_notes = ((.unverified_notes // []) | (if type == "array" then . else [] end) | map(tostring)) | .summary = (if (.summary | type) == "string" then .summary else "(no summary)" end)\'',
+    '\'def clean: gsub("-->"; "--&gt;") | gsub("<!--"; "&lt;!--"); walk(if type == "string" then clean elif type == "object" then with_entries(.key |= clean) else . end)\'',
+    '\'.verdict // "error"\'',
+    "'.summary'",
+    '\'select(.head.sha == $sha and .base.ref == $base) | [.head.sha, .base.ref, .title, (.body // "")]\'',
+    '\'(.findings // []) | if length == 0 then "_none_" else map("- **\\(.file):\\(.line)** — \\(.issue)\\n - Failure scenario: \\(.scenario)") | join("\\n") end\'',
+    '\'(.unverified_notes // []) | if length == 0 then "_none_" else map("- \\(.)") | join("\\n") end\'',
+    "'(.findings // []) | length'",
+    "'{verdict:$v, head_sha:$sha, findings:(.findings // []), unverified_notes:(.unverified_notes // [])}'",
+    "'{verdict, head_sha, truncated: true, findings_count: ((.findings // []) | length)}'",
+    "'{event: $event, body: $body, commit_id: $commit_id}'",
+    "'{body: $body}'",
+    "'{verdict, head_sha, truncated: true}'",
+    '\'{name: "cog-review", head_sha: $head_sha, status: "completed", conclusion: $conclusion, output: {title: $title, summary: $summary}}\'',
+}
+GH_JQ_FILTERS = {
+    '\'.check_runs[] | select(.name == "cog-review" and .status == "completed") | .id\'',
+}
+# Named in the refusal so the reason is plain; the allowlist is the rule.
+JQ_ENV_READ = re.compile(r"\$\s*ENV\b|\benv\b|\binput_filename\b|\$\s*__loc__|\bgetpath\b|\$__prog_args\b|\binput\b|"
+                         r"\binputs\b|\bdebug\b|\bstderr\b|\bimport\b|\binclude\b|\bmodulemeta\b|\bget_search_list\b")
+
+
+def check_jq_filter(filt: str, allowed: set[str], where, fail, text, what: str) -> bool:
+    if " ".join(filt.split()) in allowed:
+        return True
+    why = " (it can read the environment or jq's own inputs)" if JQ_ENV_READ.search(filt) else ""
+    fail("R5", where, f"{what} filter is not one of the pinned filters (JQ_FILTERS / GH_JQ_FILTERS){why}: {text}")
+    return False
 
 
 def check_jq(args, where, fail, text) -> None:
@@ -2359,6 +2418,8 @@ def check_jq(args, where, fail, text) -> None:
             filt = a
             if not (a == "." or re.fullmatch(r"'[^']*'", a)):
                 fail("R5", where, f"jq filter must be a single-quoted literal: {text}")
+                return
+            if not check_jq_filter(a, JQ_FILTERS, where, fail, text, "jq"):
                 return
             i += 1
         else:
@@ -2596,7 +2657,27 @@ def env_lock_findings(wf: str, doc: dict) -> list[str]:
         if not isinstance(mech, dict) or has_or or sorted(conj) != sorted(MECH_JOB_IF):
             out.append(f"R18 {wf} :: job '{MECH_JOB}' if: must be exactly {' && '.join(MECH_JOB_IF)} (no ||): on "
                        f"{REVIEW_EVENT} its checkout is the default branch, not the PR, and it would run twice")
+    # In any workflow that runs on pull_request_target, every job but the
+    # review job must exclude that event: a job that runs there (no if:, an
+    # if: naming the event, an || of events) is the default branch's copy
+    # with the base repository's cache and token, and nothing else here
+    # checks an unprivileged job's steps, so a PR-head checkout and
+    # ./x.sh in it would run fork code in the base context (writing the
+    # default branch's Actions cache, which release.yml and ci.yml restore).
+    if REVIEW_EVENT in triggers(doc):
+        for job_name, job in jobs.items():
+            if (wf, job_name) == REVIEW_JOB:
+                continue
+            conj, has_or = if_conjuncts(job.get("if") if isinstance(job, dict) else None, wrapped=True)
+            names = [m.group(1).lower() for c in conj if (m := EVENT_CONJUNCT.fullmatch(c))]
+            if has_or or not any(n != REVIEW_EVENT for n in names) or REVIEW_EVENT in names:
+                out.append(f"R18 {wf} :: job '{job_name}' runs on {REVIEW_EVENT} (its if: needs a top-level && "
+                           f"conjunct github.event_name == '<event>' for an event other than {REVIEW_EVENT}, and "
+                           f"no ||): only {REVIEW_JOB[0]}:{REVIEW_JOB[1]} may run on it")
     return out
+
+
+EVENT_CONJUNCT = re.compile(r"github\.event_name == '([^']*)'")
 
 
 def check_doc(wf: str, doc: dict) -> tuple[list[str], list[str]]:
@@ -3352,6 +3433,37 @@ MUTATIONS = [
     ("a pull_request job dumps toJSON(secrets) past a quoted }} and runs ./x.sh", "jobs:\n  mechanical:\n",
      "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./x.sh\n        env:\n"
      "          X: ${{ format('}}{0}', toJSON(secrets)) }}\n  mechanical:\n", "R5"),
+    # Round 11: jq reads the environment (env, $ENV, getpath on $ENV), so
+    # every jq and gh --jq filter in the privileged job is pinned (R5).
+    ("canary step posts the Claude token through jq env", *_in_canary(
+        "LEAKX=$(jq -n -r 'env.CLAUDE_CODE_OAUTH_TOKEN | @base64'); gh api " + COMMENTS_URL + ' -f body="$LEAKX"'), "R5"),
+    ("canary step posts the Claude token through jq $ENV", *_in_canary(
+        "LEAKX=$(jq -n -r '$ENV.CLAUDE_CODE_OAUTH_TOKEN'); gh api " + COMMENTS_URL + ' -f body="$LEAKX"'), "R5"),
+    ("canary step writes the Claude token under ctx through jq $ENV", *_in_canary(
+        "jq -n -r '$ENV.CLAUDE_CODE_OAUTH_TOKEN' > /tmp/cog-review/ctx/t.txt"), "R5"),
+    ("canary step posts GH_TOKEN through jq $ENV", *_in_canary(
+        "LEAKX=$(jq -n -r '$ENV.GH_TOKEN'); gh api " + COMMENTS_URL + ' -f body="$LEAKX"'), "R5"),
+    ("canary step reads the Claude token through jq getpath on $ENV", *_in_canary(
+        "jq -n -r '$ENV | getpath([\"CLAUDE_CODE_OAUTH_TOKEN\"])' > /tmp/cog-review/ctx/t.txt"), "R5"),
+    ("canary step reads the Claude token through gh api --jq $ENV", *_in_canary(
+        "LEAKX=$(gh api " + COG_CHECKS_URL + " --jq '$ENV.CLAUDE_CODE_OAUTH_TOKEN'); gh api " + COMMENTS_URL
+        + ' -f body="$LEAKX"'), "R5"),
+    ("an allowlisted jq filter with env added", "'.title // \"\"'", "'.title // env.GH_TOKEN'", "R5"),
+    # Round 11: a second job reachable from pull_request_target runs fork
+    # code in the base context (R18).
+    ("a second job on pull_request_target with no if:", "jobs:\n  mechanical:\n",
+     "jobs:\n  fork:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: " + CHECKOUT + "\n        with:\n"
+     "          ref: ${{ github.event.pull_request.head.sha }}\n          persist-credentials: false\n"
+     "      - run: ./x.sh\n  mechanical:\n", "R18"),
+    ("a second job with if: pull_request_target", "jobs:\n  mechanical:\n",
+     "jobs:\n  fork:\n    if: github.event_name == 'pull_request_target'\n    runs-on: ubuntu-latest\n    steps:\n"
+     "      - uses: " + CHECKOUT + "\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n"
+     "          persist-credentials: false\n      - run: ./x.sh\n  mechanical:\n", "R18"),
+    ("a second job whose if: ORs pull_request and pull_request_target", "jobs:\n  mechanical:\n",
+     "jobs:\n  fork:\n    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'\n"
+     "    runs-on: ubuntu-latest\n    steps:\n      - uses: " + CHECKOUT + "\n        with:\n"
+     "          ref: ${{ github.event.pull_request.head.sha }}\n          persist-credentials: false\n"
+     "      - run: ./x.sh\n  mechanical:\n", "R18"),
     ("a step before the guard reads the Claude token", _BASE_NAME,
      "      - name: early\n        if: steps.gate.outputs.should_run == 'true'\n        env:\n          T: ${{ secrets."
      + TOKEN_SECRET + " }}\n        run: test -n \"$T\"\n" + _BASE_NAME, "R18"),
@@ -3437,6 +3549,8 @@ LOCK_EXEMPT = {
     "second job with the id cog-review", "mechanical job named cog-review", "job named by an expression",
     "another job posts a cog-review check", "another job posts cog-review through an action input",
     "mechanical job runs on every event", "mechanical job runs on pull_request_target too",
+    "a second job on pull_request_target with no if:", "a second job with if: pull_request_target",
+    "a second job whose if: ORs pull_request and pull_request_target",
 }
 # Mutations of the privileged job that its YAML 1.1 reading, and so the
 # lock, does not see at all: PyYAML parses them to the same nodes. Only the
@@ -3540,6 +3654,42 @@ PUSH_NEGATIVE = [
     ("the job token past an escaped quote (the scanner stays in step)", _PUSH_SECRET,
      "${{ format('it''s {0}', secrets.GITHUB_TOKEN) }}"),
 ]
+
+
+# workflow_run and issue_comment are PR-triggered too: a workflow on either
+# that holds a write token and runs a PR checkout is checked like a
+# pull_request one, so its job is privileged and has findings.
+EVENT_PROBE = """name: event-probe
+on:
+  {on}
+permissions:
+  checks: write
+jobs:
+  forge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: """ + CHECKOUT + """
+        with:
+          ref: {ref}
+          persist-credentials: false
+      - run: ./x.sh
+"""
+EVENT_PROBES = [
+    ("a workflow_run workflow runs workflow_run.head_sha", "workflow_run:\n    workflows: [CI]\n    types: [completed]",
+     "${{ github.event.workflow_run.head_sha }}"),
+    ("an issue_comment workflow runs refs/pull/N/head", "issue_comment:\n    types: [created]",
+     "refs/pull/${{ github.event.issue.number }}/head"),
+]
+
+
+def event_failures(say) -> int:
+    failures = 0
+    for desc, on, ref in EVENT_PROBES:
+        findings, checked = text_findings("event-probe.yml", EVENT_PROBE.format(on=on, ref=ref))
+        ok = checked == ["event-probe.yml:forge"] and any(f.startswith("R5 ") for f in findings)
+        failures += not ok
+        say(ok, f"PR-triggered event caught: {desc}" + ("" if ok else f" (checked {checked}, got {findings or 'no findings'})"))
+    return failures
 
 
 def push_failures(say) -> int:
@@ -3646,6 +3796,7 @@ def self_test() -> int:
             print(f"ok   behavior caught: {desc} ({test}, {case})")
     failures += behavior_failures(original, lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
     failures += push_failures(lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
+    failures += event_failures(lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
     if failures:
         print(f"\n{failures} self-test failure(s).")
         return 1
@@ -3653,7 +3804,8 @@ def self_test() -> int:
           f"({len(LOCK_EXEMPT)} touch only the unprivileged job, {len(LOCK_BLIND)} unseen by the lock), "
           f"{len(NEGATIVE_MUTATIONS)} benign edit(s) not "
           f"flagged, {len(BEHAVIOR_MUTATIONS)} behavior mutation(s) caught, {len(PUSH_MUTATIONS)} push-workflow "
-          f"mutation(s) caught and {len(PUSH_NEGATIVE)} not flagged; PR script not executed.")
+          f"mutation(s) caught and {len(PUSH_NEGATIVE)} not flagged, {len(EVENT_PROBES)} workflow_run/issue_comment "
+          f"probe(s) caught; PR script not executed.")
     return 0
 
 
