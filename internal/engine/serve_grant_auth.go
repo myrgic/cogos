@@ -357,7 +357,10 @@ const (
 	// ScopeHook authorizes the session-presence calls a Claude Code hook
 	// makes (POST /v1/sessions/register, /v1/sessions/{id}/heartbeat and
 	// /v1/sessions/{id}/end). A grant holding ScopeWrite satisfies it too
-	// (scopeAlternatives).
+	// (scopeAlternatives). On a grant whose surface is also "hook" it is the
+	// hook grant, which gets the exact-shape bus sends and attention signals
+	// in serve_hook_scope.go and the canary's probe-bus read in
+	// serve_hook_bus_read.go.
 	ScopeHook = "hook"
 
 	// ScopeBusRead authorizes the bus event reads: GET /v1/bus/events,
@@ -366,7 +369,8 @@ const (
 	// (GET /v1/peer-awareness), which renders coordination bodies read off
 	// the bus. Bus events carry message bodies (bus_dashboard_chat among
 	// them). A grant holding ScopeWrite satisfies it too
-	// (scopeAlternatives).
+	// (scopeAlternatives). The hook grant reads one bus without it
+	// (serve_hook_bus_read.go).
 	ScopeBusRead = "bus:read"
 
 	// ScopeBlocksWrite lifts the body cap on PUT /v1/blocks/{hash} from
@@ -1157,6 +1161,13 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		case hookCallRateLimited:
 			writeJSONError(w, http.StatusTooManyRequests, "rate_limited",
 				"too many calls of this kind for this grant; try again in a minute")
+			return
+		}
+		// The hook grant's one bus read: the doc-activity canary's poll of
+		// its probe bus (serve_hook_bus_read.go). Any other bus read it
+		// sends falls through to the scope rule (ScopeBusRead).
+		if hookCanaryEventsRead(grant, r) {
+			next.ServeHTTP(w, r.WithContext(s.withVerifiedGrant(r.Context(), grant)))
 			return
 		}
 
