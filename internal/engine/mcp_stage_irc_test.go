@@ -18,9 +18,10 @@ import (
 )
 
 type fakeStageIRC struct {
-	name  string
-	sends int
-	reads int
+	stageIRCClient // any call a test does not expect panics
+	name           string
+	sends          int
+	reads          int
 }
 
 func (f *fakeStageIRC) SendAndObserve(_ context.Context, e ircrelay.Entry) (string, error) {
@@ -31,12 +32,12 @@ func (f *fakeStageIRC) SendAndObserve(_ context.Context, e ircrelay.Entry) (stri
 	return "server-id-" + f.name, nil
 }
 
-func (f *fakeStageIRC) Sync(_ context.Context, channel, cursor string) (ircrelay.History, error) {
-	if channel != stageIRCChannel {
+func (f *fakeStageIRC) Sync(_ context.Context, in ircrelay.SyncRequest) (ircrelay.History, error) {
+	if in.Target != stageIRCChannel {
 		return ircrelay.History{}, errors.New("wrong channel")
 	}
 	f.reads++
-	return ircrelay.History{Cursor: cursor, Messages: []ircrelay.Message{{ID: "other-msg", Account: "CogDot"}}}, nil
+	return ircrelay.History{Cursor: in.After, Messages: []ircrelay.Message{{ID: "other-msg", Account: "CogDot"}}}, nil
 }
 
 func TestStageIRCRequiresExactClientAndGrantForEachIdentity(t *testing.T) {
@@ -76,9 +77,6 @@ func TestStageIRCRequiresExactClientAndGrantForEachIdentity(t *testing.T) {
 		t.Fatal("denied request touched transport")
 	}
 	human, bot := verified(stageOAuthStageWebClient, "CHAZ_GRANT"), verified(stageOAuthDotClient, "DOT_GRANT")
-	if _, _, err := s.sync(human, nil, ircSyncInput{Channel: "#not-myrgic"}); !errors.Is(err, ircrelay.ErrDenied) {
-		t.Errorf("another channel was not denied: %v", err)
-	}
 	_, h, err := s.sync(human, nil, ircSyncInput{Channel: stageIRCChannel, Cursor: "retained"})
 	if err != nil || h.Account != "Chaz" || h.Cursor != "retained" || len(h.Messages) != 1 || h.Messages[0].Account != "CogDot" {
 		t.Fatalf("human read: %+v %v", h, err)
@@ -107,12 +105,8 @@ func TestStageIRCToolsRegisterAndFailClosedWhenUnconfigured(t *testing.T) {
 	}
 	srv := serveWithToolSets(t, m)
 	client := connectAs(t, srv.URL, strp(string(MCPToolSetStage)))
-	for _, name := range []string{"irc_sync", "irc_send"} {
-		args := map[string]any{"channel": stageIRCChannel}
-		if name == "irc_send" {
-			args["request_id"], args["text"] = "valid-request-id-1", "synthetic"
-		}
-		result, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
+	for _, name := range stageIRCToolNames {
+		result, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: ircToolArgs(name)})
 		if err != nil || !result.IsError || probeResultText(result) != ircrelay.ErrDenied.Error() {
 			t.Fatalf("unconfigured %s: %+v %v", name, result, err)
 		}
@@ -149,11 +143,11 @@ func TestStageIRCRetainsConfiguredProvider(t *testing.T) {
 	if !ok || journal.Dir != conf["journal_dir"] {
 		t.Fatal("configured journal was not retained")
 	}
-	if seat, ok := provider.authorize(t.Context(), stageIRCChannel); ok || seat.client != nil {
+	if seat, ok := provider.authorize(t.Context()); ok || seat.client != nil {
 		t.Fatal("presence of the provider granted authority")
 	}
 	p := stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthStageWebClient, GrantID: "fixture-chaz"}
-	if seat, ok := provider.authorize(withStageOAuthGrant(t.Context(), p), stageIRCChannel); !ok || seat.name != "Chaz" {
+	if seat, ok := provider.authorize(withStageOAuthGrant(t.Context(), p)); !ok || seat.name != "Chaz" {
 		t.Fatal("exact configured seat was not retained")
 	}
 }
@@ -216,10 +210,10 @@ func TestStageIRCConfigOwnerOnlyIsExplicitAndFailClosed(t *testing.T) {
 					Actor: oauthActor, ClientID: client, GrantID: grant,
 				})
 			}
-			if seat, ok := got.authorize(session(stageOAuthStageWebClient, "CHAZ_GRANT"), stageIRCChannel); !ok || seat.name != "Chaz" {
+			if seat, ok := got.authorize(session(stageOAuthStageWebClient, "CHAZ_GRANT")); !ok || seat.name != "Chaz" {
 				t.Fatal("configured Stage Web identity refused or misattributed")
 			}
-			if seat, ok := got.authorize(session(stageOAuthDotClient, "DOT_GRANT"), stageIRCChannel); ok == tt.ownerOnly || (ok && seat.name != "CogDot") {
+			if seat, ok := got.authorize(session(stageOAuthDotClient, "DOT_GRANT")); ok == tt.ownerOnly || (ok && seat.name != "CogDot") {
 				t.Fatal("CogDot authorization did not match the declared mode")
 			}
 			for _, denied := range []context.Context{
@@ -227,12 +221,9 @@ func TestStageIRCConfigOwnerOnlyIsExplicitAndFailClosed(t *testing.T) {
 				session(stageOAuthDotClient, "CHAZ_GRANT"),
 				session(stageOAuthStageWebClient, "OTHER_GRANT"),
 			} {
-				if _, ok := got.authorize(denied, stageIRCChannel); ok {
+				if _, ok := got.authorize(denied); ok {
 					t.Fatal("unconfigured client or grant authorized")
 				}
-			}
-			if _, ok := got.authorize(session(stageOAuthStageWebClient, "CHAZ_GRANT"), "#other"); ok {
-				t.Fatal("unconfigured channel authorized")
 			}
 		})
 	}

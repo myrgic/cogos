@@ -4,7 +4,7 @@
 // agent) cannot hold an OAuth seat. An IRC seat key gives one IRC account to
 // one link instead: a "connector" link on surface stage/irc/<account>, issued
 // with POST /v1/stage/keys/mint and used at /mcp-connector/<key>/mcp. It opens
-// irc_sync and irc_send on the one private channel and nothing else: no room,
+// the IRC tools (stageIRCToolNames) as that account and nothing else: no room,
 // no other tool, no page.
 //
 // Both halves are needed: a live link, and that account under link_seats in

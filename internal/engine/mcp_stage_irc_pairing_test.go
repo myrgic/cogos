@@ -62,7 +62,7 @@ func TestStageIRCPairingReceiptUsesOnlyCurrentOAuthGrant(t *testing.T) {
 		t.Fatalf("wrong receipt binding across calls or grants: %v %v", dr, wr)
 	}
 	s := &stageIRC{seats: map[string]stageIRCSeat{stageOAuthDotClient: {grantID: "oag-3234567890abcdef"}}}
-	if _, allowed := s.authorize(dot, stageIRCChannel); allowed {
+	if _, allowed := s.authorize(dot); allowed {
 		t.Fatal("the receipt must not authorize a different grant")
 	}
 }

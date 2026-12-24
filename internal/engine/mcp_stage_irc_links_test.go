@@ -103,7 +103,7 @@ func TestIRCSeatKey_OpensItsOwnAccountAndNothingElse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := sortedToolNames(listed.Tools); !slices.Equal(got, []string{"irc_send", "irc_sync"}) {
+		if got := sortedToolNames(listed.Tools); !slices.Equal(got, slices.Sorted(slices.Values(stageIRCToolNames))) {
 			t.Fatalf("%s: tools = %v", account, got)
 		}
 		if got, bad := ircCall(t, sess, "irc_sync", map[string]any{}); bad || !strings.Contains(got, `"account":"`+account+`"`) {

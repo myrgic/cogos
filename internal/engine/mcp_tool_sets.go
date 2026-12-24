@@ -78,12 +78,16 @@ func defaultMCPToolSetAllow() map[MCPToolSet]map[string]bool {
 	for _, name := range stageToolNames {
 		stage[name] = true
 	}
+	irc := make(map[string]bool, len(stageIRCToolNames))
+	for _, name := range stageIRCToolNames {
+		irc[name] = true
+	}
 	app := maps.Clone(stage)
 	app[stageAppTool] = true // registered only when a page is served
 	return map[MCPToolSet]map[string]bool{
 		MCPToolSetStage:    stage,
 		MCPToolSetStageApp: app,
-		MCPToolSetIRC:      {"irc_sync": true, "irc_send": true},
+		MCPToolSetIRC:      irc,
 	}
 }
 
