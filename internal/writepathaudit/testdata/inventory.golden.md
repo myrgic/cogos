@@ -74,9 +74,9 @@ Total sites: 308  (cog: 130, home: 2, elsewhere: 12, unanchored: 115, dynamic: 4
 | `dirname(<WorkspaceRoot>/.cog/mem/{path})` | WriteCogDoc (`os.MkdirAll`) | internal/engine/mcp_server.go:1695 | internal:engine |
 | `<WorkspaceRoot>/.cog/mem/{path}` | WriteCogDoc (`os.WriteFile`) | internal/engine/mcp_server.go:1747 | internal:engine |
 | `{workspace}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | stageCogdocSearchable (`sql.Open(sqlite3)`) | internal/engine/mcp_stage_cogdoc.go:209 | internal:engine |
-| `<WorkspaceRoot>/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | searchMemoryFTSDriftRepair (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:124 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/mcp-client/events.jsonl` | EmitLedgerEvent (`engine.AppendEvent(bucket)`) | internal/engine/mcp_stubs.go:702 | internal:engine |
-| `<WorkspaceRoot>/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | buildMemoryIndexFromDB (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:725 | internal:engine |
+| `<WorkspaceRoot>/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | searchMemoryFTSDriftRepair (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:130 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/mcp-client/events.jsonl` | EmitLedgerEvent (`engine.AppendEvent(bucket)`) | internal/engine/mcp_stubs.go:665 | internal:engine |
+| `<WorkspaceRoot>/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | buildMemoryIndexFromDB (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:688 | internal:engine |
 | `<WorkspaceRoot>/.cog/var/observer` | writeConsolidationDoc (`os.MkdirAll`) | internal/engine/observer.go:336 | internal:engine |
 | `<WorkspaceRoot>/.cog/var/observer/<call:fmt.Sprintf>` | writeConsolidationDoc (`os.WriteFile`) | internal/engine/observer.go:381 | internal:engine |
 | `{root}/.cog/mem/semantic/lineage/projections` | (*ProjectionReconciler).LoadConfig (`os.MkdirAll`) | internal/engine/projection_reconciler.go:218 | internal:engine |
@@ -213,7 +213,7 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `<WorkspaceRoot>/{dir}` | RunInit (`os.MkdirAll`) | internal/engine/init.go:68 | internal:engine |
 | `<WorkspaceRoot>/{f.target}` | RunInit (`os.WriteFile`) | internal/engine/init.go:91 | internal:engine |
 | `{in.OutputPath}` | (*MCPServer).toolMod3SpeakRawBytes (`os.WriteFile`) | internal/engine/mcp_modality_proxy.go:351 | internal:engine |
-| `{dbPath}?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | searchMemoryFTS (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:231 | internal:engine |
+| `{dbPath}?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | searchMemoryFTSOpts (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:243 | internal:engine |
 | `dirname({candidate})` | atomicWriteMemoryFile (`os.CreateTemp`) | internal/engine/memory_sections.go:353 | internal:engine |
 | `{candidate}` | atomicWriteMemoryFile (`os.Rename`) | internal/engine/memory_sections.go:375 | internal:engine |
 | `<call:resolvePath>` | syncJSON (`os.WriteFile`) | internal/engine/node_cmd.go:334 | internal:engine |
