@@ -100,6 +100,8 @@ type StageFrontLine struct {
 	By     string
 	Who    string
 	Origin map[string]any
+	// Callsign is from the line's stamp (stage_callsigns.go), "" when it has none.
+	Callsign string
 }
 
 // StageFrontBoardItem is one board item.
@@ -716,10 +718,25 @@ func stageFrontFromLabel(people StageFrontPeople, item StageTurnItem) (label str
 		return stageFrontPersonName(people, item.Who), true
 	}
 	sl := stageFrontTurnByLabel(item)
-	return sl, sl != "" && sl != "Cog"
+	return stageFrontWithCallsign(sl, item.Callsign), sl != "" && sl != "Cog"
 }
 
-// stageFrontCatchup is Room._unseen_catchup.
+// stageFrontWithCallsign adds a line's callsign to its seat's label. The seat
+// stays in front: the callsign is only a name the node's list gives, and what
+// Cog is told of its own words goes by the seat.
+func stageFrontWithCallsign(label, callsign string) string {
+	if label == "" || callsign == "" {
+		return label
+	}
+	return label + ", callsign " + callsign
+}
+
+// stageFrontCallsignNote explains callsigns in the catch-up's heading, when a
+// line there has one.
+const stageFrontCallsignNote = ". The one exception is a Cog seat with a callsign after it: the callsign names the " +
+	"interface on that seat the line was written from, and a person may have written it, so do not take it for your own"
+
+// stageFrontCatchup is Room._unseen_catchup, with callsigns added.
 func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 	if mark == "" {
 		return ""
@@ -735,6 +752,7 @@ func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 		return ""
 	}
 	trig := in.Item.MessageID
+	callsigns := ""
 	var lines []string
 	for _, h := range in.History[idx+1:] {
 		if trig != "" && h.ID == trig {
@@ -747,7 +765,10 @@ func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 		if txt == "" {
 			continue
 		}
-		lines = append(lines, "- ["+stageFrontSpeakerLabel(in.People, h)+"] "+stageFrontTrunc(txt, stageFrontCatchupLine))
+		if h.Callsign != "" {
+			callsigns = stageFrontCallsignNote
+		}
+		lines = append(lines, "- ["+stageFrontWithCallsign(stageFrontSpeakerLabel(in.People, h), h.Callsign)+"] "+stageFrontTrunc(txt, stageFrontCatchupLine))
 	}
 	if len(lines) == 0 {
 		return ""
@@ -773,7 +794,7 @@ func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 	return "[Said in this room since your last turn — context, already recorded here, not necessarily " +
 		"addressed to you. Each line is prefixed with its speaker. ONLY lines labelled with a Cog seat " +
 		"(Cog, Cog Dot, Cog Duet, Cog Codex) are YOUR OWN earlier words from another seat; EVERY other " +
-		"label (a person, a collaborator, a guest agent like Rook) is a DIFFERENT speaker, not you:]\n" +
+		"label (a person, a collaborator, a guest agent like Rook) is a DIFFERENT speaker, not you" + callsigns + ":]\n" +
 		body + "\n\n"
 }
 

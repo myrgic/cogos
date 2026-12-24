@@ -272,11 +272,24 @@ func (c *roomClient) page(limit int, waitS float64) (events int, more bool, err 
 
 // fullText reads a line whose text the event cut short.
 func (c *roomClient) fullText(id string) (string, error) {
-	out, err := c.call("fetch_message", map[string]any{"message_id": id})
-	if err != nil {
-		return "", err
+	// In parts, as the contract has it: on from next_offset, and again from the
+	// start when the line was edited between two of them.
+	var text strings.Builder
+	var rev any
+	for offset := any(0); offset != nil; {
+		out, err := c.call("fetch_message", map[string]any{"message_id": id, "offset": offset, "limit": 1000})
+		if err != nil {
+			return "", err
+		}
+		if rev != nil && out["rev"] != rev {
+			text.Reset()
+			rev, offset = nil, 0
+			continue
+		}
+		rev, offset = out["rev"], out["next_offset"]
+		text.WriteString(out["text"].(string))
 	}
-	return out["text"].(string), nil
+	return text.String(), nil
 }
 
 // readBoard replaces the view's cards with the board: what a client does when
@@ -572,8 +585,8 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 		switch name {
 		case "stage_author":
 			name = "author"
-		case "by", "origin": // stored as JSON text
-			var obj any
+		case "by", "origin", "stamp": // stored as JSON text
+			var obj map[string]any
 			if err := json.Unmarshal([]byte(val.(string)), &obj); err != nil {
 				t.Fatal(err)
 			}
@@ -626,6 +639,9 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 			if o, ok := body["origin"].(map[string]any); ok {
 				o = maps.Clone(o)
 				delete(o, "client_id")
+				if stamp, _ := body["stamp"].(map[string]any); stamp["callsign"] != nil {
+					o["callsign"] = stamp["callsign"]
+				}
 				origin = o
 			}
 			v.message(id, body["text"].(string), from, origin, body["ts"], body["rev"], body["files"])
@@ -733,8 +749,10 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	}
 
 	// Both attach to the shared room; the bindings are two seats'.
+	// The node calls B's session by a name; A's door is a key, which has none.
+	writeCallsigns(t, root, callsignBlock("Laptop", "cog-duet", "laptop"))
 	for _, c := range []*roomClient{a, b} {
-		c.binding = c.must(t, "attach_room", map[string]any{"room": roomID})["binding_id"].(string)
+		c.binding = c.must(t, "attach_room", map[string]any{"room": roomID, "session": "laptop"})["binding_id"].(string)
 		c.catchUp(t, 50)
 	}
 	var attached []string
@@ -904,7 +922,7 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	}
 	// A card keeps the name of whoever added it, whoever changes it. For B's
 	// that is its door, and the seat is in the card's origin.
-	byA, byB := map[string]any{"role": "claude-web"}, map[string]any{"role": "connector"}
+	byA, byB := map[string]any{"role": "claude-web", "session": "laptop"}, map[string]any{"role": "connector", "session": "laptop"}
 	// A's names the share-link door, the link's actor and the link's own id.
 	linkA, ok := k.s.shareLinks.Resolve(twoClientsKey)
 	if !ok {
@@ -912,9 +930,17 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	}
 	originA := map[string]any{"kind": "share-link", "label": "claude-web", "link": linkA.LinkID}
 	originB := map[string]any{"kind": "oauth-client", "client_id": stageOAuthDuetClient, "label": doorHost, "actor": "cog-duet", "principal": oauthActor}
+	// The cards were added while B's session was called Laptop.
+	stampA := map[string]any{"door": "share-link", "actor": "claude-web", "link": linkA.LinkID, "session": "laptop"}
+	signInB, ok := k.s.oauth.Resolve(b.bearer)
+	if !ok {
+		t.Fatal("client B's token is not in the sign-in store")
+	}
+	stampB := map[string]any{"door": "oauth", "principal": oauthActor, "seat": "cog-duet", "sign_in": stageSignIn(signInB.Grant.GrantID), "session": "laptop", "callsign": "Laptop",
+		"callsign_from": map[string]any{"list": stageCallsignsPath, "sha256": sha256Hex(callsignBlock("Laptop", "cog-duet", "laptop"))}}
 	edited := map[string]map[string]any{
-		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued", "author": "claude-web", "by": byA, "origin": originA},
-		b.name: {"section": "tasks", "text": "card of client B", "state": "done", "author": "connector", "by": byB, "origin": originB},
+		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued", "author": "claude-web", "by": byA, "origin": originA, "stamp": stampA},
+		b.name: {"section": "tasks", "text": "card of client B", "state": "done", "author": "connector", "by": byB, "origin": originB, "stamp": stampB},
 	}
 	boardShows("after the edits", edited)
 
@@ -969,7 +995,7 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	taskRun := task["run_id"].(string)
 	b.awaitDone(t, taskRun)
 	cards["the worker"] = task["card_id"].(string)
-	edited["the worker"] = map[string]any{"section": "tasks", "text": "count lines", "state": "done", "author": "connector", "by": byB, "origin": originB}
+	edited["the worker"] = map[string]any{"section": "tasks", "text": "count lines", "state": "done", "author": "connector", "by": byB, "origin": originB, "stamp": stampB}
 	b.catchUp(t, 50)
 	a.catchUp(t, 50)
 	lines := a.view.transcript()
@@ -1104,6 +1130,7 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 		}
 	}
 	k.stop()
+	writeCallsigns(t, root, callsignBlock("Workbench", "cog-duet", "laptop")) // from B's next line on
 	k = bootTwoClientsKernel(t, root, false)
 	for _, c := range []*roomClient{a, b} {
 		c.connect(t, k) // the same credential, binding and cursor as before
@@ -1135,6 +1162,20 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	edited[a.name] = nil
 	boardShows("after the restart", edited)
 	replay("after the restart")
+
+	// B's lines have the callsign of the time each was written, in A's view as
+	// in the log, and A's have none.
+	names := map[string][]any{}
+	for _, id := range ledger.Order {
+		line := a.view.Messages[id]
+		o, _ := line["origin"].(map[string]any)
+		if who, _ := line["from"].(string); (who == "connector" || who == "claude-web") && !slices.Contains(names[who], o["callsign"]) {
+			names[who] = append(names[who], o["callsign"])
+		}
+	}
+	if want := map[string][]any{"connector": {"Laptop", "Workbench"}, "claude-web": {nil}}; !reflect.DeepEqual(names, want) {
+		t.Errorf("the callsigns on the lines are %v, want %v", names, want)
+	}
 
 	// Every field that the contract has a client loop on was in an answer.
 	b.must(t, "stage_sync", map[string]any{"kinds": "final"}) // no other call here has asked for `filtered`
