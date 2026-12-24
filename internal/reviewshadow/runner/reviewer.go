@@ -342,8 +342,10 @@ var refusedEnv = map[string]bool{
 // GOOGLE_APPLICATION_CREDENTIALS, CLAUDE_CONFIG_DIR, KUBECONFIG,
 // DOCKER_CONFIG, NETRC, DBUS_SESSION_BUS_ADDRESS, XAUTHORITY; and the names
 // the runner sets itself (PWD, HOME, TMPDIR, TEMP, TMP and the Windows
-// profile variables). It is best effort over names the operator chose, not
-// a guarantee: a credential under an unremarkable name passes.
+// profile variables); and any name containing GRANT (compared without
+// case), so a kernel grant never reaches a CLI command. It is best effort
+// over names the operator chose, not a guarantee: a credential under an
+// unremarkable name passes.
 func CheckEnvAllow(names []string) error {
 	var errs []error
 	for _, n := range names {
@@ -351,17 +353,204 @@ func CheckEnvAllow(names []string) error {
 		switch {
 		case !envNameRe.MatchString(n):
 			errs = append(errs, fmt.Errorf("env_allow %q is not a variable name", n))
-		case refusedEnv[u],
-			strings.HasSuffix(u, "_TOKEN"), strings.HasSuffix(u, "_TOKENS"), strings.HasSuffix(u, "_KEY"),
-			strings.HasSuffix(u, "_APIKEY"), strings.HasSuffix(u, "_CREDENTIALS"), strings.HasSuffix(u, "_PAT"),
-			strings.Contains(u, "SECRET"), strings.Contains(u, "PASSWORD"), strings.Contains(u, "API_KEY"),
-			strings.Contains(u, "APIKEY"),
-			strings.HasPrefix(u, "AWS_"), strings.HasPrefix(u, "GH_"), strings.HasPrefix(u, "GITHUB_"),
-			strings.HasPrefix(u, "XDG_"), strings.HasPrefix(u, "VAULT_"), strings.HasPrefix(u, "OP_SESSION_"):
+		case strings.Contains(u, "GRANT"):
+			errs = append(errs, fmt.Errorf("env_allow %q names a grant and may not be passed to a reviewer", n))
+		case envDenied(u):
 			errs = append(errs, fmt.Errorf("env_allow %q may not be passed to a reviewer", n))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// envDenied is CheckEnvAllow's denylist, apart from its GRANT rule, for an
+// upper-cased name.
+func envDenied(u string) bool {
+	return refusedEnv[u] ||
+		strings.HasSuffix(u, "_TOKEN") || strings.HasSuffix(u, "_TOKENS") || strings.HasSuffix(u, "_KEY") ||
+		strings.HasSuffix(u, "_APIKEY") || strings.HasSuffix(u, "_CREDENTIALS") || strings.HasSuffix(u, "_PAT") ||
+		strings.Contains(u, "SECRET") || strings.Contains(u, "PASSWORD") || strings.Contains(u, "API_KEY") ||
+		strings.Contains(u, "APIKEY") ||
+		strings.HasPrefix(u, "AWS_") || strings.HasPrefix(u, "GH_") || strings.HasPrefix(u, "GITHUB_") ||
+		strings.HasPrefix(u, "XDG_") || strings.HasPrefix(u, "VAULT_") || strings.HasPrefix(u, "OP_SESSION_")
+}
+
+// expandCommand returns command with each "{model}" argument replaced by
+// model, as the command is run.
+func expandCommand(command []string, model string) []string {
+	out := make([]string, len(command))
+	for i, a := range command {
+		if i > 0 && a == "{model}" {
+			a = model
+		}
+		out[i] = a
+	}
+	return out
+}
+
+// cliFlag is one flag allowed in the argv of a command given the login
+// token. A flag either takes no value or takes exactly the next argument as
+// its value, which must then pass check.
+type cliFlag struct {
+	key   string // flags with the same key are the same flag (-p, --print)
+	value bool
+	check func(v string) error
+}
+
+func oneOf(choices ...string) func(string) error {
+	return func(v string) error {
+		for _, c := range choices {
+			if v == c {
+				return nil
+			}
+		}
+		return fmt.Errorf("want one of %q", choices)
+	}
+}
+
+func exactlyEmpty(v string) error {
+	if v != "" {
+		return errors.New(`want exactly the empty argument ""`)
+	}
+	return nil
+}
+
+func nonEmpty(v string) error {
+	if v == "" {
+		return errors.New("want a non-empty value")
+	}
+	return nil
+}
+
+func positiveInt(v string) error {
+	if n, err := strconv.Atoi(v); err != nil || n <= 0 || strconv.Itoa(n) != v {
+		return errors.New("want a positive whole number")
+	}
+	return nil
+}
+
+// cliFlags is the whole allowlist of Claude Code CLI flags a command given
+// the login token may carry. Every other flag (among them --settings,
+// --setting-sources with any other value, --plugin-dir, --plugin-url,
+// --agents, --mcp-config, --allowedTools, --add-dir, --permission-mode,
+// --dangerously-skip-permissions, --allow-dangerously-skip-permissions,
+// --chrome, --ide, --debug, --debug-file, -r/--resume, -c/--continue, and
+// --input-format: the runner writes the prompt as text) is refused.
+var cliFlags = map[string]cliFlag{
+	"-p":                       {key: "--print"},
+	"--print":                  {key: "--print"},
+	"--model":                  {value: true, check: nonEmpty},
+	"--output-format":          {value: true, check: oneOf("text", "json", "stream-json")},
+	"--tools":                  {value: true, check: exactlyEmpty},
+	"--strict-mcp-config":      {},
+	"--no-session-persistence": {},
+	"--verbose":                {},
+	"--restricted":             {},
+	"--setting-sources":        {value: true, check: exactlyEmpty},
+	"--max-turns":              {value: true, check: positiveInt},
+	"--effort":                 {value: true, check: oneOf("low", "medium", "high", "xhigh", "max")},
+	"--system-prompt":          {value: true, check: nonEmpty},
+	"--append-system-prompt":   {value: true, check: nonEmpty},
+}
+
+// cliCommand is the only program a command given the login token may run.
+const cliCommand = "claude"
+
+// checkCLIArgv refuses the argv of a command given the login token
+// (claude_oauth_token_from_env) unless it is the Claude Code CLI with only
+// allowlisted flags that visibly turn its tools off. PROTOTYPE.
+//
+//   - argv[0]'s base name must be exactly "claude".
+//   - Every other argument must be a flag in cliFlags, each at most once (-p
+//     and --print count as one), given as "--flag value" with the value as
+//     the next argument; the "--flag=value" form is refused, as are
+//     positional arguments, a bare "--" and any flag not on the list.
+//   - A value may not start with "-", so no flag's value can be read as
+//     another flag.
+//   - -p (or --print), --tools "", --strict-mcp-config, --setting-sources ""
+//     and --restricted are all required: --setting-sources "" so the CLI
+//     loads no user, project or local settings file (whose hooks would
+//     run), and --restricted because it also confines the CLI's file reads
+//     to the working directory, which stops an @/abs/path mention in the
+//     prompt from attaching a file from outside it (BuildPrompt neutralizes
+//     the pull request's at signs as well).
+//   - --tools takes a list of values in the CLI, so the argument after its
+//     empty value must be another allowed flag or the end of argv: in
+//     --tools "" Bash Read, the CLI would turn Bash and Read on.
+//
+// This is a check of the CLI's flags as written in the config, not a
+// sandbox: it cannot tell what a differently built or wrapped "claude"
+// does with them, or what managed (policy) settings the CLI still loads.
+// Who can write the program itself is planCLIExec's check.
+func checkCLIArgv(argv []string) error {
+	if len(argv) == 0 {
+		return errors.New("no command")
+	}
+	var errs []error
+	if filepath.Base(argv[0]) != cliCommand || strings.TrimSpace(argv[0]) != argv[0] {
+		errs = append(errs, fmt.Errorf("the program %q is not %s", argv[0], cliCommand))
+	}
+	seen := map[string]bool{}
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		f, ok := cliFlags[a]
+		switch {
+		case ok:
+		case a == "--":
+			errs = append(errs, errors.New(`the command has "--", after which flags are read as arguments`))
+			continue
+		case strings.HasPrefix(a, "-") && strings.Contains(a, "="):
+			errs = append(errs, fmt.Errorf("argument %d %q: the --flag=value form is refused; give the value as the next argument", i, a))
+			continue
+		case strings.HasPrefix(a, "-"):
+			errs = append(errs, fmt.Errorf("argument %d %q is not an allowed flag", i, a))
+			continue
+		default:
+			errs = append(errs, fmt.Errorf("argument %d %q is a positional argument; none is allowed", i, a))
+			continue
+		}
+		key := a
+		if f.key != "" {
+			key = f.key
+		}
+		if seen[key] {
+			errs = append(errs, fmt.Errorf("argument %d: %s is given more than once", i, key))
+		}
+		seen[key] = true
+		if !f.value {
+			continue
+		}
+		if i+1 >= len(argv) {
+			errs = append(errs, fmt.Errorf("argument %d: %s needs a value", i, a))
+			continue
+		}
+		i++
+		v := argv[i]
+		if strings.HasPrefix(v, "-") {
+			errs = append(errs, fmt.Errorf("argument %d: the value of %s starts with \"-\"", i, a))
+			continue
+		}
+		if err := f.check(v); err != nil {
+			errs = append(errs, fmt.Errorf("argument %d: %s: %w", i, a, err))
+			continue
+		}
+		if a == "--tools" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
+			errs = append(errs, fmt.Errorf(`argument %d %q: --tools takes a list in the CLI, so --tools "" must be followed by another allowed flag or the end of argv`, i+1, argv[i+1]))
+			i++ // reported here, not again as a positional argument
+		}
+	}
+	for _, req := range []string{"--print", "--tools", "--strict-mcp-config", "--setting-sources", "--restricted"} {
+		if !seen[req] {
+			errs = append(errs, fmt.Errorf("the command must have %s", map[string]string{
+				"--print": "-p (or --print)", "--tools": `--tools ""`, "--strict-mcp-config": "--strict-mcp-config",
+				"--setting-sources": `--setting-sources "", so no user, project or local settings file (or its hooks) loads`,
+				"--restricted":      "--restricted, which confines file reads (and @ file mentions) to the working directory",
+			}[req]))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("a command given %s must be the Claude Code CLI with only allowlisted flags that visibly disable its tools: %w", ClaudeOAuthEnv, errors.Join(errs...))
+	}
+	return nil
 }
 
 // reviewDirs are one review's private directories.
@@ -605,7 +794,7 @@ func (c CLIReviewer) runOnce(ctx context.Context, d reviewDirs, env []string, pr
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr limitedBuffer
-	stdout.max, stderr.max = maxReviewerOutput, 4096
+	stdout.max, stderr.max = maxReviewerOutput, maxStderr
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	// Own process group: a cancel or timeout kills the command and every
 	// process it started, and WaitDelay stops a survivor that still holds
@@ -691,23 +880,49 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (v ReviewerVerdi
 	return ParseVerdict(out)
 }
 
-// limitedBuffer keeps at most max bytes and notes whether more came.
+// maxStderr bounds the stderr kept for an error.
+const maxStderr = 4096
+
+// limitedBuffer keeps at most max bytes and notes whether more came. It
+// does not embed bytes.Buffer: a promoted ReadFrom would let io.Copy (as
+// os/exec uses it) fill the buffer past max without calling Write. When g
+// guards any value, every byte written, kept or cut, is checked for each
+// guarded value, across write boundaries, and hit names the first found.
 type limitedBuffer struct {
-	bytes.Buffer
+	buf  bytes.Buffer
 	max  int
 	over bool
+	g    secretGuard
+	tail []byte // the last window-1 bytes seen, for a value split across writes
+	hit  string
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if room := l.max - l.Len(); room < len(p) {
+	if l.hit == "" && len(l.g.values) > 0 {
+		w := make([]byte, 0, len(l.tail)+len(p))
+		w = append(append(w, l.tail...), p...)
+		l.hit = l.g.hit(w)
+		keep := l.g.window() - 1
+		if keep > len(w) {
+			keep = len(w)
+		}
+		l.tail = append(l.tail[:0], w[len(w)-keep:]...)
+	}
+	if room := l.max - l.buf.Len(); room < len(p) {
 		l.over = true
 		if room > 0 {
-			l.Buffer.Write(p[:room])
+			l.buf.Write(p[:room])
 		}
 		return len(p), nil
 	}
-	return l.Buffer.Write(p)
+	return l.buf.Write(p)
 }
+
+// Bytes returns what was kept.
+func (l *limitedBuffer) Bytes() []byte { return l.buf.Bytes() }
+
+// String returns what was kept.
+func (l *limitedBuffer) String() string { return l.buf.String() }
 
 // HTTPReviewer asks an OpenAI-compatible chat completions endpoint (a local
 // inference server) for a verdict. PROTOTYPE. Endpoint and model come from

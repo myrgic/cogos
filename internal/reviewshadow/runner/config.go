@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -94,9 +95,48 @@ const (
 )
 
 // LoadConfig reads a Config strictly: unknown keys (an api_key among them)
-// and trailing data are errors.
+// and trailing data are errors. Every config names a command the runner
+// runs as the operator (and may name a credential option), so whoever can
+// edit it decides what runs and where a credential goes: the file is
+// refused if it is a symbolic link or not a regular file, and (unix) if it
+// is not owned by this user, is writable by its group or by others, or its
+// directory is writable by its group or by others (sticky or not), or a
+// directory above that is writable by its group or by others and not
+// sticky, or its directory or one above it is owned by anyone but this user
+// or root (checkConfigFile, checkConfigDir). Off unix only the link and
+// regular-file checks apply.
 func LoadConfig(path string) (Config, error) {
-	raw, err := os.ReadFile(path)
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if lfi.Mode()&fs.ModeSymlink != 0 {
+		return Config{}, fmt.Errorf("runner config %s: is a symbolic link; refusing it", path)
+	}
+	if !lfi.Mode().IsRegular() {
+		return Config{}, fmt.Errorf("runner config %s: not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return Config{}, err
+	}
+	defer f.Close()
+	// The file checked is the file read: Stat on the open descriptor, and
+	// it must be the file Lstat saw (not swapped for a link in between).
+	fi, err := f.Stat()
+	if err != nil {
+		return Config{}, err
+	}
+	if !os.SameFile(lfi, fi) {
+		return Config{}, fmt.Errorf("runner config %s: changed while it was opened", path)
+	}
+	if err := checkConfigFile(fi); err != nil {
+		return Config{}, fmt.Errorf("runner config %s: %w; it must be owned by this user and writable by no one else", path, err)
+	}
+	if err := checkConfigDir(filepath.Dir(path)); err != nil {
+		return Config{}, fmt.Errorf("runner config %s: %w", path, err)
+	}
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return Config{}, err
 	}
