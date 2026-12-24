@@ -215,9 +215,6 @@ func checkStrictCLI(held, command []string, model, workdir, home string, envAllo
 	if err := checkStrictEnvAllow(envAllow); err != nil {
 		return wrap(err)
 	}
-	if err := checkCLIFixedFiles(); err != nil {
-		return wrap(err)
-	}
 	if argv {
 		if err := checkCLIArgv(expandCommand(command, model)); err != nil {
 			return wrap(err)
