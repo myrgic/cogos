@@ -55,7 +55,7 @@ func TestStageFetchMessage_WholeTextStageSyncCuts(t *testing.T) {
 		t.Errorf("message = %s", got)
 	}
 	for k, v := range o.Inbox[0] {
-		if k != "text" && k != "truncated" && !stagePyEq(msg[k], v) {
+		if k != "text" && k != "cut" && k != "truncated" && !stagePyEq(msg[k], v) {
 			t.Errorf("%s = %v, stage_sync has %v", k, msg[k], v)
 		}
 	}
@@ -196,8 +196,8 @@ func TestStageFetchMessage_WritesNothing(t *testing.T) {
 	}
 }
 
-// tools/list shows the tool on the stage set, read-only, both arguments
-// required strings.
+// tools/list shows the tool on the stage set, read-only: the two ids required,
+// the part arguments optional.
 func TestStageFetchMessage_ToolsList(t *testing.T) {
 	m, _ := newToolSetTestServer(t)
 	srv := serveWithToolSets(t, m)
@@ -214,12 +214,103 @@ func TestStageFetchMessage_ToolsList(t *testing.T) {
 		t.Errorf("annotations = %+v, want read-only", tool.Annotations)
 	}
 	b, _ := json.Marshal(asJSONValue(t, tool).(map[string]any)["inputSchema"])
-	if want := `{"properties":{"binding_id":{"title":"Binding Id","type":"string"},"message_id":{"title":"Message Id","type":"string"}},"required":["binding_id","message_id"],"title":"fetch_messageArguments","type":"object"}`; string(b) != want {
+	if want := `{"properties":{"binding_id":{"title":"Binding Id","type":"string"},"limit":{"default":0,"title":"Limit","type":"integer"},"message_id":{"title":"Message Id","type":"string"},"offset":{"default":0,"title":"Offset","type":"integer"}},"required":["binding_id","message_id"],"title":"fetch_messageArguments","type":"object"}`; string(b) != want {
 		t.Errorf("inputSchema = %s\nwant %s", b, want)
 	}
 	for _, raw := range []string{`{}`, `{"binding_id":"x"}`, `{"binding_id":"x","message_id":1}`} {
 		if _, err := stageFetchMessageArgs(json.RawMessage(raw)); err == nil {
 			t.Errorf("args %s were accepted", raw)
+		}
+	}
+}
+
+// A cut line says so right after its text, and the offset it names reads on
+// from exactly where the inbox stopped, multibyte text included. The shown text
+// stays the start of the message word for word.
+func TestStageFetchMessage_CutNoteReadsOn(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	web := seat("l")
+	long := strings.Repeat("é漢🙂x", 1000) + "\nthe end" // 4008 characters
+	exact := strings.Repeat("字", stageInboxTextCap)
+	f.appendLines(
+		map[string]any{"id": "m-long", "rev": 12, "kind": "me", "text": long},
+		map[string]any{"id": "m-exact", "rev": 13, "kind": "me", "text": exact},
+	)
+	raw := f.sync(web, map[string]any{"binding_id": syncBinding, "cursor": "r11"})
+	if want := `", "cut": "1500 of 4008 characters shown; read on with fetch_message(message_id, offset=1500)", "ts": `; strings.Count(raw, want) != 1 {
+		t.Fatalf("no cut note right after the text: %s", raw[max(0, len(raw)-600):])
+	}
+	o := decodeSync(t, raw)
+	if _, ok := o.Inbox[1]["cut"]; ok || o.Inbox[1]["text"] != exact {
+		t.Errorf("a line of exactly the cap is marked cut")
+	}
+	text := o.Inbox[0]["text"].(string)
+	for at := float64(stageInboxTextCap); ; {
+		msg := okObj(t, "fetch_message", f.fetchPart(web, map[string]any{"message_id": "m-long", "offset": at, "limit": 1000}))
+		if msg["offset"] != at || msg["total"] != 4008.0 {
+			t.Fatalf("part at %v = offset %v, total %v", at, msg["offset"], msg["total"])
+		}
+		part := msg["text"].(string)
+		text += part
+		next, more := msg["next_offset"].(float64)
+		if !more {
+			if msg["next_offset"] != nil || at+float64(len([]rune(part))) != 4008 {
+				t.Errorf("the last part ends at %v with next_offset %v", at+float64(len([]rune(part))), msg["next_offset"])
+			}
+			break
+		}
+		if next != at+1000 {
+			t.Fatalf("next_offset = %v after %v", next, at)
+		}
+		at = next
+	}
+	if text != long {
+		t.Errorf("inbox text and the parts after it are not the message")
+	}
+}
+
+func (f *syncFixture) fetchPart(ctx context.Context, args map[string]any) string {
+	f.t.Helper()
+	args["binding_id"] = syncBinding
+	raw, _ := json.Marshal(args)
+	in, err := stageFetchMessageArgs(raw)
+	if err != nil {
+		f.t.Fatalf("fetch_message args %s: %v", raw, err)
+	}
+	return f.m.stageFetchMessageText(ctx, in)
+}
+
+// offset and limit read leniently, as the other tools' integers do, and never
+// fail on a place past the end. Without either the answer has no part keys.
+func TestStageFetchMessage_PartArguments(t *testing.T) {
+	f := newSyncFixture(t)
+	f.importCW(syncBinding, time.Hour, "")
+	web := seat("l")
+	f.appendLines(map[string]any{"id": "m-p", "rev": 12, "kind": "me", "text": "0123456789"})
+	for _, c := range []struct {
+		offset, limit any
+		text, keys    string
+	}{
+		{0, 0, "0123456789", ""},
+		{-3, -1, "0123456789", ""},
+		{4, 0, "456789", `"offset": 4, "total": 10, "next_offset": null, `},
+		{0, 3, "012", `"offset": 0, "total": 10, "next_offset": 3, `},
+		{"7", "3", "789", `"offset": 7, "total": 10, "next_offset": null, `},
+		{10, 5, "", `"offset": 10, "total": 10, "next_offset": null, `},
+		{99, 5, "", `"offset": 10, "total": 10, "next_offset": null, `},
+		{2, 1 << 40, "23456789", `"offset": 2, "total": 10, "next_offset": null, `},
+	} {
+		got := f.fetchPart(web, map[string]any{"message_id": "m-p", "offset": c.offset, "limit": c.limit})
+		if want := `"text": "` + c.text + `", ` + c.keys + `"ts": `; !strings.Contains(got, want) {
+			t.Errorf("offset %v limit %v = %s\nwant %s", c.offset, c.limit, got, want)
+		}
+	}
+	for _, bad := range []string{`"x"`, `null`, `1.5`, `[]`} {
+		for _, name := range []string{"offset", "limit"} {
+			if _, err := stageFetchMessageArgs(json.RawMessage(`{"binding_id": "b", "message_id": "m", "` + name + `": ` + bad + `}`)); err == nil || !strings.HasPrefix(err.Error(), name+": ") {
+				t.Errorf("%s = %s: err %v", name, bad, err)
+			}
 		}
 	}
 }
