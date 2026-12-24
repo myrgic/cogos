@@ -9,7 +9,9 @@ Dispatches on hook_event_name (received as stdin JSON):
   SessionStart:    POST /v1/sessions/register  (role: claude-code)
   SubAgentStart:   POST /v1/sessions/register  (role: claude-code-subagent,
                    parent: parent session_id)
-  UserPromptSubmit: POST /v1/sessions/{id}/heartbeat, then GET /v1/peer-awareness;
+  UserPromptSubmit: POST /v1/sessions/{id}/heartbeat, then GET /v1/peer-awareness
+                   (carrying the node's hook grant, ~/.cog/vault/hook-grant,
+                   when the kernel URL is a loopback IP literal);
                    ALSO reads post-turn state (written by cogos_post_turn_capture.py
                    at Stop) and inlines <cogos_post_turn> as anticipatory signal.
   Stop:            Delegates to cogos_post_turn_capture.py to snapshot
@@ -50,11 +52,14 @@ Wire in ~/.claude/settings.local.json:
       "async": true}]}]
   }
 """
+import ipaddress
 import json
 import os
 import socket
+import stat
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -63,6 +68,15 @@ KERNEL_URL = os.environ.get("COGOS_KERNEL_URL", "http://127.0.0.1:6931")
 TIMEOUT = 1.5
 ROLE = "claude-code"
 SUBAGENT_ROLE = "claude-code-subagent"
+
+# The kernel refuses GET /v1/peer-awareness without a grant. The node's hook
+# grant (surface and scope "hook") may make exactly the read this hook sends
+# (internal/engine/serve_hook_bus_read.go), so the peer-awareness GET carries
+# it. Same vault file the workspace's reader uses (.cog/lib/kernel_grant.py,
+# read_hook_grant); never node-root-grant.
+HOOK_GRANT_FILE = "hook-grant"
+GRANT_HEADER = "X-Cogos-Grant"
+MAX_GRANT_BYTES = 4096
 
 
 def _find_workspace(cwd: str) -> Optional[str]:
@@ -88,11 +102,86 @@ def _post(path: str, body: dict) -> Optional[dict]:
         return None
 
 
-def _get(path: str) -> Optional[dict]:
+def _read_hook_grant() -> Optional[str]:
+    """The node's hook grant from ~/.cog/vault/hook-grant, or None.
+
+    Only a regular file owned by this uid with no group/other permission bits
+    (opened O_NOFOLLOW, checked with fstat on the open fd), at most 4 KB,
+    holding one printable token. No fallback to any other grant. The token is
+    never printed or logged.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow:
+        return None
+    path = Path.home() / ".cog" / "vault" / HOOK_GRANT_FILE
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with urllib.request.urlopen(f"{KERNEL_URL}{path}", timeout=TIMEOUT) as r:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return None
+        if st.st_mode & 0o077 or st.st_size > MAX_GRANT_BYTES:
+            return None
+        data = os.read(fd, MAX_GRANT_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if not data or len(data) > MAX_GRANT_BYTES:
+        return None
+    try:
+        tok = data.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    if not tok or not tok.isprintable() or any(c.isspace() for c in tok):
+        return None
+    return tok
+
+
+def _is_loopback_kernel_url(url: str) -> bool:
+    """True only for http://<loopback IP literal>[:port] with nothing after it
+    (no userinfo, path, query or fragment). A hostname, even localhost, is not
+    an IP literal and gets no grant."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme != "http" or "@" in u.netloc or u.path or u.query or u.fragment:
+            return False
+        u.port  # raises ValueError on a malformed port
+        host = u.hostname
+        return bool(host) and ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects, so the grant header is never re-sent elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _get(path: str) -> Optional[dict]:
+    """GET KERNEL_URL+path with the hook grant attached when KERNEL_URL is a
+    loopback IP literal and the vault holds a usable hook grant. The request
+    keeps urllib's default shape (Host, Accept-Encoding: identity,
+    User-Agent: Python-urllib/3.x, Connection: close, no body) plus the grant
+    header, which is what the kernel's hook-read check admits. With the grant
+    it goes out with no proxy and no redirects. Its one caller is the
+    peer-awareness read."""
+    req = urllib.request.Request(f"{KERNEL_URL}{path}")
+    tok = _read_hook_grant() if _is_loopback_kernel_url(KERNEL_URL) else None
+    if tok:
+        req.add_header(GRANT_HEADER, tok)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    else:
+        opener = urllib.request.build_opener()
+    try:
+        with opener.open(req, timeout=TIMEOUT) as r:
             return json.loads(r.read())
-    except (urllib.error.URLError, socket.timeout, json.JSONDecodeError, OSError):
+    except (urllib.error.URLError, socket.timeout, json.JSONDecodeError, OSError, ValueError):
         return None
 
 

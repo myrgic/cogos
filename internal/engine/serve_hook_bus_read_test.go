@@ -2,11 +2,16 @@ package engine
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -234,6 +239,90 @@ func TestHookGrant_PeerAwarenessRead_Allowed(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("loopback GET as urllib sends it = %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+}
+
+// TestHookGrant_PeerAwarenessRead_FromHookScript runs the real
+// scripts/hooks/cogos_session_awareness.py (UserPromptSubmit) against this
+// handler on loopback, with a minted hook grant in a fake vault under a
+// temporary HOME, and checks its peer-awareness read gets through the gate.
+// Without the vault file the same read is refused 401 missing_grant.
+func TestHookGrant_PeerAwarenessRead_FromHookScript(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not on PATH")
+	}
+	hook, err := filepath.Abs(filepath.Join("..", "..", "scripts", "hooks", "cogos_session_awareness.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newScopeRoutesTestServer(t)
+	tok := hookTestGrant(t, srv)
+
+	var mu sync.Mutex
+	var codes []int
+	var bodies []string
+	h := srv.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != peerAwarenessPath {
+			h.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		mu.Lock()
+		codes = append(codes, rec.Code)
+		bodies = append(bodies, rec.Body.String())
+		mu.Unlock()
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	}))
+	t.Cleanup(ts.Close)
+
+	run := func(home string) (int, string) {
+		t.Helper()
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, ".cog", "config"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		in := `{"hook_event_name":"UserPromptSubmit","session_id":"` + peerAwarenessFakeSid + `","cwd":"` + ws + `"}`
+		cmd := exec.Command(py, "-I", hook)
+		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "COGOS_KERNEL_URL=" + ts.URL}
+		cmd.Stdin = strings.NewReader(in)
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("hook: %v (%s)", err, out.String())
+		}
+		if strings.Contains(out.String(), tok) {
+			t.Fatal("hook output contains the grant")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(codes) != 1 {
+			t.Fatalf("peer-awareness reads = %d, want 1", len(codes))
+		}
+		code, body := codes[0], bodies[0]
+		codes, bodies = nil, nil
+		return code, body
+	}
+
+	home := t.TempDir()
+	vault := filepath.Join(home, ".cog", "vault")
+	if err := os.MkdirAll(vault, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := run(home); code != http.StatusUnauthorized || !strings.Contains(body, `"missing_grant"`) {
+		t.Errorf("hook read with no vault grant = %d %q; want 401 missing_grant", code, body)
+	}
+	if err := os.WriteFile(filepath.Join(vault, "hook-grant"), []byte(tok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := run(home); code != http.StatusOK {
+		t.Errorf("hook read with the vault hook grant = %d %q; want 200", code, body)
 	}
 }
 
