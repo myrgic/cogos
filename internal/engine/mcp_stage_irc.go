@@ -28,6 +28,8 @@ type stageIRCConfig struct {
 	OwnerOnly  bool           `json:"owner_only,omitempty"`
 	Chaz       stageIRCLogin  `json:"chaz"`
 	CogDot     *stageIRCLogin `json:"cogdot,omitempty"`
+	// LinkSeats are the accounts IRC seat keys speak as (mcp_stage_irc_links.go).
+	LinkSeats []stageIRCLinkSeat `json:"link_seats,omitempty"`
 }
 
 type stageIRCClient interface {
@@ -39,10 +41,15 @@ type stageIRCSeat struct {
 	grantID string
 	name    string
 	client  stageIRCClient
+	// principal is who a link seat's sends are journaled for; "" is the owner.
+	principal string
 }
 
 type stageIRC struct {
-	seats   map[string]stageIRCSeat
+	seats map[string]stageIRCSeat
+	// links holds the seats IRC seat keys open, by IRC account. It is apart
+	// from seats so a link can never stand in for an OAuth client.
+	links   map[string]stageIRCSeat
 	journal ircrelay.Journal
 }
 
@@ -88,7 +95,11 @@ func loadStageIRC(path string) (*stageIRC, error) {
 		}
 		seats[stageOAuthDotClient] = stageIRCSeat{grantID: config.CogDot.GrantID, name: "CogDot", client: dot}
 	}
-	return &stageIRC{journal: ircrelay.LocalJournal{Dir: config.JournalDir}, seats: seats}, nil
+	links, err := loadStageIRCLinkSeats(config)
+	if err != nil {
+		return nil, bad
+	}
+	return &stageIRC{journal: ircrelay.LocalJournal{Dir: config.JournalDir}, seats: seats, links: links}, nil
 }
 
 func (s *stageIRC) authorize(ctx context.Context, channel string) (stageIRCSeat, bool) {
@@ -96,6 +107,9 @@ func (s *stageIRC) authorize(ctx context.Context, channel string) (stageIRCSeat,
 	// tool arguments. It is stable across token refreshes, not grant rotation.
 	if s == nil || channel != stageIRCChannel {
 		return stageIRCSeat{}, false
+	}
+	if key := stageKeyScopeFromContext(ctx); key != nil {
+		return s.authorizeLink(key)
 	}
 	p, ok := stageOAuthGrantFromContext(ctx)
 	seat, found := s.seats[p.ClientID]
@@ -157,6 +171,9 @@ func (s *stageIRC) send(ctx context.Context, _ *mcp.CallToolRequest, in ircSendI
 
 func (s *stageIRC) sendSeat(ctx context.Context, seat stageIRCSeat, in ircSendInput, authorize func() bool) (*mcp.CallToolResult, ircSendOutput, error) {
 	who := ircrelay.Identity{Principal: oauthActor, Seat: seat.name}
+	if seat.principal != "" {
+		who.Principal = seat.principal
+	}
 	relay := ircrelay.Relay{Channel: stageIRCChannel, Journal: s.journal, Transport: seat.client,
 		MaySend: func(_ context.Context, actor ircrelay.Identity, channel string) bool {
 			return actor == who && channel == stageIRCChannel && authorize()
