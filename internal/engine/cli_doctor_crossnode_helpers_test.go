@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -110,3 +111,36 @@ func allDetail(g *DoctorGroup) string {
 	}
 	return b.String()
 }
+
+// writeGrantLedger writes identity.grant.* events for the given
+// (surface, token, event type) rows into <root>/.cog/ledger/identity-grants.
+func writeGrantLedger(t *testing.T, root string, rows ...[3]string) {
+	t.Helper()
+	dir := filepath.Join(root, ".cog", "ledger", identityGrantsLedgerSession)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	exp := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	for i, r := range rows {
+		env := map[string]any{"hashed_payload": map[string]any{
+			"type":       r[2],
+			"session_id": identityGrantsLedgerSession,
+			"data": map[string]any{
+				"grant_id": fmt.Sprintf("g%d-%s", i, r[0]), "surface": r[0],
+				"integrity_hash": sha256Hex(r[1]),
+				"issued_at":      time.Now().UTC().Format(time.RFC3339), "expires_at": exp,
+				"scope": []string{"all"},
+			},
+		}}
+		line, _ := json.Marshal(env)
+		b.Write(line)
+		b.WriteString("\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// secretCanary must never appear in any doctor output.
+const secretCanary = "canary-secret-grant-value-0123456789"

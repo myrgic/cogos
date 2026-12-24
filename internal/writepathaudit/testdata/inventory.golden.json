@@ -3193,6 +3193,14 @@
       "dir_known": false
     },
     {
+      "file": "internal/engine/cli_doctor_hermesprofile.go",
+      "func": "runHermesSecretsHelper",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(ctx, \"/bin/sh\", \"-c\", command)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/engine/cli_doctor_inference.go",
       "func": "checkArgvContractsOnPath",
       "subsystem": "internal:engine",
