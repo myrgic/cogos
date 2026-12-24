@@ -19,7 +19,17 @@ import (
 type LocalJournal struct{ Dir string }
 
 func (j LocalJournal) path(e Entry, suffix string) string {
-	part, _ := json.Marshal([4]string{foldTarget(e.Channel), e.Principal, e.Seat, e.RequestID})
+	return j.pathFor(foldTarget(e.Channel), e, suffix)
+}
+
+// legacyPath is where an attempt sits if it was journaled before targets
+// were folded: under the target exactly as given.
+func (j LocalJournal) legacyPath(e Entry, suffix string) string {
+	return j.pathFor(e.Channel, e, suffix)
+}
+
+func (j LocalJournal) pathFor(target string, e Entry, suffix string) string {
+	part, _ := json.Marshal([4]string{target, e.Principal, e.Seat, e.RequestID})
 	return filepath.Join(j.Dir, fmt.Sprintf("%x.%s", sha256.Sum256(part), suffix))
 }
 
@@ -102,6 +112,16 @@ func (j LocalJournal) Claim(ctx context.Context, e Entry) (Entry, bool, error) {
 	if e.State != Pending || e.IRCMessageID != "" {
 		return Entry{}, false, ErrInvalid
 	}
+	// An attempt journaled before targets were folded is found under the
+	// target as given; a retry of it is not a new attempt.
+	if foldTarget(e.Channel) != e.Channel {
+		legacy := j.legacyPath(e, "claim")
+		if _, err := os.Lstat(legacy); err == nil {
+			return j.prior(e, legacy, j.legacyPath(e, "receipt"))
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return Entry{}, false, err
+		}
+	}
 	path := j.path(e, "claim")
 	err := j.create(path, e)
 	if err == nil {
@@ -110,14 +130,20 @@ func (j LocalJournal) Claim(ctx context.Context, e Entry) (Entry, bool, error) {
 	if !errors.Is(err, fs.ErrExist) {
 		return Entry{}, false, err
 	}
-	prior, err := readEntry(path)
+	return j.prior(e, path, j.path(e, "receipt"))
+}
+
+// prior answers a Claim whose claim file already exists: its receipt when the
+// attempt settled, else the pending claim. Neither is sent again.
+func (j LocalJournal) prior(e Entry, claimPath, receiptPath string) (Entry, bool, error) {
+	prior, err := readEntry(claimPath)
 	if err != nil {
 		return Entry{}, false, fmt.Errorf("IRC claim unreadable; not retried: %w", err)
 	}
 	if !sameAttempt(prior, e) || prior.State != Pending || prior.IRCMessageID != "" {
 		return Entry{}, false, errors.New("invalid IRC claim; not retried")
 	}
-	if receipt, err := readEntry(j.path(e, "receipt")); err == nil &&
+	if receipt, err := readEntry(receiptPath); err == nil &&
 		sameAttempt(receipt, prior) && receipt.Text == prior.Text && receipt.Action == prior.Action && receipt.settled() {
 		return receipt, false, nil
 	}
