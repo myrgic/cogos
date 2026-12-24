@@ -1583,6 +1583,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		dropToolsForPureInference(creq)
 	}
 
+	// An inference-only grant may name only the node's local provider
+	// ("local", "", that provider or a model it lists;
+	// pureInferenceModelOverride): every other model string is refused here,
+	// before any alias, provider name or model id is resolved, so none of the
+	// resolution below can steer it to a CLI, a remote provider or a tool
+	// harness.
+	pureOverride := ""
+	if pure {
+		var ok bool
+		if pureOverride, ok = pureInferenceModelOverride(r.Context(), s.router, req.Model); !ok {
+			writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceModelNameMessage)
+			return
+		}
+	}
+
 	// Map client model names to provider routing via the shared resolver.
 	// ResolveModelRequest centralises all alias + router-probe logic so that
 	// the gateway and dispatch tool share a single source of truth. The
@@ -1685,14 +1700,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			writePureInferenceRefusal(w, http.StatusForbidden, false, fmt.Sprintf(pureInferenceKernelToolsMessage, req.Model))
 			return
 		}
-		// "local" names the node's local provider. For an inference-only
-		// grant the router picks it without the first-by-name guess
-		// (SimpleRouter.pureLocalProvider), unless a provider is literally
-		// registered as "local".
-		if pure && req.Model == "local" {
-			if _, named := s.router.ProviderForName("local"); !named {
-				creq.Metadata.PreferProvider = ""
-			}
+		// For an inference-only grant the router alone picks the provider
+		// (SimpleRouter.pureLocalProvider), without the first-by-name guess,
+		// so the request carries no provider choice of its own, only the
+		// model override pureInferenceModelOverride admitted.
+		if pure {
+			creq.Metadata.PreferProvider = ""
+			creq.ModelOverride = pureOverride
 		}
 		// kernel-agent / ollama: auto-inject the kernel's MCP tool registry when
 		// the client did not supply tools of its own. Closes myrgic/cogos#89.

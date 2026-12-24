@@ -224,7 +224,7 @@ func TestResponses_FunctionCallOutputImageIsRefused(t *testing.T) {
 func TestResponses_ChainErrorUnwrapsNotFound(t *testing.T) {
 	t.Parallel()
 	srv := newResponsesTestServer(t, NewStubProvider("stub", ""))
-	_, err := srv.responsesState().history("", "resp_unknown")
+	_, err := srv.responsesState().history("", "resp_unknown", false)
 	if !errors.Is(err, errResponseNotFound) {
 		t.Fatalf("history(unknown) = %v; want errResponseNotFound through the chain error", err)
 	}
