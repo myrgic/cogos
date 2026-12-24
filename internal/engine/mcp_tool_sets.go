@@ -297,6 +297,9 @@ func (m *MCPServer) scopedLocked(set MCPToolSet) (*mcp.Server, http.Handler) {
 // set is an operator's and goes to the operator handler; a request that
 // names any set, whatever the name, goes to that set's scoped handler.
 func (m *MCPServer) serveByToolSet(w http.ResponseWriter, r *http.Request) {
+	// The tools see the call's headers, not its context: carry the verified
+	// grant's scopes there (mcp_read_authority.go).
+	r = stampMCPCallerScopes(r)
 	set, named := MCPToolSetFromContext(r.Context())
 	if !named {
 		m.operatorHandler.ServeHTTP(w, r)
