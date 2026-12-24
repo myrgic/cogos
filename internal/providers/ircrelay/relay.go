@@ -79,10 +79,13 @@ const HomeChannel = "#myrgic"
 
 func isChannel(target string) bool { return strings.HasPrefix(target, "#") }
 
-// targetName reports whether target is a channel or a nick, and so safe to put
-// in a command.
+// targetName reports whether target is a channel or a person's nick, and so
+// safe to put in a command. A service's nick is neither: a message to NickServ
+// or ChanServ is a command, which could change the seat's own password or drop
+// its account.
 func targetName(target string) bool {
-	return channelName.MatchString(target) || ircNick.MatchString(target)
+	return channelName.MatchString(target) ||
+		ircNick.MatchString(target) && !strings.HasSuffix(strings.ToLower(target), "serv")
 }
 
 var seatName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`)

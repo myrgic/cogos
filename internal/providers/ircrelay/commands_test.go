@@ -153,6 +153,28 @@ func TestIRCClientCommandsRefuseInjection(t *testing.T) {
 	}
 }
 
+// A message to a service is a command to it, not chat.
+func TestIRCNeverMessagesAService(t *testing.T) {
+	c := &Client{account: "Rook", dial: func(context.Context, string) (net.Conn, error) {
+		t.Fatal("a service was messaged")
+		return nil, nil
+	}}
+	for _, name := range []string{"NickServ", "nickserv", "CHANSERV", "HistServ", "HostServ"} {
+		relay, _ := fixture(nil)
+		relay.Channel, relay.Transport = name, c
+		relay.MaySend = func(context.Context, Identity, string) bool { return true }
+		if _, err := relay.Send(context.Background(), actor, name, req, "PASSWD x y y"); !errors.Is(err, ErrDenied) {
+			t.Errorf("relay to %s: %v", name, err)
+		}
+		if _, err := c.SendAndObserve(context.Background(), Entry{Channel: name, RequestID: req, Text: "help"}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("send to %s: %v", name, err)
+		}
+		if _, err := c.Sync(context.Background(), SyncRequest{Target: name}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("read of %s: %v", name, err)
+		}
+	}
+}
+
 func dm(id, from, to, text string) string {
 	return "msgid=" + id + ";time=" + mockAt + ";account=" + from + " :" + from + "!u@h PRIVMSG " + to + " :" + text
 }
