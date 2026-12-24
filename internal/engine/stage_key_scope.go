@@ -15,7 +15,10 @@
 // stageToolPolicies: read, room-write, run-starting or owner-only, with what
 // a share-key caller may do with it. A share-key caller is refused, before the
 // tool's handler runs (stageKeyToolGate), any tool that is run-starting,
-// owner-only, marked closed, or not classified at all. Two room-write tools
+// owner-only, marked closed, or not classified at all, and tools/list does not
+// offer it one of those tools. The reads that range over the whole node rather
+// than a room (memory_search, research_search, read_cogdoc) are owner-only by
+// default: a share key reaches rooms, not the node. Two room-write tools
 // start a run only for some arguments, and refuse those arguments themselves
 // for a share-key caller: post_message (a turn other than "none", `to`, or a
 // command line) and attach_room (a `brief`, which posts with a reply turn).
@@ -84,13 +87,19 @@ func stageKeyAttribution(s stageKeyScope) StageAttribution {
 		Who:    s.Actor,
 		By:     s.Actor,
 		Source: "connector",
-		// What a line and a card show: the kind of door and the link's actor.
-		// The link's id and scope stay on Key (the seat, the rate bucket and
-		// every room check read them), not on room content.
-		Origin: map[string]any{"kind": "share-link", "label": s.Actor},
+		// What every line, card and file a key writes carries: the kind of
+		// door, the link's actor and the link's own id, so two links of the
+		// same actor are told apart in the room. The scope stays on Key (the
+		// seat, the rate bucket and every room check read it).
+		Origin: map[string]any{"kind": stageKeyOriginKind, "label": s.Actor, "link": s.LinkID},
 		Key:    &scope,
 	}
 }
+
+// stageKeyOriginKind is origin.kind on everything a share key writes. Cog's
+// catch-up reads it to label such a line as a share link's, never the
+// owner's (stageFrontSpeakerLabel).
+const stageKeyOriginKind = "share-link"
 
 // stageKeyScopeFromContext is the key scope a door recorded, or nil.
 func stageKeyScopeFromContext(ctx context.Context) *stageKeyScope {
@@ -113,7 +122,8 @@ const (
 	// turn or a managed session.
 	stageToolRunStarting stageToolClass = "run-starting"
 	// stageToolOwnerOnly acts on the owner's own keys, sign-ins or outside
-	// channels; the handler already admits only an owner OAuth seat.
+	// channels, or reads across the whole node rather than a room. Only the
+	// owner's signed-in connector uses it.
 	stageToolOwnerOnly stageToolClass = "owner-only"
 )
 
@@ -137,9 +147,9 @@ type stageToolPolicy struct {
 // here is refused to every share-key caller; TestStageToolPolicies_Complete
 // fails when one is registered without being classified.
 var stageToolPolicies = map[string]stageToolPolicy{
-	"memory_search":    {stageToolRead, stageKeyOpen, "searches node memory"},
-	"read_cogdoc":      {stageToolRead, stageKeyOpen, "reads one document; owner-only documents stay owner-only"},
-	"research_search":  {stageToolRead, stageKeyOpen, "searches research notes"},
+	"memory_search":    {stageToolOwnerOnly, stageKeyClosed, "searches the node's memory, not a room"},
+	"read_cogdoc":      {stageToolOwnerOnly, stageKeyClosed, "reads a node document, not a room"},
+	"research_search":  {stageToolOwnerOnly, stageKeyClosed, "searches the node's research notes, not a room"},
 	"observatory_read": {stageToolRead, stageKeyOpen, "reads activity of the rooms the caller sees"},
 	"post_message":     {stageToolRoomWrite, stageKeyArgs, `writes a line; turn "reply", to and command lines wake an agent or a seat`},
 	"await_run":        {stageToolRead, stageKeyOpen, "waits on a run's state"},
@@ -197,24 +207,46 @@ const stageKeyCommandRefusal = "a line starting with / or ! is a command; comman
 const stageKeyBriefRefusal = "brief is not available on a share-key connector: it posts with a reply turn, which only the owner's " +
 	"signed-in connector (the /mcp door) may start; attach without a brief. Nothing was attached"
 
-// stageKeyToolGate is the receiving middleware of every scoped MCP server: a
-// tools/call from a share-key caller for a tool stageKeyToolRefusal refuses
-// answers with an error result, and the tool's handler never runs. Any other
-// method, and any caller with no key scope, passes unchanged.
+// stageKeyToolGate is the receiving middleware of every scoped MCP server. For
+// a share-key caller, a tools/call for a tool stageKeyToolRefusal refuses
+// answers with an error result and the tool's handler never runs, and a
+// tools/list leaves those tools out, so a key is not offered what it may not
+// call. Any other method, and any caller with no key scope, passes unchanged.
 func stageKeyToolGate(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if method != "tools/call" || stageKeyScopeFromContext(ctx) == nil {
+		if stageKeyScopeFromContext(ctx) == nil {
 			return next(ctx, method, req)
 		}
-		name := ""
-		if r, ok := req.(*mcp.CallToolRequest); ok && r.Params != nil {
-			name = r.Params.Name
-		}
-		if msg := stageKeyToolRefusal(name); msg != "" {
-			var res mcp.CallToolResult
-			res.SetError(errors.New(msg))
-			return &res, nil
+		switch method {
+		case "tools/call":
+			name := ""
+			if r, ok := req.(*mcp.CallToolRequest); ok && r.Params != nil {
+				name = r.Params.Name
+			}
+			if msg := stageKeyToolRefusal(name); msg != "" {
+				var res mcp.CallToolResult
+				res.SetError(errors.New(msg))
+				return &res, nil
+			}
+		case "tools/list":
+			res, err := next(ctx, method, req)
+			if lr, ok := res.(*mcp.ListToolsResult); ok && err == nil {
+				lr.Tools = stageKeyListedTools(lr.Tools)
+			}
+			return res, err
 		}
 		return next(ctx, method, req)
 	}
+}
+
+// stageKeyListedTools is tools without the ones a share key is refused. It
+// returns a new slice and leaves the server's own list untouched.
+func stageKeyListedTools(tools []*mcp.Tool) []*mcp.Tool {
+	out := make([]*mcp.Tool, 0, len(tools))
+	for _, t := range tools {
+		if t != nil && stageKeyToolRefusal(t.Name) == "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }

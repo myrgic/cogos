@@ -238,10 +238,9 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	slices.Sort(names)
-	want := slices.Clone(stageToolNames)
-	slices.Sort(want)
+	want := stageKeyListedNames()
 	if !slices.Equal(names, want) {
-		t.Fatalf("key-door catalog = %v, want exactly the stage set %v", names, want)
+		t.Fatalf("key-door catalog = %v, want exactly the stage set a share key may call %v", names, want)
 	}
 	for _, p := range operatorProbes(f.root) {
 		if hasTool(res.Tools, p.name) {
@@ -327,9 +326,10 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 		}
 	}
 
-	// Not a room tool: unchanged by the map.
-	if mem := f.call(sess, "memory_search", map[string]any{"query": "nothing"}); !strings.Contains(mem, `"results"`) {
-		t.Errorf("memory_search = %s", mem)
+	// Not a room tool, and a node-wide read: refused to a share key by
+	// default, map or no map (stage_key_scope.go).
+	if mem := f.call(sess, "memory_search", map[string]any{"query": "nothing"}); !strings.Contains(mem, "memory_search is not available on a share-key connector") {
+		t.Errorf("memory_search on a key = %s, want the share-key refusal", mem)
 	}
 
 	// Refusals on the key door are the Stage's own 403 body.

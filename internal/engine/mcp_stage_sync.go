@@ -551,7 +551,8 @@ func stageAttachmentMeta(h stageHistLine) []pyObj {
 }
 
 // stageOriginMeta is a line's origin as the tools show it, nil when it has
-// none.
+// none. A line a share key wrote also shows its link id (origin.link,
+// stageKeyAttribution), so two links of the same actor are told apart.
 func stageOriginMeta(h stageHistLine) pyObj {
 	o, ok := h.get("origin").(map[string]any)
 	if !ok {
@@ -560,6 +561,9 @@ func stageOriginMeta(h stageHistLine) pyObj {
 	origin := pyObj{{"kind", pyValue(o["kind"])}, {"label", pyValue(o["label"])}}
 	if pyTruthy(o["actor"]) {
 		origin = append(origin, pyKV{"actor", pyValue(o["actor"])}, pyKV{"principal", pyValue(o["principal"])})
+	}
+	if link, ok := o["link"].(string); ok && link != "" && o["kind"] == stageKeyOriginKind {
+		origin = append(origin, pyKV{"link", link})
 	}
 	return origin
 }

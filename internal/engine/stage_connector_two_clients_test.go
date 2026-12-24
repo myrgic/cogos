@@ -905,8 +905,12 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	// A card keeps the name of whoever added it, whoever changes it. For B's
 	// that is its door, and the seat is in the card's origin.
 	byA, byB := map[string]any{"role": "claude-web"}, map[string]any{"role": "connector"}
-	// A's names the share-link door and the link's actor.
-	originA := map[string]any{"kind": "share-link", "label": "claude-web"}
+	// A's names the share-link door, the link's actor and the link's own id.
+	linkA, ok := k.s.shareLinks.Resolve(twoClientsKey)
+	if !ok {
+		t.Fatal("client A's key is not in the share-link store")
+	}
+	originA := map[string]any{"kind": "share-link", "label": "claude-web", "link": linkA.LinkID}
 	originB := map[string]any{"kind": "oauth-client", "client_id": stageOAuthDuetClient, "label": doorHost, "actor": "cog-duet", "principal": oauthActor}
 	edited := map[string]map[string]any{
 		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued", "author": "claude-web", "by": byA, "origin": originA},

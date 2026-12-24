@@ -132,7 +132,7 @@ func TestNativeDoors_SessionBoundToKey(t *testing.T) {
 	if code, body := f.rawSession(http.MethodPost, nativeKeyWeb, sid); code != 200 || !strings.Contains(body, "post_message") {
 		t.Fatalf("key A with its own session = %d %q, want the tool list", code, body)
 	}
-	if got := f.call(sess, "memory_search", map[string]any{"query": "nothing"}); !strings.Contains(got, `"results"`) {
+	if got := f.call(sess, "list_rooms", map[string]any{}); !strings.Contains(got, `"rooms"`) {
 		t.Fatalf("A's client after the refusals: %s", got)
 	}
 	// An id nobody holds is the SDK's 404, with either key.
@@ -158,14 +158,14 @@ func TestNativeDoors_SessionBoundToKey(t *testing.T) {
 	if code, body := f.rawSession(http.MethodPost, nativeKeyWeb, sid); code != 403 || body != refused {
 		t.Fatalf("revoked key A with its session = %d %q, want the Stage's 403", code, body)
 	}
-	if _, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "memory_search", Arguments: map[string]any{"query": "x"}}); err == nil {
+	if _, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_rooms", Arguments: map[string]any{}}); err == nil {
 		t.Error("A's client could still call a tool after its key was revoked")
 	}
 	// B, still live, is not affected and cannot revive A's session.
 	if code, _ := f.rawSession(http.MethodPost, nativeKeyWebB, sid); code != 404 {
 		t.Errorf("key B with A's ended session = %d, want 404", code)
 	}
-	if got := f.call(sessB, "memory_search", map[string]any{"query": "nothing"}); !strings.Contains(got, `"results"`) {
+	if got := f.call(sessB, "list_rooms", map[string]any{}); !strings.Contains(got, `"rooms"`) {
 		t.Errorf("B's session after A's revocation: %s", got)
 	}
 }
@@ -361,13 +361,13 @@ func TestNativeDoors_SessionBoundToLinkIdentity(t *testing.T) {
 	if code, _ := f.rawSession(http.MethodPost, nativeKeyWeb, sid); code != 404 {
 		t.Errorf("the ended session = %d, want 404", code)
 	}
-	if _, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "memory_search", Arguments: map[string]any{"query": "x"}}); err == nil {
+	if _, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_rooms", Arguments: map[string]any{}}); err == nil {
 		t.Error("the old client could still call a tool")
 	}
 
 	// A fresh initialise under the new link works, and is bound to it.
 	sess2 := f.connect(nativeKeyWeb)
-	if got := f.call(sess2, "memory_search", map[string]any{"query": "nothing"}); !strings.Contains(got, `"results"`) {
+	if got := f.call(sess2, "list_rooms", map[string]any{}); !strings.Contains(got, `"rooms"`) {
 		t.Fatalf("fresh session after the re-import: %s", got)
 	}
 	if code, _ := f.rawSession(http.MethodPost, nativeKeyWeb, sess2.ID()); code != 200 {
@@ -582,7 +582,7 @@ func TestNativeDoors_QueryStringReachesTheDoor(t *testing.T) {
 		t.Fatalf("connect with a query string: %v", err)
 	}
 	t.Cleanup(func() { _ = sess.Close() })
-	if got := f.call(sess, "memory_search", map[string]any{"query": "nothing"}); !strings.Contains(got, `"results"`) {
+	if got := f.call(sess, "list_rooms", map[string]any{}); !strings.Contains(got, `"rooms"`) {
 		t.Fatalf("tool call through a door URL with a query: %s", got)
 	}
 	// An invalid key with a query is still the Stage's 403, not a route miss.

@@ -14,8 +14,10 @@
 //	                           (serve_stage_ui_connector.go): a live "share" link on
 //	                           a stage/ surface whose actor is the listener's
 //	                           connector_actor. With no connector_actor set (or one
-//	                           that is not an actor id) the door admits no key at
-//	                           all: there is no default here. The link must also
+//	                           that is not an actor id, or one that names the
+//	                           owner: oauthActor or stageRelayPerson) the door
+//	                           admits no key at all: there is no default here, and
+//	                           a share key never acts as the owner. The link must also
 //	                           carry a scope, a room key's room or a home key's
 //	                           home (stage_key_scope.go). A key that fails any of
 //	                           this is refused with the Stage's own 403 body, and
@@ -25,9 +27,13 @@
 //	                           the resolved principal and from nothing the caller
 //	                           sent (WithMCPToolSet), and attributed to its own
 //	                           link and scope: it sees only its scope's rooms, and
-//	                           no tool that starts or steers a run is served to it
-//	                           (stageKeyToolGate). Every write is fenced while
-//	                           group:stage-writes is python.
+//	                           every tool a share key is refused (run-starting,
+//	                           owner-only, node-wide reads, unclassified) is left
+//	                           out of its tools/list and refused on tools/call
+//	                           before the handler runs (stageKeyToolGate). Every
+//	                           line it writes carries its link id in origin.link.
+//	                           Every write is fenced while group:stage-writes is
+//	                           python.
 //	/mcp                       SERVED: the OAuth sign-in door
 //	                           (serve_stage_ui_oauth_door.go). A bearer access
 //	                           token this kernel's authorization server issued,
@@ -101,7 +107,13 @@ func newStageNativeDoors(c StageUIConfig, tally *stageUITally) *stageNativeDoors
 		tally:    tally,
 		sessions: newStageSessionTable(stageDoorSessionCap),
 	}
-	if !validActorID(d.actor) {
+	switch {
+	case stageConnectorActorIsOwner(d.actor):
+		// A share key never acts as the owner: a connector_actor that names
+		// the owner admits no key (fail closed).
+		slog.Error("stage-ui: the native key door admits no key: stage_ui.connector_actor names the owner, and a share key never acts as the owner")
+		d.actor = ""
+	case !validActorID(d.actor):
 		// No default: an unset, empty or malformed connector_actor admits no
 		// key, rather than a whole class of them.
 		if c.NativeDoors {
@@ -109,11 +121,21 @@ func newStageNativeDoors(c StageUIConfig, tally *stageUITally) *stageNativeDoors
 		}
 		d.actor = ""
 	}
-	d.challenge = newConnectorAuth(StageUIConnectorAuthEnforce, d.actor, links, c.oauth, c.oauthResource)
+	d.challenge = newConnectorAuth(StageUIConnectorAuthEnforce, d.actor, true, links, c.oauth, c.oauthResource)
 	if stageNativeDoorsTestHook != nil {
 		stageNativeDoorsTestHook(d)
 	}
 	return d
+}
+
+// stageConnectorActorIsOwner reports whether actor names the owner: the OAuth
+// door's actor (oauthActor) or the person the Python Stage relays for
+// (stageRelayPerson). A connector_actor that does is refused by the native key
+// door, the edge check and the stage_ui_listeners builder, so a share key is
+// never attributed as the owner.
+func stageConnectorActorIsOwner(actor string) bool {
+	a := strings.TrimSpace(actor)
+	return a != "" && (strings.EqualFold(a, oauthActor) || strings.EqualFold(a, stageRelayPerson))
 }
 
 // stageNativeToolSetFor is the one place a door's principal becomes a tool

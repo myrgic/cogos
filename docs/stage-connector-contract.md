@@ -59,7 +59,7 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 | `/mcp-connector/<key>/mcp` | the key in the path | `link:<id>` |
 | `/mcp` | OAuth bearer token | `client:<client_id>` or `oauth:claude-web` |
 
-**The key door.** A key is a share link the owner made for the connector: a live one, on the Stage, for the listener's configured connector actor (`stage_ui.connector_actor`; with none configured the door admits no key). It must be a room key or a home key. The owner gives it to you; no tool makes one. Any other key is 403. A key-door caller is attributed to its own link, and what it may see and do is limited to that link (see [What a share key may do](#what-a-share-key-may-do)). An owner client that needs to start turns or workers signs in on the OAuth door instead.
+**The key door.** A key is a share link the owner made for the connector: a live one, on the Stage, for the listener's configured connector actor (`stage_ui.connector_actor`; with none configured, or one that names the owner, the door admits no key). It must be a room key or a home key. The owner gives it to you; no tool makes one. Any other key is 403. A key-door caller is attributed to its own link, and what it may see and do is limited to that link (see [What a share key may do](#what-a-share-key-may-do)). An owner client that needs to start turns or workers signs in on the OAuth door instead.
 
 **The OAuth door** takes an access token from this kernel's own sign-in, for this resource, with the scope `mcp:connector`, issued to a **registered client**. Registered are claude.ai's own client and one client per named seat (the owner's agents, the Stage page). That is a fixed list in the code (`serve_stage_ui_oauth_door.go`), and there is no dynamic registration.
 
@@ -77,7 +77,10 @@ A caller on the key door is its link, not a shared name:
 - **Rooms.** A room key reaches the room it was issued for. A home key reaches the rooms its actor holds a live room key for, read on every call, so revoking a room key takes that room out of the home key's reach at once. Nothing else is listed, attachable or readable, whatever its privacy setting. A link with neither scope is refused at the door.
 - **No runs.** `delegate_task` and `stop_work` are refused. `post_message` takes only `turn: "none"`, with no `to` and no line that starts with `/` or `!`; the default turn is `"reply"`, so pass `"none"`. `attach_room` takes no `brief`.
 - **Owner tools.** `create_room`, `revoke_keys`, `review_sign_ins`, `irc_sync` and `irc_send` are refused.
-- Everything else (the reads, `write_board`, `upload_file`, `attach_room` without a brief) works as on the OAuth door, behind the same write fence. A refused tool answers with an MCP error result that says so, and nothing is written.
+- **Rooms, not the node.** `memory_search`, `research_search` and `read_cogdoc` read across the whole node rather than a room, so they are owner-only by default and refused on the key door.
+- **Listing.** `tools/list` on the key door offers only the tools a key may call. A refused tool named anyway still answers with an MCP error result that says so, and nothing is written.
+- **Attribution.** Every line, card and file a key writes carries `origin: {kind: "share-link", label: <actor>, link: <link id>}`, so two keys of the same actor are told apart; the tools show `origin.link` too.
+- Everything else (the room reads, `write_board`, `upload_file`, `attach_room` without a brief) works as on the OAuth door, behind the same write fence.
 
 An MCP session belongs to the credential that opened it; another credential cannot use it. It ends after 30 idle minutes (the default) and does not survive a kernel restart: the kernel answers 404 for one it does not know. One credential (a key, or one OAuth sign-in) holds at most 32 live sessions: opening another ends the oldest, which answers 404 from then on. So close a session you are done with, and do not open one per call. On a 404, initialize again and carry on with the same binding and cursor.
 
