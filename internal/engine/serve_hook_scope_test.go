@@ -181,7 +181,7 @@ func hookProducerCalls(t *testing.T) []hookCall {
 
 func hookTestGrant(t *testing.T, srv *Server) string {
 	t.Helper()
-	return mintScopedTestGrant(t, srv, hookGrantSurface, hookGrantScope)
+	return mintScopedTestGrant(t, srv, hookGrantSurface, ScopeHook)
 }
 
 // newHookTestServer is the scope-routes test server with every
@@ -384,8 +384,8 @@ func TestHookGrant_OtherGrantsUnchanged(t *testing.T) {
 		tok   string
 		write bool
 	}{
-		{"scope hook on another surface", mintScopedTestGrant(t, srv, "stage-studio", hookGrantScope), false},
-		{"scope hook on a hook-like surface", mintScopedTestGrant(t, srv, hookGrantSurface+"-fake", hookGrantScope), false},
+		{"scope hook on another surface", mintScopedTestGrant(t, srv, "stage-studio", ScopeHook), false},
+		{"scope hook on a hook-like surface", mintScopedTestGrant(t, srv, hookGrantSurface+"-fake", ScopeHook), false},
 		{"relay:send", mintScopedTestGrant(t, srv, "relay-fake", ScopeRelaySend), false},
 		{"inference", mintScopedTestGrant(t, srv, "seat-fake", ScopeInference), false},
 		{"write", mintScopedTestGrant(t, srv, "studio-fake", ScopeWrite), true},
@@ -863,7 +863,7 @@ func TestHookGrant_RateLimits(t *testing.T) {
 	t.Run("hook grant with write", func(t *testing.T) {
 		t.Parallel()
 		srv := newScopeRoutesTestServer(t)
-		tok := mintScopedTestGrant(t, srv, hookGrantSurface, hookGrantScope, ScopeWrite)
+		tok := mintScopedTestGrant(t, srv, hookGrantSurface, ScopeHook, ScopeWrite)
 		hookDrain(t, srv, &srv.hookAttention, tok, hookAttentionBurst)
 		hookDrain(t, srv, &srv.hookBusSends, tok, hookBusSendBurst)
 		if w := hookSend(srv, http.MethodPost, "/v1/attention", tok, attn); w.Code != http.StatusOK {
@@ -1031,7 +1031,7 @@ func TestHookPresenceIdent(t *testing.T) {
 func TestHookGrant_BodyRestored(t *testing.T) {
 	t.Parallel()
 	srv := &Server{}
-	g := &IdentityGrant{GrantID: "g-fake", Surface: hookGrantSurface, Scope: []string{hookGrantScope}}
+	g := &IdentityGrant{GrantID: "g-fake", Surface: hookGrantSurface, Scope: []string{ScopeHook}}
 	for _, body := range []string{
 		hookCalls()[0].body + strings.Repeat(" ", hookCallMaxBody),
 		strings.Replace(hookCalls()[0].body, `"presence"`, `"bus_dashboard_chat"`, 1),

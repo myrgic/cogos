@@ -184,7 +184,7 @@ func TestGrantAuth_StateReads_Matchers(t *testing.T) {
 	for path, want := range map[string]bool{
 		"/v1/cogdoc/read":   true,
 		"/memory/read":      true,
-		"/memory/search":    false,
+		"/memory/search":    true,
 		"/v1/cogdoc":        false,
 		"/v1/cogdoc/readx":  false,
 		"/v1/debug/last":    true,
@@ -226,13 +226,16 @@ func TestGrantAuth_StateReads_Matchers(t *testing.T) {
 			t.Errorf("%s: field view = %v, want %v", path, got, want)
 		}
 	}
-	// Still exempt with no key: the layout-only resolver and the search route
-	// (see the PR's follow-ups for /memory/search).
-	for _, path := range []string{"/v1/resolve?uri=cog:mem/x", "/memory/search?query=x"} {
+	// Still exempt with no key: the layout-only resolver. The memory search
+	// is gated with the memory read.
+	for _, path := range []string{"/v1/resolve?uri=cog:mem/x"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		if !isGrantExemptRequest(req) {
 			t.Errorf("GET %s: no longer exempt", path)
 		}
+	}
+	if req := httptest.NewRequest(http.MethodGet, "/memory/search?query=x", nil); isGrantExemptRequest(req) {
+		t.Error("GET /memory/search is still exempt")
 	}
 	// POST /v1/context/foveated was never exempt (it is a POST); it now needs
 	// write rather than any live grant.
