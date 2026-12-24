@@ -1124,9 +1124,9 @@
     {
       "file": "internal/engine/mcp_stubs.go",
       "primitive": "sql.Open(sqlite3)",
-      "func": "searchMemoryFTS",
-      "pattern": "{dbPath}?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
-      "category": "unanchored",
+      "func": "searchMemoryFTSDriftRepair",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "cog",
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
@@ -1134,9 +1134,9 @@
     {
       "file": "internal/engine/mcp_stubs.go",
       "primitive": "sql.Open(sqlite3)",
-      "func": "searchMemoryFTSDriftRepair",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
-      "category": "cog",
+      "func": "searchMemoryFTSOpts",
+      "pattern": "{dbPath}?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
