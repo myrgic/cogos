@@ -42,6 +42,13 @@ func TestMain(m *testing.M) {
 	// variable set runs itself again without it (dropLoginToken); the go
 	// command that started it still holds it.
 	dropLoginToken()
+	// Workdirs the suite makes with t.TempDir sit below the system temp
+	// directory, which is sticky and writable by all; checkPrivateAncestors
+	// refuses that outside tests (TestOAuthAncestorsAreChecked checks
+	// it does).
+	if tmp, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
+		stickyAncestorsAllowed = []string{tmp}
+	}
 	// A config given the login token resolves a bare "claude" in PATH and
 	// checks who can write it; put a harmless fake first in PATH so those
 	// configs load without any real CLI installed.
@@ -114,6 +121,10 @@ func helper(mode string, args []string) int {
 		}
 		wd, _ := os.Getwd()
 		fmt.Print(verdict(strings.Join(names, ",") + "|" + os.Getenv("PWD") + "|" + wd + "|" + os.Getenv("HOME") + "|" + os.Getenv("TMPDIR")))
+	case "token-env":
+		// Whether this process sees the login token in its environment,
+		// and whether it is set more than once with different values.
+		fmt.Printf("held=%t once=%t", tokenInRunnerEnv(), checkTokenSetOnce() == nil)
 	case "tools":
 		// A reviewer with a file tool: it reads canary.txt when there is
 		// one, as a tool-enabled model asked to would.
