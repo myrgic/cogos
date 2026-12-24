@@ -343,6 +343,9 @@ func TestInferenceOnlyGrant_ScopeShapes(t *testing.T) {
 		{[]string{"inference", "node-root"}, false},
 		{[]string{"inference", "managed-sessions:class:chat"}, false},
 		{[]string{"inference", "oauth:introspect"}, false},
+		{[]string{"inference", "bus:read"}, false},
+		{[]string{"inference", "hook"}, false},
+		{[]string{"inference", "blocks:write"}, false},
 		{[]string{"Inference"}, false}, // holds no inference at all
 		{[]string{"inference "}, false},
 		{[]string{}, false},

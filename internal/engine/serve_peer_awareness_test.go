@@ -32,7 +32,21 @@ func newPeerAwarenessTestServer(t *testing.T) (http.Handler, *Server, string) {
 	proc := NewProcess(cfg, nucleus)
 	srv := NewServer(cfg, nucleus, proc)
 	t.Cleanup(func() { _ = proc.Broker().Close() })
-	return srv.Handler(), srv, root
+	// GET /v1/peer-awareness needs bus:read (it renders bus coordination
+	// bodies); every request here presents a grant carrying it, unless the
+	// test set one itself.
+	grant, err := srv.identityGrants.MintOrReuse("peer-awareness-test-fake", []string{ScopeBusRead}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	withGrant := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(GrantHeaderName) == "" {
+			r.Header.Set(GrantHeaderName, grant.Token)
+		}
+		h.ServeHTTP(w, r)
+	})
+	return withGrant, srv, root
 }
 
 // seedActivity appends a tailer.block event onto channel.<sid>.activity.

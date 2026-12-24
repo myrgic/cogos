@@ -106,8 +106,10 @@ echo '{"version":"1.0"}' > "$MODELDIR/tokenizer.json"
 python3 -m json.tool /tmp/smoke-mwc-manifest.json >/dev/null && ok "manifest is valid JSON" || bad "manifest JSON"
 
 # Node A gates block writes on a live grant and block reads on scope
-# blocks:read. Set SMOKE_GRANT to a grant node A issued (its node-root grant,
-# or one minted with blocks:read); it goes on every curl to node A and, via a
+# blocks:read; a block body over block_put_max_bytes (64 MiB by default),
+# such as the throughput blob, also needs blocks:write (or write). Set
+# SMOKE_GRANT to a grant node A issued (its node-root grant, or one minted
+# with blocks:read and blocks:write); it goes on every curl to node A and, via a
 # private --grant-file, on node B's remote-hydrate pulls from node A. The
 # value is never echoed.
 GRANT_ARGS=()

@@ -733,8 +733,9 @@ body {
 <script>
 const API = window.location.origin;
 
-// The pipeline snapshot (/v1/debug/*) and the attentional field (/v1/context)
-// need an identity grant. This page sends none, so a 401 or 403 from them
+// The pipeline snapshot (/v1/debug/*), the attentional field (/v1/context)
+// and the bus event reads (/v1/bus/events, /v1/bus/{id}/events) need an
+// identity grant. This page sends none, so a 401 or 403 from them
 // means "sign in to see this", not "the kernel is broken".
 const SIGN_IN_TEXT = 'Needs sign-in: this panel reads data that requires a grant.';
 function needsSignIn(res) { return res.status === 401 || res.status === 403; }
@@ -1531,6 +1532,11 @@ async function refreshAutonomicHistory() {
     // The endpoint returns events in seq-ascending order with no `order=desc` support.
     // Fetch a wider window so we capture the latest activity, then sort + slice on the client.
     const res = await fetch(API + '/v1/bus/bus_kernel_proprio/events?limit=200&type=kernel.health.snapshot.v1');
+    if (needsSignIn(res)) {
+      lastAutonomicHash = '';
+      document.getElementById('proprio-autonomic-history').innerHTML = '<div class="pred-graph-empty">' + SIGN_IN_TEXT + '</div>';
+      return;
+    }
     if (!res.ok) return;
     const events = await res.json();
     // Only re-render if data changed (avoids collapsing open <details>)
@@ -1638,6 +1644,10 @@ let decompRefreshTimer = null;
 async function refreshDecompositions() {
   try {
     const res = await fetch(API + '/v1/bus/events?bus_id=decompose&type=decompose.complete&limit=10');
+    if (needsSignIn(res)) {
+      document.getElementById('decompose-history').innerHTML = '<div style="color:var(--text-dim);font-size:12px">' + SIGN_IN_TEXT + '</div>';
+      return;
+    }
     if (!res.ok) return;
     const data = await res.json();
     renderDecompositions(data.events || data || []);
