@@ -83,15 +83,18 @@ type Config struct {
 	AllowedHosts []string
 
 	// SeatGrantIDs lists the grant ids of the kernel's own front seat and
-	// its workers (seat_grant_ids in kernel.yaml, empty by default). An
-	// inference-only grant (serve_pure_inference.go) whose id is listed here
-	// keeps the gate's route allowlist (model routes only) but is not
-	// treated as pure inference on those routes: it may resolve to a CLI
-	// agent or remote provider and keep its tools, exactly as such a grant
-	// could before the inference-only rule. A listed id does nothing unless
-	// a live, unexpired, unrevoked grant with that id presents its own
-	// token; an id that names a broader grant widens nothing. Ids are
-	// grant ids ("grant-..."), never tokens. When a listed grant is
+	// its workers (seat_grant_ids in kernel.yaml, empty by default). A
+	// grant without kernel authority (neither write nor node-root:
+	// kernelAuthorityGrant in serve_pure_inference.go, so ["inference"] or
+	// inference mixed with other non-write scopes) whose id is listed here
+	// is not treated as pure inference on the model routes: it may resolve
+	// to a CLI agent or remote provider and keep its tools, exactly as such
+	// a grant could before the rule. Its routes are unchanged (an
+	// inference-only grant keeps the gate's model-route allowlist, a mixed
+	// one its other scopes' routes). A listed id does nothing unless a
+	// live, unexpired, unrevoked grant with that id presents its own
+	// token; an id that names a write or node-root grant widens nothing.
+	// Ids are grant ids ("grant-..."), never tokens. When a listed grant is
 	// re-minted its id changes and the new id must be listed: the boot
 	// warning, the /health seat_grants counts and scripts/seat-canary.sh
 	// all show a listed id that no longer verifies.
