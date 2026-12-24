@@ -200,8 +200,17 @@
 //     inference_only_grant) and no other provider is tried. CLI, remote and
 //     alias model names are refused with 403 for such a grant, and a grant
 //     scoped exactly ["inference"] is also refused on every kernel route
-//     other than the model routes (a mixed one keeps its other scopes'
-//     routes). Until a
+//     other than the model routes. A mixed one is not confined that way: it
+//     reaches the routes its other scopes name and what any live grant
+//     reaches, which is the gated reads that need no scope and the few
+//     writes the kernel lists as taking any live grant (session presence,
+//     the content-addressed block PUT). Every other mutating route,
+//     including the agent spawn, dispatch, trigger, tick and skill exec
+//     routes and the bus, needs write, so a non-write scope authorises no
+//     execution. Kernels from before that change let a grant of any scope
+//     reach every mutating route the gate did not name, the agent spawn and
+//     dispatch routes included; there a mixed grant is not safe to hand a
+//     reviewer. Until a
 //     kernel with these guarantees is live on the node, leave grant_env
 //     (and unsafe_grant_before_kernel_fix) unset; removing the flag is a
 //     later change. The grant must never be a

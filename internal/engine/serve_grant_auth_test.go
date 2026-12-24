@@ -1079,9 +1079,12 @@ func TestGrantAuth_EmptyScopeGrant_DeniedOnScopedRoute(t *testing.T) {
 }
 
 // TestGrantAuth_UnscopedRoutes_TakeAnyLiveGrant pins the other half of the
-// blast radius: L02 only ADDS requirements on the routes
-// requiredScopeForRequest names. Every other gated write route keeps its
-// pre-change behavior — any live grant passes.
+// blast radius. It used to assert that every unclassified write route took
+// any live grant; the gate now fails closed (an unmapped mutating route needs
+// ScopeWrite), so the routes that still take any live grant are exactly the
+// ones listed in anyLiveGrantWriteRoutes. A live grant with no relevant scope
+// passes the gate on those and is refused on a formerly unclassified write
+// such as POST /v1/attention.
 func TestGrantAuth_UnscopedRoutes_TakeAnyLiveGrant(t *testing.T) {
 	t.Parallel()
 	srv := newGrantAuthTestServer(t)
@@ -1092,21 +1095,28 @@ func TestGrantAuth_UnscopedRoutes_TakeAnyLiveGrant(t *testing.T) {
 	// one is refused outside the model routes (inferenceOnlyGrantRoute).
 	token := mintScopedTestGrant(t, srv, "narrow-surface", "test")
 
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/attention",
-		bytes.NewBufferString(`{}`))
-	if err != nil {
-		t.Fatalf("build request: %v", err)
+	post := func(method, path string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, bytes.NewBufferString(`{`))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(GrantHeaderName, token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		resp.Body.Close()
+		return resp
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(GrantHeaderName, token)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("POST /v1/attention: %v", err)
+	for _, rt := range anyLiveGrantWriteRoutes {
+		method, path := splitRoutePattern(rt.Pattern)
+		if resp := post(method, concreteRoutePath(path)); resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+			t.Errorf("%s = %d with a live grant; an any-live-grant route must pass the gate", rt.Pattern, resp.StatusCode)
+		}
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusForbidden {
-		t.Fatal("POST /v1/attention = 403 with a live grant; L02 must not add a scope requirement to unclassified routes")
+	if resp := post(http.MethodPost, "/v1/attention"); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("POST /v1/attention = %d with a scopeless live grant; want 403 (unmapped writes fail closed)", resp.StatusCode)
 	}
 }
