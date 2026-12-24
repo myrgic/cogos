@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -117,5 +119,43 @@ func TestBlockGet_HandlerHexCheck(t *testing.T) {
 	}
 	if got, body := doStateRead(t, ts, http.MethodGet, "/v1/blocks/"+hash, tok, "", ""); got != http.StatusOK || body != "ordinary blob" {
 		t.Errorf("GET /v1/blocks/<hash>: %d %.80q, want the blob", got, body)
+	}
+}
+
+// The whole-file readers refuse a file over contentReadMaxBytes with a clear
+// error instead of reading it into memory.
+func TestContentReads_SizeCap(t *testing.T) {
+	t.Parallel()
+	srv, ts := newStateReadsTestServer(t)
+	root := srv.cfg.WorkspaceRoot
+	big := filepath.Join(root, ".cog", "mem", "semantic", "big.cog.md")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(contentReadMaxBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	at := filepath.Join(root, ".cog", "mem", "semantic", "at-cap.cog.md")
+	if err := os.WriteFile(at, []byte("---\ntitle: at cap\n---\n"+strings.Repeat("a", contentReadMaxBytes-22)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tok := mintScopedTestGrant(t, srv, "size-cap", ScopeWrite)
+	if got, body := doStateRead(t, ts, http.MethodGet, "/v1/cogdoc/read?uri="+url.QueryEscape("cog:mem/semantic/big"), tok, "", ""); got != http.StatusRequestEntityTooLarge || !strings.Contains(body, "8 MiB") {
+		t.Errorf("/v1/cogdoc/read over the cap: %d %.120q, want 413", got, body)
+	}
+	if got, body := doStateRead(t, ts, http.MethodGet, "/memory/read?path=semantic/big.cog.md", tok, "", ""); got != http.StatusRequestEntityTooLarge || !strings.Contains(body, "8 MiB") {
+		t.Errorf("/memory/read over the cap: %d %.120q, want 413", got, body)
+	}
+	m := NewMCPServer(srv.cfg, makeNucleus("Cog", "tester"), srv.process)
+	if text := toolOut(m.toolReadCogdoc(context.Background(), stampedRequest(ScopeWrite), readCogdocInput{URI: "cog:mem/semantic/big"})); !strings.Contains(text, "8 MiB") {
+		t.Errorf("cog_read_cogdoc over the cap: %.200q", text)
+	}
+	if _, err := MemoryTOC(root, "semantic/big.cog.md", false); err == nil || !strings.Contains(err.Error(), "8 MiB") {
+		t.Errorf("cog_memory_toc over the cap: %v", err)
+	}
+	if got, _ := doStateRead(t, ts, http.MethodGet, "/v1/cogdoc/read?uri="+url.QueryEscape("cog:mem/semantic/at-cap"), tok, "", ""); got != http.StatusOK {
+		t.Errorf("/v1/cogdoc/read at the cap: %d, want 200", got)
 	}
 }

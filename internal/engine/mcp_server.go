@@ -1419,14 +1419,11 @@ func (m *MCPServer) toolReadCogdoc(ctx context.Context, req *mcp.CallToolRequest
 	if err != nil {
 		return textResult(fmt.Sprintf("resolve failed: %v", err))
 	}
-	// Same refusal as GET /v1/cogdoc/read (cogdoc_read_guard.go).
-	if cogdocReadRefused(m.cfg.WorkspaceRoot, res.Path) {
-		return textResult("read refused: " + cogdocReadRefusedMessage)
-	}
-
-	data, err := os.ReadFile(res.Path)
+	// Same refusal as GET /v1/cogdoc/read (cogdoc_read_guard.go), judged on
+	// the file as opened.
+	data, err := readGuardedURIContent(m.cfg.WorkspaceRoot, res.Path, m.mcpContentReadAuth(ctx, req))
 	if err != nil {
-		return textResult(fmt.Sprintf("read failed: %v", err))
+		return textResult(contentReadDescribe(err))
 	}
 
 	content := string(data)
@@ -1476,9 +1473,10 @@ func (m *MCPServer) toolPatchFrontmatter(ctx context.Context, req *mcp.CallToolR
 		return textResult(fmt.Sprintf("patch failed: %v", err))
 	}
 
-	// Read back the patched frontmatter for the response.
+	// Read back the patched frontmatter for the response, through the same
+	// guard as cog_read_cogdoc: the frontmatter is file content.
 	var fm cogdocFrontmatter
-	if data, readErr := os.ReadFile(result.Path); readErr == nil {
+	if data, readErr := readGuardedURIContent(m.cfg.WorkspaceRoot, result.Path, m.mcpContentReadAuth(ctx, req)); readErr == nil {
 		fm, _ = parseCogdocFrontmatter(string(data))
 	}
 
