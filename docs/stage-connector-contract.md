@@ -296,11 +296,13 @@ These read the node, not the room.
 
 | Tool | Returns |
 |---|---|
-| `memory_search(query, limit)` | `{query, count, results}`, each `{path, score, title, uri}`; documents and transcripts, 5 by default, at most 20 |
-| `research_search(query, limit, scope)` | documents only: research notes, or all memory documents with `scope: "all"`. PDFs match by file name only |
+| `memory_search(query, limit)` | `{query, count, results}`, each `{path, score, title, uri, kind, match, readable}` and, where you may read the text, `excerpt`; documents and transcripts, 5 by default, at most 50 |
+| `research_search(query, limit, scope)` | documents only: research notes, or all memory documents with `scope: "all"`, 5 by default, at most 50. PDFs match by file name only |
 | `read_cogdoc(path, section, max_chars)` | `{path, kind, readable, section, content, truncated, total_chars}`; 8000 characters by default, at most 40000 |
 
-Pass a result's `uri` or `path` to `read_cogdoc`. `section` is a heading's title or its explicit anchor (`{#name}`). Any seat may read memory documents. Other indexed documents open only for the owner's registered OAuth clients (not for a key link or claude.ai's client), so a hit may not be readable for you; neither is a transcript hit or a PDF. These tools are looser about errors: an empty `query` answers with the plain text `error: query required`, not JSON, and `read_cogdoc` refusals have no `retryable`.
+Ask in plain words. Words such as "how" and "the" are ignored, and a document that has only some of the others comes back too, lower down, with `match: "partial"` instead of `"all"`. A query with a quoted phrase or an uppercase `OR` is taken as written. Results come best first; compare a `score` only with others of the same answer. A search none of whose words occur returns nothing.
+
+Pass a result's `uri` or `path` to `read_cogdoc`; `readable` says whether it will open for you. A transcript hit (`kind: "transcript"`) is one conversation turn: it has a `role` and `timestamp`, an empty `path`, and for the owner's registered clients an `excerpt`. `section` is a heading's title or its explicit anchor (`{#name}`). Any seat may read memory documents. Other indexed documents open only for the owner's registered OAuth clients (not for a key link or claude.ai's client), so a hit may not be readable for you; neither is a transcript hit or a PDF. These tools are looser about errors: an empty `query` answers with the plain text `error: query required`, not JSON, and `read_cogdoc` refusals have no `retryable`.
 
 ## Work
 

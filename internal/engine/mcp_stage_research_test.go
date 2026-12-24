@@ -36,7 +36,7 @@ func TestStageResearchSearchScopeAndOpen(t *testing.T) {
 			}
 		}
 		resp := probeResultText(callStageTool(t, srv.URL, "research_search", args))
-		if err := json.Unmarshal([]byte(resp), &out); err != nil || out.Error != "" || out.Scope != tc.scope || out.Count != tc.docs+tc.pdfs || out.Window != 2 {
+		if err := json.Unmarshal([]byte(resp), &out); err != nil || out.Error != "" || out.Scope != tc.scope || out.Count != tc.docs+tc.pdfs || out.Window != tc.docs {
 			t.Fatalf("scope %s: %s (%v)", tc.scope, resp, err)
 		}
 		docs, pdfs := 0, 0
