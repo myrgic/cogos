@@ -1048,7 +1048,7 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 			return
 		case hookCallRateLimited:
 			writeJSONError(w, http.StatusTooManyRequests, "rate_limited",
-				"too many attention signals for this grant; see hookAttentionBurst in serve_hook_scope.go")
+				"too many hook calls of this kind for this grant; see hookAttentionBurst and hookBusSendBurst in serve_hook_scope.go")
 			return
 		}
 

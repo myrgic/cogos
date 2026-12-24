@@ -39,15 +39,20 @@
 // and DEL, bidi and zero-width marks, the BOM), no U+2028, U+2029 or U+FFFD,
 // so nothing Python's str.splitlines() breaks on. Each value is held to its
 // producer's shape: senders, ops and tools from fixed sets, repo-relative doc
-// paths in a conservative charset, timestamps within ten minutes of the
-// kernel's clock. Attention signals are limited per grant (a token bucket of
-// hookAttentionBurst, refilled at that many per minute); over the limit the
-// gate answers 429.
+// paths and identity fields in conservative charsets, timestamps in UTC, in
+// the producer's own layout and within ten minutes of the kernel's clock.
+// Attention signals and bus sends are each limited per grant (token buckets of
+// hookAttentionBurst and hookBusSendBurst, each refilled at that many per
+// minute); over a limit the gate answers 429, unless the grant also carries
+// write, under which the call would pass the scope rule anyway.
 //
 // What reaches the handler. An allowed call's body is replaced by one built
 // from the checked values only, in the producer's key order, so the stored
-// bus message and the attention record hold exactly the fields checked. A
-// refused call's body is put back as sent, for the scope rule.
+// bus message and the attention record hold exactly the fields checked.
+// Timestamps are written back from the parsed instant in UTC, in the
+// producer's layout, so a row's ts string sorts in time order (the
+// doc_activity consumer sorts the raw strings). A refused call's body is put
+// back as sent, for the scope rule.
 //
 // What these lines reach. No bus handler acts on the three buses, and nothing
 // here starts a run: a line sent under this allowance is stored, published to
@@ -69,6 +74,7 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -120,9 +126,16 @@ const (
 	hookClockSkew = 10 * time.Minute
 
 	// hookAttentionBurst is the per-grant attention budget: a bucket of this
-	// many signals, refilled at the same number per minute. One signal per
-	// tool call is well below that.
-	hookAttentionBurst = 60
+	// many signals, refilled at the same number per minute. The hook grant is
+	// one node-wide grant, so every Claude Code session on the node draws on
+	// it; at one signal per tool call, several busy sessions stay under it.
+	hookAttentionBurst = 300
+
+	// hookBusSendBurst is the per-grant bus send budget, a bucket separate
+	// from attention's: this many sends, refilled at the same number per
+	// minute. A tool call sends at most one doc line, and a session two
+	// presence lines.
+	hookBusSendBurst = 600
 )
 
 var (
@@ -131,6 +144,13 @@ var (
 	hookShortSHARe  = regexp.MustCompile(`^[0-9a-f]{0,9}$`)
 	hookSHARe       = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 	hookCanarySIDRe = regexp.MustCompile(`^COGOS-DOC-ACTIVITY-CANARY-[0-9]{1,12}$`)
+
+	// hookIdentRe holds the presence payload's iss, sub, aud and node_id.
+	// The producers default them to cog.os/v1, claude, claude-code and the
+	// short hostname (or "unknown-node"); COGOS_IDENTITY_ISS/SUB/AUD and
+	// COGOS_NODE_ID override them. Hostnames are letters, digits and hyphens
+	// (an underscore turns up on some hosts).
+	hookIdentRe = regexp.MustCompile(`^[A-Za-z0-9._:/@-]{1,128}$`)
 )
 
 // hookDocCanaryActor is doc_activity_canary.py's sender and actor, and
@@ -150,7 +170,7 @@ type hookCallVerdict int
 const (
 	hookCallNotAllowed  hookCallVerdict = iota // fall through to the scope rule
 	hookCallAllowed                            // pass to the handler
-	hookCallRateLimited                        // 429: an allowed attention call over the budget
+	hookCallRateLimited                        // 429: an allowed call over its budget
 )
 
 // isHookGrant reports whether g is the hook grant (surface and scope).
@@ -174,12 +194,13 @@ func (s *Server) hookGrantCall(g *IdentityGrant, r *http.Request) hookCallVerdic
 		return hookCallNotAllowed
 	}
 	var check func([]byte, time.Time) ([]byte, bool)
-	attention := false
+	var limiter *hookRateLimiter
+	var burst float64
 	switch r.URL.Path {
 	case "/v1/bus/send":
-		check = hookBusSendAllowed
+		check, limiter, burst = hookBusSendAllowed, &s.hookBusSends, hookBusSendBurst
 	case "/v1/attention":
-		check, attention = hookAttentionAllowed, true
+		check, limiter, burst = hookAttentionAllowed, &s.hookAttention, hookAttentionBurst
 	default:
 		return hookCallNotAllowed
 	}
@@ -200,7 +221,9 @@ func (s *Server) hookGrantCall(g *IdentityGrant, r *http.Request) hookCallVerdic
 	r.Body = hookRestoredBody{Reader: bytes.NewReader(canon), Closer: orig}
 	r.ContentLength = int64(len(canon))
 	r.Header.Del("Content-Length")
-	if attention && !s.hookAttention.allow(hookGrantKey(g), time.Now()) {
+	// A grant that also carries write would pass the scope rule with this
+	// call, so it is not held to the budget.
+	if !grantHasScope(g, ScopeWrite) && !limiter.allow(hookGrantKey(g), burst, time.Now()) {
 		return hookCallRateLimited
 	}
 	return hookCallAllowed
@@ -221,49 +244,38 @@ func hookGrantKey(g *IdentityGrant) string {
 	return g.IntegrityHash
 }
 
-// hookRateLimiter is a token bucket per grant. The zero value is ready.
+// hookRateLimiter is a token bucket for the hook grant. The zero value is
+// ready. It holds one bucket: the registry keeps one live grant per surface
+// (VerifyAny looks only at bySurface) and the allowance takes only the
+// "hook" surface, so one grant at a time reaches allow. A different key
+// means the hook grant was re-minted and the old one no longer verifies, so
+// the bucket starts over, full, for the new grant.
 type hookRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*hookBucket
-}
-
-type hookBucket struct {
+	mu     sync.Mutex
+	key    string
 	tokens float64
 	last   time.Time
 }
 
-// allow takes one token from key's bucket at now, reporting whether there
-// was one. Buckets refill at hookAttentionBurst per minute up to
-// hookAttentionBurst.
-func (l *hookRateLimiter) allow(key string, now time.Time) bool {
+// allow takes one token for key at now, reporting whether there was one.
+// The bucket holds up to burst tokens and refills at burst per minute.
+func (l *hookRateLimiter) allow(key string, burst float64, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.buckets == nil {
-		l.buckets = map[string]*hookBucket{}
+	if l.key != key || l.last.IsZero() {
+		l.key, l.tokens, l.last = key, burst, now
 	}
-	b := l.buckets[key]
-	if b == nil {
-		if len(l.buckets) >= 64 {
-			for k, o := range l.buckets {
-				if now.Sub(o.last) > time.Minute {
-					delete(l.buckets, k) // full again: dropping it changes nothing
-				}
-			}
-		}
-		b = &hookBucket{tokens: hookAttentionBurst, last: now}
-		l.buckets[key] = b
-	}
-	if el := now.Sub(b.last); el > 0 {
-		b.tokens += el.Minutes() * hookAttentionBurst
-		if b.tokens > hookAttentionBurst {
-			b.tokens = hookAttentionBurst
+	if el := now.Sub(l.last); el > 0 {
+		l.tokens += el.Minutes() * burst
+		if l.tokens > burst {
+			l.tokens = burst
 		}
 	}
-	b.last = now
-	if b.tokens < 1 {
+	l.last = now
+	if l.tokens < 1 {
 		return false
 	}
-	b.tokens--
+	l.tokens--
 	return true
 }
 
@@ -439,17 +451,53 @@ func hookPattern(p string) bool {
 	return true
 }
 
-// hookFreshTime is an RFC 3339 timestamp within hookClockSkew of now.
-func hookFreshTime(s string, now time.Time) bool {
-	if !hookLine(s, 64) {
-		return false
+// hookFresh reports whether t is within hookClockSkew of now.
+func hookFresh(t, now time.Time) bool {
+	d := now.Sub(t)
+	return -hookClockSkew <= d && d <= hookClockSkew
+}
+
+// hookISOTime checks an RFC 3339 timestamp in UTC ("+00:00" or "Z") within
+// hookClockSkew of now, and returns it as Python's
+// datetime.now(timezone.utc).isoformat() writes it, which is what the doc and
+// attention producers send: "2006-01-02T15:04:05.000000+00:00", or with no
+// fraction when the microseconds are zero. Another offset is refused: the
+// doc_activity consumer sorts the raw ts strings, and "now" written at
+// +14:00 (or +23:59) sorts above every UTC row for up to 14 (or 24) hours.
+func hookISOTime(s string, now time.Time) (string, bool) {
+	if !hookLine(s, 64) || !(strings.HasSuffix(s, "+00:00") || strings.HasSuffix(s, "Z")) {
+		return "", false
 	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil {
-		return false
+		return "", false
 	}
-	d := now.Sub(t)
-	return -hookClockSkew <= d && d <= hookClockSkew
+	if _, off := t.Zone(); off != 0 || !hookFresh(t, now) {
+		return "", false
+	}
+	return hookISOFormat(t), true
+}
+
+// hookISOFormat writes t in UTC as Python's isoformat() writes an aware UTC
+// datetime (microseconds, dropped when zero; finer digits truncated).
+func hookISOFormat(t time.Time) string {
+	t = t.UTC()
+	out := t.Format("2006-01-02T15:04:05")
+	if us := t.Nanosecond() / 1000; us != 0 {
+		out += fmt.Sprintf(".%06d", us)
+	}
+	return out + "+00:00"
+}
+
+// hookPresenceLayout is the presence hooks' stamp,
+// strftime("%Y-%m-%dT%H:%M:%SZ") of datetime.now(timezone.utc).
+const hookPresenceLayout = "2006-01-02T15:04:05Z"
+
+// hookPresenceTime checks a presence stamp: exactly hookPresenceLayout (no
+// fraction, no other offset) and within hookClockSkew of now.
+func hookPresenceTime(s string, now time.Time) bool {
+	t, err := time.Parse(hookPresenceLayout, s)
+	return err == nil && t.Format(hookPresenceLayout) == s && hookFresh(t, now)
 }
 
 // hookString reads m[k] as a JSON string held to hookLine.
@@ -523,7 +571,7 @@ func hookBusSendAllowed(body []byte, now time.Time) ([]byte, bool) {
 	var inner []byte
 	switch busID {
 	case "presence":
-		inner, ok = hookPresenceAllowed(typ, from, message)
+		inner, ok = hookPresenceAllowed(typ, from, message, now)
 	case "bus_doc_activity":
 		ok = typ == "doc.modified.v1" && from != hookDocCanaryActor
 		if ok {
@@ -544,8 +592,10 @@ func hookBusSendAllowed(body []byte, now time.Time) ([]byte, bool) {
 }
 
 // hookPresenceAllowed checks a presence.started / presence.ended send: the
-// sender is the session's harness id and the payload names the same session.
-func hookPresenceAllowed(typ, from, message string) ([]byte, bool) {
+// sender is the session's harness id, the payload names the same session,
+// iss, sub, aud and node_id are held to hookIdentRe, and the stamp is the
+// hooks' own UTC layout, fresh.
+func hookPresenceAllowed(typ, from, message string, now time.Time) ([]byte, bool) {
 	var stamp string
 	switch typ {
 	case "presence.started":
@@ -565,15 +615,23 @@ func hookPresenceAllowed(typ, from, message string) ([]byte, bool) {
 		return nil, false
 	}
 	kvs := make([]hookKV, 0, len(keys))
-	for _, k := range keys {
+	for i, k := range keys {
 		v, ok := hookString(m, k)
 		if !ok {
 			return nil, false
 		}
+		switch {
+		case i < 4: // iss, sub, aud, node_id
+			ok = hookIdentRe.MatchString(v)
+		case k == "harness_session_id":
+			ok = v == sid
+		default: // started_at / ended_at
+			ok = hookPresenceTime(v, now)
+		}
+		if !ok {
+			return nil, false
+		}
 		kvs = append(kvs, hookKV{k, v})
-	}
-	if kvs[4].v.(string) != sid {
-		return nil, false
 	}
 	return hookEncode(kvs...), true
 }
@@ -601,7 +659,10 @@ func hookDocAllowed(from, message string, canary bool, now time.Time) ([]byte, b
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 {
 		return nil, false
 	}
-	if actor != from || !hookFreshTime(ts, now) {
+	if actor != from {
+		return nil, false
+	}
+	if ts, ok = hookISOTime(ts, now); !ok {
 		return nil, false
 	}
 	if canary {
@@ -701,7 +762,10 @@ func hookAttentionAllowed(body []byte, now time.Time) ([]byte, bool) {
 		return nil, false
 	}
 	at, ok := hookString(m, "occurred_at")
-	if !ok || !hookFreshTime(at, now) {
+	if ok {
+		at, ok = hookISOTime(at, now)
+	}
+	if !ok {
 		return nil, false
 	}
 	target, ok := hookString(m, "target_uri")
