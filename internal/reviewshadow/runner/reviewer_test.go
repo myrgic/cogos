@@ -42,6 +42,12 @@ func TestMain(m *testing.M) {
 	// variable set runs itself again without it (dropLoginToken); the go
 	// command that started it still holds it.
 	dropLoginToken()
+	// The CLI's fixed-path files (checkCLIFixedFiles) live under a home
+	// this host may give another user; the suite checks a path no one has,
+	// and TestCLIFixedFilesAreChecked the check itself.
+	cliFixedHome = "/nonexistent-cog-review-shadow-fixed-home"
+	cliManagedDirs = []string{"/nonexistent-cog-review-shadow-managed"}
+	cliSystemFiles = []string{"/nonexistent-cog-review-shadow-gitconfig"}
 	// Workdirs the suite makes with t.TempDir sit below the system temp
 	// directory, which is sticky and writable by all; checkPrivateAncestors
 	// refuses that outside tests (TestOAuthAncestorsAreChecked checks

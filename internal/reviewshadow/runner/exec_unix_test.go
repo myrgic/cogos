@@ -461,3 +461,154 @@ func TestTokenFoundInEveryEntry(t *testing.T) {
 		t.Errorf("the same token twice: %q", got)
 	}
 }
+
+// A review given the login token is refused when another user could put a
+// file at a path the Claude Code CLI reads whatever HOME is, or create one
+// there later.
+func TestCLIFixedFilesAreChecked(t *testing.T) {
+	orig := cliFixedHome
+	t.Cleanup(func() { cliFixedHome = orig })
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	parent := privateDir(t, "parent", 0o755)
+	cliFixedHome = filepath.Join(parent, "claude")
+	if err := checkCLIFixedFiles(); err != nil {
+		t.Errorf("no such home, its parent safe: %v", err)
+	}
+	remote := filepath.Join(cliFixedHome, ".claude", "remote")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(remote, ".api_key")
+	if err := os.WriteFile(key, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err != nil {
+		t.Errorf("this user's own files: %v", err)
+	}
+	if err := os.Chmod(key, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err == nil {
+		t.Error("a world-writable key was accepted")
+	}
+	os.Chmod(key, 0o600)
+	if err := os.Chmod(cliFixedHome, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err != nil {
+		t.Errorf("a sticky home holding this user's .claude: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(cliFixedHome, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), "writable by its group or by others") {
+		t.Errorf("a sticky home others could add .claude to: %v", err)
+	}
+	os.Chmod(cliFixedHome, 0o755)
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other user's home")
+		return
+	}
+	if err := os.Chown(cliFixedHome, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), "neither this user nor root") {
+		t.Errorf("a home owned by another user: %v", err)
+	}
+}
+
+// While a credential is held, a CLI review is refused when another user
+// could change the CLI's managed settings (cliManagedDirs, the directory,
+// everything below it and every directory above it) or git's system
+// configuration (cliSystemFiles), or create either: an env block there
+// would send the token wherever it names. Absent is fine.
+func TestCLIManagedSettingsAreChecked(t *testing.T) {
+	origDirs, origFiles := cliManagedDirs, cliSystemFiles
+	t.Cleanup(func() { cliManagedDirs, cliSystemFiles = origDirs, origFiles })
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	parent := privateDir(t, "etc", 0o755)
+	managed := filepath.Join(parent, "claude-code")
+	gitconfig := filepath.Join(parent, "gitconfig")
+	cliManagedDirs, cliSystemFiles = []string{managed}, []string{gitconfig}
+	ok := func(what string) {
+		t.Helper()
+		if err := checkCLIFixedFiles(); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	refused := func(what, want string) {
+		t.Helper()
+		if err := checkCLIFixedFiles(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", what, err, want)
+		}
+	}
+	ok("absent, parent safe")
+	if err := os.Chmod(parent, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	refused("absent, in a directory others could create it in", "writable by its group or by others")
+	os.Chmod(parent, 0o755)
+	if err := os.Mkdir(managed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(managed, "managed-settings.json")
+	if err := os.WriteFile(settings, []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dropins := filepath.Join(managed, "managed-settings.d")
+	if err := os.Mkdir(dropins, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ok("this user's own managed settings")
+	os.Chmod(settings, 0o666)
+	refused("a world-writable managed-settings.json", "writable by its group or by others")
+	os.Chmod(settings, 0o644)
+	os.Chmod(dropins, 0o777|os.ModeSticky)
+	refused("a sticky managed-settings.d others can add to", "writable by its group or by others")
+	os.Chmod(dropins, 0o755)
+	os.Chmod(managed, 0o775)
+	refused("a group-writable managed directory", "writable by its group or by others")
+	os.Chmod(managed, 0o755)
+	link := filepath.Join(dropins, "10-link.json")
+	if err := os.Symlink(settings, link); err != nil {
+		t.Fatal(err)
+	}
+	refused("a link below the managed directory", "is a link")
+	os.Remove(link)
+	if err := os.WriteFile(gitconfig, []byte("[safe]\n\tdirectory = *\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok("this user's own gitconfig")
+	os.Chmod(gitconfig, 0o666)
+	refused("a world-writable gitconfig", "writable by its group or by others")
+	os.Chmod(gitconfig, 0o644)
+	// The managed directory reached through a link.
+	real := filepath.Join(parent, "real")
+	if err := os.Rename(managed, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, managed); err != nil {
+		t.Fatal(err)
+	}
+	refused("the managed directory is a link", "is a link")
+	os.Remove(managed)
+	if err := os.Rename(real, managed); err != nil {
+		t.Fatal(err)
+	}
+	ok("restored")
+
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other user's files")
+		return
+	}
+	for _, p := range []string{settings, dropins, managed, gitconfig} {
+		if err := os.Lchown(p, 65534, -1); err != nil {
+			t.Fatal(err)
+		}
+		refused(p+" owned by another user", "neither this user nor root")
+		if err := os.Lchown(p, 0, -1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ok("root's own")
+}
