@@ -1146,6 +1146,14 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 				"too many calls of this kind for this grant; try again in a minute")
 			return
 		}
+		// The hook grant's two bus reads: the doc-activity canary's poll of
+		// its probe bus and the session-awareness hook's peer-awareness
+		// packet (serve_hook_bus_read.go). Any other bus read it sends falls
+		// through to the scope rule (ScopeBusRead).
+		if hookCanaryEventsRead(grant, r) || hookPeerAwarenessRead(grant, r) {
+			next.ServeHTTP(w, r.WithContext(s.withVerifiedGrant(r.Context(), grant)))
+			return
+		}
 
 		// Scope enforcement (ledger L02). VerifyAny above answers liveness
 		// only; this is where IdentityGrant.Scope stops being documentary.
