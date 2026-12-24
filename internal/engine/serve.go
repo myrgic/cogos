@@ -521,6 +521,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// backed + revocable as of chunk 2; see serve_identity_grants.go.
 	s.registerIdentityGrantRoutes(mux)
 	s.registerShareLinkRoutes(mux)
+	s.registerStageIRCKeyRoutes(mux)
 	s.registerRunRoutes(mux)
 	s.registerRoomRoutes(mux)
 	s.registerStageUIRoutes(mux)

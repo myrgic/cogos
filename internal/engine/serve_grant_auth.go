@@ -588,6 +588,11 @@ func classifyRequestScope(r *http.Request) (string, bool) {
 		return ScopeStageKeys, true
 	}
 
+	// IRC seat keys (serve_stage_irc_keys.go): issuing a credential.
+	if path == stageIRCKeysRoute || strings.HasPrefix(path, stageIRCKeysRoute+"/") {
+		return ScopeAdmin, true
+	}
+
 	// Stage ownership record (serve_stage_ownership.go). A read needs any
 	// live grant (the family is carved out of the blanket GET exemption); a
 	// flip decides which side writes a room or group, so it needs ScopeAdmin.
