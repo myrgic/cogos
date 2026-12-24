@@ -85,7 +85,7 @@ func init() {
 		/v1/observatory/coverage
 		/.well-known/oauth-authorization-server /.well-known/oauth-protected-resource/mcp
 		/oauth/authorize /oauth/authorize/status/{id} /oauth/clients/cog-codex /oauth/clients/cog-duet
-		/oauth/clients/dsh /oauth/clients/stage-web /v1/pairing/requests /v1/pairing/requests/{id}
+		/oauth/clients/dsh /oauth/clients/stage-android /oauth/clients/stage-web /v1/pairing/requests /v1/pairing/requests/{id}
 	`) {
 		reviewedExemptGETs[p] = true
 	}
