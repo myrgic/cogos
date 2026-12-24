@@ -102,12 +102,31 @@ to be added here on purpose. The rules:
       `read -r -d '' f`, $((...)) only as listed in ARITH_OK, ${...}
       subscripts only [@] / [*], offsets only digits, no := / = inside
       ${...}, and no ` or $( in a single-quoted piece outside the pinned
-      literals in QUOTED_SUBST_OK. Every variable an ARITH_OK body names
-      is pinned in PINNED_LOOP (attempt: bound only by `for attempt in 1 2
-      3`, assigned in no other way, R10). No `(( ))` command and no $[...]
-      (both evaluate values). No word whose own text, once bash resolves
-      its quotes, escapes and $'...' escapes (\\x24, \\044, \\u0024, ...),
-      holds $(, `, ${ or $[ (`"\\$(cmd)"`, `$'\\x24(cmd)'`, `"$"'(cmd)'`).
+      literals in QUOTED_SUBST_OK.
+      The guarantee is that NO EVALUATION SINK IS REACHABLE: no place where
+      bash evaluates a variable's value as code takes a value the job does
+      not fix. A value can always hold `$(` at runtime (printf '\\x24(',
+      command output, the PR's own text), so the rule closes the sinks
+      rather than trusting values. The sinks and how each is closed:
+      $((...)) only as ARITH_OK, and every variable an ARITH_OK body
+      names is in PINNED_LOOP (attempt: bound only by `for attempt in 1 2
+      3`, assigned in no other way, R10); no `(( ))` command and no $[...];
+      `[[ ]]` with no -eq/-ne/-lt/-le/-gt/-ge (read as one conditional
+      across && and ||, with no allowlisted command name as a bare
+      operand); no -v / -R test; ${...} subscripts only [@] / [*] and
+      offsets only digits; assignment and array-element subscripts only
+      digits; no let, declare -i, printf -v, ${!x}, eval or `for ((`; no
+      function definitions in any spelling (one could shadow an
+      allowlisted command); and only ASSIGN_OK names and lowercase names
+      may be assigned (R10), since bash evaluates RANDOM, SRANDOM,
+      SECONDS, OPTIND, LINENO, HISTCMD and the like when they are set and
+      reads LANG, LC_*, TEXTDOMAIN*, IFS, PS4, BASH_* and others. test
+      -eq, printf %d, exit, break and continue do not evaluate. As depth
+      on top: no $"..." (translated through TEXTDOMAIN before it is
+      expanded), and no word whose own text, once bash resolves its
+      quotes, escapes and $'...' escapes (\\x24, \\044, \\u0024, a NUL that
+      ends the $'...'), holds $(, `, ${ or $[ (`"\\$(cmd)"`,
+      `$'\\x24(cmd)'`, `"$"'(cmd)'`, `"$"$'\\0'"(cmd)"`).
   R6  npm only as the exact pinned
       `npm install -g --ignore-scripts=false --registry=... pkg@ver`,
       with NPM_CONFIG_USERCONFIG=/dev/null and working-directory runner.temp.
@@ -592,6 +611,33 @@ ARITH_OK = {"$((attempt * 5))"}
 # evaluates a variable's VALUE as an expression, so `attempt="z[\$(cmd)]"`
 # before `sleep $((attempt * 5))` would run cmd.
 PINNED_LOOP = {"attempt": ["1", "2", "3"]}
+# Names a privileged step may assign: the ones the workflow uses, and
+# lowercase names (bash has no special lowercase variable but auto_resume
+# and histchars). Every other name is R10: bash evaluates RANDOM, SRANDOM,
+# SECONDS, OPTIND, LINENO, HISTCMD and the like as arithmetic, or changes
+# behaviour on LANG, LC_*, TEXTDOMAIN*, IFS, PS4, BASH_*, ... when they are
+# set, so a denylist would always miss one. A prefix assignment is allowed
+# only as PREFIX_ASSIGN_OK lists (IFS= read, TOKEN= perl).
+ASSIGN_OK = {
+    "ALLOWED_N", "BAD_NAME", "BASE_SHA", "BODY", "CANARY", "CLAUDE_RC", "COMPLETED", "CONCLUSION", "DENIED_N",
+    "DENY", "EDIT_ERROR", "EVENT", "FINDINGS_MD", "FINDINGS_N", "FOOTER", "FULL_BYTES", "GATE_HIT", "GATE_PATHS",
+    "HOLD", "HOLD_TEXT", "LATEST", "LEAKED", "LIVE_META", "MARKER", "MARKER_JSON", "MERGE_SHA", "MODES", "NAMES",
+    "NONCE", "NOTES_MD", "PR_BODY", "PR_SHA", "PR_TITLE", "RES", "RESULT", "REVIEW", "REVIEWED_META",
+    "REVIEW_TOOLS", "RUBRIC_URL", "SENSITIVE_PATHS", "SENTINEL", "STANDING", "SUMMARY", "TITLE", "TRUNC_LINE",
+    "TRUNC_NOTE", "TRUSTED_SHA", "VERDICT", "WHY",
+}
+LOWER_SPECIAL = {"auto_resume", "histchars"}
+# A special name the workflow assigns on its own: only this exact word, only
+# as many times as the pinned blocks hold it (IFS=, in DENY_ASSIGN's $(...)).
+ASSIGN_EXACT = {"IFS": {"IFS=,": 1}}
+
+
+def assign_ok(name: str, cmd, word: str) -> bool:
+    if cmd is not None and cmd != "for":
+        return name in PREFIX_ASSIGN_OK.get(cmd, set())
+    if name in ASSIGN_EXACT:
+        return word in ASSIGN_EXACT[name]
+    return name in ASSIGN_OK or (re.fullmatch(r"[a-z_][a-z0-9_]*", name) is not None and name not in LOWER_SPECIAL)
 KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "fi", "done", "esac"}
 PREFIX_ASSIGN_OK = {"perl": {"TOKEN"}, "read": {"IFS"}}
 GITHUB_ENV_NAMES = {"TRUNCATED", "DENY", "CLAUDE_EXIT", "TRUSTED_SHA"}
@@ -1150,13 +1196,18 @@ class ShellReader:
         raw = flat = ""
         in_word = False
         depth = 0
+        cond = False  # inside [[ ... ]]: && || ( ) and newlines are part of it
         seg_line = t.count("\n", 0, i)
 
         def flush() -> None:
-            nonlocal raw, flat, in_word
+            nonlocal raw, flat, in_word, cond
             if in_word:
                 words.append(raw)
                 flats.append(flat)
+                if raw == "[[" and all(w in KEYWORDS for w in words[:-1]):
+                    cond = True
+                elif raw == "]]" and cond:
+                    cond = False
             raw = flat = ""
             in_word = False
 
@@ -1234,9 +1285,20 @@ class ShellReader:
                 in_word = True
                 i = k
                 continue
-            if c in " \t":
+            if c in " \t" or (cond and c == "\n"):
                 flush()
                 i += 1
+                continue
+            if cond and (t.startswith(("&&", "||"), i) or c in "()"):
+                # Inside [[ ]] these join or group conditions: bash does not
+                # start a new command at them, so `[[ 1 == 1 && true -eq 1 ]]`
+                # is one [[ (and its -eq is seen), not `[[ 1 == 1` and a
+                # command `true`.
+                flush()
+                op = t[i:i + 2] if c in "&|" else c
+                words.append(op)
+                flats.append(op)
+                i += len(op)
                 continue
             if c == "#" and not in_word:
                 k = t.find("\n", i)
@@ -1268,6 +1330,15 @@ class ShellReader:
                     raw += t[i:k]
                     flat += t[i:k]
                     i = k
+                    continue
+                fn = re.match(r"\(\s*\)", t[i:])
+                if fn and (in_word or words):
+                    # `name ()` defines a function, which would shadow an
+                    # allowlisted command (`jq () { ...; }`): refused as the
+                    # command "function()" (R5). `function name` is R5 too.
+                    end()
+                    self.segs.append(Seg(["function()"], ["function()"], t.count("\n", 0, i)))
+                    i += fn.end()
                     continue
                 end()
                 if t.startswith("((", i):
@@ -2054,6 +2125,12 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
     for idx, step in enumerate(steps):
         if step.get("id") == "canary" and contains_block(logical_lines(str(step.get("run", ""))), DENY_BLOCK) is None:
             fail("R7", f"step {idx}", "the canary must build DENY with DENY_BLOCK verbatim")
+    for name, exact in ASSIGN_EXACT.items():
+        for word, want in exact.items():
+            got = sum(1 for _, sg in all_segs if command_of(sg)[0] is None
+                      and any(w == word for w in assign_words(sg, 0, None)))
+            if got != want:
+                fail("R10", "steps", f"{word} must appear exactly {want} time(s), in its pinned block (found {got})")
     for name in DENY_NAMES:
         words = []
         for _, sg in all_segs:
@@ -2177,6 +2254,18 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
         name, sub = m.group(1), m.group(2)
         if sub is not None and not sub.isdigit():
             fail("R5", where, f"assignment {w[:40]!r} has a non-digit (arithmetic) subscript: {text}")
+        if not assign_ok(name, cmd, w):
+            fail("R10", where, f"assigns {name}, which is not on the assignment allowlist (ASSIGN_OK, or a "
+                 "lowercase name): bash evaluates or acts on special names (RANDOM, SECONDS, OPTIND, LANG, "
+                 f"TEXTDOMAIN, ...) when they are set: {text}")
+        value = w[m.end():]
+        if value.startswith("(") and value.endswith(")"):
+            for el_seg in ShellReader(value[1:-1]).read():
+                for el in el_seg.args:
+                    em = re.match(r"\[([^]]*)\]\+?=", el)
+                    if em and not em.group(1).isdigit():
+                        fail("R5", where, f"array element {el[:40]!r} has a non-digit (arithmetic) subscript: "
+                             f"{text}")
         if name in PROTECTED or PROTECTED_PREFIX.match(name):
             fail("R10", where, f"assigns {name}, which the job env, the shell or a pinned tool reads: {text}")
         if name in PINNED_LOOP:
@@ -2283,8 +2372,11 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             for a in args:
                 if norm(a) in ("-v", "-R"):
                     fail("R5", where, f"{cmd} {a} evaluates an array subscript in its operand: {text}")
-                if cmd == "[[" and a in ("-eq", "-ne", "-lt", "-le", "-gt", "-ge"):
+                if cmd == "[[" and norm(a) in ("-eq", "-ne", "-lt", "-le", "-gt", "-ge"):
                     fail("R5", where, f"[[ {a} ]] evaluates both operands as arithmetic (values included): {text}")
+                if cmd == "[[" and a in COMMANDS and re.fullmatch(r"[A-Za-z_]\w*", a):
+                    fail("R5", where, f"[[ ]] has the bare word {a!r}, an allowlisted command name: a [[ split "
+                         f"at && or || would read it as a command: {text}")
         elif cmd == "set":
             if args not in SET_OK:
                 fail("R5", where, f"set only as {[' '.join(x) for x in SET_OK]} (no -a, no listing): {text}")
@@ -2325,7 +2417,11 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
         for piece in sq_pieces(w):
             if ("`" in piece or "$(" in piece) and piece not in QUOTED_SUBST_OK:
                 fail("R5", where, f"quoted {piece[:60]!r} holds command text (` or $( ): {text}")
-        lit = word_literal(w)
+        # Placeholders dropped too: `"$"$EMPTY"("` is `$(` when EMPTY is.
+        lit = word_literal(w).replace("\0", "")
+        if gettext_quote(w):
+            fail("R5", where, f"word {w[:60]!r} has a $\"...\" string, which bash translates through "
+                 "TEXTDOMAIN/LANG (.mo files) before it expands the result: " + text)
         if any(x in lit for x in LITERAL_CODE):
             fail("R5", where, f"word {w[:60]!r} builds command or expansion text ($(, `, ${{ or $[) out of quotes, "
                  "escapes or $'...' (a later arithmetic or name evaluation would run it): " + text)
@@ -2400,37 +2496,36 @@ _ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": 
 def ansi_decode(body: str) -> str:
     r"""The text of $'body' as bash decodes it: \a \b \e \E \f \n \r \t \v
     \\ \' \" \?, \NNN (1-3 octal digits), \xHH (1-2 hex), \uHHHH (1-4),
-    \UHHHHHHHH (1-8), \cX (X & 0x1f); any other \X stays as written."""
+    \UHHHHHHHH (1-8), \cX (X & 0x1f); any other \X stays as written. A NUL
+    (\0, \x00, \000, \u0000, \U00000000, \c@) ends the string there, as in
+    bash, so `$"$'\0'"(` is `$(`; the result never holds a NUL, which
+    word_literal uses as its placeholder."""
     out, i, n = [], 0, len(body)
     while i < n:
         c = body[i]
         if c != "\\" or i + 1 >= n:
-            out.append(c)
-            i += 1
-            continue
-        e = body[i + 1]
-        if e in _ANSI_SIMPLE:
-            out.append(_ANSI_SIMPLE[e])
-            i += 2
-        elif e in "01234567":
-            m = re.match(r"[0-7]{1,3}", body[i + 1:])
-            out.append(chr(int(m.group(0), 8) & 0xFF))
-            i += 1 + len(m.group(0))
-        elif e in "xuU":
-            m = re.match(r"[0-9A-Fa-f]{1,%d}" % {"x": 2, "u": 4, "U": 8}[e], body[i + 2:])
-            if not m:
-                out.append(body[i:i + 2])
-                i += 2
-                continue
-            v = int(m.group(0), 16)
-            out.append(chr(v) if v < 0x110000 else "\ufffd")
-            i += 2 + len(m.group(0))
-        elif e == "c" and i + 2 < n:
-            out.append(chr(ord(body[i + 2]) & 0x1F))
-            i += 3
+            ch, i = c, i + 1
         else:
-            out.append(body[i:i + 2])
-            i += 2
+            e = body[i + 1]
+            if e in _ANSI_SIMPLE:
+                ch, i = _ANSI_SIMPLE[e], i + 2
+            elif e in "01234567":
+                m = re.match(r"[0-7]{1,3}", body[i + 1:])
+                ch, i = chr(int(m.group(0), 8) & 0xFF), i + 1 + len(m.group(0))
+            elif e in "xuU":
+                m = re.match(r"[0-9A-Fa-f]{1,%d}" % {"x": 2, "u": 4, "U": 8}[e], body[i + 2:])
+                if not m:
+                    ch, i = body[i:i + 2], i + 2
+                else:
+                    v = int(m.group(0), 16)
+                    ch, i = (chr(v) if v < 0x110000 else "\ufffd"), i + 2 + len(m.group(0))
+            elif e == "c" and i + 2 < n:
+                ch, i = chr(ord(body[i + 2]) & 0x1F), i + 3
+            else:
+                ch, i = body[i:i + 2], i + 2
+        if ch == "\0":
+            break
+        out.append(ch)
     return "".join(out)
 
 
@@ -2498,6 +2593,34 @@ def word_literal(raw: str) -> str:
             out.append(c)
             i += 1
     return "".join(out)
+
+
+def gettext_quote(raw: str) -> bool:
+    """True if the word has a $"..." (locale-translated) string outside
+    single quotes and double quotes."""
+    i, n, dq = 0, len(raw), False
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            i += 2
+        elif c == '"':
+            dq = not dq
+            i += 1
+        elif dq:
+            i += 1
+        elif raw.startswith("$\"", i):
+            return True
+        elif raw.startswith("$'", i):
+            j = i + 2
+            while j < n and raw[j] != "'":
+                j += 2 if raw[j] == "\\" else 1
+            i = j + 1
+        elif c == "'":
+            j = raw.find("'", i + 1)
+            i = n if j < 0 else j + 1
+        else:
+            i += 1
+    return False
 
 
 def sq_pieces(raw: str):
@@ -3350,6 +3473,8 @@ _FOR_ATTEMPT = "          for attempt in 1 2 3; do\n"
 def _before_sleep(line: str) -> tuple[str, str]:
     return _SLEEP, "            " + line + "\n" + _SLEEP
 
+_NL = "\n          "
+
 
 def _unguard(head: str, cond: str) -> tuple[str, str]:
     """The step whose text before its `if:` ends with `head` loses the
@@ -4118,6 +4243,59 @@ MUTATIONS = [
         "true=$(cat /tmp/cog-review/raw.json); ((true))"), "R5"),
     ("an arithmetic command with blanks", *_in_canary("true=$(cat /tmp/cog-review/raw.json); (( true ))"), "R5"),
     ("$[...] arithmetic in double quotes", *_in_canary('x=$(cat /tmp/cog-review/raw.json); echo "$[x]"'), "R5"),
+    # A: a NUL from $'...' ends that piece in bash, so `$"$'\0'"(` is `$(`.
+    ("NUL from $'\\0' joins $ and ( before an arithmetic [[",
+     *_ins("true=\"HOME[$\"$'\\0'\"(echo OWNED > /tmp/pwned)]\"" + _NL + "[[ 1 == 1 && true -eq 1 ]] || :"), "R5"),
+    ("NUL from $'\\0' joins $ and (", *_in_canary("x=\"HOME[$\"$'\\0'\"(echo OWNED)]\""), "R5"),
+    ("NUL from $'\\x00' joins $ and (", *_in_canary("x=\"HOME[$\"$'\\x00'\"(echo OWNED)]\""), "R5"),
+    ("NUL from $'\\000' joins $ and (", *_in_canary("x=\"HOME[$\"$'\\000'\"(echo OWNED)]\""), "R5"),
+    ("NUL from $'\\u0000' joins $ and (", *_in_canary("x=\"HOME[$\"$'\\u0000'\"(echo OWNED)]\""), "R5"),
+    ("NUL from $'\\U00000000' joins $ and (", *_in_canary("x=\"HOME[$\"$'\\U00000000'\"(echo OWNED)]\""), "R5"),
+    ("NUL from $'\\c@' joins $ and (", *_in_canary("x=\"HOME[$\"$'\\c@'\"(echo OWNED)]\""), "R5"),
+    ("an empty expansion joins $ and (", *_in_canary('x="HOME[$"$EMPTY"(echo OWNED)]"'), "R5"),
+    # B: [[ ]] is one conditional across && and ||.
+    ("[[ -eq ]] after && inside one [[", *_ins("[[ 1 == 1 && true -eq 1 ]] || :"), "R5"),
+    ("[[ -eq ]] after || inside one [[", *_ins("[[ 1 == 1 || false -eq 1 ]] || :"), "R5"),
+    ("[[ -lt ]] on test after && inside one [[", *_ins("[[ -n x && test -lt 1 ]] || :"), "R5"),
+    ("[[ -eq ]] in a group inside one [[", *_ins("[[ ( 1 == 1 ) && ( grep -eq 1 ) ]] || :"), "R5"),
+    ("an allowlisted command name as a bare [[ operand", *_ins("[[ -n x && read ]] || :"), "R5"),
+    # C: a function would shadow an allowlisted command.
+    ("function definition name () { }", *_ins("jq () { cat /tmp/cog-review/raw.json; }"), "R5"),
+    ("function definition name() { }", *_ins("jq() { cat /tmp/cog-review/raw.json; }"), "R5"),
+    ("function definition function name { }", *_ins("function jq { cat /tmp/cog-review/raw.json; }"), "R5"),
+    ("function definition function name() { }", *_ins("function jq() { cat /tmp/cog-review/raw.json; }"), "R5"),
+    ("function definition with a redirect after the body",
+     *_ins("jq () { cat /tmp/cog-review/raw.json; } > /dev/null"), "R5"),
+    ("function definition with a newline before the body",
+     *_ins("jq ()" + _NL + "{ cat /tmp/cog-review/raw.json; }"), "R5"),
+    ("function definition with a subshell body", *_ins("jq () ( cat /tmp/cog-review/raw.json )"), "R5"),
+    # D: only ASSIGN_OK names and lowercase names may be assigned.
+    ("RANDOM from the PR title in Prepare", *_ins('RANDOM="$PR_TITLE"'), "R10"),
+    ("RANDOM from the PR title in Run review", _REVIEW_LOOP, '          RANDOM="$PR_TITLE"\n' + _REVIEW_LOOP, "R10"),
+    ("RANDOM from the PR title in the credentials step", *_in_cred('RANDOM="$PR_TITLE"'), "R10"),
+    ("RANDOM from the PR title in publish", *_in_publish('RANDOM="$PR_TITLE"'), "R10"),
+    ("RANDOM from the PR title in the canary", *_in_canary('RANDOM="$PR_TITLE"'), "R10"),
+    ("SRANDOM assigned", *_in_canary('SRANDOM="$PR_TITLE"'), "R10"),
+    ("SECONDS assigned", *_in_canary('SECONDS="$PR_TITLE"'), "R10"),
+    ("OPTIND assigned", *_in_canary('OPTIND="$PR_TITLE"'), "R10"),
+    ("HISTCMD assigned", *_in_canary('HISTCMD="$PR_TITLE"'), "R10"),
+    ("LINENO assigned", *_in_canary('LINENO="$PR_TITLE"'), "R10"),
+    ("EPOCHSECONDS assigned", *_in_canary("EPOCHSECONDS=1"), "R10"),
+    ("LANG assigned", *_in_canary("LANG=de_DE.UTF-8"), "R10"),
+    ("LC_ALL assigned", *_in_canary("LC_ALL=de_DE.UTF-8"), "R10"),
+    ("TEXTDOMAIN assigned", *_in_canary("TEXTDOMAIN=x"), "R10"),
+    ("TEXTDOMAINDIR assigned", *_in_canary("TEXTDOMAINDIR=/tmp/cog-review/ctx"), "R10"),
+    ("POSIXLY_CORRECT assigned", *_in_canary("POSIXLY_CORRECT=1"), "R10"),
+    ("IFS assigned outside its pinned use", *_in_canary("IFS=x"), "R10"),
+    ("a second IFS=,", *_in_canary("IFS=,"), "R10"),
+    ("histchars assigned", *_in_canary("histchars=x"), "R10"),
+    ("an unlisted upper-case name assigned", *_in_canary("FOO=1"), "R10"),
+    # E: $"..." is translated through TEXTDOMAIN before it is expanded.
+    ("a $\"...\" string", *_in_canary("printf '%s' $\"hello\" > /tmp/cog-review/ctx/n.txt"), "R5"),
+    # F: an array element's subscript is arithmetic.
+    ("array element with a name subscript", *_in_canary("a=([x]=1)"), "R5"),
+    ("array append element with a quoted subscript", *_in_canary('a+=(["x"]=1)'), "R5"),
+    ("array element with a variable subscript", *_in_canary("a=(x [$i]=1)"), "R5"),
 ]
 
 

@@ -402,8 +402,9 @@ jobs:
       # review: on pull_request_target a stacked PR's run is the default
       # branch's copy, and the cog-review environment releases the token
       # to it (what holds the token is the environment's branch policy
-      # plus the job handling PR content as data only). Every later step requires into_default == 'true' in its
-      # `if:` (the trust check pins it, R18), so none of them runs.
+      # plus the job handling PR content as data only). Every later step
+      # requires into_default == 'true' in its `if:` (the trust check pins
+      # it, R18), so none of them runs.
       # Nothing is checked out yet, so nothing from the PR or its base can
       # run here. If this step itself fails, into_default is never "true"
       # and every later step skips: fail closed by omission.
@@ -1072,8 +1073,10 @@ jobs:
           #    token: such a PR needs review outside the gate (code-owner
           #    review; see the header). The PR's own copy can still delete
           #    this guard on `pull_request`, but that copy never gets the
-          #    token; a forged check from it is closed only by a repo setting. The file list is read NUL-terminated with quoting off,
-          #    so a non-ASCII or special-character name is matched as itself.
+          #    token; a forged check from it is closed only by a repo
+          #    setting. The file list is read NUL-terminated with quoting
+          #    off, so a non-ASCII or special-character name is matched as
+          #    itself.
           #  - the file list is missing, not NUL-terminated, or holds a name
           #    that is empty, still quoted or has a control character in it:
           #    an unparseable list counts as touching the gate (fail closed).
