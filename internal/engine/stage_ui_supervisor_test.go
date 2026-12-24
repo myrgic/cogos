@@ -239,6 +239,7 @@ func (c *stubChild) supervisorConfig(t *testing.T) StageUISupervisorConfig {
 // test: the process the supervisor is meant to adopt) and returns its pid.
 func (c *stubChild) stubSpawn(t *testing.T) int {
 	t.Helper()
+	before := c.starts(t)
 	cmd := exec.Command(c.argv[0], c.argv[1:]...)
 	cmd.Dir = c.dir
 	cmd.Env = append(os.Environ(), c.envLines...)
@@ -249,6 +250,13 @@ func (c *stubChild) stubSpawn(t *testing.T) int {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	})
+	// Wait until the stub has counted its own start. The count file is a
+	// non-atomic read-modify-write, so a stub that has not yet bumped it can
+	// lose a later start's bump to it (both read N, both write N+1): on a
+	// loaded runner the supervisor's child then looked like the only start
+	// ("stub started 1 times, want 2"). Waiting here removes the overlap
+	// without changing what any test asserts.
+	c.waitStarts(t, before+1)
 	return cmd.Process.Pid
 }
 

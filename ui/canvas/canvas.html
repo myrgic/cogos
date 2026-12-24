@@ -1242,6 +1242,12 @@ body.light-cone-active .light-cone-mask { opacity: 1; }
 // ─────────────────────────────────────────
 
 const API = window.location.origin;
+
+// Raw cogdoc reads (/v1/cogdoc/read), the pipeline snapshot (/v1/debug/*)
+// and the attentional field (/v1/constellation/fovea) need an identity grant. This page sends none, so a 401 or 403 from them
+// means "sign in to see this", not "the kernel is broken".
+const SIGN_IN_TEXT = 'Needs sign-in: this panel reads data that requires a grant.';
+function needsSignIn(res) { return res.status === 401 || res.status === 403; }
 const $ = id => document.getElementById(id);
 
 // ── State ──
@@ -1677,6 +1683,11 @@ async function refreshHealth() {
 async function refreshBudget() {
   try {
     const res = await fetch(API + '/v1/debug/context');
+    if (needsSignIn(res)) {
+      $('dock-budget-text').textContent = 'needs sign-in';
+      $('dock-budget-text').title = SIGN_IN_TEXT;
+      return;
+    }
     if (!res.ok) return;
     const data = await res.json();
     const budget = data.budget;
@@ -1729,6 +1740,8 @@ let foveaNodes = {};  // id → DOM node
 async function refreshFovea() {
   try {
     const res = await fetch(API + '/v1/constellation/fovea?limit=6');
+    // Needs a grant like /v1/context; with none the canvas shows no fovea
+    // nodes rather than an error.
     if (!res.ok) return;
     const data = await res.json();
     const items = data.items || data.fovea || [];
@@ -1970,8 +1983,12 @@ function openCogdocDrawer(uri) {
   $('context-drawer').classList.remove('open');
 
   fetch(API + '/v1/cogdoc/read?uri=' + encodeURIComponent(uri))
-    .then(r => r.json())
+    .then(r => needsSignIn(r) ? { needs_sign_in: true } : r.json())
     .then(data => {
+      if (data.needs_sign_in) {
+        $('cogdoc-drawer-body').innerHTML = '<div class="ctx-empty">' + SIGN_IN_TEXT + '</div>';
+        return;
+      }
       if (!data.exists || !data.content) {
         $('cogdoc-drawer-body').innerHTML = '<div class="ctx-empty">File not found: ' + esc(uri) + '</div>';
         return;
@@ -2036,6 +2053,10 @@ async function refreshContextDrawer() {
   const body = $('context-drawer-body');
   try {
     const res = await fetch(API + '/v1/debug/context');
+    if (needsSignIn(res)) {
+      body.innerHTML = '<div class="ctx-empty">' + SIGN_IN_TEXT + '</div>';
+      return;
+    }
     if (!res.ok) {
       body.innerHTML = '<div class="ctx-empty">No context data yet — send a message first</div>';
       return;
@@ -2155,6 +2176,11 @@ async function loadCogdocBrowser() {
   try {
     // Fetch fovea (top docs by attention)
     const foveaRes = await fetch(API + '/v1/constellation/fovea?limit=30');
+    if (needsSignIn(foveaRes)) {
+      allFoveaDocs = [];
+      body.innerHTML = '<div class="ctx-empty">' + SIGN_IN_TEXT + '</div>';
+      return;
+    }
     const foveaData = foveaRes.ok ? await foveaRes.json() : {};
     allFoveaDocs = foveaData.items || foveaData.fovea || [];
 

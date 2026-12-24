@@ -51,6 +51,11 @@ type Provider struct {
 	// the provider busy for their combined duration.
 	applyMu sync.Mutex
 
+	// ingestDiscovery caches the ingest dir layout between reconcile ticks so
+	// LoadConfig does not walk every ingest file on every tick. It has its
+	// own lock; see ingest_discovery.go.
+	ingestDiscovery ingestDiscovery
+
 	// index is the in-memory queryable index. Populated by ApplyPlan.
 	// nil until first LoadConfig call resolves projDir.
 	index *Index
@@ -101,8 +106,12 @@ type Provider struct {
 	coverageCache map[string]SourceCoverage
 
 	// watermarks is the per-ingest-source delta state (ingest_watermark.go),
-	// loaded in LoadConfig and saved after each ApplyPlan. Guarded by p.mu.
+	// loaded from disk once per workspace root (watermarksRoot) by LoadConfig
+	// and saved after each ApplyPlan. Once loaded, the in-memory map is the
+	// authority: this process is the one that advances it, so LoadConfig does
+	// not re-read the file on later ticks. Guarded by p.mu.
 	watermarks      map[string]*sourceWatermark
+	watermarksRoot  string
 	watermarksDirty bool
 }
 
@@ -163,8 +172,18 @@ func (p *Provider) ResolveURI(uri string) (*ResolvedSlice, error) {
 // LoadConfig reads .cog/config/observatory.yaml (if present), discovers JSONL
 // source files in each configured SourceDir, initialises the index if not
 // already loaded, and loads the ontology from the ontology_dir when present.
+//
+// An empty root means "the workspace this provider already serves": the
+// autonomic self-heal loop calls LoadConfig("") on every provider, and taking
+// "" literally would point the provider at the process cwd, load an empty
+// watermark set over the live one, and turn the next new file into a full
+// re-ingest of the whole source (the repeated reason="no watermark" full
+// ingests of 2026-11-30).
 func (p *Provider) LoadConfig(root string) (any, error) {
 	p.mu.Lock()
+	if root == "" {
+		root = p.root
+	}
 	p.root = root
 	p.mu.Unlock()
 
@@ -199,12 +218,24 @@ func (p *Provider) LoadConfig(root string) (any, error) {
 	// Set up quarantine writer and coverage tracker.
 	quarantineDir := filepath.Join(root, QuarantineDir)
 
-	wms := loadWatermarks(root)
+	// Read the watermark file only when this provider has no marks for root
+	// yet (first load, or a different workspace). Re-reading it on every tick
+	// let any reload that came back empty (wrong root, unreadable file)
+	// silently replace the live marks.
+	p.mu.Lock()
+	needWMs := p.watermarks == nil || p.watermarksRoot != root
+	p.mu.Unlock()
+	var wms map[string]*sourceWatermark
+	if needWMs {
+		wms = loadWatermarks(root)
+	}
 
 	p.mu.Lock()
 	p.ontology = lo
-	if p.watermarks == nil || !p.watermarksDirty {
+	if wms != nil && (p.watermarks == nil || p.watermarksRoot != root) {
 		p.watermarks = wms
+		p.watermarksRoot = root
+		p.watermarksDirty = false
 	}
 	p.quarantine = NewQuarantineWriter(quarantineDir)
 	if p.coverage == nil {
@@ -221,8 +252,9 @@ func (p *Provider) LoadConfig(root string) (any, error) {
 		return nil, fmt.Errorf("conversations: discover source files: %w", err)
 	}
 
-	// Discover normalized ingest sources.
-	ingestSources, err := discoverIngestSources(obs)
+	// Discover normalized ingest sources. Cached across ticks: see
+	// ingest_discovery.go for the change signals that refresh it.
+	ingestSources, err := p.ingestDiscovery.discover(obs)
 	if err != nil {
 		return nil, fmt.Errorf("conversations: discover ingest sources: %w", err)
 	}
@@ -1201,72 +1233,11 @@ func discoverSourceFiles(obs ObservatoryConfig) ([]sourceFileInfo, error) {
 // discoverIngestSources scans IngestDirs for <source>/*.jsonl files and
 // returns one ingestSourceInfo per source directory, aggregating file list,
 // total size, and latest mtime. Sources appearing under multiple ingest roots
-// are merged into one entry.
+// are merged into one entry. It is a one-shot full walk; LoadConfig uses the
+// Provider's cached ingestDiscovery instead.
 func discoverIngestSources(obs ObservatoryConfig) ([]ingestSourceInfo, error) {
-	bySource := make(map[string]*ingestSourceInfo)
-
-	for _, ingestRoot := range obs.IngestDirs {
-		expanded := expandHome(ingestRoot)
-		sourceDirs, err := os.ReadDir(expanded)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return nil, fmt.Errorf("read ingest dir %s: %w", expanded, err)
-		}
-
-		for _, sourceEntry := range sourceDirs {
-			if !sourceEntry.IsDir() {
-				continue
-			}
-			sourceName := sourceEntry.Name()
-			sourceDir := filepath.Join(expanded, sourceName)
-
-			jsonlEntries, err := os.ReadDir(sourceDir)
-			if err != nil {
-				if os.IsNotExist(err) {
-					continue
-				}
-				return nil, fmt.Errorf("read ingest source dir %s: %w", sourceDir, err)
-			}
-
-			src, ok := bySource[sourceName]
-			if !ok {
-				src = &ingestSourceInfo{Source: sourceName, Dir: sourceDir}
-				bySource[sourceName] = src
-			}
-
-			for _, je := range jsonlEntries {
-				if je.IsDir() {
-					continue
-				}
-				name := je.Name()
-				if !strings.HasSuffix(name, ".jsonl") {
-					continue
-				}
-				fi, err := je.Info()
-				if err != nil {
-					continue
-				}
-				src.Files = append(src.Files, filepath.Join(sourceDir, name))
-				src.TotalSize += fi.Size()
-				if fi.ModTime().After(src.LatestMtime) {
-					src.LatestMtime = fi.ModTime()
-				}
-			}
-		}
-	}
-
-	var out []ingestSourceInfo
-	for _, src := range bySource {
-		if len(src.Files) == 0 {
-			continue
-		}
-		sort.Strings(src.Files)
-		out = append(out, *src)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Source < out[j].Source })
-	return out, nil
+	var d ingestDiscovery
+	return d.discover(obs)
 }
 
 // sessionIDFromFilename extracts the UUID from a filename like

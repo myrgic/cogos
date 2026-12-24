@@ -25,6 +25,7 @@ package engine
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"encoding/base64"
 	"encoding/json"
@@ -168,6 +169,12 @@ type roomRec struct {
 	board      *room.Board
 	hash       string
 	dirty      bool // certs changed (e.g. ConfigureNodeKey): refold before read
+	// notify is closed and replaced (under st.mu) every time appendLocked lands a new entry for this room.
+	// A waiter captures the current channel under RLock, releases the lock, then selects on it: the close
+	// happens-after the append that produced it, so the waiter is guaranteed to see the new entries once
+	// notify fires (held-read / bus RFC long-poll, RR-1 note: this is a read-side wait helper over data
+	// P4-3 already writes to the kernel ledger; it settles nothing about whether MORE entries move there).
+	notify chan struct{}
 }
 
 // RoomBoardStore is the ledger-backed room board.
@@ -328,7 +335,7 @@ func (st *RoomBoardStore) appendLocked(roomID string, raw []byte, certDER []byte
 		if e.Kind != room.KindGenesis {
 			return RoomEntryView{}, fmt.Errorf("%w: %s", ErrRoomNotFound, roomID)
 		}
-		rec = &roomRec{id: roomID, genesisLog: e.Log}
+		rec = &roomRec{id: roomID, genesisLog: e.Log, notify: make(chan struct{})}
 	}
 	st.ensureFoldedLocked(rec)
 
@@ -390,6 +397,12 @@ func (st *RoomBoardStore) appendLocked(roomID string, raw []byte, certDER []byte
 		st.order = append(st.order, roomID)
 	}
 	rec.entries = entries
+	// Held-read signal: close this generation's channel and swing in a fresh one, all under st.mu. Any
+	// waiter already holding the OLD channel in a select sees it close now; the next waiter calls Heads
+	// (which reads the just-updated rec.entries under the same lock) and selects on the NEW channel.
+	oldNotify := rec.notify
+	rec.notify = make(chan struct{})
+	close(oldNotify)
 	if len(certDER) > 0 && !hasCertDER(rec.certs, certDER) {
 		rec.certs = append(rec.certs, certDER)
 	}
@@ -496,8 +509,10 @@ var roomOpKinds = map[string]room.Kind{
 
 // hlc stamps a kernel-authored entry. The counter is 0: entries written in one
 // millisecond still order by (log, seq), which is their causal order.
-func (st *RoomBoardStore) hlc() string {
-	return st.now().UTC().Format("2006-01-02T15:04:05.000Z") + "/0"
+func (st *RoomBoardStore) hlc() string { return st.hlcN(0) }
+
+func (st *RoomBoardStore) hlcN(counter int) string {
+	return fmt.Sprintf("%s/%d", st.now().UTC().Format("2006-01-02T15:04:05.000Z"), counter)
 }
 
 // nodeName is this node's name in a room spec's nodes map. It is derived from
@@ -557,14 +572,19 @@ func (st *RoomBoardStore) CreateRoom(alias, title string, caller RoomCaller) (ro
 		// cannot own a new room.
 		return "", false, fmt.Errorf("%w: a grant actor is required to own a new room", ErrRoomInvalid)
 	}
-	app := room.NewAppender("", st.key.deviceID, st.key.priv)
-	g, err := app.Genesis(room.Actor{Person: owner}, st.key.genesisBody(owner, title), st.hlc())
-	if err != nil {
-		return "", false, fmt.Errorf("%w: %v", ErrRoomInvalid, err)
-	}
-	id, err := g.ID()
-	if err != nil {
-		return "", false, fmt.Errorf("%w: %v", ErrRoomInvalid, err)
+	// A room's id is its genesis's content, so a second room with this owner
+	// and title in the same millisecond would be the first one over again: the
+	// HLC counter sets them apart.
+	var g *room.Entry
+	var id string
+	for n := 0; id == "" || st.rooms[id] != nil; n++ {
+		app := room.NewAppender("", st.key.deviceID, st.key.priv)
+		if g, err = app.Genesis(room.Actor{Person: owner}, st.key.genesisBody(owner, title), st.hlcN(n)); err != nil {
+			return "", false, fmt.Errorf("%w: %v", ErrRoomInvalid, err)
+		}
+		if id, err = g.ID(); err != nil {
+			return "", false, fmt.Errorf("%w: %v", ErrRoomInvalid, err)
+		}
 	}
 	raw, err := json.Marshal(g)
 	if err != nil {
@@ -582,12 +602,21 @@ func (st *RoomBoardStore) CreateRoom(alias, title string, caller RoomCaller) (ro
 // target item id; create derives its own id (<log short>-<seq> of the entry
 // being written) and ignores any supplied value.
 func (st *RoomBoardStore) ApplyOp(roomID, op, item string, fields map[string]any, caller RoomCaller) (RoomEntryView, *room.Item, error) {
-	kind, ok := roomOpKinds[op]
-	if !ok {
+	if _, ok := roomOpKinds[op]; !ok {
 		return RoomEntryView{}, nil, fmt.Errorf("%w: unknown op %q", ErrRoomInvalid, op)
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	return st.applyOpLocked(roomID, op, item, fields, caller)
+}
+
+// applyOpLocked is ApplyOp under st.mu (held for writing). ApplyBoardOp
+// (room_board_rev.go) calls it after its revision check, under the same lock.
+func (st *RoomBoardStore) applyOpLocked(roomID, op, item string, fields map[string]any, caller RoomCaller) (RoomEntryView, *room.Item, error) {
+	kind, ok := roomOpKinds[op]
+	if !ok {
+		return RoomEntryView{}, nil, fmt.Errorf("%w: unknown op %q", ErrRoomInvalid, op)
+	}
 	if st.key == nil || st.key.priv == nil {
 		return RoomEntryView{}, nil, ErrRoomUnavailable
 	}
@@ -704,6 +733,180 @@ func (st *RoomBoardStore) Entries(roomID string) []RoomEntryView {
 	return out
 }
 
+// Heads returns the room's current per-writer heads vector {log: highest seq seen}, the cursor shape the
+// bus RFC and the rooms RFC's RoomHeads both use. A log with no entries yet is simply absent, not zero —
+// matching RoomHeads's own "per room this peer replicates" semantics (room node RFC §6.9.1 wire table).
+func (st *RoomBoardStore) Heads(roomID string) (map[string]uint64, bool) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	rec := st.rooms[roomID]
+	if rec == nil {
+		return nil, false
+	}
+	return headsLocked(rec), true
+}
+
+func headsLocked(rec *roomRec) map[string]uint64 {
+	heads := make(map[string]uint64, 1)
+	for _, e := range rec.entries {
+		if e.Seq > heads[e.Log] {
+			heads[e.Log] = e.Seq
+		}
+	}
+	return heads
+}
+
+// entriesAfterLocked returns every stored entry whose (log, seq) is strictly beyond the caller's cursor.
+// after[log] == 0 (or absent) means "give me everything on that log"; a log in after that this room has
+// never heard of is simply never matched (nothing to return for it yet).
+func entriesAfterLocked(rec *roomRec, after map[string]uint64) []RoomEntryView {
+	out := make([]RoomEntryView, 0)
+	for _, e := range rec.entries {
+		if e.Seq > after[e.Log] {
+			id, _ := e.ID()
+			out = append(out, viewOfEntry(e, id))
+		}
+	}
+	return out
+}
+
+// headsAtOrBeyond reports whether `after` already covers everything in `heads` (nothing new for the
+// caller to see) -- the condition WaitAfter uses to decide whether to hold at all.
+func headsAtOrBeyond(heads, after map[string]uint64) bool {
+	for log, seq := range heads {
+		if after[log] < seq {
+			return false
+		}
+	}
+	return true
+}
+
+// WaitAfter is the held read: a bus-RFC-shaped long-poll over the room chain, per RoomHeads's own cursor
+// shape (RR-1 note: this reads data P4-3 already writes to the kernel ledger today; it adds a wait on top
+// of existing reads and decides nothing about whether MORE entries move there -- that stays Chaz's ruling).
+// If `after` is already behind the room's current heads, it returns immediately with everything new. If
+// `after` already covers the current heads, it waits up to `timeout` for the NEXT append, then returns
+// whatever is new at that point (possibly nothing, if the wait timed out) plus the heads as they stand —
+// never an empty success with stale heads: the caller always gets a true cursor to resume from, timeout or
+// not, exactly like RoomHeads's own anti-entropy role (node RFC §6.9.1: "a peer that sees another's head
+// behind its own sends the missing suffix"; this is the same idea, long-poll shaped for one HTTP caller).
+func (st *RoomBoardStore) WaitAfter(ctx context.Context, roomID string, after map[string]uint64, timeout time.Duration) ([]RoomEntryView, map[string]uint64, bool) {
+	st.mu.RLock()
+	rec := st.rooms[roomID]
+	if rec == nil {
+		st.mu.RUnlock()
+		return []RoomEntryView{}, nil, false
+	}
+	heads := headsLocked(rec)
+	if !headsAtOrBeyond(heads, after) {
+		entries := entriesAfterLocked(rec, after)
+		st.mu.RUnlock()
+		return entries, heads, true
+	}
+	ch := rec.notify
+	st.mu.RUnlock()
+
+	if timeout > 0 {
+		wctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		select {
+		case <-ch:
+		case <-wctx.Done():
+			// Timeout or caller disconnect either way: re-read current heads so the response is never an
+			// empty success with a stale cursor -- the caller can always resume from what comes back here.
+			// Entries and heads are read under the same lock, so an append that lands between the timer
+			// and this RLock is returned in entries AND reflected in heads -- the caller's cursor never
+			// skips an entry it was not handed. entriesAfterLocked always yields a non-nil slice.
+			st.mu.RLock()
+			rec2 := st.rooms[roomID]
+			if rec2 == nil {
+				st.mu.RUnlock()
+				return []RoomEntryView{}, heads, true
+			}
+			heads = headsLocked(rec2)
+			entries := entriesAfterLocked(rec2, after)
+			st.mu.RUnlock()
+			return entries, heads, true
+		}
+	}
+
+	st.mu.RLock()
+	rec = st.rooms[roomID]
+	if rec == nil {
+		st.mu.RUnlock()
+		return []RoomEntryView{}, heads, true
+	}
+	heads = headsLocked(rec)
+	entries := entriesAfterLocked(rec, after)
+	st.mu.RUnlock()
+	return entries, heads, true
+}
+
+// entryLog returns a room's stored entries, in stored order, and the channel closed when the next one lands,
+// read under one lock so no append falls between them. The slice is shared, not copied: every append stores a
+// new slice and no stored entry is changed, so it may be read without the lock. Callers must not modify it.
+func (st *RoomBoardStore) entryLog(roomID string) (entries []*room.Entry, landed <-chan struct{}, ok bool) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	rec := st.rooms[roomID]
+	if rec == nil {
+		return nil, nil, false
+	}
+	return rec.entries, rec.notify, true
+}
+
+// pageAfter returns the first limit entries past the heads vector after, whether there are more, and how far
+// each log can be read (heads). gaps names the first missing seq of each log that has entries behind a missing
+// one; nil when there is none. Per log it hands out only the contiguous run from seq 1, in seq order, so
+// advancing after to the last entry returned for each log never passes over an entry that was not returned.
+// Across logs the order is the stored order. The live append path stores each log in seq order without gaps,
+// but a rebuild keeps whatever lines the ledger still holds: an entry stored early waits here for its
+// predecessors, one behind a missing predecessor is not handed out until that arrives (the fold holds it for
+// the same reason), and a second entry stored at one (log, seq) is passed over.
+func pageAfter(entries []*room.Entry, after map[string]uint64, limit int) (page []*room.Entry, heads, gaps map[string]uint64, more bool) {
+	type position struct {
+		log string
+		seq uint64
+	}
+	heads = make(map[string]uint64, len(after)+1)
+	early := map[position]*room.Entry{}
+	for _, e := range entries {
+		next := heads[e.Log] + 1
+		if e.Seq > next {
+			if at := (position{e.Log, e.Seq}); early[at] == nil {
+				early[at] = e
+			}
+		}
+		if e.Seq != next {
+			continue
+		}
+		for e != nil {
+			heads[e.Log] = e.Seq
+			if e.Seq > after[e.Log] {
+				if len(page) < limit {
+					page = append(page, e)
+				} else {
+					more = true
+				}
+			}
+			if len(early) == 0 {
+				break
+			}
+			at := position{e.Log, e.Seq + 1}
+			e = early[at]
+			delete(early, at)
+		}
+	}
+	// An early entry left over is one whose predecessors never came.
+	for at := range early {
+		if gaps == nil {
+			gaps = map[string]uint64{}
+		}
+		gaps[at.log] = heads[at.log] + 1
+	}
+	return page, heads, gaps, more
+}
+
 // Board returns the folded board for a room.
 func (st *RoomBoardStore) Board(roomID string) (*room.Board, bool) {
 	st.mu.Lock()
@@ -765,6 +968,45 @@ func (st *RoomBoardStore) Archive(roomID string) []*room.Item {
 		}
 	}
 	return out
+}
+
+// BoardByAlias returns the folded board and display name of the live room
+// that carries alias. The Stage mirrors each of its rooms into the kernel with
+// its own room id as the alias (board_sync.py ensure_room), so a Stage key's
+// room (ShareLink.Room) names its kernel room this way. name is the newest
+// spec's display label, or the genesis label when a later spec carries none
+// (Spec.Name is set at genesis only). ok is false when no live room carries
+// alias.
+func (st *RoomBoardStore) BoardByAlias(alias string) (board *room.Board, name string, ok bool) {
+	if alias == "" {
+		return nil, "", false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	id, found := st.aliases[alias]
+	if !found {
+		return nil, "", false
+	}
+	rec := st.rooms[id]
+	if rec == nil {
+		return nil, "", false
+	}
+	st.ensureFoldedLocked(rec)
+	if rec.board == nil {
+		return nil, "", false
+	}
+	if rec.spec != nil {
+		name = rec.spec.Name
+	}
+	if name == "" {
+		for _, e := range rec.entries {
+			if e.Kind == room.KindGenesis {
+				name, _ = e.Body["name"].(string)
+				break
+			}
+		}
+	}
+	return rec.board, name, true
 }
 
 // Spec returns the room's latest accepted spec.
@@ -840,7 +1082,7 @@ func RebuildRoomBoardStoreFromLedger(workspaceRoot string) (*RoomBoardStore, err
 	var order []string
 
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 8<<20)
+	sc.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -901,6 +1143,7 @@ func RebuildRoomBoardStoreFromLedger(workspaceRoot string) (*RoomBoardStore, err
 			spec:       lastSpec(out),
 			board:      board,
 			hash:       hash,
+			notify:     make(chan struct{}),
 		}
 		if p.alias != "" {
 			st.aliases[p.alias] = roomID

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -85,6 +86,28 @@ func decodeRunBody(w http.ResponseWriter, r *http.Request, into any) bool {
 	return true
 }
 
+// runVisible reports whether the caller may see and act on run. A run started
+// from a Stage room carries that room's text, so it goes by the room's own
+// rule, as /v1/rooms/{id} does; every other run is open to any admitted caller.
+func (s *Server) runVisible(r *http.Request, run *Run) bool {
+	if run.Stage == nil {
+		return true
+	}
+	caller := s.roomCallerFromRequest(r)
+	return caller.Admin || (s.roomBoard != nil && s.roomBoard.Authorize(run.Room, caller))
+}
+
+// visibleRunOr404 returns the run the path names. One the caller may not see
+// answers as one that does not exist, and nil is returned.
+func (s *Server) visibleRunOr404(w http.ResponseWriter, r *http.Request, st *RunBoardStore) *Run {
+	run, ok := st.Get(r.PathValue("id"))
+	if !ok || !s.runVisible(r, run) {
+		writeJSONError(w, http.StatusNotFound, "not_found", "no such run")
+		return nil
+	}
+	return run
+}
+
 // handleRunList serves GET /v1/runs?room=&executor=&state=.
 func (s *Server) handleRunList(w http.ResponseWriter, r *http.Request) {
 	st := s.runBoardOr503(w)
@@ -93,6 +116,7 @@ func (s *Server) handleRunList(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	runs := st.List(RunFilter{Room: q.Get("room"), Executor: q.Get("executor"), State: q.Get("state")})
+	runs = slices.DeleteFunc(runs, func(run *Run) bool { return !s.runVisible(r, run) })
 	writeRunJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }
 
@@ -102,12 +126,9 @@ func (s *Server) handleRunGet(w http.ResponseWriter, r *http.Request) {
 	if st == nil {
 		return
 	}
-	run, ok := st.Get(r.PathValue("id"))
-	if !ok {
-		writeJSONError(w, http.StatusNotFound, "not_found", "no such run")
-		return
+	if run := s.visibleRunOr404(w, r, st); run != nil {
+		writeRunJSON(w, http.StatusOK, run)
 	}
-	writeRunJSON(w, http.StatusOK, run)
 }
 
 // runOpenRequest is the POST /v1/runs body: the item.create body (RunOpen),
@@ -117,6 +138,9 @@ func (s *Server) handleRunGet(w http.ResponseWriter, r *http.Request) {
 type runOpenRequest struct {
 	RunOpen
 	Hermes *HermesACPOpts `json:"hermes,omitempty"`
+	// Stage takes the "stage" key of a body, whatever it holds, and is not
+	// used: only delegate_task ties a run to a Stage seat (RunOpen.Stage).
+	Stage json.RawMessage `json:"stage,omitempty"`
 }
 
 // handleRunOpen serves POST /v1/runs. A manual run is opened and left for its
@@ -196,7 +220,9 @@ func (s *Server) handleRunOpen(w http.ResponseWriter, r *http.Request) {
 // handleRunCancel serves POST /v1/runs/{id}/cancel: it asks the executor to
 // stop the run's in-flight turn and returns the run once it has ended (200,
 // outcome killed). A run the executor is not hosting — already ended, or
-// opened manual — is a 409: the caller must not believe it stopped a turn.
+// opened manual — is a 409: the caller must not believe it stopped a turn. A
+// run started from a Stage room is always the kernel's to host, so one whose
+// session is still being created is stopped too, as stop_work stops it.
 func (s *Server) handleRunCancel(w http.ResponseWriter, r *http.Request) {
 	st := s.runBoardOr503(w)
 	if st == nil {
@@ -206,21 +232,38 @@ func (s *Server) handleRunCancel(w http.ResponseWriter, r *http.Request) {
 	if !decodeRunBody(w, r, &in) {
 		return
 	}
-	id := r.PathValue("id")
-	if _, ok := st.Get(id); !ok {
-		writeJSONError(w, http.StatusNotFound, "not_found", "no such run")
+	run := s.visibleRunOr404(w, r, st)
+	if run == nil {
 		return
 	}
+	id := run.ID
 	exec, _ := s.runExecutorFor()
 	if exec == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "run executor not initialised")
 		return
 	}
-	if err := exec.Cancel(id, in.Reason, runActorFromRequest(r)); err != nil {
+	actor := runActorFromRequest(r)
+	if work := s.stageWorkFor(); run.Stage != nil && run.End == nil && work != nil {
+		reason := in.Reason
+		if reason == "" {
+			reason = "cancelled"
+		}
+		if err := work.stop(id, reason, actor); err != nil {
+			writeRunStoreError(w, err)
+			return
+		}
+		if run, _ = st.Get(id); run.End.Outcome != RunOutcomeKilled {
+			writeJSONError(w, http.StatusConflict, "conflict", "run "+id+" ended "+run.End.Outcome+" before the cancel landed")
+			return
+		}
+		writeRunJSON(w, http.StatusOK, run)
+		return
+	}
+	if err := exec.Cancel(id, in.Reason, actor); err != nil {
 		writeRunStoreError(w, err)
 		return
 	}
-	run, _ := st.Get(id)
+	run, _ = st.Get(id)
 	writeRunJSON(w, http.StatusOK, run)
 }
 
@@ -234,7 +277,17 @@ func (s *Server) handleRunEnd(w http.ResponseWriter, r *http.Request) {
 	if !decodeRunBody(w, r, &end) {
 		return
 	}
-	run, err := st.End(r.PathValue("id"), end, runActorFromRequest(r))
+	run := s.visibleRunOr404(w, r, st)
+	if run == nil {
+		return
+	}
+	if run.Stage != nil {
+		// The kernel hosts it and ends it with its session. A caller's end would
+		// tell the room it was done while it still ran; cancel stops it.
+		writeJSONError(w, http.StatusConflict, "conflict", "the kernel ends a run started from a Stage room; use cancel to stop it")
+		return
+	}
+	run, err := st.End(run.ID, end, runActorFromRequest(r))
 	if err != nil {
 		writeRunStoreError(w, err)
 		return
@@ -252,7 +305,17 @@ func (s *Server) handleRunDelivered(w http.ResponseWriter, r *http.Request) {
 	if !decodeRunBody(w, r, &d) {
 		return
 	}
-	run, err := st.Delivered(r.PathValue("id"), d, runActorFromRequest(r))
+	run := s.visibleRunOr404(w, r, st)
+	if run == nil {
+		return
+	}
+	if run.Stage != nil {
+		// Its delivery says the result line is in the room, which only the
+		// kernel's own projector knows (stage_work_projector.go).
+		writeJSONError(w, http.StatusConflict, "conflict", "the kernel delivers this run's result to its room itself")
+		return
+	}
+	run, err := st.Delivered(run.ID, d, runActorFromRequest(r))
 	if err != nil {
 		writeRunStoreError(w, err)
 		return
@@ -289,6 +352,10 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		evs, wait := st.eventsAndWait(since)
 		for _, ev := range evs {
+			if run, ok := st.Get(ev.Run); ok && !s.runVisible(r, run) {
+				since = ev.Seq
+				continue
+			}
 			b, err := json.Marshal(ev)
 			if err != nil {
 				return

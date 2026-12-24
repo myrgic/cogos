@@ -34,7 +34,21 @@
 //   - EXEMPT, unconditionally: GET on any path other than /mcp and
 //     /v1/identity/*, GET/HEAD /health, and POST /v1/identity/verify (the
 //     verification authority itself — gating it would be circular: a caller
-//     with no grant could never learn whether ITS token is valid).
+//     with no grant could never learn whether ITS token is valid). The GET
+//     exemption has a growing list of carve-outs, all in isGrantExemptRequest;
+//     the content reads among them are the ledger query (scope ledger:read)
+//     and the content-addressed store (scope blocks:read), which is where
+//     stored chats and stored Responses API items can be read back, and the
+//     managed-session reads (scope managed-sessions, as for the writes; the
+//     event WebSocket's handshake is a GET and is refused before the
+//     upgrade), which return prompts, agent text and pending permissions.
+//     Raw workspace file reads (GET /v1/cogdoc/read, GET /memory/read: scope
+//     write, as /mcp), the pipeline snapshot (GET /v1/debug/*: scope
+//     ledger:read), conversation transcripts and the tool-call log
+//     (GET /v1/uri/resolve, GET /v1/tool-calls: scope ledger:read) and the
+//     attentional field (GET /v1/context, /v1/constellation/*,
+//     /v1/hud/state, /v1/observer/state: any live grant) are carved out too.
+//     POST /v1/context/foveated, gated as a POST already, needs scope write.
 //   - /v1/identity/* is gated on EVERY method, not just writes (ledger L03,
 //     audit F1 HIGH). The blanket "GET is exempt" rule above used to cover
 //     the identity read routes too, and one of them — the zero-paste
@@ -56,7 +70,10 @@
 //     presented grant's Scope is no longer documentary: routes classified by
 //     requiredScopeForRequest demand a matching scope, and a live grant
 //     without it gets 403 insufficient_scope. See that function and
-//     grantHasScope for the mapping and the node-root carve-out.
+//     grantHasScope for the mapping and the node-root carve-out. The gate
+//     fails closed for mutations: a non-GET/HEAD route no rule names needs
+//     ScopeWrite, and the few mutating routes that take any live grant are
+//     listed, each with its reason, in anyLiveGrantWriteRoutes.
 //   - NO bootstrap exemption for POST /v1/identity/grants (mint). An earlier
 //     version of this file left the mint route reachable without a grant,
 //     reasoning that a brand-new local consumer has no token yet and needs
@@ -155,6 +172,21 @@ func grantFromContext(ctx context.Context) (*IdentityGrant, bool) {
 	return grant, ok && grant != nil
 }
 
+// RequestGrantIdentity names the verified grant a request presented, for
+// providers that record who asked for an outbound action. It returns nil
+// when the request carried no verified grant. The token is never included.
+func RequestGrantIdentity(r *http.Request) map[string]string {
+	g, ok := grantFromContext(r.Context())
+	if !ok {
+		return nil
+	}
+	out := map[string]string{"grant_id": g.GrantID, "surface": g.Surface}
+	if g.Actor != "" {
+		out["actor"] = g.Actor
+	}
+	return out
+}
+
 // GrantHeaderName is the header a caller presents a kernel-issued identity
 // grant token in. Exported so hook scripts, the dashboard, and tests share
 // one literal rather than re-typing "X-Cogos-Grant".
@@ -232,6 +264,9 @@ const (
 	// mutation routes and /mcp (which multiplexes cog_write_cogdoc and every
 	// other write-capable tool — see requiredScopeForRequest on why the
 	// whole multiplexer takes the write requirement rather than per-tool).
+	// The raw workspace file reads (GET /v1/cogdoc/read, GET /memory/read)
+	// take it too, as cog_read_cogdoc does through /mcp, and so does
+	// POST /v1/context/foveated, which returns memory excerpts.
 	ScopeWrite = "write"
 
 	// ScopeAdmin authorizes the identity/grant surface itself: minting,
@@ -245,7 +280,9 @@ const (
 	// (ADR-093): create, fork, resume, prompt, cancel, mode, model,
 	// permission answers, and detach. Separate from ScopeWrite because a
 	// managed session is a live agent with tools: an inference-only or
-	// cogdoc-writing grant must not be able to start or steer one.
+	// cogdoc-writing grant must not be able to start or steer one. Reading a
+	// session (list, one session, events, summary) needs it too: the events
+	// are the session's prompts, agent text and tool calls.
 	ScopeManagedSessions = "managed-sessions"
 
 	// ScopeRoomsWrite authorizes applying a declared room (the future
@@ -258,6 +295,51 @@ const (
 	// particular scope.
 	ScopeRunsWrite = "runs:write"
 
+	// ScopeLedgerAppend authorizes POST /v1/ledger/append -- a generic
+	// write primitive into the kernel's hash-chained ledger. Deliberately
+	// separate from ScopeWrite: this route can append a chain-valid event
+	// into ANY bucket resolveLedgerAppendBucket allows (see its allowlist),
+	// which is a materially different blast radius from writing a cogdoc.
+	// cog-review (PR #730, 2026-11-19) found the route reachable by any
+	// live grant of any scope, because it had no entry in
+	// requiredScopeForRequest at all -- the same bug class #346 already
+	// fixed once for managed-sessions. Fixing the class here too.
+	ScopeLedgerAppend = "ledger:append"
+
+	// ScopeLedgerRead authorizes GET /v1/ledger, the kernel-wide event
+	// query. Every stored chat turn and every stored Responses API response
+	// is reachable through it (empty session_id means ALL sessions), so it
+	// left the blanket GET exemption on the Responses endpoint's first blind
+	// review (PR #761). GET /v1/conversation, which rebuilds full chat turns
+	// from the same ledger events, and GET /v1/events and /v1/events/stream,
+	// whose turn.completed events carry prompt and response previews, need it
+	// too, as do GET /v1/debug/last and /v1/debug/context, which carry the
+	// latest prompt and context-window previews, GET /v1/uri/resolve, which
+	// returns transcript turns for cog:conversations/... URIs, and
+	// GET /v1/tool-calls, which returns logged tool-call arguments and output
+	// previews from the same ledger. Its own scope rather than
+	// ScopeLedgerAppend: reading
+	// the whole ledger and appending to an allowlisted bucket are different
+	// authorities, and a grant that may append should not thereby read
+	// everyone's conversations.
+	ScopeLedgerRead = "ledger:read"
+
+	// ScopeBlocksRead authorizes the content-addressed store reads:
+	// GET /v1/blobs/{digest}, GET /v1/blocks/{hash}, GET /v1/blocks/manifest,
+	// POST /v1/blocks/verify, and the asset observatory's GET /v1/assets and
+	// GET /v1/assets/{hash}. Stored Responses API items and every other
+	// blob are content-addressed here, so holding a digest used to be the
+	// only thing between an unauthenticated local caller and the content;
+	// the manifest listed every digest. Block sync between nodes and
+	// `cogos blobs remote-hydrate --from` present a grant carrying this scope.
+	ScopeBlocksRead = "blocks:read"
+
+	// ScopeRelaySend authorizes the outbound relay routes under /v1/relay/
+	// (a Slack post, later a mail send). These speak to people outside the
+	// kernel as the kernel's own bot or mail identity, so a grant that may
+	// write cogdocs must not thereby be able to post or mail.
+	ScopeRelaySend = "relay:send"
+
 	// ScopeStageLocal authorizes a caller to reach the Stage UI listener's
 	// /local routes when stage_ui.local_auth is "enforce"
 	// (serve_stage_ui_guard.go). Those routes act as the Stage host itself
@@ -269,14 +351,25 @@ const (
 
 // ScopeStageKeys is declared in serve_share_links.go.
 
-// managedSessionsRoutePrefix and roomsRoutePrefix are the route families the
-// two scopes above guard. Only non-GET methods are scoped: reads stay
-// grant-exempt (isGrantExemptRequest), projection of who-may-read is a later
-// concern.
+// managedSessionsRoutePrefix and roomsRoutePrefix are the route families
+// ScopeManagedSessions and ScopeRoomsWrite guard. Both are gated on every
+// method. A managed-session read needs the same scope as a write; a room read
+// needs a live grant and is member-checked in its handler.
 const (
 	managedSessionsRoutePrefix = "/v1/managed-sessions"
 	roomsRoutePrefix           = "/v1/rooms"
 )
+
+// managedSessionClassesPath lists the runtime classes and their readiness, no
+// session content. Any live grant may read it; the handler shows a grant only
+// the classes it may use.
+const managedSessionClassesPath = managedSessionsRoutePrefix + "/classes"
+
+// isManagedSessionsRoutePath reports whether path is in the
+// /v1/managed-sessions route family, matched on a segment boundary.
+func isManagedSessionsRoutePath(path string) bool {
+	return path == managedSessionsRoutePrefix || strings.HasPrefix(path, managedSessionsRoutePrefix+"/")
+}
 
 // isRoomsRoutePath reports whether path is in the /v1/rooms route family.
 // Matched exactly or as a path-segment boundary so a hypothetical
@@ -304,10 +397,33 @@ func isRoomKernelWriteRequest(r *http.Request) bool {
 	return strings.HasPrefix(r.URL.Path, roomsRoutePrefix+"/") && strings.HasSuffix(r.URL.Path, "/ops")
 }
 
+// relayRoutePrefix is the outbound relay route family (internal/providers/
+// slackrelay's PostRoute).
+const relayRoutePrefix = "/v1/relay"
+
+// isReadMethod reports whether method is GET or HEAD (ServeMux serves HEAD
+// with the GET handler).
+func isReadMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
 // requiredScopeForRequest returns the scope a caller's grant must carry to
-// reach r, or "" when the route carries no scope requirement (liveness alone
-// suffices, exactly as before this change — this function only ever ADDS a
-// requirement, it never relaxes one).
+// reach r, or "" when liveness alone suffices.
+//
+// FAIL CLOSED for mutations. A non-GET/HEAD request that no rule in
+// classifyRequestScope names needs ScopeWrite. Before this default the
+// function returned "" for every route it did not map, and grantHasScope(g,
+// "") passes, so a grant of ANY scope (a hook's ["hook"], a send-only
+// ["relay:send"]) reached every unmapped mutating route, the execution
+// routes among them (POST /v1/claude-code/spawn ran an unrestricted Claude
+// Code CLI). A mutating route that really should take any live grant is
+// listed in anyLiveGrantWriteRoutes with the reason, and
+// TestRequiredScope_EveryMutatingRouteIsMapped fails when a registered
+// mutating route is neither mapped nor listed there.
+//
+// GET/HEAD keep "" when unmapped: the reads that need a scope are named
+// below, and most GETs are exempt from the gate entirely
+// (isGrantExemptRequest).
 //
 // The classification is intentionally coarse and path-prefix-driven, because
 // this runs in middleware that must not consume r.Body: /mcp carries a
@@ -316,16 +432,134 @@ func isRoomKernelWriteRequest(r *http.Request) bool {
 // requirement of the tools it can dispatch (ScopeWrite). A read-only MCP
 // caller therefore needs a write-scoped grant; that is the conservative
 // direction of the error, and the per-tool split belongs in the MCP dispatch
-// layer where the tool name is already parsed.
+// layer where the tool name is already parsed. The same holds for
+// POST /v1/bus/send, whose bus_id (bus_dashboard_chat reaches the kernel
+// agent) is in the body.
 func requiredScopeForRequest(r *http.Request) string {
+	scope, mapped := classifyRequestScope(r)
+	if !mapped && !isReadMethod(r.Method) {
+		return ScopeWrite
+	}
+	return scope
+}
+
+// anyLiveGrantRoute is one mutating route that accepts any live grant on
+// purpose. Pattern is the mux pattern as registered ("POST /v1/x/{id}").
+type anyLiveGrantRoute struct {
+	Pattern string
+	Why     string
+}
+
+// anyLiveGrantWriteRoutes is the whole list of mutating routes that take any
+// live grant with no scope. Every entry says why; adding one is a security
+// decision, not a default.
+var anyLiveGrantWriteRoutes = []anyLiveGrantRoute{
+	// Session presence, the three calls scripts/hooks/cogos_session_awareness.py
+	// makes from Claude Code hooks (SessionStart/SubagentStart register,
+	// UserPromptSubmit/SessionEnd heartbeat, SubagentStop end). A hook that
+	// presents a grant presents one scoped ["hook"], a scope no rule names
+	// (the in-repo script presents none and is refused 401, as before
+	// this change); these routes only
+	// record that a session is alive in the session registry and
+	// bus_sessions. They run nothing and return no stored content. Fork is
+	// not here: it pins and branches session state, so it takes ScopeWrite.
+	{"POST /v1/sessions/register", "hook session presence: registers a live session; runs nothing, reads no content"},
+	{"POST /v1/sessions/{id}/heartbeat", "hook session presence: refreshes a live session's last-seen; runs nothing, reads no content"},
+	{"POST /v1/sessions/{id}/end", "hook session presence: marks a session ended; runs nothing, reads no content"},
+	// The content-addressed store write. The body is hashed while it streams
+	// and stored only under its own sha256 (StoreReaderVerified), so a PUT
+	// can add bytes but never replace or alter a stored block, and reading
+	// anything back needs ScopeBlocksRead. scripts/smoke-model-weight-cache.sh
+	// PUTs with whichever grant it is given, documented as node-root or one
+	// minted with blocks:read.
+	{"PUT /v1/blocks/{hash}", "content-addressed, write-once: a block lands only under its own verified hash; reads need blocks:read"},
+}
+
+// routePatternMatches reports whether method and path match a mux pattern of
+// the form "METHOD /a/{x}/b": the method exactly, then segment by segment,
+// a "{name}" segment matching any one non-empty segment. A pattern ending in
+// "/" is not matched as a prefix here; the list above holds exact routes.
+func routePatternMatches(pattern, method, path string) bool {
+	pm, pp := splitRoutePattern(pattern)
+	if pm != method {
+		return false
+	}
+	ps, rs := strings.Split(pp, "/"), strings.Split(path, "/")
+	if len(ps) != len(rs) {
+		return false
+	}
+	for i, seg := range ps {
+		if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") {
+			if rs[i] == "" {
+				return false
+			}
+			continue
+		}
+		if seg != rs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// isAnyLiveGrantWriteRoute reports whether r is one of anyLiveGrantWriteRoutes.
+// The match is on the decoded path while the mux routes the escaped one, so a
+// request whose path carries escapes (RawPath set) never matches: it falls
+// through to its family's scope instead.
+func isAnyLiveGrantWriteRoute(r *http.Request) bool {
+	if r.URL.RawPath != "" {
+		return false
+	}
+	for _, rt := range anyLiveGrantWriteRoutes {
+		if routePatternMatches(rt.Pattern, r.Method, r.URL.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+// executionRoutePrefixes are the route families that run an agent, a
+// harness or a skill on the node (serve_agents.go, serve_claude_code.go,
+// serve_skills.go): POST /v1/claude-code/spawn (an unrestricted Claude Code
+// CLI), POST /v1/agents/{id}/dispatch (the kernel dispatch harness),
+// POST /v1/agent/trigger and /v1/agents/{id}/tick (a kernel agent cycle) and
+// POST /v1/skills/{name}/exec (a skill's entry point, when enable_skill_exec
+// is on). Their mutating methods take ScopeWrite: that is the scope /mcp
+// takes, and /mcp already reaches the same machinery through
+// cog_dispatch_to_harness and cog_trigger_agent_loop, so a narrower scope on
+// these routes would hold nothing /mcp does not already give a write grant.
+// A dedicated scope (managed-sessions, admin) was considered and not used:
+// managed-sessions admits class-scoped grants (managed-sessions:class:x) to
+// its route gate and an unclassed, unrestricted CLI is wider than any class;
+// admin is the credential-issuing authority and would refuse the write
+// grants that can already dispatch through /mcp.
+var executionRoutePrefixes = []string{"/v1/claude-code", "/v1/agents", "/v1/agent", "/v1/skills"}
+
+// sessionCoordinationPrefixes are the session-management families whose
+// mutating routes take ScopeWrite: the bus (POST /v1/bus/open, /v1/bus/send,
+// DELETE /v1/bus/consumers/; a send to bus_dashboard_chat starts a kernel
+// agent cycle, dashboard_inlet.go), handoffs between sessions, channel
+// sessions (forwarded to mod3) and the rest of /v1/sessions (fork). The three
+// session-presence routes are carved out first (anyLiveGrantWriteRoutes).
+var sessionCoordinationPrefixes = []string{"/v1/bus", "/v1/handoffs", "/v1/channel-sessions", "/v1/sessions"}
+
+// classifyRequestScope is requiredScopeForRequest before the fail-closed
+// default: it returns the scope a rule assigns to r and mapped true, or
+// mapped false when no rule names r.
+func classifyRequestScope(r *http.Request) (string, bool) {
 	path := r.URL.Path
+
+	// Outbound relay (Slack post, mail send): every method.
+	if path == relayRoutePrefix || strings.HasPrefix(path, relayRoutePrefix+"/") {
+		return ScopeRelaySend, true
+	}
 
 	// Identity/grant surface — the credential-issuing authority.
 	// POST /v1/identity/verify is exempt from the gate entirely (see
 	// isGrantExemptRequest) so it never reaches this function; listed here
 	// only so the mapping reads as complete.
 	if isIdentityRoutePath(path) {
-		return ScopeAdmin
+		return ScopeAdmin, true
 	}
 
 	// Service control: start/stop/restart/enable/disable declared services
@@ -333,21 +567,56 @@ func requiredScopeForRequest(r *http.Request) string {
 	// including agent gateways — so they are admin-shaped, not plain writes.
 	// GET /v1/services* stays exempt via the blanket GET rule.
 	if strings.HasPrefix(path, "/v1/services/") && r.Method != http.MethodGet {
-		return ScopeAdmin
+		return ScopeAdmin, true
+	}
+
+	// Stage UI listener control on the main listener
+	// (serve_stage_ui_kernel_routes.go): reloading the owned prefixes moves
+	// Stage route groups between the kernel and the Python Stage, so it is
+	// admin-shaped.
+	if path == stageUIReloadPath {
+		return ScopeAdmin, true
+	}
+
+	// Internal OAuth routes (serve_oauth.go): consent, introspect, admin.
+	if isOAuthInternalPath(path) {
+		return oauthRequiredScope(path), true
 	}
 
 	// Share-link store (serve_share_links.go): every method, including reads.
 	if path == shareLinkRoutePrefix || strings.HasPrefix(path, shareLinkRoutePrefix+"/") {
-		return ScopeStageKeys
+		return ScopeStageKeys, true
 	}
 
-	// Managed-session writes (create/fork/resume/prompt/cancel/mode/model/
-	// permission/detach). Before this mapping the function returned "" for
-	// the whole family, and grantHasScope(g, "") passes, so any live grant
-	// of any scope could drive any session.
-	if r.Method != http.MethodGet && r.Method != http.MethodHead &&
-		(path == managedSessionsRoutePrefix || strings.HasPrefix(path, managedSessionsRoutePrefix+"/")) {
-		return ScopeManagedSessions
+	// Stage ownership record (serve_stage_ownership.go). A read needs any
+	// live grant (the family is carved out of the blanket GET exemption); a
+	// flip decides which side writes a room or group, so it needs ScopeAdmin.
+	if isStageOwnershipRoutePath(path) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			return "", true
+		}
+		return ScopeAdmin, true
+	}
+
+	// Stage import (serve_stage_import_access.go): it writes the live room,
+	// binding, share-link and room-map stores from a Python STATE copy, so
+	// every method, reads included, sits with the credential-issuing
+	// authority.
+	if isStageImportRoutePath(path) {
+		return ScopeAdmin, true
+	}
+
+	// Managed sessions, every method: the writes (create/fork/resume/prompt/
+	// cancel/mode/model/permission/detach) and the reads (list, one session,
+	// events, summary). Before this mapping the function returned "" for the
+	// whole family, and grantHasScope(g, "") passes, so any live grant of any
+	// scope could drive any session. The class list alone keeps to a live
+	// grant (managedSessionClassesPath).
+	if isManagedSessionsRoutePath(path) {
+		if path == managedSessionClassesPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			return "", true
+		}
+		return ScopeManagedSessions, true
 	}
 
 	// Room board (serve_rooms.go). Reads are member-gated too, but that is
@@ -356,33 +625,125 @@ func requiredScopeForRequest(r *http.Request) string {
 	// GET exemption so a read still requires a live grant.
 	if r.Method != http.MethodGet && r.Method != http.MethodHead &&
 		(path == roomsRoutePrefix || strings.HasPrefix(path, roomsRoutePrefix+"/")) {
-		return ScopeRoomsWrite
+		return ScopeRoomsWrite, true
 	}
 
 	// Run board writes (serve_runs.go).
 	if r.Method != http.MethodGet && r.Method != http.MethodHead &&
 		(path == runsRoutePrefix || strings.HasPrefix(path, runsRoutePrefix+"/")) {
-		return ScopeRunsWrite
+		return ScopeRunsWrite, true
 	}
 
-	// Inference: the routes that spend provider tokens.
-	if path == "/v1/chat/completions" || path == "/v1/messages" {
-		return ScopeInference
+	// Ledger append + its read-back. Both methods, not just the write: the
+	// read-back path (/v1/ledger/entry) exists specifically to verify an
+	// append this grant made, so gating only the POST would let an
+	// unrelated caller read any bucket's content back once another grant
+	// has written it.
+	if path == "/v1/ledger/append" || path == "/v1/ledger/entry" || path == "/v1/ledger/entries" {
+		return ScopeLedgerAppend, true
+	}
+
+	// Ledger query and the content-addressed store reads (see the two scopes'
+	// doc comments). isGrantExemptRequest carves these out of the blanket
+	// GET exemption, so the mapping is reached on GET as well.
+	if isLedgerContentRead(path) {
+		return ScopeLedgerRead, true
+	}
+	if isBlockStoreReadRequest(r) {
+		return ScopeBlocksRead, true
+	}
+
+	// Raw workspace file reads (operator memory under cog:mem/) take the
+	// scope /mcp takes, so they give no more than cog_read_cogdoc already
+	// gives a write-scoped grant. The pipeline snapshot carries the latest
+	// prompt and context-window previews, the same content as the ledger
+	// query. The attentional field (paths and scores) needs a live grant
+	// and no scope.
+	if isMemoryContentRead(path) {
+		return ScopeWrite, true
+	}
+	if isDebugSnapshotRead(path) {
+		return ScopeLedgerRead, true
+	}
+
+	// Conversation transcripts (/v1/uri/resolve answers cog:conversations/...
+	// with transcript turns) and the tool-call log (/v1/tool-calls: call
+	// arguments, so every cog_write_cogdoc body, and output previews) are
+	// ledger-class content, read from the same records /v1/ledger and
+	// /v1/conversation gate behind ledger:read. The whole route takes the
+	// scope, not only the content-bearing queries: a route-level rule cannot
+	// drift from what the handler decides to return.
+	if isLedgerClassRead(path) {
+		return ScopeLedgerRead, true
+	}
+
+	// Foveated context assembly returns memory descriptions and body
+	// excerpts, so it takes the scope the raw cogdoc read takes.
+	if path == foveatedContextPath {
+		return ScopeWrite, true
+	}
+
+	// Inference: the routes that spend provider tokens. /v1/responses/{id}
+	// reads back stored conversation content from the same surface, so it
+	// carries the same scope.
+	if path == "/v1/chat/completions" || path == "/v1/messages" ||
+		path == "/v1/responses" || strings.HasPrefix(path, "/v1/responses/") {
+		return ScopeInference, true
 	}
 
 	// Writes: config mutation, and the MCP multiplexer (cogdoc writes and
 	// every other mutating tool arrive here).
 	if path == mcpRequestPath {
-		return ScopeWrite
+		return ScopeWrite, true
 	}
 	if strings.HasPrefix(path, "/v1/config") {
-		return ScopeWrite
+		return ScopeWrite, true
 	}
 	if strings.HasPrefix(path, "/v1/settings/") {
-		return ScopeWrite
+		return ScopeWrite, true
 	}
 
-	return ""
+	// Everything below names mutating routes only; their reads keep the
+	// unmapped "" (and are mostly exempt from the gate).
+	if isReadMethod(r.Method) {
+		return "", false
+	}
+
+	// The explicit any-live-grant writes (see anyLiveGrantWriteRoutes for
+	// why each is there). Checked before the families they sit in.
+	if isAnyLiveGrantWriteRoute(r) {
+		return "", true
+	}
+
+	// Execution: spawn, dispatch, trigger, tick, skill exec.
+	if matchesAnyRoutePrefix(path, executionRoutePrefixes...) {
+		return ScopeWrite, true
+	}
+
+	// Session coordination: the bus, handoffs, channel sessions, fork.
+	if matchesAnyRoutePrefix(path, sessionCoordinationPrefixes...) {
+		return ScopeWrite, true
+	}
+
+	// The attention signal (POST /v1/attention) boosts documents in the
+	// attentional field, which decides what context assembly puts into the
+	// next prompt, so it takes the scope the field-shaping writes take.
+	if path == "/v1/attention" {
+		return ScopeWrite, true
+	}
+
+	// The reconcile resume lever (POST /v1/reconcile/{type}/resume, opt-in
+	// via enable_reconcile_control) lifts a provider's quarantine and queues
+	// an immediate reconcile cycle. ScopeWrite, as the config mutation
+	// routes behind enable_config_mutation take.
+	if matchesAnyRoutePrefix(path, "/v1/reconcile") {
+		return ScopeWrite, true
+	}
+
+	// PUT /v1/blocks/{hash} is listed above; the block-store reads are
+	// mapped further up (isBlockStoreReadRequest).
+
+	return "", false
 }
 
 // grantHasScope reports whether g may act under want.
@@ -436,8 +797,8 @@ func classScopedManagedSessions(g *IdentityGrant, want string) bool {
 
 // managedSessionClassAuthority returns the predicate "may this caller use
 // runtime class c" ("" is the default class). No grant in the context means
-// the request did not pass the grant gate (gate disabled, or an exempt read),
-// which is unrestricted exactly as before runtime classes existed.
+// the grant gate is disabled (no route that asks is exempt from it), which is
+// unrestricted exactly as before runtime classes existed.
 func managedSessionClassAuthority(r *http.Request) func(class string) bool {
 	g, ok := grantFromContext(r.Context())
 	if !ok {
@@ -572,7 +933,56 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// Inference-only allowlist (serve_pure_inference.go): a live grant
+		// whose every scope is "inference" is accepted on the model routes
+		// and refused with 403 everywhere else, deny by default. Checked
+		// before every exemption below, so no route without a scope
+		// requirement, no exempt GET and no handler-authenticated route can
+		// be reached with it; a route added later is refused until it is
+		// listed in inferenceOnlyGrantRoute. An inference-only grant listed
+		// in seat_grant_ids is held to the same allowlist: the listing
+		// changes only how the model routes treat it (withVerifiedGrant).
+		var plainGrant *IdentityGrant
+		if tok := grantTokenFromRequest(r); tok != "" && s.identityGrants != nil {
+			if g, ok := s.identityGrants.VerifyAny(tok); ok {
+				if inferenceOnlyGrant(g) && !inferenceOnlyGrantRoute(r) {
+					writeJSONError(w, http.StatusForbidden, "inference_only_grant",
+						"an inference-only grant may call only the model routes (POST /v1/chat/completions, /v1/messages, /v1/responses; GET /v1/models)")
+					return
+				}
+				if !kernelAuthorityGrant(g) {
+					plainGrant = g
+				}
+			}
+		}
+
 		if isGrantExemptRequest(r) {
+			// GET /v1/models is exempt, but answers a grant without kernel
+			// authority (kernelAuthorityGrant: inference-only, or inference
+			// mixed with other non-write scopes) with only the models the
+			// chat route would serve it, so hand that grant down there. The
+			// list follows the same predicate as the model routes
+			// (isPureInferenceRequest), a listed seat grant included. No
+			// other exempt route is handed a grant.
+			if plainGrant != nil && isModelsListRequest(r) {
+				r = r.WithContext(s.withVerifiedGrant(r.Context(), plainGrant))
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// The kernel-native consent routes (oauth.native_consent, default off)
+		// authenticate inside their handlers with a paired-device credential,
+		// which this gate would refuse by name (a device link is a leaf, not a
+		// grant). Exempt only while the switch is on; off, this is false and the
+		// path is gated exactly as before.
+		if s.isOAuthNativeConsentRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// The typed approval surface (approval.native, default off) is the same
+		// shape: a paired-device credential, checked inside the handlers.
+		if s.isApprovalNativeRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -610,10 +1020,35 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 				"a share link cannot act as a grant on this API")
 			return
 		}
+		// An OAuth token (K1 store, identity-oauth bucket) is refused by name
+		// for the same reason: it is the connector's credential, and it must
+		// never satisfy VerifyAny on this API (narrower than the home key, N2/Q7).
+		// The stage's /mcp verifies it by introspection (oauth:introspect), never
+		// by presenting it here. Checked after the share-link refusal and before
+		// VerifyAny, so a live OAuth token gets the named 403 rather than a
+		// generic invalid_grant.
+		if s.oauth != nil && s.oauth.IsToken(token) {
+			writeJSONError(w, http.StatusForbidden, "oauth_token_not_grant",
+				"an OAuth access token cannot act as a grant on this API")
+			return
+		}
 		grant, ok := s.identityGrants.VerifyAny(token)
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "invalid_grant",
 				"grant token is missing, expired, or revoked")
+			return
+		}
+
+		// The hook grant's own bus sends and attention signals, checked on
+		// the body (serve_hook_scope.go). Anything else it sends falls
+		// through to the scope rule below.
+		switch s.hookGrantCall(grant, r) {
+		case hookCallAllowed:
+			next.ServeHTTP(w, r.WithContext(s.withVerifiedGrant(r.Context(), grant)))
+			return
+		case hookCallRateLimited:
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limited",
+				"too many calls of this kind for this grant; try again in a minute")
 			return
 		}
 
@@ -644,8 +1079,67 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// Hand the verified grant down to handlers that need to know WHO is
 		// calling (the surface-match check in handleIdentityGrantMint /
 		// handleIdentityGrantRevoke) — see grantFromContext's doc comment.
-		next.ServeHTTP(w, r.WithContext(contextWithGrant(r.Context(), grant)))
+		// A listed seat grant (seat_grant_ids) is marked here; the mark
+		// matters only on the model routes (isPureInferenceRequest), and the
+		// allowlist above has already confined an inference-only one to them.
+		next.ServeHTTP(w, r.WithContext(s.withVerifiedGrant(r.Context(), grant)))
 	})
+}
+
+// inferenceOnlyGrantRoute is the whole allowlist for an inference-only grant
+// (inferenceOnlyGrant): the model routes and the model list. Every other
+// method and path is refused for such a grant in grantAuthMiddleware.
+//
+// The mux matches the escaped path, so a request whose path carries escapes
+// (RawPath set, e.g. "/v1%2Fmodels", which decodes onto the list but routes
+// elsewhere) is never on the list.
+func inferenceOnlyGrantRoute(r *http.Request) bool {
+	if r.URL.RawPath != "" {
+		return false
+	}
+	switch r.URL.Path {
+	case "/v1/chat/completions", "/v1/messages", "/v1/responses":
+		return r.Method == http.MethodPost
+	case "/v1/models":
+		return r.Method == http.MethodGet || r.Method == http.MethodHead
+	}
+	return false
+}
+
+// isModelsListRequest reports whether r is the model list (GET or HEAD
+// /v1/models, unescaped path), the one exempt route that is handed a grant
+// without kernel authority (grantAuthMiddleware). An escaped spelling such as
+// /v1/m%6Fdels is not matched here, so no grant is handed to whatever handler
+// the mux routes it to; when that handler is handleModels, it verifies the
+// token itself (modelsListGrantRequest).
+func isModelsListRequest(r *http.Request) bool {
+	return r.URL.RawPath == "" && r.URL.Path == "/v1/models" &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead)
+}
+
+// modelsListGrantRequest returns r carrying the verified grant its token
+// names when that grant has no kernel authority, for handleModels. The
+// middleware hands such a grant down only on the canonical path
+// (isModelsListRequest); this covers any other spelling the mux still routes
+// to the model list (GET /v1/m%6Fdels), so a mixed grant is never shown the
+// full menu. A request that already carries a grant, a missing or invalid
+// token, a kernel-authority grant, or a disabled gate leaves r unchanged.
+func (s *Server) modelsListGrantRequest(r *http.Request) *http.Request {
+	if s.grantAuthDisabled() || s.identityGrants == nil {
+		return r
+	}
+	if _, ok := grantFromContext(r.Context()); ok {
+		return r
+	}
+	tok := grantTokenFromRequest(r)
+	if tok == "" {
+		return r
+	}
+	g, ok := s.identityGrants.VerifyAny(tok)
+	if !ok || kernelAuthorityGrant(g) {
+		return r
+	}
+	return r.WithContext(s.withVerifiedGrant(r.Context(), g))
 }
 
 // isGrantExemptRequest reports whether r may bypass the grant gate
@@ -670,8 +1164,28 @@ func isGrantExemptRequest(r *http.Request) bool {
 	if isIdentityRoutePath(r.URL.Path) {
 		return false
 	}
+	// The public OAuth AS paths (discovery doc, /oauth/*) authenticate inside
+	// their own handlers (serve_oauth.go): the client has no grant to present.
+	if isOAuthPublicPath(r.URL.Path) {
+		return true
+	}
+	// Internal /v1/oauth/* is gated on every method, GET included (the grant
+	// list must need a grant), like the share-link store below.
+	if isOAuthInternalPath(r.URL.Path) {
+		return false
+	}
 	// The share-link store is gated on every method too.
 	if r.URL.Path == shareLinkRoutePrefix || strings.HasPrefix(r.URL.Path, shareLinkRoutePrefix+"/") {
+		return false
+	}
+	// The Stage ownership record is gated on every method too: a read needs
+	// a live grant, a flip needs ScopeAdmin.
+	if isStageOwnershipRoutePath(r.URL.Path) {
+		return false
+	}
+	// The Stage import operator routes (serve_stage_import_access.go) are
+	// gated on every method: an attempt's status names kernel room ids.
+	if isStageImportRoutePath(r.URL.Path) {
 		return false
 	}
 	// The run board is gated on every method too (like /v1/identity): GET is
@@ -679,10 +1193,10 @@ func isGrantExemptRequest(r *http.Request) bool {
 	if r.URL.Path == runsRoutePrefix || strings.HasPrefix(r.URL.Path, runsRoutePrefix+"/") {
 		return false
 	}
-	// The managed-session class readiness list is gated on every method too:
-	// a GET must not bypass the grant gate (narrow carve-out; broader
-	// managed-session read changes live elsewhere).
-	if r.URL.Path == "/v1/managed-sessions/classes" {
+	// Managed sessions are gated on every method too: a session read returns
+	// its prompts, agent text and pending permissions. The events WebSocket
+	// is a GET, so its handshake is refused here, before the upgrade.
+	if isManagedSessionsRoutePath(r.URL.Path) {
 		return false
 	}
 	// The room board is gated on every method too, and a missing credential
@@ -697,6 +1211,43 @@ func isGrantExemptRequest(r *http.Request) bool {
 	// share link must reach them, which this gate would refuse.
 	if r.URL.Path == pairingRoutePrefix || strings.HasPrefix(r.URL.Path, pairingRoutePrefix+"/") {
 		return true
+	}
+	// The ledger read-back is gated on every method too: a GET must not
+	// bypass the grant gate, the same reasoning as /v1/runs above. Found
+	// missing by cog-review (PR #730, 2026-11-19) -- requiredScopeForRequest
+	// already mapped ScopeLedgerAppend onto this path, but without this
+	// carve-out the blanket GET exemption below returned true first and the
+	// scope check never ran, so any unauthenticated caller could read back
+	// another grant's appended content (source_uri, room_id, content,
+	// metadata) -- exactly what gating both methods was meant to prevent.
+	if r.URL.Path == "/v1/ledger/entry" || r.URL.Path == "/v1/ledger/entries" {
+		return false
+	}
+	// The ledger query and the content-addressed store reads are gated on GET
+	// too (ScopeLedgerRead, ScopeBlocksRead): stored conversations are
+	// readable through them, which is why they left the blanket exemption.
+	if isLedgerContentRead(r.URL.Path) || isBlockStoreReadRequest(r) {
+		return false
+	}
+	// Stored Responses API conversations are content read-back for the same
+	// reason, and a stored response is scoped to the grant that created it
+	// (serve_responses_store.go), so the gate must run to identify the
+	// caller; an exempt GET would always look like the anonymous owner.
+	if strings.HasPrefix(r.URL.Path, "/v1/responses/") {
+		return false
+	}
+	// Workspace memory and the live pipeline state are gated on GET too:
+	// a raw cogdoc read returns operator memory, the pipeline snapshot
+	// returns the latest prompt and context previews, and the attentional
+	// field names the documents in focus.
+	if isMemoryContentRead(r.URL.Path) || isDebugSnapshotRead(r.URL.Path) || r.URL.Path == contextFieldPath {
+		return false
+	}
+	// Conversation transcripts and the tool-call log (ScopeLedgerRead), and
+	// the other views of the attentional field /v1/context serves (any live
+	// grant): gating /v1/context alone hid nothing while these answered.
+	if isLedgerClassRead(r.URL.Path) || isFieldViewRead(r.URL.Path) {
+		return false
 	}
 	// Every other GET (and HEAD, which ServeMux treats as GET for handler
 	// dispatch) is a read — exempt. Everything else (POST/PUT/PATCH/DELETE
@@ -714,4 +1265,103 @@ func isIdentityRoutePath(path string) bool {
 		return true
 	}
 	return strings.HasPrefix(path, identityRoutePrefix+"/")
+}
+
+// ledgerQueryPath is GET /v1/ledger, the kernel-wide event query (serve.go).
+// Exact match: /v1/ledger/append, /entry and /entries have their own scope.
+const ledgerQueryPath = "/v1/ledger"
+
+// conversationReadPath is GET /v1/conversation: full untruncated chat turns,
+// rebuilt from the same turn.completed ledger events, so it carries the same
+// scope as the ledger query (otherwise it would be a way round it).
+const conversationReadPath = "/v1/conversation"
+
+// eventsQueryPath and eventsStreamPath are GET /v1/events (the ledger query
+// by event type) and its live SSE stream. turn.completed events carry prompt
+// and response previews, so both read the same content as the ledger query.
+const (
+	eventsQueryPath  = "/v1/events"
+	eventsStreamPath = "/v1/events/stream"
+)
+
+// isLedgerContentRead reports whether path reads stored conversation content
+// out of the ledger and so needs ScopeLedgerRead.
+func isLedgerContentRead(path string) bool {
+	switch path {
+	case ledgerQueryPath, conversationReadPath, eventsQueryPath, eventsStreamPath:
+		return true
+	}
+	return false
+}
+
+// cogdocReadPath (GET /v1/cogdoc/read, serve.go) and memoryReadPath
+// (GET /memory/read, serve_compat.go) return raw workspace file bytes.
+// contextFieldPath is GET /v1/context, the attentional field. Exact match:
+// POST /v1/context/foveated (foveatedContextPath) has its own scope rule.
+const (
+	cogdocReadPath      = "/v1/cogdoc/read"
+	memoryReadPath      = "/memory/read"
+	contextFieldPath    = "/v1/context"
+	foveatedContextPath = "/v1/context/foveated"
+)
+
+// uriResolvePath (GET /v1/uri/resolve, serve_conv_uri.go) returns transcript
+// turns for a cog:conversations/... URI. toolCallsPath (GET /v1/tool-calls,
+// serve.go) returns logged tool-call arguments and output previews.
+const (
+	uriResolvePath = "/v1/uri/resolve"
+	toolCallsPath  = "/v1/tool-calls"
+)
+
+// isLedgerClassRead reports whether path returns conversation or tool-call
+// content from the kernel's records outside the /v1/ledger family, and so
+// needs ScopeLedgerRead. Exact matches.
+func isLedgerClassRead(path string) bool {
+	return path == uriResolvePath || path == toolCallsPath
+}
+
+// fieldViewPrefixes are the routes that serve the attentional field
+// GET /v1/context serves: the fovea and its neighbours (/v1/constellation/*),
+// the HUD snapshot (recent_uris, sessions) and the trajectory observer
+// (predicted and high-momentum documents). Matched on a segment boundary.
+var fieldViewPrefixes = []string{"/v1/constellation", "/v1/hud", "/v1/observer"}
+
+// isFieldViewRead reports whether path is one of those views. They need a
+// live grant and no scope, like /v1/context.
+func isFieldViewRead(path string) bool {
+	return matchesAnyRoutePrefix(path, fieldViewPrefixes...)
+}
+
+// isMemoryContentRead reports whether path returns raw workspace file
+// content, operator memory included, and so needs ScopeWrite.
+func isMemoryContentRead(path string) bool {
+	return path == cogdocReadPath || path == memoryReadPath
+}
+
+// isDebugSnapshotRead reports whether path is in the /v1/debug family
+// (debug.go: the last chat request's pipeline snapshot and the context
+// window), matched on a segment boundary so a later debug route is gated
+// too. It needs ScopeLedgerRead.
+func isDebugSnapshotRead(path string) bool {
+	return matchesAnyRoutePrefix(path, "/v1/debug")
+}
+
+// isBlockStoreReadRequest reports whether r reads the content-addressed store:
+// any GET or HEAD under /v1/blobs/ or /v1/blocks/ (a blob by digest, a block
+// by hash, the manifest) or of /v1/assets[/{hash}] (the asset observatory's
+// listing of every digest), and POST /v1/blocks/verify, which answers which of a
+// list of hashes this node holds. PUT /v1/blocks/{hash} is a write; it takes
+// any live grant, listed with its reason in anyLiveGrantWriteRoutes.
+func isBlockStoreReadRequest(r *http.Request) bool {
+	p := r.URL.Path
+	// /v1/assets lists every digest in the store, like /v1/blocks/manifest.
+	under := strings.HasPrefix(p, "/v1/blobs/") || strings.HasPrefix(p, "/v1/blocks/") ||
+		p == "/v1/assets" || strings.HasPrefix(p, "/v1/assets/")
+	if !under {
+		return false
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	return r.Method == http.MethodPost && p == "/v1/blocks/verify"
 }

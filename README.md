@@ -421,7 +421,8 @@ is pending, does it escalate to a small agent running inside the process:
 
 ## HTTP API
 
-Inference, MCP, and most write routes require a grant. The kernel mints one at
+Inference, MCP, most write routes, and reads of stored conversations, blobs, and
+managed sessions require a grant. The kernel mints one at
 first boot and writes it to `~/.cog/vault/node-root-grant` (mode 0600). Send it
 as `X-Cogos-Grant`, `Authorization: Bearer`, or `x-api-key`.
 

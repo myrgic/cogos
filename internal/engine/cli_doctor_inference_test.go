@@ -68,10 +68,11 @@ func TestDoctorProviderEndpoints_OK(t *testing.T) {
 	}
 }
 
-// TestDoctorProviderEndpoints_FAIL is the negative control: an endpoint
-// that refuses connections (port 1, the TCP reserved/unassigned port) must
-// FAIL, not silently pass.
-func TestDoctorProviderEndpoints_FAIL(t *testing.T) {
+// TestDoctorProviderEndpoints_WARN_Unreachable: an endpoint that refuses
+// connections (port 1) is a service not running on this host. It must be
+// reported (never silently OK) but as WARN, so host state does not block the
+// pre-push gate.
+func TestDoctorProviderEndpoints_WARN_Unreachable(t *testing.T) {
 	root := t.TempDir()
 	writeProvidersYAML(t, root, "http://127.0.0.1:1")
 
@@ -80,8 +81,30 @@ func TestDoctorProviderEndpoints_FAIL(t *testing.T) {
 	doctorProviderEndpoints(g, root, DoctorOptions{})
 
 	c := findCheckInGroup(t, g, "providers.yaml endpoint: test-openai")
-	if c.Status != StatusFail {
-		t.Fatalf("status = %s, detail = %q; want FAIL", c.Status, c.Detail)
+	if c.Status != StatusWarn {
+		t.Fatalf("status = %s, detail = %q; want WARN (unreachable)", c.Status, c.Detail)
+	}
+}
+
+func TestDoctorPingSeverityClassifiers(t *testing.T) {
+	cases := []struct {
+		err               error
+		unreachable, auth bool
+	}{
+		{fmt.Errorf("ping: Get \"http://localhost:1234/v1/models\": dial tcp [::1]:1234: connect: connection refused"), true, false},
+		{&net.OpError{Op: "dial", Net: "tcp", Err: fmt.Errorf("refused")}, true, false},
+		{fmt.Errorf("wrapped: %w", &net.DNSError{Err: "no such host", Name: "x.invalid"}), true, false},
+		{fmt.Errorf("openai-compat: ping: /v1/models returned HTTP 401"), false, true},
+		{fmt.Errorf("openai-compat: ping: /v1/models returned HTTP 500"), false, false},
+		{nil, false, false},
+	}
+	for i, c := range cases {
+		if got := isUnreachableErr(c.err); got != c.unreachable {
+			t.Errorf("case %d isUnreachableErr = %v, want %v (%v)", i, got, c.unreachable, c.err)
+		}
+		if got := isAuthRejectedErr(c.err); got != c.auth {
+			t.Errorf("case %d isAuthRejectedErr = %v, want %v (%v)", i, got, c.auth, c.err)
+		}
 	}
 }
 
@@ -416,10 +439,11 @@ func TestDoctorExternalClientsToKernel_OK_NonAuthErrorMeansAuthPassed(t *testing
 	}
 }
 
-// TestDoctorExternalClientsToKernel_FAIL_DeadPort is the negative control
+// TestDoctorExternalClientsToKernel_WARN_DeadPort is the negative control
 // for the TCP-dial half of check (f): a client config pointing at a closed
-// port must FAIL as "dead port", not silently pass or hang.
-func TestDoctorExternalClientsToKernel_FAIL_DeadPort(t *testing.T) {
+// port must be reported as "dead port" (never silently pass or hang), at WARN
+// severity because a stopped service is host state, not a repo defect.
+func TestDoctorExternalClientsToKernel_WARN_DeadPort(t *testing.T) {
 	// Bind a listener then close it immediately: the port is very likely to
 	// still be refusing connections for the extent of this test on
 	// loopback, without depending on the OS-reserved port 1 trick used
@@ -440,8 +464,8 @@ func TestDoctorExternalClientsToKernel_FAIL_DeadPort(t *testing.T) {
 	doctorExternalClientsToKernelWithHome(g, root, DoctorOptions{}, home)
 
 	c := findCheckInGroup(t, g, "external client: ~/.claude.json (mcpServers.cogos-kernel)")
-	if c.Status != StatusFail {
-		t.Fatalf("status = %s, detail = %q; want FAIL (dead port)", c.Status, c.Detail)
+	if c.Status != StatusWarn {
+		t.Fatalf("status = %s, detail = %q; want WARN (dead port)", c.Status, c.Detail)
 	}
 	if !strings.Contains(c.Detail, "dead port") {
 		t.Errorf("detail = %q; want it to say \"dead port\"", c.Detail)

@@ -23,7 +23,6 @@
 package conversations
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -98,6 +97,9 @@ type ingestAccumulator struct {
 	// RejectedSchemas counts records rejected for an unknown schema value.
 	RejectedSchemas int
 
+	// Oversized counts lines longer than maxScannerTokenSize, skipped whole.
+	Oversized int
+
 	// Quarantined counts records routed to the quarantine surface.
 	Quarantined int
 
@@ -141,9 +143,17 @@ func newIngestAccumulator(maxTurnLen int) *ingestAccumulator {
 //   - duplicate (by stable_id or content hash, within session) → silently skipped
 //   - turn_index absent → assigned monotonically per session
 //   - text longer than maxTurnLen → truncated with " [truncated]" suffix
+//   - line longer than maxScannerTokenSize → skipped whole, logged, counted in
+//     Oversized. One such record used to fail the whole file (bufio.Scanner:
+//     token too long), and with it every ingest of the source, forever.
 func (a *ingestAccumulator) ConsumeFile(r io.Reader) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, maxScannerTokenSize), maxScannerTokenSize)
+	scanner := newLineReader(r, maxScannerTokenSize)
+	defer func() {
+		if n := scanner.Skipped(); n > 0 {
+			a.Oversized += n
+			log.Printf("conversations/ingest: skipped %d line(s) over %d bytes", n, maxScannerTokenSize)
+		}
+	}()
 
 	for scanner.Scan() {
 		line := scanner.Bytes()

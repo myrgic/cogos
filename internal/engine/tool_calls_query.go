@@ -131,7 +131,7 @@ func QueryToolCalls(workspaceRoot string, q ToolCallQuery) (*ToolCallQueryResult
 			return nil, fmt.Errorf("open ledger %s: %w", sid, err)
 		}
 		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4<<20) // 4 MB line cap
+		scanner.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 		for scanner.Scan() {
 			line := scanner.Text()
 			if line == "" {

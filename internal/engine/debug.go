@@ -16,6 +16,9 @@
 // /debug/pprof: the kernel's own dashboard (GET /) and canvas (GET /canvas)
 // fetch these two routes same-origin, and debugLoopbackOnly's Referer
 // rejection would break them. See serve_cors.go for the full reasoning.
+// Both routes also need a grant carrying ledger:read (serve_grant_auth.go):
+// the CORS exclusion alone left them readable by any local process and by a
+// page whose host name rebinds to loopback.
 package engine
 
 import (

@@ -24,6 +24,12 @@
 // escalate: the new link keeps the approver's actor, never a higher role, and
 // scopes outside the approver's own are refused.
 //
+// Owner devices (approval_device_trust.go): a grant never approves a device
+// request with the owner role, and never issues approval:answer. An owner
+// device is approved only by an existing owner device of the same actor, a
+// person on a paired screen, which becomes the new link's parent. A link
+// carrying approval:answer is approved only by an approval-capable device.
+//
 // What approval does: it issues a link of the REQUESTED kind through the
 // share-link store (serve_share_links.go) and hands the raw token to the
 // requester's next poll, once. The token lives only in kernel memory between
@@ -51,7 +57,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -445,6 +453,41 @@ type pairingApprover struct {
 	link *ShareLink // nil when the approver is a grant
 }
 
+// kind is the approver kind recorded on the pairing.approved event: "grant",
+// or the approving link's kind ("device", "share").
+func (a pairingApprover) kind() string {
+	if a.link == nil {
+		return "grant"
+	}
+	return a.link.Kind
+}
+
+// pairingOwnerRule refuses an approval that would mint an owner device, or an
+// approval:answer link, from anything but a person on a paired screen. It
+// returns an error code and message, or "" when the approval may proceed.
+func (s *Server) pairingOwnerRule(appr pairingApprover, in ShareLinkImport) (string, string) {
+	wantsApproval := slices.Contains(in.Scope, ScopeApprovalAnswer)
+	if appr.link == nil {
+		if in.Kind == ShareLinkKindDevice && in.Role == "owner" {
+			return "owner_device_needs_owner_device", "a grant may not approve an owner device: an owner device is approved only " +
+				"from an existing owner device of the same person, on a paired screen"
+		}
+		if wantsApproval {
+			return "approval_scope_needs_owner_device", "a grant may not issue " + ScopeApprovalAnswer
+		}
+		return "", ""
+	}
+	if wantsApproval {
+		if in.Kind != ShareLinkKindDevice || in.Role != "owner" || in.Actor != oauthActor {
+			return "approval_scope_needs_owner_device", ScopeApprovalAnswer + " is only for the owner's own owner-role device"
+		}
+		if !s.approvalCapableDevice(appr.link) {
+			return "approval_scope_needs_owner_device", "only a device that may itself answer approvals can pair another with " + ScopeApprovalAnswer
+		}
+	}
+	return "", ""
+}
+
 // authorizePairingApprover resolves the caller to an approver holding
 // pairing:approve, or writes the refusal and returns false.
 func (s *Server) authorizePairingApprover(w http.ResponseWriter, r *http.Request) (pairingApprover, bool) {
@@ -455,6 +498,13 @@ func (s *Server) authorizePairingApprover(w http.ResponseWriter, r *http.Request
 		return pairingApprover{}, false
 	}
 	if l, ok := s.shareLinks.Resolve(token); ok {
+		// A connector key is the credential of a connector door only: it
+		// never approves a pairing, whatever scope it was imported with.
+		if l.Kind == ShareLinkKindConnector {
+			writeJSONError(w, http.StatusForbidden, "insufficient_scope",
+				"this share link does not carry the '"+ScopePairingApprove+"' scope")
+			return pairingApprover{}, false
+		}
 		for _, sc := range l.Scope {
 			if sc == ScopePairingApprove {
 				return pairingApprover{id: l.LinkID, link: l}, true
@@ -595,8 +645,17 @@ func (s *Server) handlePairingApprove(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if code, msg := s.pairingOwnerRule(appr, in); code != "" {
+		slog.Warn("pairing: approval refused", "code", code, "request", pr.id, "approver", appr.id)
+		writeJSONError(w, http.StatusForbidden, code, msg)
+		return
+	}
 	if appr.link != nil {
-		if err := checkNoEscalation(appr.link, in, s.shareLinks); err != nil {
+		// approval:answer is checked by pairingOwnerRule (a root device may
+		// grant it without holding it as a scope), so it is left out here.
+		chk := in
+		chk.Scope = slices.DeleteFunc(slices.Clone(in.Scope), func(sc string) bool { return sc == ScopeApprovalAnswer })
+		if err := checkNoEscalation(appr.link, chk, s.shareLinks); err != nil {
 			writeJSONError(w, http.StatusForbidden, "insufficient_scope", err.Error())
 			return
 		}
@@ -617,6 +676,7 @@ func (s *Server) handlePairingApprove(w http.ResponseWriter, r *http.Request) {
 	ev := map[string]interface{}{
 		"request_id": pr.id, "code_hash": pairingHash(pr.code), "kind": pr.kind,
 		"link_id": link.LinkID, "approver": appr.id, "name": pr.name,
+		"approver_kind": appr.kind(),
 	}
 	if pr.pubDER != nil {
 		ev["public_key"] = base64.StdEncoding.EncodeToString(pr.pubDER)

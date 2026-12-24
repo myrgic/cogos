@@ -69,7 +69,8 @@ func goldenPaths(t *testing.T) (jsonPath, mdPath string) {
 
 func marshalReport(t *testing.T, r *Report) []byte {
 	t.Helper()
-	out, err := json.MarshalIndent(r, "", "  ")
+	// The JSON golden is the line-insensitive view (see golden.go).
+	out, err := json.MarshalIndent(GoldenView(r), "", "  ")
 	if err != nil {
 		t.Fatalf("marshal report: %v", err)
 	}
@@ -110,7 +111,8 @@ func diffAgainstGolden(t *testing.T, report *Report) (jsonDiffers, mdDiffers boo
 	}
 	gotJSON := marshalReport(t, report)
 	gotMD := RenderMarkdown(report)
-	return string(gotJSON) != string(wantJSON), gotMD != string(wantMD)
+	// Markdown keeps file:line for humans but is matched with lines stripped.
+	return string(gotJSON) != string(wantJSON), NormalizeMarkdown(gotMD) != NormalizeMarkdown(string(wantMD))
 }
 
 func TestInventory_MatchesGolden(t *testing.T) {
@@ -280,15 +282,17 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 			name: "blobstore.go bs.root — chased through NewBlobStore's constructor to <WorkspaceRoot>/.cog/blobs",
 			gate: `internal/engine/blobstore.go:66,72,273,290 — ".cog/blobs/**" binned 'elsewhere' as {bs.root}`,
 			check: func(t *testing.T) {
-				s, ok := find("internal/engine/blobstore.go", 66)
+				// Lines moved when streaming ingest was added (myrgic/cogos#773):
+				// Init's MkdirAll 66 -> 68, appendManifest's OpenFile 290 -> 429.
+				s, ok := find("internal/engine/blobstore.go", 68)
 				if !ok {
-					t.Fatal("blobstore.go:66 (os.MkdirAll ensureDirs) not found in inventory")
+					t.Fatal("blobstore.go:68 (os.MkdirAll in Init) not found in inventory")
 				}
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/blobs") {
-					t.Errorf("blobstore.go:66 = category %q pattern %q, want cog / .cog/blobs", s.Category, s.Pattern)
+					t.Errorf("blobstore.go:68 = category %q pattern %q, want cog / .cog/blobs", s.Category, s.Pattern)
 				}
-				if got, _ := find("internal/engine/blobstore.go", 290); got.Category != "cog" {
-					t.Errorf("blobstore.go:290 (manifest.jsonl) = category %q, want cog", got.Category)
+				if got, _ := find("internal/engine/blobstore.go", 429); got.Category != "cog" || !strings.Contains(got.Pattern, "manifest.jsonl") {
+					t.Errorf("blobstore.go:429 (manifest.jsonl) = category %q pattern %q, want cog / manifest.jsonl", got.Category, got.Pattern)
 				}
 			},
 		},
@@ -383,8 +387,8 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 				if s.Primitive != "sql.Open(sqlite3)" || s.Category != "cog" || !strings.Contains(s.Pattern, "constellation.db") {
 					t.Errorf("db.go:42 = primitive %q category %q pattern %q, want sql.Open(sqlite3) / cog / constellation.db", s.Primitive, s.Category, s.Pattern)
 				}
-				if s, ok := find("internal/engine/mcp_stubs.go", 108); !ok || s.Category != "cog" {
-					t.Errorf("mcp_stubs.go:108 (workspaceRoot-anchored sql.Open) = %+v, want category cog", s)
+				if s, ok := find("internal/engine/mcp_stubs.go", 124); !ok || s.Category != "cog" {
+					t.Errorf("mcp_stubs.go:124 (workspaceRoot-anchored sql.Open) = %+v, want category cog", s)
 				}
 				// store_guard.go:201 and mcp_stubs.go:210 pass an
 				// already-computed dbPath THROUGH one or more further
@@ -399,25 +403,29 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 			},
 		},
 		{
-			name: "serve_blocks.go os.CreateTemp — the PUT /v1/blocks/{hash} ingress is no longer absent from the inventory",
+			name: "PUT /v1/blocks/{hash} ingress — its write path is in the inventory, now under .cog/blobs",
 			gate: `internal/engine/serve_blocks.go — the PUT /v1/blocks/{hash} machine-plane ingress. Its only write primitive is os.CreateTemp at :184, which is not in the tool's recognized set. File is wholly absent`,
 			check: func(t *testing.T) {
-				s, ok := find("internal/engine/serve_blocks.go", 184)
+				// Since myrgic/cogos#773 the handler streams through
+				// BlobStore.StoreReaderVerified, so the CreateTemp + io.Copy
+				// moved from serve_blocks.go (into os.TempDir) to
+				// blobstore.go storeStream (into <WorkspaceRoot>/.cog/blobs/.tmp).
+				// The gate still holds: the ingress write path is inventoried,
+				// and it now resolves to cog rather than elsewhere.
+				for _, s := range report.Sites {
+					if s.File == "internal/engine/serve_blocks.go" && s.Primitive == "os.CreateTemp" {
+						t.Errorf("serve_blocks.go:%d still writes a system temp file; ingest should go through BlobStore", s.Line)
+					}
+				}
+				s, ok := find("internal/engine/blobstore.go", 202)
 				if !ok {
-					t.Fatal("serve_blocks.go:184 (os.CreateTemp) still absent from the inventory")
+					t.Fatal("blobstore.go:202 (os.CreateTemp in storeStream) not found in inventory")
 				}
-				if s.Primitive != "os.CreateTemp" {
-					t.Errorf("serve_blocks.go:184 primitive = %q, want os.CreateTemp", s.Primitive)
+				if s.Primitive != "os.CreateTemp" || s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/blobs/.tmp") {
+					t.Errorf("blobstore.go:202 = primitive %q category %q pattern %q, want os.CreateTemp / cog / .cog/blobs/.tmp", s.Primitive, s.Category, s.Pattern)
 				}
-				// It streams into os.TempDir() (dir arg is ""), NOT under
-				// .cog/ — "elsewhere" is the honest, positively-resolved
-				// answer here (root "" is a concrete, known-non-opaque
-				// root), not an over-claim.
-				if s.Category != "elsewhere" {
-					t.Errorf("serve_blocks.go:184 category = %q, want elsewhere (root is the literal \"\" = os.TempDir)", s.Category)
-				}
-				if s, ok := find("internal/engine/serve_blocks.go", 195); !ok || s.Primitive != "io.Copy" {
-					t.Errorf("serve_blocks.go:195 (io.Copy into the CreateTemp'd file) = %+v, want io.Copy present", s)
+				if s, ok := find("internal/engine/blobstore.go", 210); !ok || s.Primitive != "io.Copy" || s.Category != "cog" {
+					t.Errorf("blobstore.go:210 (io.Copy into the ingest temp file) = %+v, want io.Copy / cog", s)
 				}
 			},
 		},
@@ -548,27 +556,29 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 						t.Errorf("%s:%d pattern %q does not contain %q", file, line, s.Pattern, want)
 					}
 				}
-				wantBucket("internal/engine/serve_identity_grants.go", 744, "identity-grants")
-				wantBucket("internal/engine/serve_identity_grants.go", 802, "identity-grants")
-				wantBucket("internal/engine/serve_identity_grants.go", 846, "identity-grants")
+				wantBucket("internal/engine/serve_identity_grants.go", 747, "identity-grants")
+				wantBucket("internal/engine/serve_identity_grants.go", 805, "identity-grants")
+				wantBucket("internal/engine/serve_identity_grants.go", 849, "identity-grants")
 				wantBucket("internal/engine/worktree_spawn.go", 273, "worktree-reconciler")
-				wantBucket("internal/engine/mcp_stubs.go", 643, "mcp-client")
+				wantBucket("internal/engine/mcp_stubs.go", 702, "mcp-client")
 
 				// The shared AppendEvent primitive site itself (ledger.go's
 				// one real os.OpenFile call) is unaffected by this — it
 				// still reports its own generic, sanitize-hole row.
-				// Located by identity (AppendEvent's os.OpenFile), not by line
-				// number: a pinned line broke on any unrelated edit above it.
+				// Located by identity (the os.OpenFile in appendEventLocked,
+				// the locked body AppendEvent and the reserved-bucket path
+				// share), not by line number: a pinned line broke on any
+				// unrelated edit above it.
 				var ledger Site
 				ok := false
 				for _, s := range report.Sites {
-					if s.File == "internal/engine/ledger.go" && s.Func == "AppendEvent" && strings.Contains(s.Primitive, "os.OpenFile") {
+					if s.File == "internal/engine/ledger.go" && s.Func == "appendEventLocked" && strings.Contains(s.Primitive, "os.OpenFile") {
 						ledger, ok = s, true
 						break
 					}
 				}
 				if !ok || ledger.Category != "cog" || !strings.Contains(ledger.Pattern, ".cog/ledger/") {
-					t.Fatalf("internal/engine/ledger.go AppendEvent os.OpenFile (the shared primitive all buckets funnel through) = %+v, want a cog-classified .cog/ledger/ site", ledger)
+					t.Fatalf("internal/engine/ledger.go appendEventLocked os.OpenFile (the shared primitive all buckets funnel through) = %+v, want a cog-classified .cog/ledger/ site", ledger)
 				}
 			},
 		},
@@ -651,6 +661,24 @@ func TestRound4GateFindings_NeverElsewhere(t *testing.T) {
 		return s
 	}
 
+	// Keep the named write and its original classification pinned without
+	// treating unrelated source lines above the function as part of its identity.
+	wantCogDocWrite := func(t *testing.T, primitive string) Site {
+		t.Helper()
+		var match Site
+		n := 0
+		for _, s := range report.Sites {
+			if s.File == "internal/engine/mcp_server.go" && s.Func == "WriteCogDoc" && s.Primitive == primitive {
+				match = s
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("WriteCogDoc %s: found %d matching inventory rows, want 1", primitive, n)
+		}
+		return wantNeverElsewhere(t, match.File, match.Line)
+	}
+
 	cases := []struct {
 		name  string
 		gate  string
@@ -667,22 +695,22 @@ func TestRound4GateFindings_NeverElsewhere(t *testing.T) {
 			},
 		},
 		{
-			name: "mcp_server.go:1600 (WriteCogDoc's os.MkdirAll) — REGRESSION GUARD: this exact site was the round-4 gate's headline finding (stamped elsewhere under a MORE specific, MORE false heading) and must never relapse",
+			name: "mcp_server.go:1646 (WriteCogDoc's os.MkdirAll) — REGRESSION GUARD: this exact site was the round-4 gate's headline finding (stamped elsewhere under a MORE specific, MORE false heading) and must never relapse",
 			gate: `internal/engine/mcp_server.go:1600 (os.MkdirAll, pattern "dirname()") ... Both stamped resolved:true, category:"elsewhere". REGRESSION: the prior gate had these in the DYNAMIC honesty margin.`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1600)
+				s := wantCogDocWrite(t, "os.MkdirAll")
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/mem") {
-					t.Errorf("mcp_server.go:1600 = category %q pattern %q, want cog / .cog/mem (containedJoin's filepath.Clean(full) branch, not its own \"\", err guard)", s.Category, s.Pattern)
+					t.Errorf("WriteCogDoc os.MkdirAll = category %q pattern %q, want cog / .cog/mem (containedJoin's filepath.Clean(full) branch, not its own \"\", err guard)", s.Category, s.Pattern)
 				}
 			},
 		},
 		{
-			name: "mcp_server.go:1652 (WriteCogDoc's os.WriteFile) — REGRESSION GUARD, same call chain as :1600",
+			name: "mcp_server.go:1698 (WriteCogDoc's os.WriteFile) — REGRESSION GUARD, same call chain as :1646",
 			gate: `internal/engine/mcp_server.go:1652 (os.WriteFile, pattern "") ... Both stamped resolved:true, category:"elsewhere".`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/mcp_server.go", 1652)
+				s := wantCogDocWrite(t, "os.WriteFile")
 				if s.Category != "cog" || !strings.Contains(s.Pattern, ".cog/mem") {
-					t.Errorf("mcp_server.go:1652 = category %q pattern %q, want cog / .cog/mem", s.Category, s.Pattern)
+					t.Errorf("WriteCogDoc os.WriteFile = category %q pattern %q, want cog / .cog/mem", s.Category, s.Pattern)
 				}
 			},
 		},

@@ -20,16 +20,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,12 +43,41 @@ import (
 // MCPServer wraps the MCP server and its dependencies.
 type MCPServer struct {
 	server          *mcp.Server
-	handler         http.Handler
+	handler         http.Handler // /mcp entry point: dispatches by caller tool set (mcp_tool_sets.go)
+	operatorHandler http.Handler // streamable-HTTP handler for server (the operator set)
+
+	// scopes holds the per-caller tool sets other than operator: their
+	// allow-lists, the tools registered for them via addScopedTool, and the
+	// cached server and handler of each. See mcp_tool_sets.go.
+	scopes *mcpToolScopes
+
+	// stdioOperator is set by RunStdio: the server answers the operator's own
+	// process over stdio, which keeps ledger-class reads (mcp_read_authority.go).
+	stdioOperator atomic.Bool
+
+	// grepWithoutRipgrep makes cog_grep_files take its pure-Go walk even when
+	// rg is installed (tests exercise both paths).
+	grepWithoutRipgrep bool
+
+	// stageAppClients are the OAuth clients that may read the page of
+	// stage_ui.app; empty when none is served (mcp_stage_app.go).
+	stageAppClients map[string]bool
+
 	cfg             *Config
 	nucleus         *Nucleus
 	process         *Process
 	cogdocSvc       *CogDocService
 	agentController AgentController // optional; nil when the kernel has no live agent
+
+	// stageIRC is the optional native IRC provider loaded once while building
+	// the Stage tools. Retaining the exact instance keeps a future app
+	// consumer on the same clients and send journal; possession of this
+	// provider is not an authorization decision.
+	stageIRC *stageIRC
+
+	// ledgerStreams is the Server's store, shared so the HTTP routes and the
+	// connector tools append under one lock (serve_mcp.go).
+	ledgerStreams *ledgerStreamStore
 
 	// Session management backends (see SetSessionsBackend). Optional —
 	// NewMCPServer without a live HTTP server skips wiring and the
@@ -149,6 +180,11 @@ type MCPServer struct {
 	// toolDispatchToHarness and the HTTP poll handler don't need a nil check
 	// before every use. See dispatch_jobs.go.
 	dispatchJobs *DispatchJobRegistry
+
+	// stage is the native connector tools' backend (mcp_stage_post.go,
+	// SetStageBackend). Nil until wired; every such tool then answers
+	// "stage not ready" and writes nothing.
+	stage atomic.Pointer[stageWiring]
 }
 
 // channelSessionBackend is the narrow surface the mod3 session-family MCP
@@ -173,12 +209,30 @@ func NewMCPServer(cfg *Config, nucleus *Nucleus, process *Process) *MCPServer {
 // the tools remain registered and return a "not configured" response in
 // that case so clients get a consistent error shape.
 func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Process, ctrl AgentController) *MCPServer {
+	// m is assigned below; the InitializedHandler closure only runs once a
+	// client initializes, long after construction returns.
+	var m *MCPServer
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "cogos",
 		Version: BuildTime,
-	}, nil)
+	}, &mcp.ServerOptions{
+		// When a session closes (client DELETE, idle timeout, or transport
+		// error), drop its transport↔harness correlation so the map is
+		// bounded by live sessions rather than by every session ever opened
+		// (myrgic/cogos#755). One goroutine per live session, gone on close.
+		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
+			if req == nil || req.Session == nil {
+				return
+			}
+			ss := req.Session
+			go func() {
+				_ = ss.Wait()
+				m.correlation.forget(ss.ID())
+			}()
+		},
+	})
 
-	m := &MCPServer{
+	m = &MCPServer{
 		server:           server,
 		cfg:              cfg,
 		nucleus:          nucleus,
@@ -187,10 +241,13 @@ func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Pro
 		agentController:  ctrl,
 		deferredHandlers: make(map[string]deferredToolHandler),
 		dispatchJobs:     NewDispatchJobRegistry(),
+		scopes:           newMCPToolScopes(),
+		ledgerStreams:    &ledgerStreamStore{},
 	}
 
 	m.registerTools()
 	m.registerResources()
+	m.registerStageApp()
 
 	// Backfill InputSchema onto eager toolMeta entries (see trackTool's doc
 	// comment: mcp.AddTool's schema inference never writes back onto the
@@ -206,12 +263,30 @@ func NewMCPServerWithAgentController(cfg *Config, nucleus *Nucleus, process *Pro
 	// back to the previous behavior (no tools advertised) without breaking.
 	m.toolDefs = snapshotToolDefinitions(server)
 
-	m.handler = mcp.NewStreamableHTTPHandler(
+	m.operatorHandler = mcp.NewStreamableHTTPHandler(
 		func(r *http.Request) *mcp.Server { return server },
-		nil,
+		&mcp.StreamableHTTPOptions{SessionTimeout: mcpSessionTimeout(cfg)},
 	)
+	// Every /mcp request picks its tool set from its context (operator when
+	// none is named, as on the main listener) and goes to that set's
+	// handler. See mcp_tool_sets.go.
+	m.handler = http.HandlerFunc(m.serveByToolSet)
 
 	return m
+}
+
+// mcpSessionTimeout resolves the idle-session bound for the streamable-HTTP
+// handler: cfg.MCPSessionTimeoutSeconds when positive, the default when 0 or
+// cfg is nil, and 0 (never close) when negative. See myrgic/cogos#755.
+func mcpSessionTimeout(cfg *Config) time.Duration {
+	secs := DefaultMCPSessionTimeoutSeconds
+	if cfg != nil && cfg.MCPSessionTimeoutSeconds != 0 {
+		secs = cfg.MCPSessionTimeoutSeconds
+	}
+	if secs < 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // SetAgentController wires a live AgentController into an already-built
@@ -254,7 +329,9 @@ func (m *MCPServer) SetConstellationIndexer(c ConstellationIndexer) {
 	pkgFTSRepairIndexer = c
 }
 
-// Handler returns the http.Handler for mounting at /mcp.
+// Handler returns the http.Handler for mounting at /mcp. It serves each
+// request from the tool set its context names (WithMCPToolSet), and the full
+// operator catalog when none is named. See mcp_tool_sets.go.
 func (m *MCPServer) Handler() http.Handler {
 	return m.handler
 }
@@ -360,22 +437,32 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_ledger",
 		Description: "Read the hash-chained event ledger. Filter by session_id, event_type (exact or 'prefix.*' wildcard), after_seq (requires session_id), since_timestamp (RFC3339), or limit (default 100, max 1000). Set verify_chain=true to recompute hashes and validate prior_hash links. Fallback: cat .cog/ledger/<session_id>/events.jsonl",
-	}, m.toolReadLedger)
+	}, requireToolScope(m, "cog_read_ledger", ScopeLedgerRead, m.toolReadLedger))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_events",
 		Description: "Query recent kernel events for observability. Returns historical events from the ledger without chain verification (use cog_read_ledger for audit). Filters: session_id, event_type (exact or 'attention.*' wildcard), source ('kernel-v3' / 'mcp-client'), since/until (RFC3339 or duration shorthand like '5m'), limit (default 100, max 1000), order ('desc' newest-first default, 'asc' oldest-first). Fallback: ls .cog/ledger/ && cat .cog/ledger/*/events.jsonl",
-	}, m.toolReadEvents)
+	}, requireToolScope(m, "cog_read_events", ScopeLedgerRead, m.toolReadEvents))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_events",
-		Description: "Tail kernel events as they are appended to the ledger, like 'tail -f'. Blocks until max_events or max_duration reached. Same filters as cog_read_events plus since= for replay before going live. Bounded by max_events (default 100, max 1000) and max_duration (default 60s, max 10m). Fallback: kernel API streaming endpoint /v1/events/stream (local port 6931)",
-	}, m.toolTailEvents)
+		Description: "Tail kernel events as they are appended to the ledger, like 'tail -f'. Blocks until max_events or max_duration reached. Same filters as cog_read_events plus since= for replay before going live. Bounded by max_events (default 100, max 1000) and max_duration (default 60s, max 10m). Fallback: kernel API streaming endpoint /v1/events/stream (local port 6931; needs a grant with ledger:read)",
+	}, requireToolScope(m, "cog_tail_events", ScopeLedgerRead, m.toolTailEvents))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_vitals_window",
 		Description: "Query retained node-vitals history (RFC-040 S2): host gauges (disk_free_bytes, mem_free_bytes, load1, uptime_seconds) and provider-health counters (providers_healthy/degraded/missing/suspended, anomalies, anomalies_total) sampled once per autonomic tick. Exactly one query shape — window(metric, since, resolution) — no DSL, no cross-metric joins. Required: metric (see the list above), since (RFC3339 timestamp or duration shorthand like '24h', subtracted from now; capped at 2 years back), resolution ('raw' for tick-resolution points, '5m' or '1h' for downsampled aggregates with min/max/count). A metric/window with no recorded data returns an empty points array, not an error — this is a pull-only history store (RFC-040 N1: nothing here is pushed into agent context). Fallback: GET /v1/vitals?metric=&since=&resolution= (local port 6931)",
 	}, m.toolVitalsWindow)
+
+	trackToolDeferred(m, &mcp.Tool{
+		Name:        "cog_assets_list",
+		Description: "List what this node's content-addressed blob store holds, from the asset observatory: one row per content hash with size, content type, whether the payload is present, its verify state (ok, mismatch, unverified, missing) and store drift (no-payload, no-manifest-line, hash-mismatch), plus totals. Read-only; never returns blob bytes. Filters: drift (a kind or 'any'), verify, present ('true'/'false'), limit (default 200). Fallback: GET /v1/assets (local port 6931; needs a grant with blocks:read)",
+	}, requireToolScope(m, "cog_assets_list", ScopeBlocksRead, m.toolAssetsList))
+
+	trackToolDeferred(m, &mcp.Tool{
+		Name:        "cog_assets_get",
+		Description: "One asset from the asset observatory by content hash (bare hex or sha256:<hex>): size, content type, refs, presence, verify state and drift on this node. Read-only; never returns blob bytes. Fallback: GET /v1/assets/{hash} (local port 6931; needs a grant with blocks:read)",
+	}, requireToolScope(m, "cog_assets_get", ScopeBlocksRead, m.toolAssetsGet))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_ingest",
@@ -388,12 +475,12 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_tool_calls",
 		Description: "Query recent tool invocations and their outcomes. Returns call+result pairs from the ledger, filterable by tool_name, status (pending/success/error/rejected/timeout), source, ownership, call_id, or time window. Default limit 100, max 500. Arguments and output are opt-in via include_args/include_output. Fallback: grep '\"type\":\"tool\\.' .cog/ledger/<sid>/events.jsonl",
-	}, withToolObserver(m, "cog_read_tool_calls", m.toolReadToolCalls))
+	}, withToolObserver(m, "cog_read_tool_calls", requireToolScope(m, "cog_read_tool_calls", ScopeLedgerRead, m.toolReadToolCalls)))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_tool_calls",
 		Description: "Tail tool-call events live. Replays recent tool.call / tool.result events (up to max_events, default 50), applying the same filters as cog_read_tool_calls. When Agent N's event bus lands, this will stream new events live; until then it returns a snapshot of the latest matching rows. Fallback: tail -f .cog/ledger/<sid>/events.jsonl | grep '\"type\":\"tool\\.'",
-	}, withToolObserver(m, "cog_tail_tool_calls", m.toolTailToolCalls))
+	}, withToolObserver(m, "cog_tail_tool_calls", requireToolScope(m, "cog_tail_tool_calls", ScopeLedgerRead, m.toolTailToolCalls)))
 
 	// Agent state / loop control — closes Agent F gap #8 per Agent T's design.
 	trackToolDeferred(m, &mcp.Tool{
@@ -419,7 +506,7 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_kernel_log",
 		Description: "Read recent entries from the kernel's own diagnostic log (slog JSON at .cog/run/kernel.log.jsonl). Returns newest-first, optionally filtered by level, substring, and time range. This is the OPERATOR/DEBUG surface — for hash-chained event history use cog_read_ledger (when available); for client metabolites (turn metrics, attention, proprioceptive) use cog_search_traces. Fallback: tail -n 100 .cog/run/kernel.log.jsonl | jq -c .",
-	}, m.toolTailKernelLog)
+	}, requireToolScope(m, "cog_tail_kernel_log", ScopeLedgerRead, m.toolTailKernelLog))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name: "cog_read_conversation",
@@ -428,7 +515,7 @@ func (m *MCPServer) registerTools() {
 			"Backed by the turn.completed ledger event + per-session sidecar (.cog/run/turns/<sid>.jsonl). " +
 			"Use after_turn / before_turn for pagination. Default: current process session, 20 turns, ascending. " +
 			"Fallback (kernel unavailable): jq -c . .cog/run/turns/<sid>.jsonl",
-	}, m.toolReadConversation)
+	}, requireToolScope(m, "cog_read_conversation", ScopeLedgerRead, m.toolReadConversation))
 
 	// Config mutation API (Agent O design — closes Agent F gaps #5 + #19).
 	trackToolDeferred(m, &mcp.Tool{
@@ -449,7 +536,7 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_search_traces",
 		Description: "Search kernel trace JSONL streams in .cog/run/ (attention, proprioceptive, internal_requests). Filter by source, session_id, level, case-insensitive substring, and time range (since/until accept RFC3339 or duration like 5m/1h). Returns unified chronological results with per-source scan diagnostics. Fallback: ls .cog/run/*.jsonl && jq -c . .cog/run/<name>.jsonl | head",
-	}, m.toolSearchTraces)
+	}, requireToolScope(m, "cog_search_traces", ScopeLedgerRead, m.toolSearchTraces))
 
 	// Memory section-index ops (RFC-017 Phase B). Port of the legacy
 	// `cog memory toc` / `cog memory index` verbs from the 2.5.0 monolith
@@ -518,6 +605,10 @@ func (m *MCPServer) registerTools() {
 			"a UserPromptSubmit preamble. Fallback: kernel API endpoint " +
 			"/v1/peer-awareness?sid=<sid> (local port 6931)",
 	}, withToolObserver(m, "cog_render_peer_awareness_packet", m.toolRenderPeerAwarenessPacket))
+
+	// Native twins of the Python Stage connector's tools, served to external
+	// seats on the scoped stage set (mcp_stage_tools.go, mcp_tool_sets.go).
+	m.registerStageTools()
 
 	// The porcelain/plumbing catalog itself: cog_tool_search (discover) and
 	// cog_tool_invoke (dispatch) are the two new eager tools that front the
@@ -1338,10 +1429,11 @@ func (m *MCPServer) toolReadCogdoc(ctx context.Context, req *mcp.CallToolRequest
 	if err != nil {
 		return textResult(fmt.Sprintf("resolve failed: %v", err))
 	}
-
-	data, err := os.ReadFile(res.Path)
+	// Same refusal as GET /v1/cogdoc/read (cogdoc_read_guard.go), judged on
+	// the file as opened.
+	data, err := readGuardedURIContent(m.cfg.WorkspaceRoot, res.Path, m.mcpContentReadAuth(ctx, req))
 	if err != nil {
-		return textResult(fmt.Sprintf("read failed: %v", err))
+		return textResult(contentReadDescribe(err))
 	}
 
 	content := string(data)
@@ -1391,9 +1483,10 @@ func (m *MCPServer) toolPatchFrontmatter(ctx context.Context, req *mcp.CallToolR
 		return textResult(fmt.Sprintf("patch failed: %v", err))
 	}
 
-	// Read back the patched frontmatter for the response.
+	// Read back the patched frontmatter for the response, through the same
+	// guard as cog_read_cogdoc: the frontmatter is file content.
 	var fm cogdocFrontmatter
-	if data, readErr := os.ReadFile(result.Path); readErr == nil {
+	if data, readErr := readGuardedURIContent(m.cfg.WorkspaceRoot, result.Path, m.mcpContentReadAuth(ctx, req)); readErr == nil {
 		fm, _ = parseCogdocFrontmatter(string(data))
 	}
 
@@ -1830,12 +1923,12 @@ func (m *MCPServer) toolReadEvents(ctx context.Context, req *mcp.CallToolRequest
 func (m *MCPServer) toolTailEvents(ctx context.Context, req *mcp.CallToolRequest, input tailEventsInput) (*mcp.CallToolResult, any, error) {
 	if m.process == nil {
 		return fallbackResult("process not initialised",
-			"curl -N http://localhost:6931/v1/events/stream")
+			"curl -N -H \"X-Cogos-Grant: <grant with ledger:read>\" http://localhost:6931/v1/events/stream")
 	}
 	broker := m.process.Broker()
 	if broker == nil {
 		return fallbackResult("event broker not available",
-			"curl -N http://localhost:6931/v1/events/stream")
+			"curl -N -H \"X-Cogos-Grant: <grant with ledger:read>\" http://localhost:6931/v1/events/stream")
 	}
 
 	// Parse bounds.
@@ -1886,7 +1979,7 @@ func (m *MCPServer) toolTailEvents(ctx context.Context, req *mcp.CallToolRequest
 	sub, err := broker.Subscribe(tailCtx, filter)
 	if err != nil {
 		return fallbackResult(fmt.Sprintf("subscribe failed: %v", err),
-			"curl -N http://localhost:6931/v1/events/stream")
+			"curl -N -H \"X-Cogos-Grant: <grant with ledger:read>\" http://localhost:6931/v1/events/stream")
 	}
 	defer sub.Cancel()
 
@@ -3015,31 +3108,26 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 		inputPath = filepath.Join(workspaceRoot, inputPath)
 	}
 
-	// Workspace jail: reject paths that are not under the workspace root.
-	// We resolve both to absolute paths so symlink traversal can't escape.
 	abs, err := filepath.Abs(inputPath)
 	if err != nil {
 		return textResult(fmt.Sprintf("invalid path: %v", err))
 	}
-	if workspaceRoot != "" {
-		rootAbs, err2 := filepath.Abs(workspaceRoot)
-		if err2 != nil {
-			return textResult(fmt.Sprintf("workspace root resolution failed: %v", err2))
+
+	// Workspace jail, secret paths, ledger-class content and the block
+	// store, judged on the file as opened (cogdoc_read_guard.go): the path
+	// as given and the bytes as opened must both live inside this
+	// workspace's root (never another workspace registered in global.yaml),
+	// outside every vault, key, env and credential location, in ledger-class
+	// content only for a caller with ledger:read and in the block store only
+	// for one with blocks:read. Both res forms read through this one open.
+	f, err := openGuardedContent(workspaceRoot, abs, m.mcpContentReadAuth(ctx, req))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return textResult(fmt.Sprintf("stat failed: %v", err))
 		}
-		// EvalSymlinks to catch symlink escapes.
-		absReal, err3 := filepath.EvalSymlinks(abs)
-		if err3 != nil {
-			// If the file doesn't exist EvalSymlinks fails; use abs for the check.
-			absReal = abs
-		}
-		rootReal, _ := filepath.EvalSymlinks(rootAbs)
-		if rootReal == "" {
-			rootReal = rootAbs
-		}
-		if !strings.HasPrefix(absReal, rootReal+string(filepath.Separator)) && absReal != rootReal {
-			return textResult(fmt.Sprintf("path %q is outside workspace root %q", input.Path, workspaceRoot))
-		}
+		return textResult(contentReadDescribe(err))
 	}
+	defer f.Close()
 
 	// res=abstract (default, ADR pointer-first-mcp-responses): emit a pointer
 	// envelope without dumping file content into the agent context. The pointer
@@ -3047,7 +3135,7 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 	// A cog:file/<rel-path> URI projection that would make this dereferenceable
 	// purely by URI is deferred pending resolver work (uri.go projections).
 	if input.Res == "" || input.Res == "abstract" {
-		fi, statErr := os.Stat(abs)
+		fi, statErr := f.Stat()
 		if statErr != nil {
 			return textResult(fmt.Sprintf("stat failed: %v", statErr))
 		}
@@ -3062,15 +3150,12 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 		// without fetching the full file.
 		const excerptBytes = 512
 		excerpt := ""
-		if ef, efErr := os.Open(abs); efErr == nil {
-			var eb [excerptBytes]byte
-			n, _ := ef.Read(eb[:])
-			ef.Close()
-			if n > 0 {
-				excerpt = string(eb[:n])
-				if n == excerptBytes && fi.Size() > excerptBytes {
-					excerpt += "…"
-				}
+		var eb [excerptBytes]byte
+		n, _ := io.ReadFull(f, eb[:])
+		if n > 0 {
+			excerpt = string(eb[:n])
+			if n == excerptBytes && fi.Size() > excerptBytes {
+				excerpt += "…"
 			}
 		}
 		return marshalResult(map[string]any{
@@ -3081,12 +3166,6 @@ func (m *MCPServer) toolReadFile(ctx context.Context, req *mcp.CallToolRequest, 
 			"note":            "pointer-first (ADR pointer-first-mcp-responses); pass res=full to retrieve line-numbered content",
 		})
 	}
-
-	f, err := os.Open(abs)
-	if err != nil {
-		return textResult(fmt.Sprintf("open failed: %v", err))
-	}
-	defer f.Close()
 
 	const defaultLimit = 500
 	limit := input.Limit
@@ -3188,6 +3267,16 @@ readLoop:
 	return marshalResult(resp)
 }
 
+// grepRipgrepTimeout bounds one cog_grep_files ripgrep run on top of the
+// call's own context: a search root swapped for a FIFO after it was judged
+// would otherwise hold rg (and the call) until a writer appeared. A
+// variable so a test can shorten it.
+var grepRipgrepTimeout = 60 * time.Second
+
+// grepCtxCheckLines is how often (in lines) a cog_grep_files file scan
+// checks whether the call was cancelled.
+const grepCtxCheckLines = 1024
+
 // toolGrepFiles implements cog_grep_files. Runs ripgrep (rg) when available,
 // otherwise falls back to a pure-Go regexp walk. The search path must be
 // within cfg.WorkspaceRoot.
@@ -3221,23 +3310,28 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 		return textResult(fmt.Sprintf("invalid search path: %v", err))
 	}
 
-	// Workspace jail check.
-	if workspaceRoot != "" {
-		rootAbs, err2 := filepath.Abs(workspaceRoot)
-		if err2 != nil {
-			return textResult(fmt.Sprintf("workspace root resolution failed: %v", err2))
+	// Workspace jail, secret locations and ledger-class content
+	// (cogdoc_read_guard.go). The search root itself is judged first; then
+	// every file is read through openGuardedContent (judged on the file as
+	// opened) and the Go walk does not descend into a refused directory. A
+	// refused file is skipped silently, so neither its lines nor the fact
+	// that it matched come back: a matched-file list is an oracle on a
+	// token's characters.
+	// The roots are read once per search (global.yaml), not once per file.
+	// The search stays inside this workspace's root: registered workspaces
+	// only add deny rules (contentReadServingRoots).
+	auth := m.mcpContentReadAuth(ctx, req)
+	roots := contentReadServingRoots(workspaceRoot)
+	realSearch, err := guardedSearchRoot(roots, absSearch, auth)
+	if err != nil {
+		if msg, refused := contentReadRefusal(err); refused {
+			return textResult("search refused: " + msg)
 		}
-		rootReal, _ := filepath.EvalSymlinks(rootAbs)
-		if rootReal == "" {
-			rootReal = rootAbs
-		}
-		absReal, err3 := filepath.EvalSymlinks(absSearch)
-		if err3 != nil {
-			absReal = absSearch
-		}
-		if !strings.HasPrefix(absReal, rootReal+string(filepath.Separator)) && absReal != rootReal {
-			return textResult(fmt.Sprintf("search path %q is outside workspace root %q", searchPath, workspaceRoot))
-		}
+		return textResult(fmt.Sprintf("invalid search path: %v", err))
+	}
+	re, err := regexp.Compile(input.Pattern)
+	if err != nil {
+		return textResult(fmt.Sprintf("invalid pattern: %v", err))
 	}
 
 	maxResults := input.MaxResults
@@ -3254,114 +3348,150 @@ func (m *MCPServer) toolGrepFiles(ctx context.Context, req *mcp.CallToolRequest,
 	var matches []matchEntry
 	truncated := false
 
-	// Try ripgrep first (much faster on large trees).
-	if rgPath, rgErr := exec.LookPath("rg"); rgErr == nil {
-		// rg --no-heading --line-number --max-count N pattern path
-		args := []string{
-			"--no-heading",
-			"--line-number",
-			"--color=never",
-			"--max-count", strconv.Itoa(maxResults + 1), // +1 to detect truncation
-			input.Pattern,
-			absSearch,
+	// Pointer paths are workspace-relative; the walk runs on the real path,
+	// so try both forms of the root.
+	var relBases []string
+	if workspaceRoot != "" {
+		if rootAbs, aerr := filepath.Abs(workspaceRoot); aerr == nil {
+			if rootReal, rerr := filepath.EvalSymlinks(rootAbs); rerr == nil {
+				relBases = append(relBases, rootReal)
+			}
+			relBases = append(relBases, rootAbs)
 		}
-		cmd := exec.CommandContext(ctx, rgPath, args...)
-		out, _ := cmd.Output() // exit 1 means no match, not an error we care about
-		// readLineCapped instead of bufio.Scanner: a single match on a
-		// minified multi-megabyte line must not abort (or silently stop)
-		// output parsing. Over-long lines are retained up to grepLineKeep
-		// and drained; the response-level byte cap bounds the final JSON.
-		reader := bufio.NewReaderSize(bytes.NewReader(out), 64*1024)
+	}
+	relOf := func(p string) string {
+		for _, base := range relBases {
+			if rel, ok := cogdocRelWithin(base, p); ok {
+				return rel
+			}
+		}
+		return p
+	}
+
+	// scanFile greps one file read through the guard; it reports true once
+	// the result cap is reached or the call is cancelled. The cheap checks
+	// come first: the cap and the context are checked before the file is
+	// opened (the open may sniff its content for a key), and the context
+	// again every grepCtxCheckLines lines.
+	scanFile := func(p string) bool {
+		if truncated || ctx.Err() != nil {
+			return true
+		}
+		f, ferr := openGuardedContentIn(roots, p, auth)
+		if ferr != nil {
+			return false
+		}
+		defer f.Close()
+		// readLineCapped instead of bufio.Scanner: a >64 KiB line used
+		// to silently stop the scan of the rest of the file. Over-long
+		// lines are matched against their first grepLineKeep bytes and
+		// fully drained so subsequent lines are still scanned.
+		reader := bufio.NewReaderSize(f, 64*1024)
+		lineNo := 0
 		for {
 			lineBytes, _, rerr := readLineCapped(reader, grepLineKeep, true)
-			if rerr == io.EOF {
-				break
-			}
 			if rerr != nil {
-				return textResult(fmt.Sprintf("read rg output: %v", rerr))
+				return false // EOF or an unreadable file: skip, like open errors
 			}
-			line := string(lineBytes)
-			// rg --no-heading format: path:linenum:text
-			parts := strings.SplitN(line, ":", 3)
-			if len(parts) < 3 {
-				continue
+			lineNo++
+			if lineNo%grepCtxCheckLines == 0 && ctx.Err() != nil {
+				return true
 			}
-			lineNum, err2 := strconv.Atoi(parts[1])
-			if err2 != nil {
-				continue
-			}
-			if len(matches) >= maxResults {
-				truncated = true
-				break
-			}
-			relPath := parts[0]
-			if workspaceRoot != "" {
-				if rel, err3 := filepath.Rel(workspaceRoot, relPath); err3 == nil {
-					relPath = rel
+			if re.Match(lineBytes) {
+				if len(matches) >= maxResults {
+					truncated = true
+					return true
 				}
+				matches = append(matches, matchEntry{
+					Path: relOf(p),
+					Line: lineNo,
+					Text: string(lineBytes),
+				})
 			}
-			matches = append(matches, matchEntry{
-				Path: relPath,
-				Line: lineNum,
-				Text: parts[2],
-			})
 		}
-	} else {
-		// Pure-Go fallback: walk the tree and grep with regexp.
-		slog.Debug("cog_grep_files: rg not found, using Go fallback", "path", absSearch)
-		re, err2 := regexp.Compile(input.Pattern)
-		if err2 != nil {
-			return textResult(fmt.Sprintf("invalid pattern: %v", err2))
+	}
+
+	rgPath, rgErr := exec.LookPath("rg")
+	if m.grepWithoutRipgrep {
+		rgErr = errors.New("ripgrep disabled for this server")
+	}
+	if rgErr == nil {
+		// ripgrep only lists the candidate files (its own traversal rules:
+		// ignore files, hidden entries, no symlink following); the lines
+		// returned are read back through the guard above, never from rg's
+		// output, so a file swapped after rg read it cannot leak. The
+		// pattern goes in with -e and the path after --, so a pattern that
+		// starts with a dash (-L, --pre=..., --follow) is a pattern, never a
+		// flag, and cannot move the search path out of its slot.
+		// --no-config: RIPGREP_CONFIG_PATH in the kernel's environment must
+		// not add flags (--follow, --pre) behind the arguments chosen here.
+		// rg runs under the call's context plus a deadline
+		// (grepRipgrepTimeout), and its list is read as it streams: once the
+		// cap is reached rg is stopped rather than left to list the rest.
+		rgCtx, rgCancel := context.WithTimeout(ctx, grepRipgrepTimeout)
+		defer rgCancel()
+		cmd := exec.CommandContext(rgCtx, rgPath, "--no-config",
+			"--files-with-matches", "--null", "--color=never",
+			"-e", input.Pattern, "--", realSearch)
+		stdout, rgStartErr := cmd.StdoutPipe()
+		if rgStartErr == nil {
+			rgStartErr = cmd.Start()
 		}
-		err = filepath.Walk(absSearch, func(p string, info os.FileInfo, walkErr error) error {
-			if walkErr != nil || info.IsDir() {
-				return nil
-			}
-			if len(matches) >= maxResults {
-				truncated = true
-				return io.EOF // stop walk
-			}
-			f, ferr := os.Open(p)
-			if ferr != nil {
-				return nil
-			}
-			defer f.Close()
-			// readLineCapped instead of bufio.Scanner: a >64 KiB line used
-			// to silently stop the scan of the rest of the file. Over-long
-			// lines are matched against their first grepLineKeep bytes and
-			// fully drained so subsequent lines are still scanned.
-			reader := bufio.NewReaderSize(f, 64*1024)
-			lineNo := 0
+		if rgStartErr == nil {
+			listed := bufio.NewReader(stdout)
 			for {
-				lineBytes, _, rerr := readLineCapped(reader, grepLineKeep, true)
-				if rerr == io.EOF {
+				p, lerr := listed.ReadBytes(0)
+				if lerr != nil {
+					// EOF, or a path cut short by a kill: only a
+					// NUL-terminated entry is a listed file.
 					break
 				}
-				if rerr != nil {
-					return nil // unreadable file — skip, like open errors
+				p = p[:len(p)-1]
+				if len(p) > 0 && scanFile(filepath.Clean(string(p))) {
+					break
 				}
-				lineNo++
-				if re.Match(lineBytes) {
-					if len(matches) >= maxResults {
-						truncated = true
-						return io.EOF
-					}
-					relPath := p
-					if workspaceRoot != "" {
-						if rel, err3 := filepath.Rel(workspaceRoot, p); err3 == nil {
-							relPath = rel
-						}
-					}
-					matches = append(matches, matchEntry{
-						Path: relPath,
-						Line: lineNo,
-						Text: string(lineBytes),
-					})
+				if rgCtx.Err() != nil {
+					break
 				}
+			}
+		}
+		// Past the deadline the list may be incomplete: say so.
+		if rgCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			truncated = true
+		}
+		if rgStartErr == nil {
+			rgCancel()
+			_ = cmd.Wait() // exit 1 means no match; a kill after the cap is expected
+		}
+	} else {
+		// Pure-Go fallback: walk the tree (WalkDir never follows a directory
+		// symlink), skip refused directories and anything that is neither a
+		// regular file nor a symlink (a FIFO would block the open), and read
+		// each file through the guard, which judges where a file symlink
+		// actually points and opens only regular files.
+		slog.Debug("cog_grep_files: rg not found, using Go fallback", "path", realSearch)
+		err = filepath.WalkDir(realSearch, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if d != nil && d.IsDir() && p != realSearch {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if p != realSearch && guardedSearchSkipsDir(roots, p, auth) {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if t := d.Type(); !t.IsRegular() && t&fs.ModeSymlink == 0 {
+				return nil
+			}
+			if scanFile(p) {
+				return fs.SkipAll
 			}
 			return nil
 		})
-		if err != nil && err != io.EOF {
+		if err != nil {
 			return textResult(fmt.Sprintf("walk error: %v", err))
 		}
 	}

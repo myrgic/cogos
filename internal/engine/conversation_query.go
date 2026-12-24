@@ -174,7 +174,7 @@ func readTurnCompletedEvents(workspaceRoot, sessionID string) ([]EventEnvelope, 
 
 	var out []EventEnvelope
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4<<20) // allow up to 4 MB per line (big preview)
+	sc.Buffer(make([]byte, 0, 64*1024), ledgerLineMaxBytes)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {

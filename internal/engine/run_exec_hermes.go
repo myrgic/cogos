@@ -94,6 +94,7 @@ type runExecSession struct {
 
 	cancelled bool   // Cancel landed: the turn's end reads as killed
 	reason    string // the cancel reason, recorded on run.end
+	stopSetup func() // ends the calls made before the brief is sent; Cancel calls it
 	turnID    string // the run's one turn, once its brief was sent (Steer joins only it)
 
 	// done is closed once run.end has been written and the session let go.
@@ -140,14 +141,16 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 		// ends here: a run that cannot start must not stay open, uncancellable,
 		// until the next boot sweep (cog-review on #701). A concurrent end is
 		// fine (the conflict means someone already closed it).
-		if _, endErr := e.board.End(runID, RunEnd{Outcome: RunOutcomeFail, Reason: "create session: " + err.Error(),
-			ObservedBy: runExecObservedBy}, runExecActor); endErr != nil && !errors.Is(endErr, ErrRunConflict) {
+		if _, endErr := e.board.End(runID, e.stageWorkEnd(ctx, run, RunEnd{Outcome: RunOutcomeFail,
+			Reason: "create session: " + err.Error(), ObservedBy: runExecObservedBy}), runExecActor); endErr != nil && !errors.Is(endErr, ErrRunConflict) {
 			return fmt.Errorf("run %s: create session: %w (and ending the run: %v)", runID, err, endErr)
 		}
 		return fmt.Errorf("run %s: create session: %w", runID, err)
 	}
 
-	a := &runExecSession{sess: sess, done: make(chan struct{})}
+	setup, stopSetup := context.WithCancel(ctx)
+	defer stopSetup()
+	a := &runExecSession{sess: sess, stopSetup: stopSetup, done: make(chan struct{})}
 	e.mu.Lock()
 	if e.active[runID] != nil {
 		e.mu.Unlock()
@@ -175,11 +178,14 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 	// to report, so it ends the run here, exactly as a failed liveness record
 	// does, rather than running on a model the caller did not ask for.
 	if run.Model != "" {
-		if err := sess.SetModel(ctx, run.Model); err != nil {
-			e.closeRun(runID, a, RunEnd{
+		if err := sess.SetModel(setup, run.Model); err != nil {
+			if e.endCancelled(runID, a) {
+				return nil
+			}
+			e.closeRun(runID, a, e.stageWorkEnd(ctx, run, RunEnd{
 				Outcome: RunOutcomeFail, Reason: "set model " + run.Model + ": " + err.Error(),
 				ObservedBy: runExecObservedBy,
-			})
+			}))
 			return fmt.Errorf("run %s: set model: %w", runID, err)
 		}
 	}
@@ -193,15 +199,21 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 		e.afterSubscribe(sess)
 	}
 
-	brief, err := json.Marshal(run.Brief)
+	brief, err := json.Marshal(stageWorkPrompt(run))
 	if err != nil {
 		e.closeRun(runID, a, RunEnd{
 			Outcome: RunOutcomeFail, Reason: "encode brief: " + err.Error(), ObservedBy: runExecObservedBy,
 		})
 		return fmt.Errorf("run %s: encode brief: %w", runID, err)
 	}
+	if e.endCancelled(runID, a) {
+		return nil
+	}
 	turnID, err := sess.Prompt(brief)
 	if err != nil {
+		if e.endCancelled(runID, a) {
+			return nil
+		}
 		// The turn never started, so no turn_end will arrive: report the
 		// prompt failure as the run's end (a session that was already dead
 		// reads as the agent process being gone).
@@ -209,7 +221,7 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 		if errors.Is(err, ErrSessionNotLive) || sess.State() == StateCrashed {
 			end.Outcome, end.Reason = RunOutcomeCrash, runAgentExited
 		}
-		e.closeRun(runID, a, end)
+		e.closeRun(runID, a, e.stageWorkEnd(ctx, run, end))
 		return fmt.Errorf("run %s: first prompt: %w", runID, err)
 	}
 	e.mu.Lock()
@@ -221,6 +233,9 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 	cancelled, reason := a.cancelled, a.reason
 	e.mu.Unlock()
 	end := runEndForTurn(cancelled, reason, turn, seen)
+	if !cancelled {
+		end = e.stageWorkEnd(ctx, run, end)
+	}
 	if seen || cancelled {
 		// The run ended with a turn: either its turn_end was observed, or this
 		// kernel's own cancel ended it — a forced stop can close the ring
@@ -231,6 +246,19 @@ func (e *HermesRunExecutor) Start(ctx context.Context, runID string, opts Hermes
 	}
 	e.closeRun(runID, a, end)
 	return nil
+}
+
+// endCancelled ends a run that was cancelled while its session was being set
+// up, and reports whether it was. There is no turn for the cancel to stop, so
+// the prompt must not start one.
+func (e *HermesRunExecutor) endCancelled(runID string, a *runExecSession) bool {
+	e.mu.Lock()
+	cancelled, reason := a.cancelled, a.reason
+	e.mu.Unlock()
+	if cancelled {
+		e.closeRun(runID, a, runEndForTurn(true, reason, runTurnEnd{}, false))
+	}
+	return cancelled
 }
 
 // Cancel stops the run's in-flight turn; the run ends with outcome killed. It
@@ -250,6 +278,9 @@ func (e *HermesRunExecutor) Cancel(runID, reason, actor string) error {
 	}
 	a.reason = reason
 	e.mu.Unlock()
+	if a.stopSetup != nil {
+		a.stopSetup()
+	}
 
 	// Not held across the session calls: Cancel reaches the agent, and a
 	// session that already died leaves the turn to end on its own.
@@ -286,7 +317,10 @@ func (e *HermesRunExecutor) endTurn(runID string, a *runExecSession) error {
 	}
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if err := a.sess.Cancel(); err != nil && !errors.Is(err, ErrSessionNotLive) {
+		if err := a.sess.Cancel(); err != nil && !errors.Is(err, ErrSessionNotLive) && !errors.Is(err, errAgentNotReading) {
+			if !turnRunning(a.sess) {
+				break // Start is ending the run and closed the session meanwhile
+			}
 			return fmt.Errorf("run %s: cancel turn: %w", runID, err)
 		}
 		select {

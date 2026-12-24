@@ -32,6 +32,38 @@
 //
 //	local_auth: enforce           # off (default) | enforce
 //	local_actor: <operator>       # the actor a /local grant must name (enforce)
+//	connector_auth: shadow        # off (default) | shadow | enforce: the kernel checks
+//	                              # /mcp tokens and /mcp-connector/<key> keys at the edge
+//	connector_actor: claude-web   # the principal the key door admits. Unset: the edge
+//	                              # check of a listener that proxies to the Python
+//	                              # Stage defaults to claude-web (the Stage's own);
+//	                              # with upstream: none the edge check and the native
+//	                              # key door admit no key. The owner's own identity
+//	                              # is refused everywhere: no key is admitted
+//	app:                          # optional: one page served as an MCP App (off when absent)
+//	  path: /srv/stage/app.html   # absolute; one self-contained HTML file, at most 8 MiB
+//	  sha256: <64 hex digits>     # its digest; any other content is not served
+//	  clients: [<client_id>]      # the OAuth connector clients that may read it (required)
+//	  aliases: [<64 hex digits>]  # digests of earlier pages, at most 8 (optional)
+//
+// app: with this block present, the kernel's MCP server offers the listed
+// clients the tool open_desktop and the page it opens, as the resource
+// ui://cogos/desktop/<first 16 digits of sha256>. The page's WHOLE SOURCE is
+// sent to the AI host of each client (its vendor's servers included), so list
+// only clients of hosts the page may be shared with. A client is named by the
+// client_id it signs in with at the OAuth door on /mcp, and must be one the
+// kernel registers (stageOAuthRegistered). Nobody else gets the page or the
+// tool: not another seat, not a connector key (a key does not say which host
+// holds it), not an operator on the main /mcp. The page is the kernel's one
+// page, not a listener's: it is read from this block even when addr is empty,
+// serves the native doors of every listener, and is refused on a
+// stage_ui_listeners entry. The file is read once at start, so a new page
+// needs a new sha256 and a restart; list the old digest under aliases and
+// conversations that hold its address get the current page. Any fault in the
+// block, an unknown key included, is logged as an error and nothing is served;
+// the kernel still starts. An empty app: is the same as none. "cogos node
+// render stage-ui" does not know this key yet and refuses a file that has it,
+// as it does native_doors. See mcp_stage_app.go.
 //
 // keys (P3b S4): "off" does nothing. "shadow" resolves the key segment of each
 // /r/ /k/ /h/ request against the share-link store and compares the kernel's
@@ -56,7 +88,8 @@
 //     Host allowlist, websocket Origin, /local rules, key-guess lockout.
 //     A refused request never reaches static serving or the upstream.
 //  1. GET /v1/stage-ui/stats is answered by the listener itself (see below).
-//     It is never proxied and counts nothing.
+//     It is never proxied and counts nothing. Only a loopback caller that did
+//     not come through a tunnel or proxy gets the counters; anyone else 404.
 //  2. GET /v1/stage-ui/supervisor is answered by the listener itself, reporting
 //     the upstream supervisor's state (enabled=false when none is configured).
 //     Also never proxied; see stage_ui_supervisor.go.
@@ -65,6 +98,8 @@
 //     served from disk. The files live on disk, not in the binary, so a UI edit
 //     needs no kernel release.
 //  4. A cleaned path that matches an owned prefix (stage_ui.owned_prefixes) is
+//     served by the listener's own Stage mux when a kernel route there matches
+//     it (serve_stage_ui_kernel_routes.go); otherwise it is
 //     refused with 502 Bad Gateway instead of being proxied: a route group the
 //     kernel claims to own must never quietly fall through to the Python Stage,
 //     because that is what hides a migration gap. The match is on the cleaned
@@ -75,6 +110,10 @@
 //     reverse-proxied to the upstream. Falling through on a miss means the
 //     static layer can only ever replace a response with a byte-for-byte file,
 //     never turn a Stage 404/200 into a different status.
+//     Under stage_ui.upstream: none there is no upstream and no proxy is ever
+//     built: such a path answers the Stage's plain 404 and counts under
+//     no_upstream, never upstream. An empty upstream is NOT none: it still
+//     means DefaultStageUIUpstream (the Python Stage).
 //
 // Counters (P4-0b). The listener counts what it proxies by route group and what
 // it refused as owned fallthrough by route group, and serves the totals as JSON
@@ -83,7 +122,9 @@
 //	{"upstream": {"/v1/rooms": 4}, "owned_fallthrough": {"/v1/mods": 2}}
 //
 // The group key is the first two segments of the cleaned path (/v1/rooms), the
-// single segment when there is only one (/health), and / for the root. Both
+// single segment when there is only one (/health), and / for the root. A
+// keyed path counts under its first segment only (/r/…, /k/…, /h/…, /pair/…),
+// so no key or pairing code is ever a counter key. Both
 // maps are empty until the listener sees traffic. A non-zero
 // owned_fallthrough is the loud signal the migration wants: traffic is asking
 // for a route the kernel owns but does not serve.
@@ -124,6 +165,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -140,13 +182,54 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Defaults for the Stage UI listener. The address default is empty on purpose:
 // the listener is opt-in.
 const (
 	DefaultStageUIUpstream = "http://127.0.0.1:7872"
+
+	// StageUIUpstreamNone is the stage_ui.upstream value that means "this
+	// listener has no upstream at all". An EMPTY upstream does not mean that:
+	// it defaults to DefaultStageUIUpstream, the Python Stage. Under none the
+	// reverse proxy and the key probe are never built, so nothing can dial an
+	// upstream, and every path the listener does not serve itself (static,
+	// stats, supervisor status, the OAuth metadata, status and token paths,
+	// kernel routes under an owned prefix) answers the Stage's plain 404.
+	// /oauth/authorize is withheld too: it POSTs the consent notice to
+	// oauth.stage_notify_url, which defaults to the Python Stage. An owned
+	// prefix with no
+	// kernel route still answers 502, the loud migration-gap signal, and
+	// counts as owned_fallthrough. "none" was never a valid upstream (it has
+	// no scheme or host, so it was refused), so reserving it changes no
+	// config that worked before.
+	StageUIUpstreamNone = "none"
 )
+
+// resolveStageUIUpstream maps the configured upstream to its target. none
+// reports the explicit no-upstream mode (target is nil). Empty keeps its
+// historical meaning, DefaultStageUIUpstream.
+func resolveStageUIUpstream(raw string) (target *url.URL, none bool, err error) {
+	if isStageUIUpstreamNone(raw) {
+		return nil, true, nil
+	}
+	upstream := raw
+	if upstream == "" {
+		upstream = DefaultStageUIUpstream
+	}
+	target, err = url.Parse(upstream)
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		return nil, false, fmt.Errorf("stage_ui.upstream %q: want scheme://host:port or %q", upstream, StageUIUpstreamNone)
+	}
+	return target, false, nil
+}
+
+// isStageUIUpstreamNone reports whether raw is the explicit no-upstream mode.
+func isStageUIUpstreamNone(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), StageUIUpstreamNone)
+}
 
 // DefaultStageUIStaticPrefixes are the URL prefixes served from static_dir
 // when none are configured. See the file header for why only this one.
@@ -163,6 +246,22 @@ type StageUIConfig struct {
 	Keys           string   // key resolution mode: off (default) | shadow | enforce (S5)
 	LocalAuth      string   // /local grant mode: off (default) | enforce
 	LocalActor     string   // the actor a /local grant must name under enforce (empty refuses all)
+	ConnectorAuth  string   // connector door checks: off (default) | shadow | enforce (serve_stage_ui_connector.go)
+	ConnectorActor string   // the principal the /mcp-connector/<key> door admits; empty = claude-web at the edge check, nothing on the native door
+
+	// NativeDoors turns on the kernel's own Stage connector doors
+	// (serve_stage_ui_native_doors.go). Honoured only with Upstream: none; on a
+	// listener that proxies to the Python Stage it is ignored (and logged).
+	NativeDoors bool
+
+	// AppLanding enables the public root and owner-only IRC preflight on this
+	// native, no-upstream listener. Does not enable the relay or grant access.
+	AppLanding   bool
+	IRCBrowser   bool // temporary owner-only browser admission; off unless explicitly enabled
+	appFrontDoor http.Handler
+
+	// App is the page the kernel serves as an MCP App (mcp_stage_app.go).
+	App StageUIAppConfig
 
 	// Supervise, when enabled, makes the kernel start and keep the Python
 	// Stage upstream alive (stage_ui_supervisor.go). An absent block leaves the
@@ -180,6 +279,84 @@ type StageUIConfig struct {
 	// grants supplies the identity-grant registry for LocalAuth=enforce. Set
 	// by startStageUI; nil means no grant can verify (the guard fails closed).
 	grants func() *IdentityGrantRegistry
+
+	// oauthPublic supplies the handler for the four public OAuth AS paths
+	// (serve_oauth_public.go). Set by startStageUI; nil (or a nil handler,
+	// when oauth.enabled is off) means those paths are proxied like any other.
+	oauthPublic func() http.Handler
+	// oauthNativeConsent reports oauth.native_consent (Server.nativeConsentOn).
+	// With it on, /oauth/authorize dials nothing, so a listener with no
+	// upstream may serve it. Set by startStageUI; nil means off.
+	oauthNativeConsent func() bool
+	// approvalPublic supplies the owner's public approval page
+	// (serve_approval_public.go); nil, or a nil handler when approval.native
+	// is off, means those paths are not served by the kernel. Set by
+	// startStageUI and the stage_ui_listeners start path.
+	approvalPublic func() http.Handler
+
+	// oauth and oauthResource supply the OAuth store and the resource (token
+	// audience) for ConnectorAuth's /mcp check. Set by startStageUI; nil
+	// leaves the /mcp door undecided (the key door needs only shareLinks).
+	oauth         func() *OAuthStore
+	oauthResource func() string
+	oauthGemini   func() OAuthGeminiConfig
+
+	// kernelRoutes is the listener's own Stage mux: an owned path that a
+	// pattern there matches is served by the kernel instead of answering 502
+	// (serve_stage_ui_kernel_routes.go). Set by startStageUI; nil in
+	// handler-only tests, where every owned path answers 502 as before.
+	kernelRoutes *http.ServeMux
+
+	// nativeMCP supplies the kernel MCP server the native doors hand a
+	// resolved caller to. Set by startStageUI when NativeDoors is honoured.
+	nativeMCP func() *MCPServer
+
+	// connectorActorRefused is set by the stage_ui_listeners builder when the
+	// entry's connector_actor names the owner (stageConnectorActorIsOwner):
+	// the builder clears ConnectorActor, and the edge check and the native
+	// key door then admit no key at all, whatever the upstream.
+	connectorActorRefused bool
+
+	// mcpEvents supplies the MCP Events service the OAuth door answers
+	// events/* with (stage_mcp_events.go). Set with nativeMCP; nil serves no
+	// events.
+	mcpEvents func() *stageMCPEvents
+
+	// ownedSet, when set, is the reloadable owned-prefix list the handler
+	// reads per request. Set by startStageUI; nil means the handler builds a
+	// fixed set from OwnedPrefixes.
+	ownedSet *stageUIOwnedSet
+
+	// upstreamCounter counts the listener's requests toward the Python Stage
+	// (proxy and key probe; serve_stage_ui_upstream_counter.go). Set by
+	// startStageUI to the Server's one counter; nil means the handler builds
+	// its own, so the stats body always carries one.
+	upstreamCounter *stageUpstreamCounter
+
+	// lockouts, when set, is the key-guess lockout table the guard shares
+	// with the other listeners (serve_stage_ui_listeners.go). Set by
+	// startStageUI to the Server's table; nil gives the guard its own.
+	lockouts *stageGuardLockouts
+
+	// kernelUpstream, when set, supplies the kernel-wide G3-P reading added
+	// to the stats body (nil result = omitted). Set by startStageUI.
+	kernelUpstream func() *stageUpstreamKernelStats
+	// supervisorStatusSelfOnly answers GET /v1/stage-ui/supervisor only to
+	// an unforwarded loopback caller, like stats (set on stage_ui_listeners
+	// entries: the supervisor's state is the Python process's, not theirs to
+	// publish on a second hostname).
+	supervisorStatusSelfOnly bool
+}
+
+// StageUIAppConfig is the resolved stage_ui.app block. The zero value (no
+// block) serves nothing.
+type StageUIAppConfig struct {
+	Present bool     // an app block appeared in kernel.yaml (even a broken one)
+	Path    string   // absolute path of the HTML file
+	SHA256  string   // its full sha256, hex
+	Clients []string // client_ids of the OAuth clients that may read it
+	Aliases []string // sha256 of earlier pages, whose URIs answer with this one
+	Err     error    // the block could not be decoded
 }
 
 // StageUISupervisorConfig is the resolved stage_ui.supervise block: the command
@@ -213,7 +390,44 @@ type stageUISection struct {
 	Keys           string                    `yaml:"keys"`
 	LocalAuth      string                    `yaml:"local_auth"`
 	LocalActor     string                    `yaml:"local_actor"`
+	ConnectorAuth  string                    `yaml:"connector_auth"`
+	ConnectorActor string                    `yaml:"connector_actor"`
+	NativeDoors    bool                      `yaml:"native_doors"`
+	AppLanding     *bool                     `yaml:"app_landing"`
+	IRCBrowser     *bool                     `yaml:"irc_browser"`
+	App            *stageUIAppSection        `yaml:"app"`
 	Supervise      *stageUISupervisorSection `yaml:"supervise"`
+}
+
+// stageUIAppSection is the `stage_ui.app:` sub-block. A pointer for the same
+// reason as stageUISupervisorSection.
+type stageUIAppSection struct {
+	Path    string   `yaml:"path"`
+	SHA256  string   `yaml:"sha256"`
+	Clients []string `yaml:"clients"`
+	Aliases []string `yaml:"aliases"`
+	err     error
+}
+
+// UnmarshalYAML keeps a decode error for registerStageApp to log instead of
+// returning it: LoadConfig drops the whole kernel.yaml on any decode error, and
+// a page is not worth that.
+func (a *stageUIAppSection) UnmarshalYAML(n *yaml.Node) error {
+	type plain stageUIAppSection
+	if a.err = n.Decode((*plain)(a)); a.err != nil {
+		return nil
+	}
+	// A misspelled key would otherwise be dropped in silence.
+	var keys map[string]yaml.Node
+	if a.err = n.Decode(&keys); a.err != nil {
+		return nil
+	}
+	for k := range keys {
+		if k != "path" && k != "sha256" && k != "clients" && k != "aliases" {
+			a.err = fmt.Errorf("unknown key %q (want path, sha256, clients, aliases)", k)
+		}
+	}
+	return nil
 }
 
 // stageUISupervisorSection is the `stage_ui.supervise:` sub-block. It is a
@@ -254,11 +468,30 @@ func applyStageUISection(cfg *Config, s *stageUISection) {
 	if s.LocalActor != "" {
 		cfg.StageUI.LocalActor = s.LocalActor
 	}
+	if s.ConnectorAuth != "" {
+		cfg.StageUI.ConnectorAuth = s.ConnectorAuth
+	}
+	if s.IRCBrowser != nil {
+		cfg.StageUI.IRCBrowser = *s.IRCBrowser
+	}
+	if s.AppLanding != nil {
+		cfg.StageUI.AppLanding = *s.AppLanding
+	}
+	if s.NativeDoors {
+		cfg.StageUI.NativeDoors = true
+	}
+	if s.ConnectorActor != "" {
+		cfg.StageUI.ConnectorActor = s.ConnectorActor
+	}
 	if len(s.StaticPrefixes) > 0 {
 		cfg.StageUI.StaticPrefixes = s.StaticPrefixes
 	}
 	if len(s.OwnedPrefixes) > 0 {
 		cfg.StageUI.OwnedPrefixes = s.OwnedPrefixes
+	}
+	if a := s.App; a != nil {
+		// Replaced whole, never merged: path and sha256 belong together.
+		cfg.StageUI.App = StageUIAppConfig{Present: true, Path: a.Path, SHA256: a.SHA256, Clients: a.Clients, Aliases: a.Aliases, Err: a.err}
 	}
 	if sp := s.Supervise; sp != nil {
 		// Overlay rather than replace: a sub-block that names only some fields
@@ -299,6 +532,26 @@ func validateStageUIOwnedPrefixes(prefixes []string) error {
 		if !strings.HasPrefix(p, "/") {
 			return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: must start with /", i, p)
 		}
+		if strings.ContainsAny(p, "{}") {
+			return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: write a wildcard segment as *, not {name}", i, p)
+		}
+		if p == "/" {
+			continue
+		}
+		for j, seg := range strings.Split(strings.TrimSuffix(strings.TrimPrefix(p, "/"), "/"), "/") {
+			// A cleaned request path never holds an empty, "." or ".."
+			// segment, so such an entry would own nothing and let the group
+			// it names proxy again.
+			if seg == "" || seg == "." || seg == ".." {
+				return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: empty, . or .. segment (write the cleaned path)", i, p)
+			}
+			if strings.Contains(seg, "*") && seg != "*" {
+				return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: * must be a whole segment", i, p)
+			}
+			if seg == "*" && j == 0 {
+				return fmt.Errorf("stage_ui.owned_prefixes[%d] %q: the first segment must be literal", i, p)
+			}
+		}
 	}
 	return nil
 }
@@ -308,12 +561,37 @@ func validateStageUIOwnedPrefixes(prefixes []string) error {
 // "/v1/rooms/a", but not "/v1/roomsx", which is a different route group. A
 // trailing slash on the entry is not significant ("/v1/rooms/" is the same
 // entry); "/" owns everything.
+//
+// A "*" segment in the entry stands for exactly one non-empty path segment,
+// so one route under a keyed prefix can be owned without the rest:
+// "/r/*/board.json" owns "/r/<key>/board.json" and leaves "/r/<key>/" and
+// every other room page with the Python Stage. A literal entry segment never
+// matches a "*" in p (route prefixes use "*" for a pattern wildcard, see
+// stageUIPatternPrefix), so "/r/abc" does not own the route "/r/{key}".
 func ownedPrefixMatch(p, prefix string) bool {
 	pre := strings.TrimRight(prefix, "/")
 	if pre == "" {
 		return true
 	}
-	return p == pre || strings.HasPrefix(p, pre+"/")
+	if !strings.Contains(pre, "*") {
+		return p == pre || strings.HasPrefix(p, pre+"/")
+	}
+	ps := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	es := strings.Split(strings.TrimPrefix(pre, "/"), "/")
+	if len(ps) < len(es) {
+		return false
+	}
+	for i, e := range es {
+		switch {
+		case e == "*":
+			if ps[i] == "" {
+				return false
+			}
+		case e != ps[i]:
+			return false
+		}
+	}
+	return true
 }
 
 // validateStageUIAddr requires a loopback host:port (see the file header).
@@ -364,19 +642,28 @@ func newStageUIHandler(c StageUIConfig) (http.Handler, error) {
 
 // newStageUIHandlerG is newStageUIHandler that also returns the guard (tests).
 func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
-	upstream := c.Upstream
-	if upstream == "" {
-		upstream = DefaultStageUIUpstream
-	}
-	target, err := url.Parse(upstream)
-	if err != nil || target.Scheme == "" || target.Host == "" {
-		return nil, nil, fmt.Errorf("stage_ui.upstream %q: want scheme://host:port", upstream)
+	target, noUpstream, err := resolveStageUIUpstream(c.Upstream)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := validateStageUIOwnedPrefixes(c.OwnedPrefixes); err != nil {
 		return nil, nil, err
 	}
 	guard := newStageGuard(c.PublicHost)
-	guard.keyKnown = probeKeyKnown(target)
+	guard.useLockouts(c.lockouts)
+	upstreamCounter := c.upstreamCounter
+	if upstreamCounter == nil {
+		upstreamCounter = newStageUpstreamCounter(c.Upstream)
+	}
+	if noUpstream {
+		// No upstream: the probe is never built. keyKnown is only consulted
+		// on a proxied response (afterResponse), which cannot happen here;
+		// the stub answers like "upstream trouble" (known, no lockout) and
+		// dials nothing, so key_probe stays 0.
+		guard.keyKnown = func(context.Context, string) bool { return true }
+	} else {
+		guard.keyKnown = probeKeyKnown(target, upstreamCounter)
+	}
 	mode, ok := normalizeStageUIKeysMode(c.Keys)
 	if !ok {
 		slog.Warn("stage-ui: unknown keys mode, running as off", "keys", c.Keys)
@@ -405,40 +692,104 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			slog.Warn("stage-ui: local_auth=enforce without a grant registry; every /local request will be refused")
 		}
 	}
+	connMode, connOK := normalizeStageUIConnectorAuthMode(c.ConnectorAuth)
+	if !connOK {
+		slog.Warn("stage-ui: unknown connector_auth mode, running as off", "connector_auth", c.ConnectorAuth)
+	}
+	if connMode != StageUIConnectorAuthOff {
+		links := c.shareLinks
+		if links == nil {
+			links = func() *ShareLinkStore { return nil }
+		}
+		// No default actor where the native door has none either: a listener
+		// with no upstream, or an entry whose connector_actor was refused.
+		// A listener that proxies to the Python Stage keeps the Stage's own
+		// claude-web default (DefaultStageConnectorActor).
+		noDefault := noUpstream || c.connectorActorRefused
+		guard.connector = newConnectorAuth(connMode, c.ConnectorActor, noDefault, links, c.oauth, c.oauthResource)
+		if guard.connector.closed {
+			if stageConnectorActorIsOwner(c.ConnectorActor) {
+				slog.Error("stage-ui: the edge check refuses every key: stage_ui.connector_actor names the owner, and a share key never acts as the owner",
+					"addr", c.Addr)
+			} else {
+				slog.Warn("stage-ui: the edge check refuses every key: stage_ui.connector_actor is not set to an actor id", "addr", c.Addr)
+			}
+		}
+	}
 	prefixes := c.StaticPrefixes
 	if len(prefixes) == 0 {
 		prefixes = DefaultStageUIStaticPrefixes
 	}
-	owned := c.OwnedPrefixes
+	ownedSet := c.ownedSet
+	if ownedSet == nil {
+		ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
+	}
+	kernelRoutes := c.kernelRoutes
 	tally := newStageUITally()
-
-	proxy := &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(target)
-			// SetURL rewrites Host to the upstream's; the guard decides on the
-			// client's Host, so put it back.
-			r.Out.Host = r.In.Host
-			// The guard listing is merged in ModifyResponse, which needs the
-			// plain JSON body: drop the client's Accept-Encoding so the Stage
-			// answers uncompressed (a gzip body would skip the merge).
-			if r.In.Method == http.MethodGet && r.In.URL.Path == guardListPath {
-				r.Out.Header.Del("Accept-Encoding")
-			}
-		},
-		ModifyResponse: guard.afterResponse,
-		FlushInterval:  -1, // stream (SSE, long polls) without buffering
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			slog.Warn("stage-ui: upstream error", "upstream", upstream, "err", err)
-			if r.Method == http.MethodGet && r.URL.Path == guardListPath {
-				// Answer from the kernel's own lockouts.
-				writeJSONResp(w, http.StatusOK, json.RawMessage(guard.mergeGuardList(nil)))
-				return
-			}
-			http.Error(w, "stage upstream unavailable", http.StatusBadGateway)
-		},
+	// The native connector doors exist only on a listener with no upstream.
+	var native *stageNativeDoors
+	if c.NativeDoors {
+		if noUpstream && c.nativeMCP != nil {
+			native = newStageNativeDoors(c, tally)
+		} else if !noUpstream {
+			slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
+		} else {
+			// native_doors + upstream: none with no MCP server wired in: the
+			// listener would come up with NO doors and say nothing. Every
+			// start path sets nativeMCP (prepareStageNativeDoors); reaching
+			// here means one did not.
+			slog.Error("stage-ui: native_doors set with upstream: none but no MCP server is wired; this listener serves NO native doors",
+				"addr", c.Addr, "public_host", c.PublicHost)
+		}
+	}
+	var oauthPublic http.Handler
+	if c.oauthPublic != nil {
+		oauthPublic = c.oauthPublic()
+	}
+	var approvalPublic http.Handler
+	if c.approvalPublic != nil {
+		approvalPublic = c.approvalPublic()
 	}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Under upstream: none the proxy is never constructed: there is no target,
+	// no transport and no connection pool, so no request can dial anything.
+	var proxy *httputil.ReverseProxy
+	if !noUpstream {
+		upstream := c.Upstream
+		if upstream == "" {
+			upstream = DefaultStageUIUpstream
+		}
+		proxy = &httputil.ReverseProxy{
+			Rewrite: func(r *httputil.ProxyRequest) {
+				r.SetURL(target)
+				// SetURL rewrites Host to the upstream's; the guard decides on the
+				// client's Host, so put it back.
+				r.Out.Host = r.In.Host
+				// The guard listing is merged in ModifyResponse, which needs the
+				// plain JSON body: drop the client's Accept-Encoding so the Stage
+				// answers uncompressed (a gzip body would skip the merge).
+				if r.In.Method == http.MethodGet && r.In.URL.Path == guardListPath {
+					r.Out.Header.Del("Accept-Encoding")
+				}
+			},
+			ModifyResponse: guard.afterResponse,
+			FlushInterval:  -1, // stream (SSE, long polls) without buffering
+			// Every forwarded request and websocket upgrade counts toward the
+			// G3-P upstream counter, before it is sent (a refused dial counts).
+			Transport: upstreamCounter.transport(stageUpstreamProxy, nil),
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				slog.Warn("stage-ui: upstream error", "upstream", upstream, "err", err)
+				if r.Method == http.MethodGet && r.URL.Path == guardListPath {
+					// Answer from the kernel's own lockouts.
+					writeJSONResp(w, http.StatusOK, json.RawMessage(guard.mergeGuardList(nil)))
+					return
+				}
+				http.Error(w, "stage upstream unavailable", http.StatusBadGateway)
+			},
+		}
+	}
+
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ok bool
 		if r, ok = guard.handle(w, r); !ok {
 			return
@@ -458,12 +809,90 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 				}
 			}
 		}
+		if guard.connector != nil {
+			if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info != nil {
+				if v, decided := guard.connector.verdict(r, info); decided {
+					if !v.known && guard.connector.mode == StageUIConnectorAuthEnforce {
+						guard.connector.writeRefusal(w, r, v)
+						return
+					}
+					info.conn = &v
+				}
+			}
+		}
+		// The app front door is an exact, per-listener opt-in. It handles no
+		// other path, never consumes a legacy upstream root, and never dials.
+		if noUpstream && c.NativeDoors && c.AppLanding && c.appFrontDoor != nil &&
+			isStageAppPath(r.URL.EscapedPath(), c.IRCBrowser) {
+			tally.noteKernel(r.URL.Path)
+			c.appFrontDoor.ServeHTTP(w, r)
+			return
+		}
+		// The public OAuth AS paths (K5): answered by the kernel, after the
+		// guard (host/lockout) and before static and the proxy. Exact
+		// allowlist on the raw path; see serve_oauth_public.go. Never the
+		// prefix helper, never /v1/oauth/*.
+		if oauthPublic != nil && isOAuthListenerPath(r.URL.Path) {
+			if noUpstream && r.URL.Path == oauthAuthorizePath &&
+				(c.oauthNativeConsent == nil || !c.oauthNativeConsent()) {
+				// /oauth/authorize is the one OAuth path that dials: it
+				// POSTs the consent notice to oauth.stage_notify_url, whose
+				// default is the Python Stage (serve_oauth.go). A listener
+				// with no upstream must not reach Python by any route, so it
+				// does not serve authorize unless native consent is on, in
+				// which case the notice is delivered in process and nothing
+				// is dialled. Metadata, status and token stay served.
+				tally.noteNoUpstream(path.Clean(r.URL.Path))
+				writeStageKeyRefusal(w, false)
+				return
+			}
+			oauthPublic.ServeHTTP(w, r)
+			return
+		}
+		// The OAuth paths the kernel serves only where it serves the OAuth
+		// door natively: the stage-hosted CIMD client documents and the
+		// paired screen's consent page (serve_stage_ui_oauth_door.go). A
+		// listener that proxies to Python leaves them to Python unless the
+		// operator owns them (owned_prefixes).
+		if oauthPublic != nil && isOAuthNativeListenerPath(r.URL.Path) &&
+			(noUpstream || hasAnyOwnedPrefix(path.Clean(r.URL.Path), ownedSet.load())) {
+			tally.noteKernel(path.Clean(r.URL.Path))
+			oauthPublic.ServeHTTP(w, r)
+			return
+		}
+		// The owner's approval page (serve_approval_public.go): only where the
+		// kernel serves the doors natively (native_doors, upstream: none) or
+		// the operator owns the path. Exact allowlist on the raw path.
+		if approvalPublic != nil && isApprovalPublicPath(r.URL.Path) &&
+			((noUpstream && c.NativeDoors) || hasAnyOwnedPrefix(path.Clean(r.URL.Path), ownedSet.load())) {
+			tally.noteKernel(path.Clean(r.URL.Path))
+			approvalPublic.ServeHTTP(w, r)
+			return
+		}
 		clean := path.Clean(r.URL.Path)
+		if native != nil && native.serve(w, r, clean) {
+			return
+		}
 		if clean == stageUIStatsPath {
-			serveStageUIStats(w, r, tally)
+			// Operators only: a loopback caller that did not come through the
+			// tunnel (the guard's "self") and carries no proxy or tunnel
+			// header at all (uiForwardingHeaders: tailscale serve/funnel dials
+			// from loopback too, without Cf-Connecting-Ip). Anyone else gets
+			// the Stage's own plain 404, the same answer an unknown path gives.
+			if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info == nil || !info.self || stageUIForwarded(r) {
+				writeStageKeyRefusal(w, false)
+				return
+			}
+			serveStageUIStats(w, r, tally, upstreamCounter, c.kernelUpstream)
 			return
 		}
 		if clean == stageUISupervisorPath {
+			if c.supervisorStatusSelfOnly {
+				if info, _ := r.Context().Value(stageReqKey{}).(*stageReqInfo); info == nil || !info.self || stageUIForwarded(r) {
+					writeStageKeyRefusal(w, false)
+					return
+				}
+			}
 			serveStageUISupervisorStatus(w, r, stageUIInjectedSupervisor(c))
 			return
 		}
@@ -472,17 +901,42 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 			serveStageUIStatic(w, r, c.StaticDir) {
 			return
 		}
-		if hasAnyOwnedPrefix(clean, owned) {
+		ownedNow := ownedSet.load()
+		if hasAnyOwnedPrefix(clean, ownedNow) {
+			if serveStageUIKernelRoute(kernelRoutes, w, r, clean, ownedNow) {
+				tally.noteKernel(clean)
+				return
+			}
 			tally.noteOwned(clean)
 			// Path and method only: no query, headers, cookies or body.
 			slog.Warn("stage-ui: owned-fallthrough", "path", stageGuardLogPath(clean), "method", r.Method)
 			http.Error(w, "stage-ui: route is owned by the kernel but not served here", http.StatusBadGateway)
 			return
 		}
+		if proxy == nil {
+			// upstream: none. Not served here means not found; nothing is
+			// proxied, so the upstream tally never moves.
+			tally.noteNoUpstream(clean)
+			writeStageKeyRefusal(w, false)
+			return
+		}
 		tally.noteUpstream(clean)
 		proxy.ServeHTTP(w, r)
-	}), guard, nil
+	})
+	return &stageUIHandler{serve: serve, proxy: proxy, target: target, tally: tally}, guard, nil
 }
+
+// stageUIHandler is the listener's handler. The fields beyond serve are kept
+// so tests can see what was built: under upstream: none, proxy and target are
+// nil (no proxy was ever constructed, so nothing can dial an upstream).
+type stageUIHandler struct {
+	serve  http.HandlerFunc
+	proxy  *httputil.ReverseProxy // nil under upstream: none
+	target *url.URL               // nil under upstream: none
+	tally  *stageUITally
+}
+
+func (h *stageUIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.serve(w, r) }
 
 // hasAnyOwnedPrefix reports whether the cleaned path is the owned prefix itself
 // or a path under it. See ownedPrefixMatch for the boundary rule.
@@ -502,6 +956,14 @@ const stageUIStatsPath = "/v1/stage-ui/stats"
 type stageUIRouteStats struct {
 	Upstream         map[string]int64 `json:"upstream"`
 	OwnedFallthrough map[string]int64 `json:"owned_fallthrough"`
+	Kernel           map[string]int64 `json:"kernel"`
+	// StageUpstream is the G3-P counter: every request the kernel sent toward
+	// the Python Stage, by caller (serve_stage_ui_upstream_counter.go).
+	StageUpstream *stageUpstreamStats `json:"stage_upstream,omitempty"`
+	// NoUpstream counts the 404s a listener under upstream: none answered
+	// for paths it does not serve. omitempty: a listener with an upstream
+	// never notes one, so its stats body is unchanged.
+	NoUpstream map[string]int64 `json:"no_upstream,omitempty"`
 }
 
 // stageUITally counts the listener's traffic by route group: what was proxied
@@ -511,17 +973,25 @@ type stageUITally struct {
 	mu               sync.Mutex
 	upstream         map[string]int64
 	ownedFallthrough map[string]int64
+	kernel           map[string]int64
+	noUpstream       map[string]int64
 }
 
 func newStageUITally() *stageUITally {
 	return &stageUITally{
 		upstream:         map[string]int64{},
 		ownedFallthrough: map[string]int64{},
+		kernel:           map[string]int64{},
+		noUpstream:       map[string]int64{},
 	}
 }
 
 func (t *stageUITally) noteUpstream(clean string) { t.note(t.upstream, clean) }
 func (t *stageUITally) noteOwned(clean string)    { t.note(t.ownedFallthrough, clean) }
+func (t *stageUITally) noteKernel(clean string)   { t.note(t.kernel, clean) }
+func (t *stageUITally) noteNoUpstream(clean string) {
+	t.note(t.noUpstream, clean)
+}
 
 func (t *stageUITally) note(m map[string]int64, clean string) {
 	k := stageUIRouteGroup(clean)
@@ -537,6 +1007,7 @@ func (t *stageUITally) snapshot() stageUIRouteStats {
 	s := stageUIRouteStats{
 		Upstream:         make(map[string]int64, len(t.upstream)),
 		OwnedFallthrough: make(map[string]int64, len(t.ownedFallthrough)),
+		Kernel:           make(map[string]int64, len(t.kernel)),
 	}
 	for k, v := range t.upstream {
 		s.Upstream[k] = v
@@ -544,11 +1015,22 @@ func (t *stageUITally) snapshot() stageUIRouteStats {
 	for k, v := range t.ownedFallthrough {
 		s.OwnedFallthrough[k] = v
 	}
+	for k, v := range t.kernel {
+		s.Kernel[k] = v
+	}
+	if len(t.noUpstream) > 0 {
+		s.NoUpstream = make(map[string]int64, len(t.noUpstream))
+		for k, v := range t.noUpstream {
+			s.NoUpstream[k] = v
+		}
+	}
 	return s
 }
 
 // stageUIRouteGroup is the counter key of a cleaned path: its first two
 // segments (/v1/rooms), its single segment (/health), or / for the root.
+// A keyed path (/r/ /k/ /h/ /pair/) keeps only its first segment and "…":
+// the key or code never becomes a counter key.
 func stageUIRouteGroup(clean string) string {
 	rest := strings.Trim(strings.TrimPrefix(clean, "/"), "/")
 	if rest == "" {
@@ -558,18 +1040,47 @@ func stageUIRouteGroup(clean string) string {
 	if len(segs) < 2 {
 		return "/" + segs[0]
 	}
+	if g, ok := stageConnectorRouteGroup(segs[0], segs[1]); ok {
+		return g
+	}
+	if stageUIKeyedGroup[segs[0]] {
+		// The second segment of a keyed path is a room, member or home key
+		// (or a pairing code): a bearer secret. A counter key is shown by
+		// /v1/stage-ui/stats, so it must never carry one.
+		return "/" + segs[0] + "/…"
+	}
 	return "/" + segs[0] + "/" + segs[1]
 }
 
+// stageUIForwarded reports whether r carries any header a reverse proxy or
+// tunnel adds (uiForwardingHeaders, serve_ui_artifacts.go).
+func stageUIForwarded(r *http.Request) bool {
+	for _, h := range uiForwardingHeaders {
+		if len(r.Header.Values(h)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// stageUIKeyedGroup lists the first path segments whose second segment is a
+// key or code (see keyedClass). stageUIRouteGroup redacts that segment.
+var stageUIKeyedGroup = map[string]bool{"r": true, "k": true, "h": true, "pair": true}
+
 // serveStageUIStats answers GET /v1/stage-ui/stats from the counters. It runs
 // behind the guard like every other request, and touches no counter itself.
-func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally) {
+func serveStageUIStats(w http.ResponseWriter, r *http.Request, t *stageUITally, up *stageUpstreamCounter, kernel func() *stageUpstreamKernelStats) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "stage-ui: stats is GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSONResp(w, http.StatusOK, t.snapshot())
+	s := t.snapshot()
+	s.StageUpstream = up.snapshot()
+	if s.StageUpstream != nil && kernel != nil {
+		s.StageUpstream.Kernel = kernel()
+	}
+	writeJSONResp(w, http.StatusOK, s)
 }
 
 // stageUIInjectedSupervisor returns the supervisor startStageUI wired into the
@@ -633,8 +1144,21 @@ func serveStageUIStatic(w http.ResponseWriter, r *http.Request, dir string) bool
 // stays off. A bad config or a bind failure is logged, never fatal: the kernel
 // must come up either way.
 func (s *Server) startStageUI() {
+	s.startStageUIPrimary()
+	s.startStageUIListeners()
+}
+
+// startStageUIPrimary is startStageUI for the primary stage_ui block, exactly
+// as it ran before stage_ui_listeners existed.
+func (s *Server) startStageUIPrimary() {
 	c := s.cfg.StageUI
 	c.shareLinks = func() *ShareLinkStore { return s.shareLinks }
+	// The Server counter: the primary's proxy and key probe, and the
+	// Server-wide oauth_notify and supervisor health. With
+	// stage_ui_listeners entries the body also carries the kernel-wide sum.
+	c.upstreamCounter = s.stageUpstreamCounter()
+	c.kernelUpstream = s.stageUpstreamKernel
+	c.lockouts = s.stageGuardLockoutTable()
 
 	// The supervisor comes first: it is what keeps the upstream the listener
 	// proxies to alive, and it does not depend on the listener's addr.
@@ -661,6 +1185,18 @@ func (s *Server) startStageUI() {
 		return
 	}
 	c.grants = func() *IdentityGrantRegistry { return s.identityGrants }
+	c.oauthPublic = s.oauthPublicHandler
+	c.oauthNativeConsent = s.nativeConsentOn
+	c.appFrontDoor = s.stageAppHandler(c)
+	c.approvalPublic = s.approvalPublicHandler
+	c.oauth = func() *OAuthStore { return s.oauth }
+	c.oauthResource = func() string { return s.oauthSettings().Resource }
+	c.oauthGemini = func() OAuthGeminiConfig { return s.oauthSettings().PersonalGemini }
+	c.kernelRoutes = s.stageUIKernelRoutes()
+	c = s.prepareStageNativeDoors(c)
+	// newStageUIHandlerG validates OwnedPrefixes and refuses to start on a
+	// bad list, so the set is only used when the list is valid.
+	c.ownedSet = newStageUIOwnedSet(c.OwnedPrefixes)
 	h, g, err := newStageUIHandlerG(c)
 	if err != nil {
 		slog.Error("stage-ui: disabled", "err", err)
@@ -671,11 +1207,16 @@ func (s *Server) startStageUI() {
 		slog.Error("stage-ui: listen failed", "addr", c.Addr, "err", err)
 		return
 	}
+	// Only now, with the config validated and the port bound, is the shared
+	// MCP server given its stage backend (c.NativeDoors is still true only for
+	// an upstream: none listener, see above).
+	s.wireStageNativeDoors(c)
 	// No Read/WriteTimeout: WebSocket and SSE connections are long-lived.
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second}
 	s.stageUIMu.Lock()
 	s.stageUISrv = srv
 	s.stageUIGuard = g
+	s.stageUIOwned = c.ownedSet
 	s.stageUIAddr = ln.Addr().String()
 	s.stageUIMu.Unlock()
 	slog.Info("stage-ui: listening", "addr", ln.Addr().String(), "upstream", c.Upstream,
@@ -685,6 +1226,36 @@ func (s *Server) startStageUI() {
 			slog.Error("stage-ui: serve ended", "err", err)
 		}
 	}()
+}
+
+// prepareStageNativeDoors honours native_doors on a listener config, for the
+// primary block and every stage_ui_listeners entry alike: under upstream: none
+// it gives the doors the shared MCP server; with an upstream it turns the flag
+// off and says so. The one place both start paths share, so an added listener
+// cannot silently come up with no doors (review of #793 rebase).
+func (s *Server) prepareStageNativeDoors(c StageUIConfig) StageUIConfig {
+	if !c.NativeDoors {
+		return c
+	}
+	if isStageUIUpstreamNone(c.Upstream) {
+		c.nativeMCP = func() *MCPServer { return s.mcpServer }
+		c.mcpEvents = s.stageMCPEventsFor
+	} else {
+		slog.Error("stage-ui: native_doors ignored: the listener has an upstream; native doors need upstream: none")
+		c.NativeDoors = false
+	}
+	return c
+}
+
+// wireStageNativeDoors gives the shared MCP server its stage backend, once a
+// native_doors listener has validated and bound. It is the only caller of
+// wireStageNativeBackend (TestStageBackendHasNoProductionCaller pins it), and
+// both start paths (startStageUIPrimary, startStageUIListener) call it, with
+// exactly the primary's previous behaviour: wire after a successful bind.
+func (s *Server) wireStageNativeDoors(c StageUIConfig) {
+	if c.NativeDoors {
+		s.wireStageNativeBackend()
+	}
 }
 
 // stageUISupervisorRef returns the running supervisor for the listener's status
@@ -701,11 +1272,25 @@ func (s *Server) stageUISupervisorRef() *stageUISupervisor {
 // take it down. Close, not graceful Shutdown: hijacked WebSockets are not
 // tracked by Shutdown and would block it.
 func (s *Server) stopStageUI() {
+	s.stopStageUIPrimary()
+	s.stopStageUIListeners()
+	// A full stop drops the shared lockout table, so a restart starts with a
+	// fresh one, as it did when each guard held its own. Stopping one
+	// listener alone keeps it.
+	s.stageUIMu.Lock()
+	s.stageGuardLocks = nil
+	s.stageUIMu.Unlock()
+}
+
+// stopStageUIPrimary is stopStageUI for the primary stage_ui listener and its
+// supervisor only; stage_ui_listeners entries keep serving.
+func (s *Server) stopStageUIPrimary() {
 	s.stageUIMu.Lock()
 	srv := s.stageUISrv
 	sup := s.stageUISup
 	s.stageUISrv = nil
 	s.stageUIGuard = nil
+	s.stageUIOwned = nil
 	s.stageUISup = nil
 	s.stageUIMu.Unlock()
 	if srv != nil {

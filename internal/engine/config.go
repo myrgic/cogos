@@ -2,9 +2,12 @@
 package engine
 
 import (
+	"time"
+
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -34,6 +37,12 @@ const (
 	// hardcoded limit — agentic workflows push dispatch budgets past any
 	// fixed number.
 	DefaultDispatchTimeoutCapSeconds = 600
+	// DefaultMCPSessionTimeoutSeconds is how long an MCP streamable-HTTP
+	// session may sit with no client request before the kernel closes it,
+	// when kernel.yaml sets no mcp_session_timeout_seconds. Without a bound,
+	// every client that went away without a DELETE kept its session and read
+	// goroutine for the life of the kernel (myrgic/cogos#755).
+	DefaultMCPSessionTimeoutSeconds = 1800
 )
 
 // hasUsableCogConfig reports whether dir looks like a real workspace root for
@@ -61,6 +70,46 @@ type Config struct {
 	// Users opting in to non-loopback binds are expected to handle the
 	// network boundary themselves (trusted network, VPN, firewall).
 	BindAddr string
+
+	// AllowedHosts lists the extra DNS names the main HTTP listener answers
+	// to (allowed_hosts in kernel.yaml). IP literals and "localhost" are
+	// always answered, with any port; a request whose Host header is any
+	// other name gets 421 Misdirected Request before CORS, auth or any
+	// handler runs — the DNS-rebinding guard in serve_host_allow.go. List a
+	// name here when a real caller reaches the kernel by it: a container
+	// service name, a tailnet name, a reverse proxy that forwards the
+	// client's Host. Entries are bare names ("kernel.example.internal");
+	// a port or trailing dot is ignored, matching is case-insensitive.
+	AllowedHosts []string
+
+	// SeatGrantIDs lists the grant ids of the kernel's own front seat and
+	// its workers (seat_grant_ids in kernel.yaml, empty by default). A
+	// grant without kernel authority (neither write nor node-root:
+	// kernelAuthorityGrant in serve_pure_inference.go, so ["inference"] or
+	// inference mixed with other non-write scopes) whose id is listed here
+	// is not treated as pure inference on the model routes: it may resolve
+	// to a CLI agent or remote provider and keep its tools, exactly as such
+	// a grant could before the rule. Its routes are unchanged (an
+	// inference-only grant keeps the gate's model-route allowlist, a mixed
+	// one the routes its other scopes name plus what any live grant
+	// reaches; serve_grant_auth.go's requiredScopeForRequest). A listed id
+	// does nothing unless a live, unexpired, unrevoked grant with that id
+	// presents its own token; an id that names a write or node-root grant widens nothing.
+	// Ids are grant ids ("grant-..."), never tokens. When a listed grant is
+	// re-minted its id changes and the new id must be listed: the boot
+	// warning, the /health seat_grants counts and scripts/seat-canary.sh
+	// all show a listed id that no longer verifies.
+	SeatGrantIDs []string
+
+	// CORSOrigins lists browser origins ("http://localhost:7860",
+	// "https://dash.example.internal") that may read the kernel's content
+	// and credential routes cross-origin, with credentials (cors_origins in
+	// kernel.yaml). The kernel's own origin and the origin of Mod3URL are
+	// always trusted; any other origin, including another port on localhost,
+	// gets no Access-Control-Allow-Origin on content routes and "*" without
+	// credentials on metadata routes. A loopback entry also matches the
+	// other loopback spellings (localhost, 127.0.0.1, [::1]) on its port.
+	CORSOrigins []string
 
 	// ConsolidationInterval is how often the consolidation loop fires (seconds).
 	ConsolidationInterval int
@@ -254,6 +303,15 @@ type Config struct {
 	// Configurable via max_tool_output_bytes in kernel.yaml.
 	MaxToolOutputBytes int
 
+	// MCPSessionTimeoutSeconds closes an MCP streamable-HTTP session after
+	// this many seconds with no client request. 0 means use
+	// DefaultMCPSessionTimeoutSeconds (30 min); a negative value disables
+	// the timeout (the pre-#755 behaviour: idle sessions are never closed).
+	// A client whose session expired gets 404 on its next request and must
+	// re-initialize, as the MCP spec requires. Configurable via
+	// mcp_session_timeout_seconds in kernel.yaml.
+	MCPSessionTimeoutSeconds int
+
 	// CoreInference is the node's declared N-tier inference contract.
 	// Loaded from .cog/config/core-inference.yaml; falls back to
 	// inference.DefaultCoreInferenceConfig() if the file is absent.
@@ -271,12 +329,66 @@ type Config struct {
 	// StageUI configures the opt-in Stage UI listener (serve_stage_ui.go).
 	// Zero value (empty Addr) means no listener.
 	StageUI StageUIConfig
+
+	// StageUIListeners are the additional, simultaneous stage_ui listeners
+	// (`stage_ui_listeners:`, serve_stage_ui_listeners.go). Empty (the
+	// default) means only the primary StageUI listener, exactly as before.
+	StageUIListeners []StageUIListenerConfig
+	// UIRoots is the optional `ui.roots:` list of artifact directories
+	// (serve_ui_artifacts.go). Empty means the single root $WORKSPACE/ui.
+	UIRoots []UIRootConfig
+
+	// OAuth configures the OAuth Authorization Server surface (serve_oauth.go).
+	// Zero value (Enabled false) registers none of it.
+	OAuth OAuthConfig
+
+	// ApprovalNative turns on the owner's typed approval surface
+	// (`approval.native`, serve_approval_native.go). Default off; off, its
+	// routes do not exist.
+	ApprovalNative bool
+	// ApprovalRootDevices are the share-link ids of the owner's own paired
+	// screens (`approval.root_devices`, approval_device_trust.go): the roots
+	// a device's pairing chain must reach for it to answer approvals or OAuth
+	// consent as the owner. Empty: no device is trusted.
+	ApprovalRootDevices []string
+	// ApprovalWait is how long an approval waits for the owner's answer: the
+	// broker hold's TTL and the managed-session PermissionTimeout, together.
+	// kernel.yaml approval.wait (a duration such as "5m"); zero means
+	// approval.DefaultTTL. Clamped to [ApprovalWaitMin, ApprovalWaitMax].
+	ApprovalWait time.Duration
+	// ApprovalYOLONever (approval.yolo_never) adds fragments no standing
+	// grant answers for (serve_approval_autonomy.go).
+	ApprovalYOLONever []string
+}
+
+// UIRootConfig is one directory of workspace-hosted UI artifacts.
+type UIRootConfig struct {
+	// Path is the absolute directory (a relative path is resolved against the
+	// workspace root).
+	Path string
+	// Only limits this root to the named artifacts. Empty means every one.
+	Only []string
+	// LocalOnly pins every artifact in this root to local exposure, whatever
+	// its artifact.json says.
+	LocalOnly bool
+}
+
+// uiConfigSection is the optional `ui:` block of kernel.yaml.
+type uiConfigSection struct {
+	Roots []struct {
+		Path      string   `yaml:"path"`
+		Only      []string `yaml:"only"`
+		LocalOnly bool     `yaml:"local_only"`
+	} `yaml:"roots"`
 }
 
 // kernelConfigSection holds settings that can appear at the top level or inside v3:.
 type kernelConfigSection struct {
 	Port                        int      `yaml:"port"`
 	BindAddr                    string   `yaml:"bind_addr"`
+	AllowedHosts                []string `yaml:"allowed_hosts"`
+	SeatGrantIDs                []string `yaml:"seat_grant_ids"`
+	CORSOrigins                 []string `yaml:"cors_origins"`
 	ConsolidationInterval       int      `yaml:"consolidation_interval"`
 	HeartbeatInterval           int      `yaml:"heartbeat_interval"`
 	SalienceDaysWindow          int      `yaml:"salience_days_window"`
@@ -317,6 +429,10 @@ type kernelConfigSection struct {
 	// Floor: MinToolOutputBytes (4 KiB).
 	MaxToolOutputBytes int `yaml:"max_tool_output_bytes,omitempty"`
 
+	// MCPSessionTimeoutSeconds bounds idle MCP sessions. 0 means use
+	// DefaultMCPSessionTimeoutSeconds; negative disables the timeout.
+	MCPSessionTimeoutSeconds int `yaml:"mcp_session_timeout_seconds,omitempty"`
+
 	// Routing holds optional routing knobs from kernel.yaml. Currently only
 	// the per-provider model deny table.
 	Routing *routingConfig `yaml:"routing"`
@@ -327,6 +443,21 @@ type kernelConfigSection struct {
 
 	// StageUI is the optional `stage_ui:` block (serve_stage_ui.go).
 	StageUI *stageUISection `yaml:"stage_ui"`
+
+	// StageUIListeners is the optional `stage_ui_listeners:` list: more
+	// stage_ui listeners alongside the primary one (serve_stage_ui_listeners.go).
+	// Held as a raw node and decoded entry by entry, so a malformed entry is
+	// refused alone instead of making LoadConfig drop the whole file.
+	StageUIListeners yaml.Node `yaml:"stage_ui_listeners"`
+
+	// UI is the optional `ui:` block (serve_ui_artifacts.go).
+	UI *uiConfigSection `yaml:"ui"`
+
+	// OAuth is the optional `oauth:` block (serve_oauth.go).
+	OAuth *oauthConfigSection `yaml:"oauth"`
+
+	// Approval is the optional `approval:` block (serve_approval_native.go).
+	Approval *approvalConfigSection `yaml:"approval"`
 }
 
 // routingConfig holds the optional `routing:` section of kernel.yaml.
@@ -419,6 +550,15 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	if s.BindAddr != "" {
 		cfg.BindAddr = s.BindAddr
 	}
+	if len(s.AllowedHosts) > 0 {
+		cfg.AllowedHosts = s.AllowedHosts
+	}
+	if len(s.SeatGrantIDs) > 0 {
+		cfg.SeatGrantIDs = s.SeatGrantIDs
+	}
+	if len(s.CORSOrigins) > 0 {
+		cfg.CORSOrigins = s.CORSOrigins
+	}
 	if s.ConsolidationInterval != 0 {
 		cfg.ConsolidationInterval = s.ConsolidationInterval
 	}
@@ -510,14 +650,43 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 		cfg.Mod3URL = s.Mod3URL
 	}
 	applyStageUISection(cfg, s.StageUI)
+	applyStageUIListenersSection(cfg, s.StageUIListeners)
+	applyUISection(cfg, s.UI)
+	applyOAuthSection(cfg, s.OAuth)
+	applyApprovalSection(cfg, s.Approval)
 	if s.MaxToolOutputBytes != 0 {
 		cfg.MaxToolOutputBytes = s.MaxToolOutputBytes
+	}
+	if s.MCPSessionTimeoutSeconds != 0 {
+		cfg.MCPSessionTimeoutSeconds = s.MCPSessionTimeoutSeconds
 	}
 	if s.ManagedSessions != nil {
 		cfg.ManagedSessions = s.ManagedSessions
 	}
 	if s.Routing != nil && len(s.Routing.Deny) > 0 {
 		cfg.RoutingDeny = s.Routing.Deny
+	}
+}
+
+// applyUISection overlays a kernel.yaml ui block onto cfg. Roots with an empty
+// path are skipped; relative paths resolve against the workspace root.
+func applyUISection(cfg *Config, s *uiConfigSection) {
+	if s == nil || len(s.Roots) == 0 {
+		return
+	}
+	var roots []UIRootConfig
+	for _, r := range s.Roots {
+		if strings.TrimSpace(r.Path) == "" {
+			continue
+		}
+		p := r.Path
+		if !filepath.IsAbs(p) && !strings.HasPrefix(p, `\\`) {
+			p = filepath.Join(cfg.WorkspaceRoot, p)
+		}
+		roots = append(roots, UIRootConfig{Path: p, Only: r.Only, LocalOnly: r.LocalOnly})
+	}
+	if len(roots) > 0 {
+		cfg.UIRoots = roots
 	}
 }
 

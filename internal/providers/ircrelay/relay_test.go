@@ -1,0 +1,128 @@
+package ircrelay
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+type store struct {
+	mu                  sync.Mutex
+	items               map[[4]string]Entry
+	claimErr, updateErr error
+}
+
+func key(e Entry) [4]string { return [4]string{e.Channel, e.Principal, e.Seat, e.RequestID} }
+func (s *store) Claim(_ context.Context, e Entry) (Entry, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claimErr != nil {
+		return Entry{}, false, s.claimErr
+	}
+	k := key(e)
+	if prior, ok := s.items[k]; ok {
+		return prior, false, nil
+	}
+	s.items[k] = e
+	return e, true, nil
+}
+func (s *store) Observe(_ context.Context, e Entry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.updateErr != nil {
+		return s.updateErr
+	}
+	s.items[key(e)] = e
+	return nil
+}
+
+type wire func(context.Context, Entry) (string, error)
+
+func (f wire) SendAndObserve(c context.Context, e Entry) (string, error) { return f(c, e) }
+
+var actor = Identity{Principal: "chaz", Seat: "cogdot"}
+
+const req = "example-request-01"
+
+func fixture(f wire) (Relay, *store) {
+	s := &store{items: map[[4]string]Entry{}}
+	return Relay{Channel: "#myrgic", MaySend: func(_ context.Context, a Identity, _ string) bool { return a == actor }, Journal: s, Transport: f}, s
+}
+func TestUnauthorizedAndInvalidNeverSend(t *testing.T) {
+	r, _ := fixture(func(context.Context, Entry) (string, error) { t.Fatal("must not send"); return "", nil })
+	for _, c := range []struct {
+		a           Identity
+		ch, id, msg string
+		want        error
+	}{
+		{Identity{"someone", "cogdot"}, "#myrgic", req, "hi", ErrDenied},
+		{actor, "#other", req, "hi", ErrDenied},
+		{actor, "#myrgic", req, "hi\r\nJOIN #other", ErrInvalid},
+		{actor, "#myrgic", req, "\x01ACTION hi\x01", ErrInvalid},
+		{actor, "#myrgic", "short", "hi", ErrInvalid},
+	} {
+		if _, err := r.Send(context.Background(), c.a, c.ch, c.id, c.msg); !errors.Is(err, c.want) {
+			t.Fatalf("got %v want %v", err, c.want)
+		}
+	}
+}
+func TestOneSendUnderConcurrentReplay(t *testing.T) {
+	var sends atomic.Int32
+	r, s := fixture(func(_ context.Context, e Entry) (string, error) {
+		sends.Add(1)
+		return "irc-42", nil
+	})
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := r.Send(context.Background(), actor, r.Channel, req, "hello"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	e, err := r.Send(context.Background(), actor, r.Channel, req, "hello")
+	if sends.Load() != 1 || err != nil || e.State != Observed || e.IRCMessageID != "irc-42" || len(s.items) != 1 {
+		t.Fatalf("sends=%d entry=%+v err=%v", sends.Load(), e, err)
+	}
+	if _, err = r.Send(context.Background(), actor, r.Channel, req, "different"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("want conflict, got %v", err)
+	}
+}
+func TestLostEchoAndLostReceiptDoNotRetry(t *testing.T) {
+	for _, failUpdate := range []bool{false, true} {
+		var sends int
+		r, s := fixture(func(context.Context, Entry) (string, error) {
+			sends++
+			if failUpdate {
+				return "irc-42", nil
+			}
+			return "", errors.New("echo lost")
+		})
+		if failUpdate {
+			s.updateErr = errors.New("receipt unavailable")
+		}
+		e, _ := r.Send(context.Background(), actor, r.Channel, req, "hello")
+		if e.State != Uncertain || e.IRCMessageID != "" {
+			t.Fatalf("unexpected receipt %+v", e)
+		}
+		// A fresh relay instance reads the same journal. Simulated storage;
+		// this test is not an on-disk restart or an actual IRC exchange.
+		fresh := r
+		e, _ = fresh.Send(context.Background(), actor, r.Channel, req, "hello")
+		if sends != 1 || e.State == Observed {
+			t.Fatalf("replayed or claimed verified: %d %+v", sends, e)
+		}
+	}
+}
+func TestNoWireSendWhenClaimFails(t *testing.T) {
+	r, s := fixture(func(context.Context, Entry) (string, error) { t.Fatal("must not send"); return "", nil })
+	s.claimErr = errors.New("journal unavailable")
+	if _, err := r.Send(context.Background(), actor, r.Channel, req, "hello"); !errors.Is(err, s.claimErr) {
+		t.Fatalf("got %v", err)
+	}
+}

@@ -26,10 +26,11 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -269,8 +270,14 @@ func modelsCacheFor(router Router) *modelsCacheEntry {
 // advertised id never gets a boundary 400.
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	s.logCompatDeprecated(r)
+	r = s.modelsListGrantRequest(r)
 
-	data := composeModelsList(r.Context(), s.router)
+	var data []compatModel
+	if isPureInferenceRequest(r) {
+		data = pureInferenceModelsList(r.Context(), s.router)
+	} else {
+		data = composeModelsList(r.Context(), s.router)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(compatModelsResponse{
@@ -914,6 +921,14 @@ func (s *Server) handleMemorySearch(w http.ResponseWriter, r *http.Request) {
 	// contract inside a bugfix — a separate change if anyone wants it.
 	const limit = 20
 
+	// sources= opts out of the transcript side (cogdoc-only). The default
+	// includes both, so the path can see what was said (myrgic/cogos#650).
+	includeTranscripts, err := parseMemorySearchSources(r.URL.Query().Get("sources"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	// A retrieval error must surface as an error, not as an empty result set:
 	// the caller has to be able to tell "no matches" from "I am broken".
 	out, err := SearchMemory(s.cfg.WorkspaceRoot, query, limit, "")
@@ -923,8 +938,12 @@ func (s *Server) handleMemorySearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Cogdoc hits come from SearchMemory. Transcript hits come from the wired
+	// observatory searcher, and the "sources" map reports each side.
+	fused := fuseMemorySearch(query, out, limit, includeTranscripts)
+
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	_ = json.NewEncoder(w).Encode(fused)
 }
 
 // handleMemoryRead reads a CogDoc by path.
@@ -951,12 +970,21 @@ func (s *Server) handleMemoryRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "path outside memory root", http.StatusForbidden)
 		return
 	}
-
-	content, err := os.ReadFile(cleanPath)
+	// The containment check above is lexical; a symlink under .cog/mem/ can
+	// still point at a vault or at ledger-class content. Same refusal as
+	// GET /v1/cogdoc/read, judged on the file as opened.
+	content, err := readGuardedContent(s.cfg.WorkspaceRoot, cleanPath, s.httpContentReadAuth(r))
+	if msg, refused := contentReadRefusal(err); refused {
+		http.Error(w, msg, http.StatusForbidden)
+		return
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			http.Error(w, "not found", http.StatusNotFound)
-		} else {
+		case errors.Is(err, errContentReadTooLarge):
+			http.Error(w, contentReadTooLargeMessage, http.StatusRequestEntityTooLarge)
+		default:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 		return

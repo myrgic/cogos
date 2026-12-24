@@ -246,11 +246,16 @@ func (r *Recorder) baseDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return r.baseDirFor(root), nil
+}
+
+// baseDirFor is baseDir for an already-resolved workspace root.
+func (r *Recorder) baseDirFor(root string) string {
 	cfg := loadConfigCached(root)
 	if cfg.BaseDir != "" {
-		return cfg.BaseDir, nil
+		return cfg.BaseDir
 	}
-	return vitalsBaseDir(root), nil
+	return vitalsBaseDir(root)
 }
 
 func vitalsBaseDir(workspaceRoot string) string {
