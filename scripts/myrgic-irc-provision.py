@@ -159,7 +159,7 @@ def step_config():
     h["enabled"] = True
     h["restrictions"].update({"expire-time": "90d", "query-cutoff": "none"})
     h["persistent"] = {**h.get("persistent", {}), "enabled": True, "registered-channels": "mandatory",
-                       "unregistered-channels": False, "direct-messages": "disabled"}
+                       "unregistered-channels": False, "direct-messages": "mandatory"}
     y["datastore"]["sqlite"] = {**(y["datastore"].get("sqlite") or {}), "enabled": True,
                                 "database-path": os.path.join(os.path.dirname(y["datastore"]["path"]), "ergo_history.db"),
                                 "busy-timeout": "5s", "max-conns": 1}
