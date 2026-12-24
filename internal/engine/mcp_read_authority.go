@@ -130,6 +130,11 @@ func (m *MCPServer) mcpBlocksReadAuthorized(_ context.Context, req *mcp.CallTool
 	return m.mcpCallerHasScope(req, ScopeBlocksRead)
 }
 
+// mcpContentReadAuth is what a raw content read in this tool call may reach.
+func (m *MCPServer) mcpContentReadAuth(ctx context.Context, req *mcp.CallToolRequest) contentReadAuth {
+	return contentReadAuth{Ledger: m.mcpLedgerReadAuthorized(ctx, req), Blocks: m.mcpBlocksReadAuthorized(ctx, req)}
+}
+
 // requireToolScope wraps a tool handler so a call whose grant lacks scope is
 // refused before the handler runs. It gates the tools that return the same
 // content an HTTP route gates behind that scope: ledger:read for the ledger,
@@ -156,4 +161,18 @@ func scopeContentKind(scope string) string {
 		return "block-store"
 	}
 	return "ledger-class"
+}
+
+// httpContentReadAuth is the same question for an HTTP handler: what the
+// presented grant's scopes reach (node-root carries every scope), or
+// everything when the grant gate is off.
+func (s *Server) httpContentReadAuth(r *http.Request) contentReadAuth {
+	if s.grantAuthDisabled() {
+		return contentReadAuth{Ledger: true, Blocks: true}
+	}
+	g, ok := grantFromContext(r.Context())
+	return contentReadAuth{
+		Ledger: ok && grantHasScope(g, ScopeLedgerRead),
+		Blocks: ok && grantHasScope(g, ScopeBlocksRead),
+	}
 }
