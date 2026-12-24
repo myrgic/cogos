@@ -553,7 +553,7 @@ jobs:
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
                 -f "output[title]=$TITLE" \
-                -f 'output[summary]=CLAUDE_CODE_OAUTH_TOKEN secret is not set. Mint one with `claude setup-token` and add it as a secret of the cog-review environment (deployment branches: the default branch only) to enable the AI review gate.'
+                -f 'output[summary]=CLAUDE_CODE_OAUTH_TOKEN secret is not set. Mint one with `claude setup-token` and add it as a secret of the cog-review environment (deployment branches: the default branch only) to enable the AI review gate.' > /dev/null
             fi
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -862,7 +862,7 @@ jobs:
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
                 -f "output[title]=$TITLE" \
-                -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories, directly and through file and directory symlinks (probe: a sentinel file outside them). Review skipped; no verdict issued. Fail closed.'
+                -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories, directly and through file and directory symlinks (probe: a sentinel file outside them). Review skipped; no verdict issued. Fail closed.' > /dev/null
             fi
           fi
 
