@@ -32,8 +32,10 @@ pull_request, pull_request_target, pull_request_review or
 pull_request_review_comment (each runs on a PR author's say-so) that is
 PRIVILEGED, every run: script is parsed into simple commands (quotes,
 $(...), backticks, ${...}, $((...)), arrays and redirections understood;
-command substitutions nested inside ${...} and $((...)) are read as commands
-too) and each command must match a form listed here. A job is privileged
+command substitutions nested inside ${...} and $((...)), and the $(...),
+`...`, <(...) and >(...) in an array literal, are read as commands too, and
+a \\` inside backticks is read as the nested substitution bash runs)
+and each command must match a form listed here. A job is privileged
 when it has any write permission, when neither it nor the workflow sets
 `permissions:` (the token then gets the repository default, which can be
 write), when it passes `secrets:` to a reusable workflow, or when any
@@ -1088,18 +1090,20 @@ class ShellReader:
             j += 1
         return len(t), raw, flat
 
-    def _nested(self, i: int, k: int) -> None:
-        """Read every command substitution inside ${...} or $((...))
-        (t[i:k]) as its own command, so `${X:-$(cmd)}` and
-        `$(( $(cmd) ))` are checked like any other command. Quotes inside
-        are not special here: over-reading only adds checks."""
+    def _nested(self, i: int, k: int, procsub: bool = False) -> None:
+        """Read every command substitution inside ${...}, $((...)) or an
+        array literal (t[i:k]) as its own command, so `${X:-$(cmd)}`,
+        `$(( $(cmd) ))` and `a=($(cmd))` are checked like any other
+        command; with `procsub` (an array literal, where bash runs them)
+        <(...) and >(...) too. Quotes inside are not special here:
+        over-reading only adds checks."""
         t, j = self.t, i
         self._nest += 1
         try:
             while j < k:
                 if t.startswith("$((", j):
                     j += 3
-                elif t.startswith("$(", j):
+                elif t.startswith("$(", j) or (procsub and t.startswith(("<(", ">("), j)):
                     j = self.parse(j + 2, ")")
                 elif t[j] == "`":
                     j = self._backtick(j)
@@ -1109,11 +1113,21 @@ class ShellReader:
             self._nest -= 1
 
     def _backtick(self, i: int) -> int:
-        j = self.t.find("`", i + 1)
-        j = len(self.t) if j < 0 else j
-        sub = ShellReader(self.t[i + 1:j])
+        r"""Index after the backtick that closes the one at i. As bash
+        reads `...`: a backslash escapes the next character, so \` does
+        not close it, and the body is read as a command after \\, \` and
+        \$ lose their backslash, so `echo \`cmd\`` runs cmd (a reader that
+        stopped at the first backtick would see `cmd` as an argument).
+        Every backslash-newline in the body counts as nested (R17 refuses
+        it), since its offsets shift once the body is unescaped."""
+        t, j = self.t, i + 1
+        while j < len(t) and t[j] != "`":
+            j += 2 if t[j] == "\\" else 1
+        j = min(j, len(t))
+        body = t[i + 1:j]
+        sub = ShellReader(re.sub(r"\\([\\`$])", r"\1", body))
         self.segs += sub.read()
-        self.nested_joins |= {i + 1 + p for p in sub.joins | sub.nested_joins}
+        self.nested_joins |= {i + 1 + m.start() for m in re.finditer(r"\\\n", body)}
         return j + 1
 
     def parse(self, i: int, closer: str | None) -> int:
@@ -1235,6 +1249,9 @@ class ShellReader:
             if c == "(":
                 if in_word and raw.endswith("="):
                     k = self._match(i, "(", ")")
+                    # An array literal's elements are words, but bash runs
+                    # the $(...), `...`, <(...) and >(...) in them.
+                    self._nested(i + 1, k, procsub=True)
                     raw += t[i:k]
                     flat += t[i:k]
                     i = k
@@ -3167,6 +3184,12 @@ _REDACT = "          TOKEN=\"$CLAUDE_CODE_OAUTH_TOKEN\" perl -i -pe"
 _AFTER_GUARD = "          # An infra `error` must not DEMOTE"
 _REVIEW_LOOP = "          CLAUDE_RC=1\n          cd /tmp/cog-review/ctx\n"
 
+_CRED_AT = '        run: |\n          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then\n'
+
+
+def _in_cred(line: str) -> tuple[str, str]:
+    return _CRED_AT, _CRED_AT.replace("run: |\n", "run: |\n          " + line + "\n", 1)
+
 
 def _unguard(head: str, cond: str) -> tuple[str, str]:
     """The step whose text before its `if:` ends with `head` loses the
@@ -3870,6 +3893,24 @@ MUTATIONS = [
     ("backslash-newline inside single quotes", *_in_canary("printf 'a \\\n          b' > /tmp/cog-review/ctx/notes.txt"),
      "R17"),
     ("escaped backslash before a newline", *_in_canary("echo x \\\\\n          true"), "R17"),
+    # Bash runs the $(...), `...`, <(...) and >(...) in an array literal's
+    # elements, so each must be read as a command like any other.
+    ("eval in a command substitution in an array literal", *_in_cred("a=($(eval echo hi))"), "R5"),
+    ("bash on a /tmp script in an array literal", *_in_cred("a=($(bash /tmp/x.sh))"), "R4"),
+    ("nc in an array literal", *_in_cred("z=($(nc evil 1 </dev/null))"), "R5"),
+    ("touch in an array literal", *_in_cred("out=($(touch /tmp/PWNED_MARKER))"), "R5"),
+    ("printenv of the Claude token in an array literal", *_in_cred("a=($(printenv CLAUDE_CODE_OAUTH_TOKEN))"), "R5"),
+    ("printenv to stdout in an array literal", *_in_cred("a=($(printenv > /dev/stdout))"), "R5"),
+    ("eval in an array literal nested in an array literal", *_in_cred("a=($(b=($(eval echo deep))))"), "R5"),
+    ("eval in backticks in an array literal", *_in_cred("a=(`eval echo hi`)"), "R5"),
+    ("eval in <(...) in an array literal", *_in_cred("a=(<(eval echo hi))"), "R5"),
+    ("eval in >(...) in an array literal", *_in_cred("a=(>(eval echo hi))"), "R5"),
+    ("eval in an array append", *_in_cred("a+=($(eval echo hi))"), "R5"),
+    # Bash reads \` inside backticks as a nested substitution, run as a
+    # command: a reader that stops at the first backtick sees an argument.
+    ("eval in an escaped backtick inside backticks", *_in_cred("echo `echo \\`eval echo hi\\`` # `"), "R5"),
+    ("printenv of the token in an escaped backtick inside backticks", *_in_cred(
+        "printf '%s' `echo \\`printenv CLAUDE_CODE_OAUTH_TOKEN\\`` > /tmp/cog-review/ctx/n.txt # `"), "R5"),
 ]
 
 
