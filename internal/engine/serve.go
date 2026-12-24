@@ -431,6 +431,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	}
 	idleTimeout, reapInterval := cfg.ManagedSessions.reaperSettings()
 	s.managedSessions = NewHermesACPDriver(HermesACPDriverConfig{Classes: classes, RecordDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "managed-sessions"), JournalDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "sessions"),
+		CwdRoots:    cfg.ManagedSessions.cwdRoots(cfg.WorkspaceRoot),
 		IdleTimeout: idleTimeout, ReapInterval: reapInterval, Retention: cfg.ManagedSessions.retention(),
 		Approvals: s.ApprovalBroker(), PermissionTimeout: s.approvalWait(), OnHeld: s.approvalOnHeld,
 		WaitFromHold: true})
