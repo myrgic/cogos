@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -109,6 +112,74 @@ func TestConfigClaudeOAuthTokenFromEnv(t *testing.T) {
 	}
 }
 
+const httpOnly = `{"reviewers": {"blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": %q%s}}}`
+
+func TestConfigGrantEnv(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	withGrant := `, "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true`
+	for _, ep := range []string{"http://127.0.0.1:6931/v1/chat/completions", "http://[::1]:6931/v1/chat/completions", "http://localhost:6931/v1/chat/completions", "http://LOCALHOST.:6931/v1/chat/completions", "https://127.0.0.1/v1/chat/completions"} {
+		c, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, withGrant)))
+		if err != nil {
+			t.Errorf("%s: %v", ep, err)
+			continue
+		}
+		rs, _ := c.BuildReviewers()
+		if h := rs["blind_b"].(HTTPReviewer); h.GrantEnv != grantVar || len(h.GuardEnv) != 1 || h.GuardEnv[0] != grantVar {
+			t.Errorf("%s: %+v", ep, h)
+		}
+	}
+	for _, ep := range []string{"http://inference.invalid:8080/v1", "http://10.0.0.5:6931/v1", "http://127.0.0.2:6931/v1", "http://localhost.example:6931/v1", "http://0.0.0.0:6931/v1", "http://[::ffff:127.0.0.1]:6931/v1", "http://127.0.0.1.nip.io/v1"} {
+		_, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, withGrant)))
+		if err == nil || !strings.Contains(err.Error(), "loopback") {
+			t.Errorf("non-loopback %s: %v", ep, err)
+		}
+		// The same endpoint without a grant is fine.
+		if _, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, ""))); err != nil {
+			t.Errorf("%s without a grant: %v", ep, err)
+		}
+	}
+	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "gh_token", ClaudeOAuthEnv, "A=B", "x y"} {
+		raw := fmt.Sprintf(httpOnly, "http://127.0.0.1:6931/v1", `, "grant_env": "`+name+`", "unsafe_grant_before_kernel_fix": true`)
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Errorf("grant_env %q accepted", name)
+		}
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, withGrant))); err == nil {
+		t.Error("a cli reviewer took grant_env")
+	}
+	for name, set := range map[string]func(){
+		"unset": func() { os.Unsetenv(grantVar) },
+		"empty": func() { os.Setenv(grantVar, "") },
+	} {
+		set()
+		_, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, "http://127.0.0.1:6931/v1/chat/completions", withGrant)))
+		if err == nil || !strings.Contains(err.Error(), grantVar) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Each reviewer guards both configured credentials.
+func TestConfigGuardsEveryCredential(t *testing.T) {
+	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
+	t.Setenv(grantVar, fakeGrant)
+	c, err := ParseConfig([]byte(`{"reviewers": {
+  "blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `], "claude_oauth_token_from_env": true` + withWorkdir(t) + `},
+  "blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, _ := c.BuildReviewers()
+	want := []string{ClaudeOAuthEnv, grantVar}
+	for name, got := range map[string][]string{"cli": rs["blind_a"].(CLIReviewer).GuardEnv, "http": rs["blind_b"].(HTTPReviewer).GuardEnv} {
+		g := append([]string{}, got...)
+		sort.Strings(g)
+		if strings.Join(g, ",") != strings.Join(want, ",") {
+			t.Errorf("%s guards %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestCLIReviewerPassesExactlyTheOAuthVariable(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
 	for _, k := range []string{"GH_TOKEN", "HF_TOKEN", "ANTHROPIC_API_KEY", grantVar} {
@@ -173,6 +244,109 @@ func TestCLIReviewerPassesExactlyTheOAuthVariable(t *testing.T) {
 	}
 }
 
+// grantServer is a loopback httptest server that records the grant header
+// of each request and answers with content.
+type grantServer struct {
+	*httptest.Server
+	mu    sync.Mutex
+	seen  []string
+	hasIt []bool
+}
+
+func newGrantServer(t *testing.T, content string) *grantServer {
+	t.Helper()
+	gs := &grantServer{}
+	gs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gs.mu.Lock()
+		_, has := r.Header[http.CanonicalHeaderKey(grantHeader)]
+		gs.seen, gs.hasIt = append(gs.seen, r.Header.Get(grantHeader)), append(gs.hasIt, has)
+		gs.mu.Unlock()
+		fmt.Fprint(w, chatReply(content))
+	}))
+	t.Cleanup(gs.Close)
+	return gs
+}
+
+const okVerdict = `{"verdict":"approve","findings":[],"escalate":false}`
+
+func TestHTTPReviewerSendsTheGrantOnlyWhenConfigured(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	gs := newGrantServer(t, okVerdict)
+	if !strings.HasPrefix(gs.URL, "http://127.0.0.1:") {
+		t.Fatalf("test server is not on loopback: %s", gs.URL)
+	}
+	ep := gs.URL + "/v1/chat/completions"
+	// With and without a given client (no client takes the no-proxy path).
+	for _, client := range []*http.Client{nil, gs.Client()} {
+		h := HTTPReviewer{Endpoint: ep, ModelID: grantModel, ClassTok: "local", GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Timeout: 10 * time.Second, Client: client, allowClientWithGrant: client != nil}
+		if _, err := h.Review(context.Background(), blindIn); err != nil {
+			t.Fatal(err)
+		}
+		h.GrantEnv = ""
+		if _, err := h.Review(context.Background(), blindIn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	if len(gs.seen) != 4 {
+		t.Fatalf("%d requests", len(gs.seen))
+	}
+	for i := range gs.seen {
+		configured := i%2 == 0
+		if configured && gs.seen[i] != fakeGrant {
+			t.Errorf("request %d: the configured grant was not sent", i)
+		}
+		if !configured && gs.hasIt[i] {
+			t.Errorf("request %d: a grant header was sent unconfigured", i)
+		}
+	}
+}
+
+func TestHTTPReviewerRefusesAGrantOffLoopback(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
+	h := HTTPReviewer{Endpoint: "http://inference.invalid:8080/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
+	_, err := h.Review(context.Background(), blindIn)
+	noValue(t, "off loopback", err, fakeGrant)
+	if len(ft.reqs) != 0 {
+		t.Fatal("a request went out to a non-loopback endpoint with a grant configured")
+	}
+	// Unset at review time: refused before any request, naming the variable.
+	os.Unsetenv(grantVar)
+	h.Endpoint = "http://127.0.0.1:1/v1/chat/completions"
+	_, err = h.Review(context.Background(), blindIn)
+	if err == nil || !strings.Contains(err.Error(), grantVar) || len(ft.reqs) != 0 {
+		t.Fatalf("unset: %v (%d requests)", err, len(ft.reqs))
+	}
+}
+
+func TestHTTPReviewerWithAGrantRefusesRedirects(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	var mu sync.Mutex
+	other := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/other", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		other++
+		mu.Unlock()
+		fmt.Fprint(w, chatReply(okVerdict))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	h := HTTPReviewer{Endpoint: srv.URL + "/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Timeout: 10 * time.Second}
+	_, err := h.Review(context.Background(), blindIn)
+	noValue(t, "redirect", err, fakeGrant)
+	mu.Lock()
+	defer mu.Unlock()
+	if other != 0 {
+		t.Fatal("the redirect was followed")
+	}
+}
+
 func TestCLIReviewerGuardRefusesTheTokenInItsOutput(t *testing.T) {
 	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
 	t.Setenv(grantVar, fakeGrant)
@@ -218,6 +392,51 @@ func TestCLIReviewerGuardRefusesTheTokenInItsOutput(t *testing.T) {
 	}
 }
 
+func TestHTTPReviewerGuardRefusesTheGrantInItsResponse(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	t.Setenv(ClaudeOAuthEnv, fakeOAuth)
+	for name, c := range map[string]struct {
+		status  int
+		body    string
+		guard   []string
+		leaking string
+	}{
+		"summary":   {200, chatReply(`{"verdict":"approve","summary":"` + fakeGrant + `","findings":[],"escalate":false}`), nil, fakeGrant},
+		"prose":     {200, chatReply("your grant is " + fakeGrant), nil, fakeGrant},
+		"raw body":  {200, `{"choices":[{"message":{"content":"{}"}}],"echo":"` + fakeGrant + `"}`, nil, fakeGrant},
+		"error":     {500, `{"error":"bad grant ` + fakeGrant + `"}`, nil, fakeGrant},
+		"cli token": {200, chatReply(`{"verdict":"approve","summary":"` + fakeOAuth + `","findings":[],"escalate":false}`), []string{ClaudeOAuthEnv}, fakeOAuth},
+	} {
+		h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, GuardEnv: c.guard, Client: fakeHTTP(c.status, c.body), allowClientWithGrant: true}
+		v, err := h.Review(context.Background(), blindIn)
+		noValue(t, name, err, fakeGrant, fakeOAuth)
+		if !strings.Contains(err.Error(), "refusing the review") || v.Summary != "" {
+			t.Errorf("%s: %v %+v", name, err, v)
+		}
+	}
+}
+
+// An env_allow naming a reviewer's grant variable would hand the grant to
+// the CLI command: refused at config load and at review time.
+func TestEnvAllowCannotNameAGrant(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	for _, name := range []string{grantVar, strings.ToLower(grantVar)} {
+		_, err := ParseConfig([]byte(`{"reviewers": {
+  "blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["reviewer-cli"], "env_allow": ["` + name + `"]},
+  "blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true}}}`))
+		if err == nil || !strings.Contains(err.Error(), "credential variable") {
+			t.Errorf("config: env_allow %q: %v", name, err)
+		}
+		r := cli(t, "echo-env", name)
+		r.EnvAllow, r.GuardEnv = []string{name}, []string{grantVar}
+		v, err := r.Review(context.Background(), blindIn)
+		noValue(t, "review: "+name, err, fakeGrant)
+		if !strings.Contains(err.Error(), "guarded credential") || v.Summary != "" {
+			t.Errorf("review: env_allow %q: %v %q", name, err, v.Summary)
+		}
+	}
+}
+
 func TestGrantEnvNames(t *testing.T) {
 	for _, ok := range []string{grantVar, "cog_review_grant", "KERNEL_GRANT"} {
 		if err := checkGrantEnv(ok); err != nil {
@@ -228,6 +447,52 @@ func TestGrantEnvNames(t *testing.T) {
 		"GITHUB_GRANT", "COG_GRANT_TOKEN", "GRANT_SECRET", "XDG_GRANT", ClaudeOAuthEnv, "COG_REVIEW", "A=B", "x y", ""} {
 		if err := checkGrantEnv(bad); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// With a grant, only the model "local" and the path /v1/chat/completions
+// pass, at config load and at review time; without one, anything does.
+func TestGrantAllowsOnlyTheLocalModelAndChatPath(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	const ep = "http://127.0.0.1:6931/v1/chat/completions"
+	const raw = `{"reviewers": {"b": {"kind": "http", "class": "local", "model": %q, "endpoint": %q%s}}}`
+	withGrant := `, "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true`
+	review := func(model, endpoint string) (int, error) {
+		ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
+		h := HTTPReviewer{Endpoint: endpoint, ModelID: model, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
+		_, err := h.Review(context.Background(), blindIn)
+		return len(ft.reqs), err
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(raw, "local", ep, withGrant))); err != nil {
+		t.Fatalf("config: local with a grant: %v", err)
+	}
+	if n, err := review("local", ep); err != nil || n != 1 {
+		t.Fatalf("review: local with a grant: %v (%d requests)", err, n)
+	}
+	for _, model := range []string{"kernel-agent", "ollama", "sonnet", "claude", "haiku", "opus", "foreground", "deliberation",
+		"claude-sonnet-x", "claude-oauth", "claude-code", "codex", "pi", "LOCAL", "Local", " local", "local ", "local-x"} {
+		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, model, ep, withGrant))); err == nil || !strings.Contains(err.Error(), `exactly the model "local"`) {
+			t.Errorf("config: model %q with a grant: %v", model, err)
+		}
+		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, model, ep, ""))); err != nil {
+			t.Errorf("config: model %q without a grant: %v", model, err)
+		}
+		if n, err := review(model, ep); err == nil || n != 0 {
+			t.Errorf("review: model %q with a grant: %v (%d requests)", model, err, n)
+		}
+	}
+	for _, path := range []string{"/v1", "/v1/messages", "/v1/chat/completions/", "/V1/chat/completions", "/v1/chat%2Fcompletions",
+		"/v1/chat/completions?x=1", "/v1/chat/completions?", "/v1/chat/completions#f", "/v1//chat/completions", "", "/"} {
+		endpoint := "http://127.0.0.1:6931" + path
+		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, "local", endpoint, withGrant))); err == nil || !strings.Contains(err.Error(), "/v1/chat/completions") {
+			t.Errorf("config: path %q with a grant: %v", path, err)
+		}
+		if _, err := ParseConfig([]byte(fmt.Sprintf(raw, "local", endpoint, ""))); err != nil {
+			t.Errorf("config: path %q without a grant: %v", path, err)
+		}
+		if n, err := review("local", endpoint); err == nil || n != 0 {
+			t.Errorf("review: path %q with a grant: %v (%d requests)", path, err, n)
 		}
 	}
 }
@@ -329,6 +594,65 @@ func TestEnvAllowRefusesGrantNames(t *testing.T) {
 	// A grant_env name still passes its own check.
 	if err := checkGrantEnv("MY_GRANT"); err != nil {
 		t.Errorf("grant_env MY_GRANT: %v", err)
+	}
+}
+
+// A verdict the HTTP reviewer cannot parse fails with its prefix.
+func TestHTTPReviewerPrefixesVerdictErrors(t *testing.T) {
+	h := HTTPReviewer{Endpoint: "http://inference.invalid:8080/v1/chat/completions", ModelID: revModel, Client: fakeHTTP(200, chatReply(`{"verdict":"maybe","findings":[],"escalate":false}`))}
+	_, err := h.Review(context.Background(), blindIn)
+	if err == nil || !strings.HasPrefix(err.Error(), "http reviewer: reviewer verdict:") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A caller's Client cannot carry a grant past the loopback, no-proxy
+// transport.
+func TestHTTPReviewerRefusesAClientWithAGrant(t *testing.T) {
+	t.Setenv(grantVar, "FAKE-GRANT-xyz")
+	ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
+	h := HTTPReviewer{Endpoint: "http://127.0.0.1:1/v1/chat/completions", ModelID: grantModel, GrantEnv: grantVar, UnsafeGrantBeforeKernelFix: true, Client: &http.Client{Transport: ft}}
+	_, err := h.Review(context.Background(), blindIn)
+	noValue(t, "client", err, "FAKE-GRANT-xyz")
+	if !strings.Contains(err.Error(), "Client") || len(ft.reqs) != 0 {
+		t.Fatalf("%v (%d requests)", err, len(ft.reqs))
+	}
+	// Without a grant a Client is fine.
+	h.GrantEnv = ""
+	if _, err := h.Review(context.Background(), blindIn); err != nil || len(ft.reqs) != 1 {
+		t.Fatalf("no grant: %v (%d requests)", err, len(ft.reqs))
+	}
+}
+
+// grant_env needs unsafe_grant_before_kernel_fix, at config load and at
+// review time; the option alone, or on a cli reviewer, is refused.
+func TestGrantNeedsTheUnsafeOption(t *testing.T) {
+	t.Setenv(grantVar, fakeGrant)
+	const ep = "http://127.0.0.1:6931/v1/chat/completions"
+	_, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, `, "grant_env": "`+grantVar+`"`)))
+	if err == nil || !strings.Contains(err.Error(), "unsafe_grant_before_kernel_fix") {
+		t.Errorf("grant without the option: %v", err)
+	}
+	noValue(t, "grant without the option", err, fakeGrant)
+	if _, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, `, "grant_env": "`+grantVar+`", "unsafe_grant_before_kernel_fix": true`))); err != nil {
+		t.Errorf("grant with the option: %v", err)
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(httpOnly, ep, `, "unsafe_grant_before_kernel_fix": true`))); err == nil || !strings.Contains(err.Error(), "without grant_env") {
+		t.Errorf("option without a grant: %v", err)
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, `, "unsafe_grant_before_kernel_fix": true`))); err == nil {
+		t.Error("a cli reviewer took unsafe_grant_before_kernel_fix")
+	}
+	ft := &fakeTransport{status: 200, body: chatReply(okVerdict)}
+	h := HTTPReviewer{Endpoint: ep, ModelID: grantModel, GrantEnv: grantVar, Client: &http.Client{Transport: ft}, allowClientWithGrant: true}
+	_, err = h.Review(context.Background(), blindIn)
+	noValue(t, "review", err, fakeGrant)
+	if !strings.Contains(err.Error(), "unsafe_grant_before_kernel_fix") || len(ft.reqs) != 0 {
+		t.Errorf("review without the option: %v (%d requests)", err, len(ft.reqs))
+	}
+	h.UnsafeGrantBeforeKernelFix = true
+	if _, err := h.Review(context.Background(), blindIn); err != nil || len(ft.reqs) != 1 {
+		t.Errorf("review with the option: %v (%d requests)", err, len(ft.reqs))
 	}
 }
 

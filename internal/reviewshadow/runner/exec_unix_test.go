@@ -8,6 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -202,6 +205,166 @@ func TestCLIExecIsChecked(t *testing.T) {
 	wantRefused(t, "bare claude in a PATH entry owned by another user", "claude", "neither this user nor root")
 }
 
+// A token review with a planted program never starts it, at config load or
+// at review time; the same program in a safe directory runs, by its
+// resolved path. Review also checks the argv.
+func TestOAuthRefusesAPlantedProgram(t *testing.T) {
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	marker := filepath.Join(t.TempDir(), "started")
+	body := markerScript(marker)
+	gw := privateDir(t, "group-writable", 0o770)
+	planted := writeExe(t, gw, "claude", body, 0o700)
+	review := func(argv0 string, tail []string) error {
+		os.Remove(marker)
+		c := CLIReviewer{Command: append([]string{argv0}, tail...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Workdir: privateWorkdir(t), Timeout: time.Minute}
+		_, err := c.Review(context.Background(), blindIn)
+		return err
+	}
+	cfg := func(argv0 string) error {
+		_, err := ParseConfig([]byte(fmt.Sprintf(`{"reviewers": {"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": [%q, `+toolsOff+`], "claude_oauth_token_from_env": true`+withWorkdir(t)+`}}}`, argv0)))
+		return err
+	}
+	for what, err := range map[string]error{"config": cfg(planted), "review": review(planted, toolsOffArgv)} {
+		if err == nil || !strings.Contains(err.Error(), "writable by its group or by others") {
+			t.Errorf("planted, %s: %v", what, err)
+		}
+		noValue(t, "planted "+what, err, "FAKE-TOKEN-123")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the planted program started")
+	}
+	// Bare claude, first found in an unsafe PATH entry.
+	t.Setenv("PATH", gw+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := review("claude", toolsOffArgv); err == nil || !strings.Contains(err.Error(), "writable by its group or by others") {
+		t.Errorf("bare claude through an unsafe PATH entry: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the planted program started through PATH")
+	}
+	// The same program in a safe directory runs.
+	safe := privateDir(t, "safe", 0o700)
+	good := writeExe(t, safe, "claude", body, 0o700)
+	if err := cfg(good); err != nil {
+		t.Errorf("safe, config: %v", err)
+	}
+	if err := review(good, toolsOffArgv); err != nil {
+		t.Errorf("safe, review: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the safe program did not run: %v (%s)", err, childPATHReport())
+	}
+	// The child gets the checked PATH: an unsafe entry is dropped.
+	ww := privateDir(t, "world-writable", 0o777)
+	pathOut := writeExe(t, privateDir(t, "path-out", 0o700), "claude", "#!/bin/sh\n"+drainStdin+"printf '{\"verdict\":\"approve\",\"summary\":\"%s\",\"findings\":[],\"escalate\":false}' \"$PATH\"\n", 0o700)
+	t.Setenv("PATH", ww+string(os.PathListSeparator)+safe+string(os.PathListSeparator)+os.Getenv("PATH"))
+	c := CLIReviewer{Command: append([]string{pathOut}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Workdir: privateWorkdir(t), Timeout: time.Minute}
+	v, err := c.Review(context.Background(), blindIn)
+	if err != nil || strings.Contains(v.Summary, ww) || !strings.Contains(v.Summary, realOf(t, safe)) {
+		t.Errorf("child PATH %q (%v): want %s dropped and %s kept", v.Summary, err, ww, safe)
+	}
+	// Review checks the argv too, not only config load.
+	if err := review(good, []string{"-p", "--tools", "", "--strict-mcp-config", "--setting-sources", ""}); err == nil || !strings.Contains(err.Error(), "visibly disable") {
+		t.Errorf("review without --restricted: %v", err)
+	}
+}
+
+// While the login token is in the runner's environment, every CLI
+// reviewer, given the token or not, must pass a token reviewer's checks
+// (argv allowlist, program and PATH), at config load and at review time,
+// since any program it runs could read the token from the runner's
+// process. Without the token anywhere, a plain reviewer is the operator's
+// choice.
+func TestTokenInTheEnvironmentChecksEveryCLIReviewer(t *testing.T) {
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	home := privateDir(t, "home", 0o700)
+	// The review folders' default base must not hold the home.
+	t.Setenv("TMPDIR", privateDir(t, "tmp", 0o700))
+	mixed := `{"reviewers": {
+		"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": ["claude", ` + toolsOff + `], "claude_oauth_token_from_env": true` + withWorkdir(t) + `},
+		"blind_b": {"kind": "cli", "class": "sonnet", "model": "m-b", "command": [%s], "home": %q` + withWorkdir(t) + `},
+		"blind_c": {"kind": "http", "class": "local", "model": "m-c", "endpoint": "http://127.0.0.1:1/v1/chat/completions"}}}`
+	plain := `"claude", "-p"`
+	_, err := ParseConfig([]byte(fmt.Sprintf(mixed, plain, home)))
+	if err == nil || !strings.Contains(err.Error(), `reviewer "blind_b"`) || !strings.Contains(err.Error(), "runner's environment") ||
+		!strings.Contains(err.Error(), "visibly disable") || strings.Contains(err.Error(), `reviewer "blind_a"`) {
+		t.Errorf("a plain cli reviewer beside the token: %v", err)
+	}
+	noValue(t, "mixed", err, "FAKE-TOKEN-123")
+	if _, err := ParseConfig([]byte(fmt.Sprintf(mixed, `"claude", `+toolsOff, home))); err != nil {
+		t.Errorf("a checked cli reviewer beside the token: %v", err)
+	}
+	// A planted program is refused for the plain reviewer too.
+	gw := privateDir(t, "group-writable", 0o770)
+	planted := writeExe(t, gw, "claude", fakeClaudeScript, 0o700)
+	if _, err := ParseConfig([]byte(fmt.Sprintf(mixed, strconv.Quote(planted)+`, `+toolsOff, home))); err == nil ||
+		!strings.Contains(err.Error(), `reviewer "blind_b"`) || !strings.Contains(err.Error(), "writable by its group or by others") {
+		t.Errorf("a planted program for the plain reviewer: %v", err)
+	}
+	// The token set (to anything) without any reviewer taking it still
+	// makes every cli reviewer checked.
+	const plainOnly = `{"reviewers": {"blind_b": {"kind": "cli", "class": "sonnet", "model": "m-b", "command": [%s], "home": %q}}}`
+	if _, err := ParseConfig([]byte(fmt.Sprintf(plainOnly, plain, home))); err == nil || !strings.Contains(err.Error(), `reviewer "blind_b"`) {
+		t.Errorf("a plain cli reviewer, token set but not configured: %v", err)
+	}
+	withoutToken(t, func() {
+		if _, err := ParseConfig([]byte(fmt.Sprintf(plainOnly, plain, home))); err != nil {
+			t.Errorf("a plain cli reviewer without the token: %v", err)
+		}
+		// blind_a itself needs the token, so leave it out.
+		const noToken = `{"reviewers": {
+			"blind_b": {"kind": "cli", "class": "sonnet", "model": "m-b", "command": [%s], "home": %q},
+			"blind_c": {"kind": "http", "class": "local", "model": "m-c", "endpoint": "http://127.0.0.1:1/v1/chat/completions"}}}`
+		if _, err := ParseConfig([]byte(fmt.Sprintf(noToken, plain, home))); err != nil {
+			t.Errorf("a mixed config without the token: %v", err)
+		}
+	})
+
+	// Review time: the argv is checked, and a planted program never
+	// starts.
+	marker := filepath.Join(t.TempDir(), "started")
+	body := markerScript(marker)
+	planted = writeExe(t, privateDir(t, "group-writable-2", 0o770), "claude", body, 0o700)
+	safe := privateDir(t, "safe", 0o700)
+	good := writeExe(t, safe, "claude", body, 0o700)
+	review := func(c CLIReviewer) error {
+		os.Remove(marker)
+		_, err := c.Review(context.Background(), blindIn)
+		return err
+	}
+	plainCLI := func(argv ...string) CLIReviewer {
+		return CLIReviewer{Command: argv, ModelID: revModel, ClassTok: "sonnet", Workdir: privateWorkdir(t), Timeout: time.Minute}
+	}
+	if err := review(plainCLI(good, "-p")); err == nil || !strings.Contains(err.Error(), "visibly disable") {
+		t.Errorf("review, plain argv: %v", err)
+	}
+	if err := review(plainCLI(append([]string{planted}, toolsOffArgv...)...)); err == nil || !strings.Contains(err.Error(), "writable by its group or by others") {
+		t.Errorf("review, planted program: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("a refused plain reviewer started its command")
+	}
+	if err := review(plainCLI(append([]string{good}, toolsOffArgv...)...)); err != nil {
+		t.Errorf("review, checked plain reviewer: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the checked plain reviewer did not run: %v (%s)", err, childPATHReport())
+	}
+	// It gets the checked PATH, and not the token.
+	ww := privateDir(t, "world-writable", 0o777)
+	pathOut := writeExe(t, privateDir(t, "path-out", 0o700), "claude", "#!/bin/sh\n"+drainStdin+"printf '{\"verdict\":\"approve\",\"summary\":\"%s|%s\",\"findings\":[],\"escalate\":false}' \"$PATH\" \"${"+ClaudeOAuthEnv+"-unset}\"\n", 0o700)
+	t.Setenv("PATH", ww+string(os.PathListSeparator)+safe+string(os.PathListSeparator)+os.Getenv("PATH"))
+	v, err := plainCLI(append([]string{pathOut}, toolsOffArgv...)...).Review(context.Background(), blindIn)
+	if err != nil || strings.Contains(v.Summary, ww) || !strings.Contains(v.Summary, realOf(t, safe)) || !strings.HasSuffix(v.Summary, "|unset") {
+		t.Errorf("plain reviewer's child PATH and token %q (%v): want %s dropped, %s kept, token unset", v.Summary, err, ww, safe)
+	}
+	// Without the token anywhere, the plain argv runs as configured.
+	withoutToken(t, func() {
+		if err := review(plainCLI(good, "-p")); err != nil {
+			t.Errorf("review, plain argv without the token: %v", err)
+		}
+	})
+}
+
 // Each directory kept in the child's PATH must hold only entries no other
 // user can change or point elsewhere: one that does not is dropped whole.
 func TestSafePATHChecksEveryEntry(t *testing.T) {
@@ -350,6 +513,89 @@ func TestEnvShebangOptions(t *testing.T) {
 	wantRefused(t, "env -S sh-like --flag", p, "after the program")
 }
 
+// A review base, a reviewer home (while a credential is in the runner's
+// environment) or a system temp directory reached through a link, anyone's,
+// is refused at config load and at review time: a link in the path could
+// be pointed elsewhere between the check and the review folder being made
+// or the command started in it.
+func TestTokenBaseRefusesLinks(t *testing.T) {
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	base := privateDir(t, "base", 0o700)
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(real, "wd")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ownLink := filepath.Join(base, "link")
+	if err := os.Symlink(real, ownLink); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
+	refused := func(what, workdir, want string) {
+		t.Helper()
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, fmt.Sprintf(`, "claude_oauth_token_from_env": true, "workdir": %q`, workdir))))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s, config: %v", what, err)
+		}
+		os.Remove(marker)
+		c := CLIReviewer{Command: append([]string{good}, toolsOffArgv...), ModelID: revModel, ClassTok: "sonnet", PassClaudeOAuth: true, Workdir: workdir, Timeout: time.Minute}
+		if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s, review: %v", what, err)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Errorf("%s: the command started", what)
+		}
+	}
+	refused("the workdir is the operator's own link", ownLink, "links are refused anywhere in its path")
+	refused("the workdir is below the operator's own link", filepath.Join(ownLink, "wd"), "links are refused anywhere in its path")
+	// The same directory by its own path is accepted.
+	if _, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, fmt.Sprintf(`, "claude_oauth_token_from_env": true, "workdir": %q`, sub)))); err != nil {
+		t.Errorf("the workdir by its own path: %v", err)
+	}
+
+	// No workdir is refused whatever the system temp directory is.
+	t.Setenv("TMPDIR", sub)
+	refused("no workdir", "", "no workdir is configured")
+
+	// A reviewer not given the token, with a home through a link.
+	home := filepath.Join(base, "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	homeLink := filepath.Join(base, "home-link")
+	if err := os.Symlink(home, homeLink); err != nil {
+		t.Fatal(err)
+	}
+	plainHome := `{"reviewers": {"blind_b": {"kind": "cli", "class": "sonnet", "model": "m-b", "command": ["claude", ` + toolsOff + `], "home": %q` + withWorkdir(t) + `}}}`
+	for _, h := range []string{homeLink + "/", filepath.Join(homeLink, ".")} {
+		if _, err := ParseConfig([]byte(fmt.Sprintf(plainHome, h))); err == nil || !strings.Contains(err.Error(), "links are refused anywhere in its path") {
+			t.Errorf("a home through a link (%s), token in the environment: %v", h, err)
+		}
+	}
+	if _, err := ParseConfig([]byte(fmt.Sprintf(plainHome, home))); err != nil {
+		t.Errorf("a home by its own path, token in the environment: %v", err)
+	}
+
+	// Another user's link in a sticky directory: only root can make one.
+	if os.Getuid() != 0 {
+		t.Log("not root: skipping the other user's link")
+		return
+	}
+	sticky := privateDir(t, "sticky", 0o777|os.ModeSticky)
+	theirs := filepath.Join(sticky, "theirs")
+	if err := os.Symlink(real, theirs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(theirs, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	refused("the workdir is below another user's link", filepath.Join(theirs, "wd"), "links are refused anywhere in its path")
+}
+
 // A link in a PATH directory drops it when its target's directory, or a
 // directory target itself, is not this user's or root's to change, whatever
 // the target's type; a link to a safe directory (as /usr/bin/X11 -> .) does
@@ -404,6 +650,58 @@ func TestSafePATHChecksEveryLinkTarget(t *testing.T) {
 	}
 	if kept(toTheirs) {
 		t.Error("a link to a directory inside another user's directory was kept")
+	}
+}
+
+// While a configured grant is in the runner's environment, as with the
+// login token, every CLI reviewer gets the token reviewer's checks, at
+// config load and at review time.
+func TestGrantInTheEnvironmentChecksEveryCLIReviewer(t *testing.T) {
+	t.Setenv(grantVar, "FAKE-GRANT-456")
+	t.Setenv("TMPDIR", privateDir(t, "tmp", 0o700))
+	withGrant := `{"reviewers": {
+		"blind_a": {"kind": "cli", "class": "sonnet", "model": "m-a", "command": [%s]` + withWorkdir(t) + `},
+		"blind_b": {"kind": "http", "class": "local", "model": "local", "endpoint": "http://127.0.0.1:6931/v1/chat/completions", "grant_env": "` + grantVar + `", "unsafe_grant_before_kernel_fix": true}}}`
+	_, err := ParseConfig([]byte(fmt.Sprintf(withGrant, `"claude", "-p"`)))
+	if err == nil || !strings.Contains(err.Error(), grantVar+" is in the runner's environment") || !strings.Contains(err.Error(), "visibly disable") {
+		t.Errorf("a plain cli reviewer beside a grant: %v", err)
+	}
+	noValue(t, "grant", err, "FAKE-GRANT-456")
+	if _, err := ParseConfig([]byte(fmt.Sprintf(withGrant, `"claude", `+toolsOff))); err != nil {
+		t.Errorf("a checked cli reviewer beside a grant: %v", err)
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	good := writeExe(t, privateDir(t, "safe", 0o700), "claude", markerScript(marker), 0o700)
+	c := CLIReviewer{Command: []string{good, "-p"}, ModelID: revModel, ClassTok: "sonnet", GuardEnv: []string{grantVar}, Workdir: privateWorkdir(t), Timeout: time.Minute}
+	if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "visibly disable") {
+		t.Errorf("review, plain argv beside a grant: %v", err)
+	}
+	// Built in code without the grant's name (no GuardEnv), it is held to
+	// the same checks: every grant name contains GRANT (grantNamesInEnv).
+	bare := c
+	bare.GuardEnv = nil
+	if _, err := bare.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "visibly disable") || !strings.Contains(err.Error(), grantVar) {
+		t.Errorf("review, plain argv beside a grant, no GuardEnv: %v", err)
+	}
+	t.Setenv("UNRELATED_grant_like", "1")
+	if got := heldCredentials(nil); !slices.Contains(got, grantVar) || !slices.Contains(got, "UNRELATED_grant_like") {
+		t.Errorf("heldCredentials(nil) = %v, want %s and UNRELATED_grant_like", got, grantVar)
+	}
+	os.Unsetenv("UNRELATED_grant_like")
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("a refused plain reviewer started its command")
+	}
+	c.Command = append([]string{good}, toolsOffArgv...)
+	c.EnvAllow = []string{"NODE_OPTIONS"}
+	if _, err := c.Review(context.Background(), blindIn); err == nil || !strings.Contains(err.Error(), "could change what the command runs") {
+		t.Errorf("review, a steering env_allow beside a grant: %v", err)
+	}
+	c.EnvAllow = nil
+	if _, err := c.Review(context.Background(), blindIn); err != nil {
+		t.Errorf("review, checked reviewer beside a grant: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the checked reviewer did not run: %v (%s)", err, childPATHReport())
 	}
 }
 
@@ -659,4 +957,35 @@ func TestCLIManagedSettingsAreChecked(t *testing.T) {
 		}
 	}
 	ok("root's own")
+}
+
+// On Linux, when the environment the runner was started with cannot be
+// read, the login token counts as held and set more than once could not be
+// ruled out, so every CLI reviewer is held to the token checks and refused.
+func TestUnreadableStartupEnvironmentFailsClosed(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("procEnviron is read on Linux only")
+	}
+	orig := procEnviron
+	t.Cleanup(func() { procEnviron = orig })
+	withoutToken(t, func() {
+		if tokenInRunnerEnv() {
+			t.Fatal("held with no token and a readable environment")
+		}
+		procEnviron = "/nonexistent-cog-review-shadow-environ"
+		if !tokenInRunnerEnv() {
+			t.Error("an unreadable environment counted as not held")
+		}
+		if err := checkTokenSetOnce(); err == nil || !strings.Contains(err.Error(), "could not be read") {
+			t.Errorf("checkTokenSetOnce: %v", err)
+		}
+		if got := heldCredentials(nil); len(got) == 0 || !strings.Contains(got[0], "could not be read") {
+			t.Errorf("heldCredentials: %v", got)
+		}
+		_, err := ParseConfig([]byte(fmt.Sprintf(cliOnly, withWorkdir(t))))
+		if err == nil || !strings.Contains(err.Error(), "could not be read") {
+			t.Errorf("config: %v", err)
+		}
+		procEnviron = orig
+	})
 }
