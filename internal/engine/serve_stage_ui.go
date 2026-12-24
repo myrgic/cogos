@@ -34,7 +34,9 @@
 //	local_actor: <operator>       # the actor a /local grant must name (enforce)
 //	connector_auth: shadow        # off (default) | shadow | enforce: the kernel checks
 //	                              # /mcp tokens and /mcp-connector/<key> keys at the edge
-//	connector_actor: claude-web   # the principal the key door admits (default claude-web)
+//	connector_actor: claude-web   # the principal the key door admits; the edge check
+//	                              # defaults to claude-web, the native key door admits
+//	                              # no key when it is unset
 //	app:                          # optional: one page served as an MCP App (off when absent)
 //	  path: /srv/stage/app.html   # absolute; one self-contained HTML file, at most 8 MiB
 //	  sha256: <64 hex digits>     # its digest; any other content is not served
@@ -242,7 +244,7 @@ type StageUIConfig struct {
 	LocalAuth      string   // /local grant mode: off (default) | enforce
 	LocalActor     string   // the actor a /local grant must name under enforce (empty refuses all)
 	ConnectorAuth  string   // connector door checks: off (default) | shadow | enforce (serve_stage_ui_connector.go)
-	ConnectorActor string   // the principal the /mcp-connector/<key> door admits; empty = claude-web
+	ConnectorActor string   // the principal the /mcp-connector/<key> door admits; empty = claude-web at the edge check, nothing on the native door
 
 	// NativeDoors turns on the kernel's own Stage connector doors
 	// (serve_stage_ui_native_doors.go). Honoured only with Upstream: none; on a

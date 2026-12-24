@@ -235,6 +235,11 @@ func (m *MCPServer) stageAttachRoomText(ctx context.Context, in stageAttachIn) s
 	if !ok {
 		return stageErr(stageNotReady, true)
 	}
+	if stageKeyScopeFromContext(ctx) != nil && strings.TrimFunc(in.Brief, pyIsSpace) != "" {
+		// The brief is posted with a reply turn (below), which a share-key
+		// caller may not start; refused before any binding is minted.
+		return stageErr(stageKeyBriefRefusal, false)
+	}
 	rooms := tbl.StageRooms(ctx)
 	rid := strings.TrimFunc(in.Room, pyIsSpace)
 	ttl := strings.TrimFunc(in.Title, pyIsSpace)

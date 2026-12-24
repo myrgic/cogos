@@ -26,6 +26,7 @@ func TestStageUIListeners_NativeDoorsOnSecondListener(t *testing.T) {
 		c.StageUI = StageUIConfig{Addr: "127.0.0.1:0", Upstream: py.URL, PublicHost: k5PublicHost}
 		c.StageUIListeners = []StageUIListenerConfig{{Name: "stage-next", UpstreamSet: true, StageUI: StageUIConfig{
 			Addr: "127.0.0.1:0", Upstream: StageUIUpstreamNone, PublicHost: k5PublicHost, NativeDoors: true,
+			ConnectorActor: DefaultStageConnectorActor,
 		}}}
 	})
 	nextAddr = f.s.stageUIListenerAddr("stage-next")

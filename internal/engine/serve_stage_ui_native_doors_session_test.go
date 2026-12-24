@@ -265,6 +265,7 @@ func TestNativeDoors_ToolCallAttributionMatchesPresentingKey(t *testing.T) {
 	if err := f.s.StageRoomMap().WriteWithAccess(testAttemptA, map[string]string{"r-one": f.roomA}, map[string]StageRoomAccess{"r-one": {}}, "test"); err != nil {
 		t.Fatal(err)
 	}
+	f.memberKey("claude-web", "r-one") // in both home keys' scope
 	if _, err := f.own.Set(StageWritesSubject, StageOwnerKernel, 0, "test", "attribution test"); err != nil {
 		t.Fatal(err)
 	}

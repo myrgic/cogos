@@ -72,7 +72,7 @@ func oauthDoorConfig(t *testing.T, root string) *Config {
 		StageUI: StageUIConfig{
 			Addr: "127.0.0.1:0", Upstream: StageUIUpstreamNone, PublicHost: doorHost,
 			OwnedPrefixes: []string{"/mcp", "/mcp-connector"}, ConnectorAuth: StageUIConnectorAuthEnforce,
-			NativeDoors: true,
+			NativeDoors: true, ConnectorActor: DefaultStageConnectorActor,
 		},
 	}}
 	return cfg

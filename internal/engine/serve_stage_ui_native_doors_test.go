@@ -62,7 +62,10 @@ func newNativeFixtureWith(t *testing.T, upstream string, native bool, tune func(
 	t.Helper()
 	root := makeWorkspace(t)
 	cfg := makeConfig(t, root)
-	cfg.StageUI = StageUIConfig{Addr: "127.0.0.1:0", Upstream: upstream, PublicHost: k5PublicHost, NativeDoors: native}
+	// connector_actor set as a deployment sets it: the native key door has no
+	// default (TestNativeDoors_ConnectorActorFailsClosed).
+	cfg.StageUI = StageUIConfig{Addr: "127.0.0.1:0", Upstream: upstream, PublicHost: k5PublicHost, NativeDoors: native,
+		ConnectorActor: DefaultStageConnectorActor}
 	if tune != nil {
 		tune(&cfg.StageUI)
 	}
@@ -187,6 +190,19 @@ func (f *nativeFixture) call(sess *mcp.ClientSession, tool string, args map[stri
 
 func (f *nativeFixture) upstreamTotal() int64 { return f.s.stageUpstreamCounter().snapshot().Total }
 
+// memberKey issues actor a member key on the Python room room, which puts that
+// room in the scope of actor's home key (stage_key_scope.go). It returns the
+// key.
+func (f *nativeFixture) memberKey(actor, room string) string {
+	f.t.Helper()
+	tok := "NATIVEMEMBERKEY-" + actor + "-" + room
+	if _, err := f.links.Import(ShareLinkImport{Kind: ShareLinkKindShare, Surface: "stage/room/" + room + "/member/" + actor,
+		Actor: actor, Role: "guest", Room: room, Scope: []string{"stage:room:" + room}, IntegrityHash: sha256Hex(tok)}, ""); err != nil {
+		f.t.Fatal(err)
+	}
+	return tok
+}
+
 func hasTool(tools []*mcp.Tool, name string) bool {
 	return slices.ContainsFunc(tools, func(t *mcp.Tool) bool { return t.Name == name })
 }
@@ -250,7 +266,8 @@ func TestNativeDoors_EmptyStage(t *testing.T) {
 	}
 	// create_room is native (mcp_stage_create_room.go); it makes no room
 	// beside a missing map.
-	if got := f.call(sess, "create_room", map[string]any{"title": "t"}); !strings.Contains(got, `"error"`) {
+	// A share key may not create a room at all (stage_key_scope.go).
+	if got := f.call(sess, "create_room", map[string]any{"title": "t"}); !strings.Contains(got, "not available on a share-key connector") {
 		t.Errorf("create_room on an empty Stage = %s, want a refusal", got)
 	}
 	// read_board and write_board are native (mcp_stage_board.go); with no
@@ -389,6 +406,10 @@ func TestNativeDoors_MapNamesOnlyItsRooms(t *testing.T) {
 		Attribute:      stageAttributionFromContext,
 		KernelMayWrite: f.own.KernelMayWrite,
 	})
+	// The home key reaches the rooms its actor holds a room key for.
+	for _, r := range []string{"r-one", "r-two", "r-three"} {
+		f.memberKey("claude-web", r)
+	}
 	sess := f.connect(nativeKeyWeb)
 	post := func(id string) string {
 		return f.call(sess, "post_message", map[string]any{"binding_id": id, "text": "hello", "turn": "none"})

@@ -104,6 +104,9 @@ type StageAttribution struct {
 	Origin map[string]any
 	// ClientID is the rate-limit bucket of a non-legacy, non-guest caller.
 	ClientID string
+	// Key is the scope of the share link that admitted a key-door caller, or
+	// nil off the key door (stage_key_scope.go).
+	Key *stageKeyScope
 }
 
 // stageRateKey is _post_rate_key.
@@ -111,6 +114,8 @@ func (a StageAttribution) stageRateKey() string {
 	switch {
 	case a.Guest != "":
 		return "guest:" + a.Guest
+	case a.Key != nil:
+		return "link:" + a.Key.LinkID
 	case a.Legacy:
 		return stageClaudeWeb
 	case a.ClientID != "":
@@ -776,6 +781,18 @@ func (m *MCPServer) stagePostMessageText(ctx context.Context, in stagePostIn) st
 			return stageErr("to is not available on a guest connector", false)
 		}
 		relay = false // relay authority is claude-web's alone
+	}
+	if a.Key != nil {
+		// A share-key caller writes lines and nothing more: no turn, no wake
+		// and no command (stage_key_scope.go).
+		switch {
+		case in.Turn != "none":
+			return stageErr(stageKeyTurnRefusal, false)
+		case len(in.To) > 0:
+			return stageErr(stageKeyToRefusal, false)
+		case strings.HasPrefix(text, "/") || strings.HasPrefix(text, "!"):
+			return stageErr(stageKeyCommandRefusal, false)
+		}
 	}
 	// The write fence: nothing below writes unless the kernel owns stage
 	// writes. It and the two refusals after it come before the rate cap, so
