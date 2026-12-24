@@ -63,6 +63,7 @@ func doctorInferenceSurface(report *DoctorReport, root string, opts DoctorOption
 	doctorProviderArgvVsCLI(g, root, opts)
 	doctorAliasTargetsInCatalog(g, root, opts)
 	doctorExternalClientsToKernel(g, root, opts)
+	doctorModelProbes(g, root, opts)
 }
 
 // ---------------------------------------------------------------------------

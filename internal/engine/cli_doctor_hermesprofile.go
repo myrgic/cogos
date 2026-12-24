@@ -47,7 +47,9 @@ type hermesProfile struct {
 	SecretsCommand   string
 	OverrideExisting bool
 	HelperTimeout    time.Duration // secrets.command.helper_timeout_seconds; 0 = default
-	ModelBaseURL     string        // model.base_url
+	ModelDefault     string
+	ModelProvider    string // model.provider ("" when model is a bare string)
+	ModelBaseURL     string // model.base_url
 }
 
 type hermesProvider struct {
@@ -100,11 +102,21 @@ func loadHermesProfiles(home string) []hermesProfile {
 		for n, pr := range doc.Providers {
 			p.Providers[n] = hermesProvider{BaseURL: pr.BaseURL, APIKey: pr.APIKey}
 		}
-		if doc.Model.Kind == yaml.MappingNode { // a bare string is a model name with no base_url
+		switch doc.Model.Kind {
+		case yaml.ScalarNode:
+			p.ModelDefault = strings.TrimSpace(doc.Model.Value)
+		case yaml.MappingNode:
 			for i := 0; i+1 < len(doc.Model.Content); i += 2 {
 				v := strings.TrimSpace(doc.Model.Content[i+1].Value)
-				if doc.Model.Content[i].Value == "base_url" && v != "null" && v != "None" {
-					p.ModelBaseURL = v
+				switch doc.Model.Content[i].Value {
+				case "default":
+					p.ModelDefault = v
+				case "provider":
+					p.ModelProvider = v
+				case "base_url":
+					if v != "null" && v != "None" {
+						p.ModelBaseURL = v
+					}
 				}
 			}
 		}
