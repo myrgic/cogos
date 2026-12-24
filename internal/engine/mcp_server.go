@@ -50,6 +50,10 @@ type MCPServer struct {
 	// cached server and handler of each. See mcp_tool_sets.go.
 	scopes *mcpToolScopes
 
+	// stdioOperator is set by RunStdio: the server answers the operator's own
+	// process over stdio, which keeps ledger-class reads (mcp_read_authority.go).
+	stdioOperator atomic.Bool
+
 	// stageAppClients are the OAuth clients that may read the page of
 	// stage_ui.app; empty when none is served (mcp_stage_app.go).
 	stageAppClients map[string]bool
@@ -423,17 +427,17 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_ledger",
 		Description: "Read the hash-chained event ledger. Filter by session_id, event_type (exact or 'prefix.*' wildcard), after_seq (requires session_id), since_timestamp (RFC3339), or limit (default 100, max 1000). Set verify_chain=true to recompute hashes and validate prior_hash links. Fallback: cat .cog/ledger/<session_id>/events.jsonl",
-	}, m.toolReadLedger)
+	}, requireToolScope(m, "cog_read_ledger", ScopeLedgerRead, m.toolReadLedger))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_events",
 		Description: "Query recent kernel events for observability. Returns historical events from the ledger without chain verification (use cog_read_ledger for audit). Filters: session_id, event_type (exact or 'attention.*' wildcard), source ('kernel-v3' / 'mcp-client'), since/until (RFC3339 or duration shorthand like '5m'), limit (default 100, max 1000), order ('desc' newest-first default, 'asc' oldest-first). Fallback: ls .cog/ledger/ && cat .cog/ledger/*/events.jsonl",
-	}, m.toolReadEvents)
+	}, requireToolScope(m, "cog_read_events", ScopeLedgerRead, m.toolReadEvents))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_events",
 		Description: "Tail kernel events as they are appended to the ledger, like 'tail -f'. Blocks until max_events or max_duration reached. Same filters as cog_read_events plus since= for replay before going live. Bounded by max_events (default 100, max 1000) and max_duration (default 60s, max 10m). Fallback: kernel API streaming endpoint /v1/events/stream (local port 6931; needs a grant with ledger:read)",
-	}, m.toolTailEvents)
+	}, requireToolScope(m, "cog_tail_events", ScopeLedgerRead, m.toolTailEvents))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_vitals_window",
@@ -443,12 +447,12 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_assets_list",
 		Description: "List what this node's content-addressed blob store holds, from the asset observatory: one row per content hash with size, content type, whether the payload is present, its verify state (ok, mismatch, unverified, missing) and store drift (no-payload, no-manifest-line, hash-mismatch), plus totals. Read-only; never returns blob bytes. Filters: drift (a kind or 'any'), verify, present ('true'/'false'), limit (default 200). Fallback: GET /v1/assets (local port 6931; needs a grant with blocks:read)",
-	}, m.toolAssetsList)
+	}, requireToolScope(m, "cog_assets_list", ScopeBlocksRead, m.toolAssetsList))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_assets_get",
 		Description: "One asset from the asset observatory by content hash (bare hex or sha256:<hex>): size, content type, refs, presence, verify state and drift on this node. Read-only; never returns blob bytes. Fallback: GET /v1/assets/{hash} (local port 6931; needs a grant with blocks:read)",
-	}, m.toolAssetsGet)
+	}, requireToolScope(m, "cog_assets_get", ScopeBlocksRead, m.toolAssetsGet))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_ingest",
@@ -461,12 +465,12 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_read_tool_calls",
 		Description: "Query recent tool invocations and their outcomes. Returns call+result pairs from the ledger, filterable by tool_name, status (pending/success/error/rejected/timeout), source, ownership, call_id, or time window. Default limit 100, max 500. Arguments and output are opt-in via include_args/include_output. Fallback: grep '\"type\":\"tool\\.' .cog/ledger/<sid>/events.jsonl",
-	}, withToolObserver(m, "cog_read_tool_calls", m.toolReadToolCalls))
+	}, withToolObserver(m, "cog_read_tool_calls", requireToolScope(m, "cog_read_tool_calls", ScopeLedgerRead, m.toolReadToolCalls)))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_tool_calls",
 		Description: "Tail tool-call events live. Replays recent tool.call / tool.result events (up to max_events, default 50), applying the same filters as cog_read_tool_calls. When Agent N's event bus lands, this will stream new events live; until then it returns a snapshot of the latest matching rows. Fallback: tail -f .cog/ledger/<sid>/events.jsonl | grep '\"type\":\"tool\\.'",
-	}, withToolObserver(m, "cog_tail_tool_calls", m.toolTailToolCalls))
+	}, withToolObserver(m, "cog_tail_tool_calls", requireToolScope(m, "cog_tail_tool_calls", ScopeLedgerRead, m.toolTailToolCalls)))
 
 	// Agent state / loop control — closes Agent F gap #8 per Agent T's design.
 	trackToolDeferred(m, &mcp.Tool{
@@ -492,7 +496,7 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_tail_kernel_log",
 		Description: "Read recent entries from the kernel's own diagnostic log (slog JSON at .cog/run/kernel.log.jsonl). Returns newest-first, optionally filtered by level, substring, and time range. This is the OPERATOR/DEBUG surface — for hash-chained event history use cog_read_ledger (when available); for client metabolites (turn metrics, attention, proprioceptive) use cog_search_traces. Fallback: tail -n 100 .cog/run/kernel.log.jsonl | jq -c .",
-	}, m.toolTailKernelLog)
+	}, requireToolScope(m, "cog_tail_kernel_log", ScopeLedgerRead, m.toolTailKernelLog))
 
 	trackToolDeferred(m, &mcp.Tool{
 		Name: "cog_read_conversation",
@@ -501,7 +505,7 @@ func (m *MCPServer) registerTools() {
 			"Backed by the turn.completed ledger event + per-session sidecar (.cog/run/turns/<sid>.jsonl). " +
 			"Use after_turn / before_turn for pagination. Default: current process session, 20 turns, ascending. " +
 			"Fallback (kernel unavailable): jq -c . .cog/run/turns/<sid>.jsonl",
-	}, m.toolReadConversation)
+	}, requireToolScope(m, "cog_read_conversation", ScopeLedgerRead, m.toolReadConversation))
 
 	// Config mutation API (Agent O design — closes Agent F gaps #5 + #19).
 	trackToolDeferred(m, &mcp.Tool{
@@ -522,7 +526,7 @@ func (m *MCPServer) registerTools() {
 	trackToolDeferred(m, &mcp.Tool{
 		Name:        "cog_search_traces",
 		Description: "Search kernel trace JSONL streams in .cog/run/ (attention, proprioceptive, internal_requests). Filter by source, session_id, level, case-insensitive substring, and time range (since/until accept RFC3339 or duration like 5m/1h). Returns unified chronological results with per-source scan diagnostics. Fallback: ls .cog/run/*.jsonl && jq -c . .cog/run/<name>.jsonl | head",
-	}, m.toolSearchTraces)
+	}, requireToolScope(m, "cog_search_traces", ScopeLedgerRead, m.toolSearchTraces))
 
 	// Memory section-index ops (RFC-017 Phase B). Port of the legacy
 	// `cog memory toc` / `cog memory index` verbs from the 2.5.0 monolith
