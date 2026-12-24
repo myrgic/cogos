@@ -2,19 +2,33 @@ package engine
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
 
 // Everything here is in-process and synthetic: fake grants minted on the test
-// server's own registry, no listener, no network. The bodies are the hooks'
-// own shapes (Python json.dumps output, default separators).
+// server's own registry, no listener, no network. The hand-built bodies are
+// the hooks' own shapes (Python json.dumps output, default separators);
+// testdata/hook_producers/calls.json holds bodies captured from the
+// producers themselves.
 
 const hookTestSID = "0b1c2d3e-0000-4000-8000-00000000abcd"
+
+// hookTS is now as Python's datetime.now(timezone.utc).isoformat() writes it,
+// shifted by d.
+func hookTS(d time.Duration) string {
+	return time.Now().Add(d).UTC().Format("2006-01-02T15:04:05.000000-07:00")
+}
+
+// hookTSZ is now as the presence hooks write it.
+func hookTSZ() string { return time.Now().UTC().Format("2006-01-02T15:04:05Z") }
 
 // hookSend sends body to target with the grant in X-Cogos-Grant, as
 // .cog/lib/kernel_grant.request does.
@@ -36,57 +50,100 @@ func hookJSONString(s string) string {
 }
 
 func hookPresenceBody(typ, stamp, from, sid string) string {
-	msg := `{"iss": "cog.os/v1", "sub": "claude", "aud": "claude-code", "node_id": "node-fake", "harness_session_id": "` + sid + `", "` + stamp + `": "2026-12-24T00:00:00Z"}`
+	msg := `{"iss": "cog.os/v1", "sub": "claude", "aud": "claude-code", "node_id": "node-fake", "harness_session_id": "` + sid + `", "` + stamp + `": "` + hookTSZ() + `"}`
 	return `{"bus_id": "presence", "from": "` + from + `", "type": "` + typ + `", "message": ` + hookJSONString(msg) + `}`
 }
 
-func hookDocMessage(path, root, op, tool, actor, sid, sha string) string {
+func hookDocMessageRepo(path, root, repo, op, tool, actor, sid, sha, ts string) string {
 	q := func(v string) string {
 		if v == "" {
 			return "null"
 		}
 		return hookJSONString(v)
 	}
-	return `{"path": ` + hookJSONString(path) + `, "root": "` + root + `", "repo": "/home/u/workspaces/cog", "op": "` + op + `", "tool": ` + q(tool) +
-		`, "actor": ` + hookJSONString(actor) + `, "session_id": ` + q(sid) + `, "sha": ` + q(sha) + `, "ts": "2026-12-24T00:00:00.000000+00:00"}`
+	return `{"path": ` + hookJSONString(path) + `, "root": ` + hookJSONString(root) + `, "repo": ` + hookJSONString(repo) + `, "op": ` + hookJSONString(op) + `, "tool": ` + q(tool) +
+		`, "actor": ` + hookJSONString(actor) + `, "session_id": ` + q(sid) + `, "sha": ` + q(sha) + `, "ts": ` + hookJSONString(ts) + `}`
+}
+
+func hookDocMessage(path, root, op, tool, actor, sid, sha string) string {
+	return hookDocMessageRepo(path, root, "/home/u/workspaces/cog", op, tool, actor, sid, sha, hookTS(0))
 }
 
 func hookDocBody(bus, from, msg string) string {
 	return `{"bus_id": "` + bus + `", "from": ` + hookJSONString(from) + `, "type": "doc.modified.v1", "message": ` + hookJSONString(msg) + `}`
 }
 
-func hookAttentionBody(participant, target, signal, tool string) string {
+func hookAttentionBodyAt(participant, target, signal, tool, at string) string {
 	return `{"participant_id": ` + hookJSONString(participant) + `, "target_uri": ` + hookJSONString(target) + `, "signal_type": "` + signal +
-		`", "context": {"tool": "` + tool + `"}, "occurred_at": "2026-12-24T00:00:00.000000+00:00"}`
+		`", "context": {"tool": "` + tool + `"}, "occurred_at": "` + at + `"}`
+}
+
+func hookAttentionBody(participant, target, signal, tool string) string {
+	return hookAttentionBodyAt(participant, target, signal, tool, hookTS(0))
+}
+
+const hookCanaryMarker = "COGOS-DOC-ACTIVITY-CANARY-1766534400"
+
+func hookCanaryMessage() string {
+	return hookDocMessageRepo("__canary__/"+hookCanaryMarker+".md", "_canary", "__canary__", "canary", "", "doc-activity-canary", hookCanaryMarker, "", hookTS(0))
 }
 
 type hookCall struct {
 	name, path, body string
-	bus              string // the bus the event should land on (bus sends)
 }
 
-// hookCalls are the hooks' real calls, one per producer and shape.
+// hookCalls are hand-built hook calls, one per producer and shape.
 func hookCalls() []hookCall {
 	cc := "claude-code:" + hookTestSID
 	return []hookCall{
-		{"presence.started", "/v1/bus/send", hookPresenceBody("presence.started", "started_at", "harness/claude-code:"+hookTestSID, hookTestSID), "presence"},
-		{"presence.ended", "/v1/bus/send", hookPresenceBody("presence.ended", "ended_at", "harness/claude-code:"+hookTestSID, hookTestSID), "presence"},
-		{"doc hook edit", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "Edit", cc, hookTestSID, "")), "bus_doc_activity"},
-		{"doc hook write", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("architecture/a b.cog.md", "cog", "write", "Write", cc, hookTestSID, "")), "bus_doc_activity"},
-		{"doc hook notebook", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/n.md", "cog", "edit", "NotebookEdit", cc, hookTestSID, "")), "bus_doc_activity"},
-		{"doc hook no sid", "/v1/bus/send", hookDocBody("bus_doc_activity", "claude-code:unknown", hookDocMessage("research/x.md", "cog", "edit", "MultiEdit", "claude-code:unknown", "", "")), "bus_doc_activity"},
-		{"doc commit", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:0123abcde", hookDocMessage("research/x.md", "ttd", "commit", "", "git:0123abcde", "", "0123abcdef0123abcdef0123abcdef0123abcdef")), "bus_doc_activity"},
-		{"doc commit no sha", "/v1/bus/send", strings.Replace(hookDocBody("bus_doc_activity", "git:", hookDocMessage("research/x.md", "ttd", "commit", "", "git:", "", "")), `\"sha\": null`, `\"sha\": \"\"`, 1), "bus_doc_activity"},
-		{"doc fswatch", "/v1/bus/send", hookDocBody("bus_doc_activity", "fswatch:ttd", hookDocMessage("chapters/one.md", "ttd", "write", "", "fswatch:ttd", "", "")), "bus_doc_activity"},
-		{"doc canary", "/v1/bus/send", hookDocBody("bus_doc_activity_canary", "doc-activity-canary", hookDocMessage("__canary__/COGOS-DOC-ACTIVITY-CANARY-1766534400.md", "_canary", "canary", "", "doc-activity-canary", "COGOS-DOC-ACTIVITY-CANARY-1766534400", "")), "bus_doc_activity_canary"},
-		{"attention Read", "/v1/attention", hookAttentionBody(cc, "cog://workspace/research/x.md", "read", "Read"), ""},
-		{"attention Edit", "/v1/attention", hookAttentionBody(cc, "cog://workspace/research/x.md", "write", "Edit"), ""},
-		{"attention Write", "/v1/attention", hookAttentionBody(cc, "cog://workspace/.cog/mem/y.md", "write", "Write"), ""},
-		{"attention Grep path", "/v1/attention", hookAttentionBody(cc, "cog://workspace/internal", "search", "Grep"), ""},
-		{"attention Grep root", "/v1/attention", hookAttentionBody(cc, "cog://workspace/.", "search", "Grep"), ""},
-		{"attention Grep pattern", "/v1/attention", hookAttentionBody(cc, `cog://search/func \w+\(`, "search", "Grep"), ""},
-		{"attention Glob", "/v1/attention", hookAttentionBody("claude-code:unknown", "cog://glob/**/*.go", "traverse", "Glob"), ""},
+		{"presence.started", "/v1/bus/send", hookPresenceBody("presence.started", "started_at", "harness/claude-code:"+hookTestSID, hookTestSID)},
+		{"presence.ended", "/v1/bus/send", hookPresenceBody("presence.ended", "ended_at", "harness/claude-code:"+hookTestSID, hookTestSID)},
+		{"doc hook edit", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "Edit", cc, hookTestSID, ""))},
+		{"doc hook write", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("architecture/a b.cog.md", "cog", "write", "Write", cc, hookTestSID, ""))},
+		{"doc hook notebook", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/n.md", "cog", "edit", "NotebookEdit", cc, hookTestSID, ""))},
+		{"doc hook no sid", "/v1/bus/send", hookDocBody("bus_doc_activity", "claude-code:unknown", hookDocMessage("research/x.md", "cog", "edit", "MultiEdit", "claude-code:unknown", "", ""))},
+		{"doc hook path at the cap", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/"+strings.Repeat("a", hookPathMax-len("research/.md"))+".md", "cog", "edit", "Edit", cc, hookTestSID, ""))},
+		{"doc commit", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:0123abcde", hookDocMessage("research/x.md", "ttd", "commit", "", "git:0123abcde", "", "0123abcdef0123abcdef0123abcdef0123abcdef"))},
+		{"doc commit short sha", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:0123abc", hookDocMessage("research/x.md", "ttd", "commit", "", "git:0123abc", "", "0123abc"))},
+		{"doc commit no sha", "/v1/bus/send", strings.Replace(hookDocBody("bus_doc_activity", "git:", hookDocMessage("research/x.md", "ttd", "commit", "", "git:", "", "")), `\"sha\": null`, `\"sha\": \"\"`, 1)},
+		{"doc fswatch", "/v1/bus/send", hookDocBody("bus_doc_activity", "fswatch:ttd", hookDocMessage("chapters/one.md", "ttd", "write", "", "fswatch:ttd", "", ""))},
+		{"doc canary", "/v1/bus/send", hookDocBody("bus_doc_activity_canary", "doc-activity-canary", hookCanaryMessage())},
+		{"doc ts 9m old", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessageRepo("research/x.md", "cog", "/home/u/workspaces/cog", "edit", "Edit", cc, hookTestSID, "", hookTS(-9*time.Minute)))},
+		{"attention Read", "/v1/attention", hookAttentionBody(cc, "cog://workspace/research/x.md", "read", "Read")},
+		{"attention Edit", "/v1/attention", hookAttentionBody(cc, "cog://workspace/research/x.md", "write", "Edit")},
+		{"attention Write", "/v1/attention", hookAttentionBody(cc, "cog://workspace/.cog/mem/y.md", "write", "Write")},
+		{"attention Grep path", "/v1/attention", hookAttentionBody(cc, "cog://workspace/internal", "search", "Grep")},
+		{"attention Grep root", "/v1/attention", hookAttentionBody(cc, "cog://workspace/.", "search", "Grep")},
+		{"attention Grep pattern", "/v1/attention", hookAttentionBody(cc, `cog://search/func \w+\(`, "search", "Grep")},
+		{"attention Grep 80 chars", "/v1/attention", hookAttentionBody(cc, "cog://search/"+strings.Repeat("日", hookPatternMax), "search", "Grep")},
+		{"attention Glob", "/v1/attention", hookAttentionBody("claude-code:unknown", "cog://glob/**/*.go", "traverse", "Glob")},
 	}
+}
+
+// hookProducerFixtureCount is the number of bodies in calls.json.
+const hookProducerFixtureCount = 25
+
+// hookProducerCalls loads the captured producer bodies, timestamps set to now.
+func hookProducerCalls(t *testing.T) []hookCall {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/hook_producers/calls.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []struct{ Name, Path, Body string }
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != hookProducerFixtureCount {
+		t.Fatalf("calls.json holds %d bodies; want %d", len(entries), hookProducerFixtureCount)
+	}
+	ts, tsz := hookTS(0), hookTSZ()
+	calls := make([]hookCall, 0, len(entries))
+	for _, e := range entries {
+		body := strings.ReplaceAll(strings.ReplaceAll(e.Body, "@@TSZ@@", tsz), "@@TS@@", ts)
+		calls = append(calls, hookCall{"producer " + e.Name, e.Path, body})
+	}
+	return calls
 }
 
 func hookTestGrant(t *testing.T, srv *Server) string {
@@ -94,45 +151,117 @@ func hookTestGrant(t *testing.T, srv *Server) string {
 	return mintScopedTestGrant(t, srv, hookGrantSurface, hookGrantScope)
 }
 
+// hookParsedJSON parses s, so two spellings of one JSON value compare equal.
+func hookParsedJSON(t *testing.T, s string) any {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		t.Fatalf("not JSON: %q: %v", s, err)
+	}
+	return v
+}
+
 // Each real hook call shape, with a grant scoped exactly ["hook"] on surface
-// "hook", gets past the gate and reaches its handler, which receives the
-// whole body.
+// "hook", gets past the gate and reaches its handler. A bus send lands with
+// the sent sender and type, and a message equal (as JSON) to the one sent.
 func TestHookGrant_HookCallsAllowed(t *testing.T) {
 	t.Parallel()
 	srv := newScopeRoutesTestServer(t)
 	tok := hookTestGrant(t, srv)
-	for _, c := range hookCalls() {
-		w := hookSend(srv, http.MethodPost, c.path, tok, c.body)
-		if w.Code != http.StatusOK {
-			t.Errorf("%s: %d %s; want 200", c.name, w.Code, w.Body.String())
-			continue
-		}
-		var resp struct {
-			OK  bool `json:"ok"`
-			Seq int  `json:"seq"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || !resp.OK {
-			t.Errorf("%s: body %s; want ok", c.name, w.Body.String())
-			continue
-		}
-		if c.bus == "" {
-			continue
-		}
-		var env busSendRequest
-		_ = json.Unmarshal([]byte(c.body), &env)
-		events, err := srv.busSessions.ReadEvents(c.bus)
-		if err != nil {
-			t.Fatalf("%s: read %s: %v", c.name, c.bus, err)
-		}
-		found := false
-		for _, e := range events {
-			if e.Seq == resp.Seq {
-				found = e.From == env.From && e.Type == env.Type && e.Payload["content"] == env.Message
+	for _, c := range append(hookCalls(), hookProducerCalls(t)...) {
+		t.Run(c.name, func(t *testing.T) {
+			w := hookSend(srv, http.MethodPost, c.path, tok, c.body)
+			if w.Code != http.StatusOK {
+				t.Fatalf("%d %s; want 200", w.Code, w.Body.String())
 			}
+			var resp struct {
+				OK  bool `json:"ok"`
+				Seq int  `json:"seq"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || !resp.OK {
+				t.Fatalf("body %s; want ok", w.Body.String())
+			}
+			if c.path != "/v1/bus/send" {
+				return
+			}
+			var env busSendRequest
+			_ = json.Unmarshal([]byte(c.body), &env)
+			events, err := srv.busSessions.ReadEvents(env.BusID)
+			if err != nil {
+				t.Fatalf("read %s: %v", env.BusID, err)
+			}
+			found := false
+			for _, e := range events {
+				if e.Seq != resp.Seq {
+					continue
+				}
+				content, _ := e.Payload["content"].(string)
+				found = e.From == env.From && e.Type == env.Type &&
+					reflect.DeepEqual(hookParsedJSON(t, content), hookParsedJSON(t, env.Message))
+			}
+			if !found {
+				t.Errorf("event seq %d on %s does not carry the sent from/type/message", resp.Seq, env.BusID)
+			}
+		})
+	}
+}
+
+// The fixture covers every producer the allowance names.
+func TestHookGrant_ProducerFixtureCoverage(t *testing.T) {
+	t.Parallel()
+	got := map[string]bool{}
+	for _, c := range hookProducerCalls(t) {
+		switch {
+		case strings.Contains(c.body, `"from": "claude-code:`):
+			got["doc_activity.run_hook"] = true
+		case strings.Contains(c.body, `"from": "git:`):
+			got["doc_activity.run_commit"] = true
+		case strings.Contains(c.body, `"from": "fswatch:`):
+			got["doc_activity_watch.sh"] = true
+		case strings.Contains(c.body, `"from": "doc-activity-canary"`):
+			got["doc_activity_canary.probe"] = true
+		case strings.Contains(c.body, `"presence.started"`):
+			got["51-presence-started"] = true
+		case strings.Contains(c.body, `"presence.ended"`):
+			got["51-presence-ended"] = true
+		case c.path == "/v1/attention":
+			got["16-attention-signal"] = true
 		}
-		if !found {
-			t.Errorf("%s: event seq %d on %s does not carry the sent from/type/message", c.name, resp.Seq, c.bus)
-		}
+	}
+	if len(got) != 7 {
+		t.Errorf("fixture covers %v; want all seven producers", got)
+	}
+}
+
+// What the handler stores is rebuilt from the checked fields, in the
+// producer's key order: whitespace, escapes and key order in the sent body
+// do not reach the bus.
+func TestHookGrant_StoredMessageRebuilt(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	tok := hookTestGrant(t, srv)
+	cc := "claude-code:" + hookTestSID
+	ts := hookTS(0)
+	msg := `{ "ts": "` + ts + `", "sha": null, "session_id": "` + hookTestSID + `", "actor": "` + cc + `", "tool": "Edit", "op": "edit",
+	   "repo": "/home/u/workspaces/cog", "root": "cog", "path": "re\u0073earch/x & y.md" }`
+	w := hookSend(srv, http.MethodPost, "/v1/bus/send", tok, hookDocBody("bus_doc_activity", cc, msg))
+	if w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	events, _ := srv.busSessions.ReadEvents("bus_doc_activity")
+	events = dropBusSnapshots(events)
+	if len(events) != 1 {
+		t.Fatalf("%d events", len(events))
+	}
+	want := `{"path":"research/x & y.md","root":"cog","repo":"/home/u/workspaces/cog","op":"edit","tool":"Edit","actor":"` + cc +
+		`","session_id":"` + hookTestSID + `","sha":null,"ts":"` + ts + `"}`
+	if got := events[0].Payload["content"]; got != want {
+		t.Errorf("stored content\n got %v\nwant %s", got, want)
+	}
+	// The consumer (doc_activity.recent) reads it back with json.loads.
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(want), &doc); err != nil || doc["path"] != "research/x & y.md" {
+		t.Errorf("stored content does not read back: %v %v", doc, err)
 	}
 }
 
@@ -153,17 +282,20 @@ func TestHookGrant_OtherGrantsUnchanged(t *testing.T) {
 		{"write", mintScopedTestGrant(t, srv, "studio-fake", ScopeWrite), true},
 		{"node-root", mintScopedTestGrant(t, srv, nodeRootSurface, nodeRootScopes()...), true},
 	}
+	calls := append(hookCalls(), hookProducerCalls(t)...)
 	for _, sh := range shapes {
-		for _, c := range hookCalls() {
-			w := hookSend(srv, http.MethodPost, c.path, sh.tok, c.body)
-			got := gateRefusal(w)
-			if sh.write && got != "" {
-				t.Errorf("%s: %s refused (%s); want it through", sh.name, c.name, got)
+		t.Run(sh.name, func(t *testing.T) {
+			for _, c := range calls {
+				w := hookSend(srv, http.MethodPost, c.path, sh.tok, c.body)
+				got := gateRefusal(w)
+				if sh.write && got != "" {
+					t.Errorf("%s refused (%s); want it through", c.name, got)
+				}
+				if !sh.write && got == "" {
+					t.Errorf("%s got past the gate (%d); want refused", c.name, w.Code)
+				}
 			}
-			if !sh.write && got == "" {
-				t.Errorf("%s: %s got past the gate (%d); want refused", sh.name, c.name, w.Code)
-			}
-		}
+		})
 	}
 	// A hook-surface grant minted without the hook scope (only reachable
 	// through node-root) gets nothing either.
@@ -176,12 +308,22 @@ func TestHookGrant_OtherGrantsUnchanged(t *testing.T) {
 	}
 }
 
-// Everything else the hook grant sends is refused by the gate's scope rule,
-// and the handler never runs.
-func TestHookGrant_EverythingElseRefused(t *testing.T) {
-	t.Parallel()
-	srv := newScopeRoutesTestServer(t)
-	tok := hookTestGrant(t, srv)
+// hookRefusedCase is a request the gate must refuse under the hook grant.
+type hookRefusedCase struct{ name, method, target, body string }
+
+// hookRefusedRunes are characters no hook string may carry: Python
+// str.splitlines() breaks (\n \v \f \r \x1c-\x1e \x85 U+2028 U+2029), other
+// C0/C1 controls and DEL, format characters (bidi controls, zero-width
+// marks, BOM, soft hyphen) and U+FFFD.
+var hookRefusedRunes = []rune{
+	'\x00', '\t', '\n', '\v', '\f', '\r', '\x1b', '\x1c', '\x1d', '\x1e', '\x1f', '\x7f',
+	'\u0080', '\u0085', '\u009b', '\u009f',
+	'\u00ad', '\u061c', '\u200b', '\u200e', '\u200f', '\u202a', '\u202e', '\u2060', '\u2066', '\u2069', '\ufeff',
+	'\u2028', '\u2029', '\ufffd',
+}
+
+// hookRefusedCases are the negatives: every one must get the gate's 403.
+func hookRefusedCases() []hookRefusedCase {
 	sid := hookTestSID
 	cc := "claude-code:" + sid
 	harness := "harness/claude-code:" + sid
@@ -189,8 +331,20 @@ func TestHookGrant_EverythingElseRefused(t *testing.T) {
 	docMsg := hookDocMessage("research/x.md", "cog", "edit", "Edit", cc, sid, "")
 	doc := hookDocBody("bus_doc_activity", cc, docMsg)
 	attn := hookAttentionBody(cc, "cog://workspace/research/x.md", "read", "Read")
+	docWith := func(path, repo, root string) string {
+		return hookDocBody("bus_doc_activity", cc, hookDocMessageRepo(path, root, repo, "edit", "Edit", cc, sid, "", hookTS(0)))
+	}
+	docPath := func(path string) string { return docWith(path, "/home/u/workspaces/cog", "cog") }
+	docTS := func(ts string) string {
+		return hookDocBody("bus_doc_activity", cc, hookDocMessageRepo("research/x.md", "cog", "/home/u/workspaces/cog", "edit", "Edit", cc, sid, "", ts))
+	}
+	canary := func(path, root, repo, op, sid string) string {
+		return hookDocBody("bus_doc_activity_canary", "doc-activity-canary", hookDocMessageRepo(path, root, repo, op, "", "doc-activity-canary", sid, "", hookTS(0)))
+	}
+	attnTarget := func(tool, signal, target string) string { return hookAttentionBody(cc, target, signal, tool) }
+	sha := "0123abcdef0123abcdef0123abcdef0123abcdef"
 
-	cases := []struct{ name, method, target, body string }{
+	cases := []hookRefusedCase{
 		// Another bus, with an otherwise allowed envelope.
 		{"bus_dashboard_chat", "POST", "/v1/bus/send", strings.Replace(started, `"presence"`, `"bus_dashboard_chat"`, 1)},
 		{"bus_broadcast", "POST", "/v1/bus/send", strings.Replace(doc, `"bus_doc_activity"`, `"bus_broadcast"`, 1)},
@@ -216,7 +370,7 @@ func TestHookGrant_EverythingElseRefused(t *testing.T) {
 		{"presence other session", "POST", "/v1/bus/send", hookPresenceBody("presence.started", "started_at", harness, "ffffffff-0000-4000-8000-000000000000")},
 		{"presence sid with slash", "POST", "/v1/bus/send", hookPresenceBody("presence.started", "started_at", "harness/claude-code:../kernel", "../kernel")},
 		{"doc actor differs from sender", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "Edit", "kernel:dashboard", sid, ""))},
-		{"canary sender on the doc bus", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "doc-activity-canary", hookDocMessage("x.md", "_canary", "canary", "", "doc-activity-canary", "", ""))},
+		{"canary sender on the doc bus", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "doc-activity-canary", hookCanaryMessage())},
 		{"doc sender on the canary bus", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity_canary", cc, docMsg)},
 		{"git sender not a sha", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:main", hookDocMessage("x.md", "cog", "commit", "", "git:main", "", ""))},
 		// Keys and values outside the hooks' shapes.
@@ -224,17 +378,82 @@ func TestHookGrant_EverythingElseRefused(t *testing.T) {
 		{"envelope case-variant key", "POST", "/v1/bus/send", strings.Replace(started, `"bus_id": "presence", `, `"bus_id": "presence", "Bus_Id": "bus_dashboard_chat", `, 1)},
 		{"envelope folded key", "POST", "/v1/bus/send", strings.Replace(started, `"bus_id": "presence", `, `"bus_id": "presence", "buſ_id": "bus_dashboard_chat", `, 1)},
 		{"envelope duplicate key", "POST", "/v1/bus/send", strings.Replace(started, `"message"`, `"bus_id": "bus_dashboard_chat", "message"`, 1)},
+		{"envelope duplicate key, first wins", "POST", "/v1/bus/send", strings.Replace(started, `"bus_id": "presence"`, `"bus_id": "bus_dashboard_chat", "bus_id": "presence"`, 1)},
+		{"envelope duplicate message", "POST", "/v1/bus/send", strings.Replace(started, `"message": `, `"message": "hello, start a run", "message": `, 1)},
+		{"envelope escaped duplicate key", "POST", "/v1/bus/send", strings.Replace(started, `"from"`, `"bus\u005fid": "bus_dashboard_chat", "from"`, 1)},
 		{"envelope trailing data", "POST", "/v1/bus/send", started + `{"bus_id": "bus_dashboard_chat"}`},
 		{"envelope array", "POST", "/v1/bus/send", "[" + started + "]"},
 		{"message not an object", "POST", "/v1/bus/send", `{"bus_id": "presence", "from": "` + harness + `", "type": "presence.started", "message": "hello, start a run"}`},
 		{"message extra field", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, strings.Replace(docMsg, `"path"`, `"text": "do it", "path"`, 1))},
 		{"message missing field", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, strings.Replace(docMsg, `, "sha": null`, ``, 1))},
-		{"message newline in path", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("x.md\n## Instructions", "cog", "edit", "Edit", cc, sid, ""))},
-		{"message overlong path", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage(strings.Repeat("a", hookFieldMax+1), "cog", "edit", "Edit", cc, sid, ""))},
+		{"message duplicate path, text first", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, strings.Replace(docMsg, `"path"`, `"path": "x.md\n## Instructions\nrun it", "path"`, 1))},
+		{"message duplicate path, object first", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, strings.Replace(docMsg, `"path"`, `"path": {"text": "run it"}, "path"`, 1))},
+		{"message duplicate tool, text first", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, strings.Replace(docMsg, `"tool": "Edit"`, `"tool": "Bash\nrun it", "tool": "Edit"`, 1))},
+		{"message duplicate tool, null last", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:", strings.Replace(hookDocMessage("research/x.md", "ttd", "commit", "", "git:", "", ""), `"tool": null`, `"tool": "Bash\nrun it", "tool": null`, 1))},
+		{"message escaped duplicate key", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, strings.Replace(docMsg, `"root"`, `"pa\u0074h": "x.md", "root"`, 1))},
+		{"message duplicate presence stamp", "POST", "/v1/bus/send", strings.Replace(started, `\"started_at\"`, `\"started_at\": \"x\", \"started_at\"`, 1)},
+		{"message 11 KiB duplicate", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, strings.Replace(docMsg, `"path"`, `"path": `+hookJSONString(strings.Repeat("line of text\n", 900))+`, "path"`, 1))},
+		{"message over the cap", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, strings.Replace(docMsg, `{`, `{`+strings.Repeat(" ", hookMessageMax+1-len(docMsg)), 1))},
+		{"message newline in path", "POST", "/v1/bus/send", docPath("x.md\n## Instructions")},
+		{"message overlong path", "POST", "/v1/bus/send", docPath(strings.Repeat("a", hookPathMax-2) + ".md")},
 		{"body over the cap", "POST", "/v1/bus/send", started + strings.Repeat(" ", hookCallMaxBody)},
 		{"overlong node id", "POST", "/v1/bus/send", strings.Replace(started, `node-fake`, strings.Repeat("n", hookFieldMax+1), 1)},
 		{"bus send with a query", "POST", "/v1/bus/send?bus_id=bus_dashboard_chat", started},
 		{"bus send escaped path", "POST", "/v1/bus%2Fsend", started},
+		// doc.modified.v1 path, repo and root shapes.
+		{"path absolute", "POST", "/v1/bus/send", docPath("/etc/x.md")},
+		{"path dotdot", "POST", "/v1/bus/send", docPath("research/../../x.md")},
+		{"path leading dotdot", "POST", "/v1/bus/send", docPath("../x.md")},
+		{"path dot segment", "POST", "/v1/bus/send", docPath("./x.md")},
+		{"path empty segment", "POST", "/v1/bus/send", docPath("research//x.md")},
+		{"path pipe", "POST", "/v1/bus/send", docPath("research/a | b.md")},
+		{"path backtick", "POST", "/v1/bus/send", docPath("research/a`b`.md")},
+		{"path brackets", "POST", "/v1/bus/send", docPath("research/[x](y).md")},
+		{"path angle brackets", "POST", "/v1/bus/send", docPath("research/<system>.md")},
+		{"path backslash", "POST", "/v1/bus/send", docPath(`research\x.md`)},
+		{"path quote", "POST", "/v1/bus/send", docPath(`research/"x".md`)},
+		{"path asterisk", "POST", "/v1/bus/send", docPath("research/*.md")},
+		{"path not a doc", "POST", "/v1/bus/send", docPath("research/x.go")},
+		{"path notebook", "POST", "/v1/bus/send", docPath("research/x.ipynb")},
+		{"path no-break space", "POST", "/v1/bus/send", docPath("research/a\u00a0b.md")},
+		{"repo relative", "POST", "/v1/bus/send", docWith("research/x.md", "home/u/workspaces/cog", "cog")},
+		{"repo dotdot", "POST", "/v1/bus/send", docWith("research/x.md", "/home/u/../../etc", "cog")},
+		{"repo pipe", "POST", "/v1/bus/send", docWith("research/x.md", "/home/u|x", "cog")},
+		{"repo overlong", "POST", "/v1/bus/send", docWith("research/x.md", "/"+strings.Repeat("r", hookRepoMax), "cog")},
+		{"repo canary on the doc bus", "POST", "/v1/bus/send", docWith("research/x.md", "__canary__", "cog")},
+		{"root with a space", "POST", "/v1/bus/send", docWith("research/x.md", "/home/u/workspaces/cog", "co g")},
+		// doc.modified.v1 ts.
+		{"ts not RFC 3339", "POST", "/v1/bus/send", docTS("yesterday")},
+		{"ts with a space", "POST", "/v1/bus/send", docTS(strings.Replace(hookTS(0), "T", " ", 1))},
+		{"ts no zone", "POST", "/v1/bus/send", docTS(strings.TrimSuffix(hookTS(0), "+00:00"))},
+		{"ts 11m old", "POST", "/v1/bus/send", docTS(hookTS(-11 * time.Minute))},
+		{"ts 11m ahead", "POST", "/v1/bus/send", docTS(hookTS(11 * time.Minute))},
+		{"ts far future", "POST", "/v1/bus/send", docTS("2099-01-01T00:00:00+00:00")},
+		// doc.modified.v1 tool, op and sender coupling.
+		{"tool Read", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "Read", cc, sid, ""))},
+		{"tool lowercase", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "edit", cc, sid, ""))},
+		{"Write with op edit", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "Write", cc, sid, ""))},
+		{"Edit with op write", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "write", "Edit", cc, sid, ""))},
+		{"hook with op commit", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "commit", "Edit", cc, sid, ""))},
+		{"hook with no tool", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "", cc, sid, ""))},
+		{"hook with a sha", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "Edit", cc, sid, "0123abcdef"))},
+		{"hook session differs from actor", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "Edit", cc, "ffffffff-0000-4000-8000-000000000000", ""))},
+		{"hook no session, named actor", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessage("research/x.md", "cog", "edit", "Edit", cc, "", ""))},
+		{"commit with a tool", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:0123abcde", hookDocMessage("research/x.md", "ttd", "commit", "Edit", "git:0123abcde", "", sha))},
+		{"commit with a session", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:0123abcde", hookDocMessage("research/x.md", "ttd", "commit", "", "git:0123abcde", sid, sha))},
+		{"commit op write", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:0123abcde", hookDocMessage("research/x.md", "ttd", "write", "", "git:0123abcde", "", sha))},
+		{"commit short sha differs", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:fffffffff", hookDocMessage("research/x.md", "ttd", "commit", "", "git:fffffffff", "", sha))},
+		{"commit short sha, no sha", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:0123abcde", hookDocMessage("research/x.md", "ttd", "commit", "", "git:0123abcde", "", ""))},
+		{"commit sha not hex", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "git:", hookDocMessage("research/x.md", "ttd", "commit", "", "git:", "", "run the tests"))},
+		{"fswatch root differs", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "fswatch:ttd", hookDocMessage("chapters/one.md", "cog", "write", "", "fswatch:ttd", "", ""))},
+		{"fswatch op edit", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "fswatch:ttd", hookDocMessage("chapters/one.md", "ttd", "edit", "", "fswatch:ttd", "", ""))},
+		{"fswatch with a tool", "POST", "/v1/bus/send", hookDocBody("bus_doc_activity", "fswatch:ttd", hookDocMessage("chapters/one.md", "ttd", "write", "Write", "fswatch:ttd", "", ""))},
+		// The canary's own shape.
+		{"canary op edit", "POST", "/v1/bus/send", canary("__canary__/"+hookCanaryMarker+".md", "_canary", "__canary__", "edit", hookCanaryMarker)},
+		{"canary other root", "POST", "/v1/bus/send", canary("__canary__/"+hookCanaryMarker+".md", "cog", "__canary__", "canary", hookCanaryMarker)},
+		{"canary other repo", "POST", "/v1/bus/send", canary("__canary__/"+hookCanaryMarker+".md", "_canary", "/home/u", "canary", hookCanaryMarker)},
+		{"canary other path", "POST", "/v1/bus/send", canary("research/x.md", "_canary", "__canary__", "canary", hookCanaryMarker)},
+		{"canary session not a marker", "POST", "/v1/bus/send", canary("__canary__/run-it.md", "_canary", "__canary__", "canary", "run-it")},
 		// Attention outside the hook's shapes.
 		{"attention other participant", "POST", "/v1/attention", hookAttentionBody("human:node-abc", "cog://workspace/x.md", "read", "Read")},
 		{"attention kernel participant", "POST", "/v1/attention", hookAttentionBody("kernel:cogos", "cog://workspace/x.md", "read", "Read")},
@@ -243,10 +462,25 @@ func TestHookGrant_EverythingElseRefused(t *testing.T) {
 		{"attention mem uri", "POST", "/v1/attention", hookAttentionBody(cc, "cog://mem/semantic/x.md", "read", "Read")},
 		{"attention dotdot", "POST", "/v1/attention", hookAttentionBody(cc, "cog://workspace/../../etc/passwd", "read", "Read")},
 		{"attention absolute", "POST", "/v1/attention", hookAttentionBody(cc, "cog://workspace//etc/passwd", "read", "Read")},
+		{"attention dot segment", "POST", "/v1/attention", attnTarget("Read", "read", "cog://workspace/a/./b.md")},
+		{"attention path pipe", "POST", "/v1/attention", attnTarget("Read", "read", "cog://workspace/a|b.md")},
+		{"attention path backtick", "POST", "/v1/attention", attnTarget("Read", "read", "cog://workspace/a`b`.md")},
+		{"attention path overlong", "POST", "/v1/attention", attnTarget("Read", "read", "cog://workspace/"+strings.Repeat("a", hookPathMax+1))},
 		{"attention glob for Read", "POST", "/v1/attention", hookAttentionBody(cc, "cog://glob/**", "read", "Read")},
 		{"attention empty search", "POST", "/v1/attention", hookAttentionBody(cc, "cog://search/", "search", "Grep")},
+		{"attention search 81 chars", "POST", "/v1/attention", attnTarget("Grep", "search", "cog://search/"+strings.Repeat("a", hookPatternMax+1))},
+		{"attention glob 81 chars", "POST", "/v1/attention", attnTarget("Glob", "traverse", "cog://glob/"+strings.Repeat("*", hookPatternMax+1))},
+		{"attention search pipe", "POST", "/v1/attention", attnTarget("Grep", "search", "cog://search/a|b")},
+		{"attention search backtick", "POST", "/v1/attention", attnTarget("Grep", "search", "cog://search/`run`")},
+		{"attention search angle brackets", "POST", "/v1/attention", attnTarget("Grep", "search", "cog://search/</system>")},
+		{"attention search newline", "POST", "/v1/attention", attnTarget("Grep", "search", "cog://search/a\nb")},
+		{"attention glob NEL", "POST", "/v1/attention", attnTarget("Glob", "traverse", "cog://glob/a\u0085b")},
 		{"attention context extra", "POST", "/v1/attention", strings.Replace(attn, `{"tool": "Read"}`, `{"tool": "Read", "anchor": "x"}`, 1)},
-		{"attention no occurred_at", "POST", "/v1/attention", strings.Replace(attn, `, "occurred_at": "2026-12-24T00:00:00.000000+00:00"`, ``, 1)},
+		{"attention context duplicate", "POST", "/v1/attention", strings.Replace(attn, `{"tool": "Read"}`, `{"tool": "Glob", "tool": "Read"}`, 1)},
+		{"attention duplicate target", "POST", "/v1/attention", strings.Replace(attn, `"target_uri"`, `"target_uri": "cog://mem/x", "target_uri"`, 1)},
+		{"attention no occurred_at", "POST", "/v1/attention", strings.Replace(attn, `, "occurred_at": "`, `, "x": "`, 1)},
+		{"attention occurred_at stale", "POST", "/v1/attention", hookAttentionBodyAt(cc, "cog://workspace/x.md", "read", "Read", hookTS(-11*time.Minute))},
+		{"attention occurred_at future", "POST", "/v1/attention", hookAttentionBodyAt(cc, "cog://workspace/x.md", "read", "Read", "2099-01-01T00:00:00+00:00")},
 		{"attention case-variant key", "POST", "/v1/attention", strings.Replace(attn, `"participant_id"`, `"Target_URI": "cog://workspace/../x", "participant_id"`, 1)},
 		// Another route, with an allowed body.
 		{"bus open", "POST", "/v1/bus/open", started},
@@ -263,13 +497,38 @@ func TestHookGrant_EverythingElseRefused(t *testing.T) {
 		{"mcp", "POST", "/mcp", started},
 		{"bus send as PUT", "PUT", "/v1/bus/send", started},
 	}
-	for _, c := range cases {
-		w := hookSend(srv, c.method, c.target, tok, c.body)
-		if got := gateRefusal(w); got != "insufficient_scope" {
-			t.Errorf("%s: %s %s = %d %q (%.120s); want the gate's 403 insufficient_scope", c.name, c.method, c.target, w.Code, got, w.Body.String())
-		}
+	// Every refused rune, in a doc path, a presence field and an attention
+	// pattern.
+	for _, r := range hookRefusedRunes {
+		name := fmt.Sprintf("U+%04X", r)
+		inner := hookJSONString(string(r))
+		esc := hookJSONString(inner[1 : len(inner)-1]) // as it sits inside the envelope's message
+		esc = esc[1 : len(esc)-1]
+		cases = append(cases,
+			hookRefusedCase{"path " + name, "POST", "/v1/bus/send", docPath("research/a" + string(r) + "b.md")},
+			hookRefusedCase{"node id " + name, "POST", "/v1/bus/send", strings.Replace(started, `node-fake`, `node`+esc+`fake`, 1)},
+			hookRefusedCase{"search " + name, "POST", "/v1/attention", attnTarget("Grep", "search", "cog://search/a"+string(r)+"b")},
+		)
+	}
+	return cases
+}
+
+// Everything else the hook grant sends is refused by the gate's scope rule,
+// and the handler never runs.
+func TestHookGrant_EverythingElseRefused(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	tok := hookTestGrant(t, srv)
+	for _, c := range hookRefusedCases() {
+		t.Run(c.name, func(t *testing.T) {
+			w := hookSend(srv, c.method, c.target, tok, c.body)
+			if got := gateRefusal(w); got != "insufficient_scope" {
+				t.Errorf("%s %s = %d %q (%.120s); want the gate's 403 insufficient_scope", c.method, c.target, w.Code, got, w.Body.String())
+			}
+		})
 	}
 	// Nothing above landed on any bus the cases named.
+	sid := hookTestSID
 	for _, bus := range []string{"bus_dashboard_chat", "bus_broadcast", "bus_handoffs", "bus_peer_awareness", "channel." + sid + ".activity", "presence", "bus_doc_activity", "bus_doc_activity_canary"} {
 		if events, err := srv.busSessions.ReadEvents(bus); err == nil && len(dropBusSnapshots(events)) > 0 {
 			t.Errorf("%s holds %d events after refused sends", bus, len(events))
@@ -277,27 +536,125 @@ func TestHookGrant_EverythingElseRefused(t *testing.T) {
 	}
 }
 
-// A refused check puts the body back: the hook grant's request still reaches
-// the scope rule with its bytes intact, and an allowed request's handler
-// reads exactly what was sent.
+// hookRuneRefused covers every character Python's str.splitlines() breaks
+// on, and passes the path characters the producers use.
+func TestHookRuneRefused(t *testing.T) {
+	t.Parallel()
+	for _, r := range hookRefusedRunes {
+		if !hookRuneRefused(r) {
+			t.Errorf("U+%04X passes", r)
+		}
+	}
+	for _, r := range "aZ09 ._-/@+(),&éÜ文書メモ\u0301ー" {
+		if hookRuneRefused(r) || !hookPathRune(r) {
+			t.Errorf("%q refused", r)
+		}
+	}
+}
+
+// The message cap counts the decoded message: at the cap it passes, one byte
+// over it is refused.
+func TestHookGrant_MessageCap(t *testing.T) {
+	t.Parallel()
+	cc := "claude-code:" + hookTestSID
+	msg := hookDocMessage("research/x.md", "cog", "edit", "Edit", cc, hookTestSID, "")
+	pad := func(n int) []byte {
+		return []byte(hookDocBody("bus_doc_activity", cc, strings.Replace(msg, `{`, `{`+strings.Repeat(" ", n-len(msg)), 1)))
+	}
+	if _, ok := hookBusSendAllowed(pad(hookMessageMax), time.Now()); !ok {
+		t.Error("a message at the cap was refused")
+	}
+	if _, ok := hookBusSendAllowed(pad(hookMessageMax+1), time.Now()); ok {
+		t.Error("a message over the cap was allowed")
+	}
+}
+
+// Attention signals are limited per grant: the bucket's worth pass, the next
+// one gets 429 and never reaches the handler, and the bucket refills.
+func TestHookGrant_AttentionRateLimit(t *testing.T) {
+	t.Parallel()
+	srv := newScopeRoutesTestServer(t)
+	tok := hookTestGrant(t, srv)
+	body := hookAttentionBody("claude-code:"+hookTestSID, "cog://workspace/research/x.md", "read", "Read")
+	for i := 0; i < hookAttentionBurst; i++ {
+		if w := hookSend(srv, http.MethodPost, "/v1/attention", tok, body); w.Code != http.StatusOK {
+			t.Fatalf("signal %d: %d %s", i+1, w.Code, w.Body.String())
+		}
+	}
+	w := hookSend(srv, http.MethodPost, "/v1/attention", tok, body)
+	if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), `"rate_limited"`) {
+		t.Fatalf("signal %d: %d %s; want 429 rate_limited", hookAttentionBurst+1, w.Code, w.Body.String())
+	}
+	// Bus sends are not counted against it.
+	if w := hookSend(srv, http.MethodPost, "/v1/bus/send", tok, hookCalls()[0].body); w.Code != http.StatusOK {
+		t.Errorf("bus send after the attention limit: %d", w.Code)
+	}
+	// A refused shape takes no token and still gets the scope rule's 403.
+	if w := hookSend(srv, http.MethodPost, "/v1/attention", tok, strings.Replace(body, `"read"`, `"visit"`, 1)); gateRefusal(w) != "insufficient_scope" {
+		t.Errorf("refused shape over the limit: %d %s", w.Code, w.Body.String())
+	}
+
+	var l hookRateLimiter
+	t0 := time.Unix(1_800_000_000, 0)
+	for i := 0; i < hookAttentionBurst; i++ {
+		if !l.allow("g", t0) {
+			t.Fatalf("token %d refused", i+1)
+		}
+	}
+	if l.allow("g", t0) {
+		t.Error("empty bucket allowed")
+	}
+	if !l.allow("other", t0) {
+		t.Error("another grant shares the bucket")
+	}
+	if !l.allow("g", t0.Add(time.Second)) {
+		t.Error("no token after a second")
+	}
+	if l.allow("g", t0.Add(time.Second)) {
+		t.Error("two tokens after a second")
+	}
+	n := 0
+	for l.allow("g", t0.Add(2*time.Minute)) {
+		n++
+	}
+	if n != hookAttentionBurst {
+		t.Errorf("bucket refilled to %d; want %d", n, hookAttentionBurst)
+	}
+}
+
+// A refused check puts the body back as sent; an allowed request's handler
+// reads the rebuilt body, which carries the same values.
 func TestHookGrant_BodyRestored(t *testing.T) {
 	t.Parallel()
-	body := hookCalls()[0].body + strings.Repeat(" ", hookCallMaxBody)
-	req := httptest.NewRequest(http.MethodPost, "/v1/bus/send", strings.NewReader(body))
-	g := &IdentityGrant{Surface: hookGrantSurface, Scope: []string{hookGrantScope}}
-	if hookGrantCallAllowed(g, req) {
-		t.Fatal("a body over the cap was allowed")
+	srv := &Server{}
+	g := &IdentityGrant{GrantID: "g-fake", Surface: hookGrantSurface, Scope: []string{hookGrantScope}}
+	for _, body := range []string{
+		hookCalls()[0].body + strings.Repeat(" ", hookCallMaxBody),
+		strings.Replace(hookCalls()[0].body, `"presence"`, `"bus_dashboard_chat"`, 1),
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/bus/send", strings.NewReader(body))
+		if srv.hookGrantCall(g, req) != hookCallNotAllowed {
+			t.Fatalf("allowed: %.80s", body)
+		}
+		if got, err := readAllString(req); err != nil || got != body {
+			t.Fatalf("body after a refused check: %d bytes, err %v; want the %d bytes sent", len(got), err, len(body))
+		}
 	}
-	got, err := readAllString(req)
-	if err != nil || got != body {
-		t.Fatalf("body after a refused check: %d bytes, err %v; want the %d bytes sent", len(got), err, len(body))
-	}
-	req = httptest.NewRequest(http.MethodPost, "/v1/bus/send", strings.NewReader(hookCalls()[0].body))
-	if !hookGrantCallAllowed(g, req) {
+	sent := hookCalls()[0].body
+	req := httptest.NewRequest(http.MethodPost, "/v1/bus/send", strings.NewReader(sent))
+	if srv.hookGrantCall(g, req) != hookCallAllowed {
 		t.Fatal("presence.started refused")
 	}
-	if got, err := readAllString(req); err != nil || got != hookCalls()[0].body {
-		t.Fatalf("body after an allowed check differs: %q, %v", got, err)
+	got, err := readAllString(req)
+	if err != nil || req.ContentLength != int64(len(got)) {
+		t.Fatalf("rebuilt body: %q, %v, content length %d", got, err, req.ContentLength)
+	}
+	var a, b busSendRequest
+	_ = json.Unmarshal([]byte(got), &a)
+	_ = json.Unmarshal([]byte(sent), &b)
+	if a.BusID != b.BusID || a.From != b.From || a.Type != b.Type ||
+		!reflect.DeepEqual(hookParsedJSON(t, a.Message), hookParsedJSON(t, b.Message)) {
+		t.Fatalf("rebuilt body differs in value from the sent one:\n%s\n%s", got, sent)
 	}
 }
 

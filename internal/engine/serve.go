@@ -239,6 +239,10 @@ type Server struct {
 	// serve_grant_auth.go). Always non-nil after NewServer.
 	grantMintLimiter *grantMintLimiter
 
+	// hookAttention bounds the hook grant's POST /v1/attention signals
+	// (serve_hook_scope.go). The zero value is ready.
+	hookAttention hookRateLimiter
+
 	// mod3Client is the HTTP client used to forward channel-session calls
 	// to mod3. Nil in production (falls back to the package-level
 	// mod3HTTPClient); tests set this to an httptest-backed client.

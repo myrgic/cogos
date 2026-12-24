@@ -18,38 +18,51 @@
 //	/v1/bus/send   bus "bus_doc_activity", type doc.modified.v1,
 //	               from "claude-code:<sid>" | "git:<short sha>" | "fswatch:<root>"
 //	               (.cog/lib/doc_activity.py: the PostToolUse hook, the git
-//	               post-commit producer and the fswatch tier)
+//	               post-commit producer, and the fswatch tier in
+//	               .cog/lib/doc_activity_watch.sh)
 //	/v1/bus/send   bus "bus_doc_activity_canary", type doc.modified.v1,
 //	               from "doc-activity-canary" (.cog/lib/doc_activity_canary.py)
 //	/v1/attention  participant "claude-code:<sid>", a Read/Grep/Glob/Edit/Write
 //	               signal on a cog://workspace/, cog://search/ or cog://glob/ URI
 //	               (.cog/hooks/post-tool-use.d/16-attention-signal.py)
 //
-// The paths above are in the workspace repository that installs the hooks.
+// The paths above are in the workspace repository that installs the hooks;
+// testdata/hook_producers holds bodies captured from those producers.
 //
-// The body is read here (bounded) and put back for the handler. The envelope
-// must carry exactly the hooks' keys, spelled exactly: the handlers decode
-// with encoding/json, which matches keys case-insensitively, so an extra
-// "Bus_Id" key could otherwise change what the handler sees. Every string is
-// one line (no control characters) and bounded. The bus message must be the
-// hooks' own JSON object, with the same fields, and its actor must be the
-// envelope's sender.
+// The checks. The body is read here (bounded). Every JSON object in it, the
+// envelope and the bus message alike, must carry exactly the hooks' keys,
+// spelled exactly and each once: the handlers decode with encoding/json, which
+// matches keys case-insensitively, and a decode into a map keeps only the last
+// copy of a key while a decode into a struct field keeps the first, so a
+// repeated or case-variant key could carry a value nothing here looked at.
+// Every string is one bounded line: no control or format character (C0, C1
+// and DEL, bidi and zero-width marks, the BOM), no U+2028, U+2029 or U+FFFD,
+// so nothing Python's str.splitlines() breaks on. Each value is held to its
+// producer's shape: senders, ops and tools from fixed sets, repo-relative doc
+// paths in a conservative charset, timestamps within ten minutes of the
+// kernel's clock. Attention signals are limited per grant (a token bucket of
+// hookAttentionBurst, refilled at that many per minute); over the limit the
+// gate answers 429.
 //
-// What these lines reach. No kernel consumer acts on the three buses: the
-// dashboard inlet starts an agent cycle only for bus_dashboard_chat
-// (dashboard_inlet.go), the vitals recorder reads only bus_kernel_proprio,
-// the peer-awareness packet reads channel.<sid>.activity, bus_handoffs,
-// bus_broadcast and bus_peer_awareness, and the session registry reads
-// bus_sessions and bus_handoffs. A line sent under this allowance is stored,
-// published to that bus's own stream subscribers and returned by the bus read
-// routes; it wakes and starts nothing. Outside the kernel, the workspace's
-// UserPromptSubmit hook reads the bus_doc_activity file and shows each row's
-// path, root, op and actor in the session's context, which is why those
-// fields are held to one bounded line. An attention signal is not a bus line:
-// it is appended to the attention log, which the peer-awareness packet reads
-// for co-focus lines (participant and target URI) that reach a prompt through
-// the session-awareness hook and the foveated peers block, and it boosts the
-// target file in the attentional field. It starts no run either.
+// What reaches the handler. An allowed call's body is replaced by one built
+// from the checked values only, in the producer's key order, so the stored
+// bus message and the attention record hold exactly the fields checked. A
+// refused call's body is put back as sent, for the scope rule.
+//
+// What these lines reach. No bus handler acts on the three buses, and nothing
+// here starts a run: a line sent under this allowance is stored, published to
+// that bus's stream subscribers and returned by the bus read routes. Outside
+// the kernel, the workspace's UserPromptSubmit hook
+// (.cog/hooks/context-pipeline.py) reads the bus_doc_activity file and shows
+// each row's path, root, op and actor, ordered by ts, in Claude Code session
+// context. An attention signal is not a bus line: it is appended to the
+// attention log, which the peer-awareness packet reads for co-focus lines
+// (participant and target URI), and it boosts the target in the attentional
+// field, whose fovea (Fovea()) reaches the local agent harness's field_top
+// observation and the observer's consolidation doc. The hook grant is one
+// node-wide grant, so the actor and session named in a call cannot be bound
+// to the caller that sent it; the shapes above bound what any holder of the
+// grant can put there.
 
 package engine
 
@@ -60,6 +73,10 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // hookGrantSurface and hookGrantScope identify the hook grant. Both must
@@ -70,22 +87,71 @@ const (
 	hookGrantScope   = "hook"
 )
 
-// hookCallMaxBody bounds the body read here. The hooks' bodies are a few
-// hundred bytes; a larger one is not theirs.
-const hookCallMaxBody = 16 << 10
+const (
+	// hookCallMaxBody bounds the body read here. The hooks' bodies are a few
+	// hundred bytes; a larger one is not theirs.
+	hookCallMaxBody = 16 << 10
 
-// hookFieldMax bounds one string field (a path or repo is the longest).
-const hookFieldMax = 1024
+	// hookMessageMax bounds the bus message (the decoded inner JSON). The
+	// producers' messages are under 600 bytes; with every field at its cap
+	// below (path 320, repo 256, session 128, actor 140, sha 64, ts, keys) a
+	// doc message stays near 1.1 KiB, so 2 KiB leaves headroom without room
+	// for a block of text.
+	hookMessageMax = 2 << 10
 
-var (
-	hookSIDRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,127}$`)
-	hookRootIDRe   = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$`)
-	hookShortSHARe = regexp.MustCompile(`^[0-9a-f]{0,9}$`)
-	hookSHARe      = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+	// hookFieldMax bounds any other string field.
+	hookFieldMax = 1024
+
+	// hookPathMax bounds a repo-relative path. The workspace's longest tracked
+	// doc path is 301 bytes (a 50-byte directory and a filename near the
+	// 255-byte NAME_MAX), so 256 would refuse real rows.
+	hookPathMax = 320
+
+	// hookRepoMax bounds the absolute repo path a doc event carries.
+	hookRepoMax = 256
+
+	// hookPatternMax is the hook's own cap on a search pattern (pattern[:80],
+	// in characters), applied to glob patterns too.
+	hookPatternMax = 80
+
+	// hookClockSkew bounds how far a timestamp may sit from the kernel's
+	// clock. The producers stamp datetime.now(timezone.utc) at send time on
+	// the same node.
+	hookClockSkew = 10 * time.Minute
+
+	// hookAttentionBurst is the per-grant attention budget: a bucket of this
+	// many signals, refilled at the same number per minute. One signal per
+	// tool call is well below that.
+	hookAttentionBurst = 60
 )
 
-// hookDocCanaryActor is doc_activity_canary.py's sender and actor.
-const hookDocCanaryActor = "doc-activity-canary"
+var (
+	hookSIDRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,127}$`)
+	hookRootIDRe    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$`)
+	hookShortSHARe  = regexp.MustCompile(`^[0-9a-f]{0,9}$`)
+	hookSHARe       = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+	hookCanarySIDRe = regexp.MustCompile(`^COGOS-DOC-ACTIVITY-CANARY-[0-9]{1,12}$`)
+)
+
+// hookDocCanaryActor is doc_activity_canary.py's sender and actor, and
+// hookDocCanaryRoot/Repo the root and repo its probe names.
+const (
+	hookDocCanaryActor = "doc-activity-canary"
+	hookDocCanaryRoot  = "_canary"
+	hookDocCanaryRepo  = "__canary__"
+)
+
+// hookDocSuffixes is doc_activity.DOC_SUFFIXES: classify drops anything else.
+var hookDocSuffixes = []string{".md", ".cog.md", ".tex", ".txt", ".rst", ".org"}
+
+// hookCallVerdict is what the gate does with a request under the hook grant.
+type hookCallVerdict int
+
+const (
+	hookCallNotAllowed  hookCallVerdict = iota // fall through to the scope rule
+	hookCallAllowed                            // pass to the handler
+	hookCallRateLimited                        // 429: an allowed attention call over the budget
+)
 
 // isHookGrant reports whether g is the hook grant (surface and scope).
 func isHookGrant(g *IdentityGrant) bool {
@@ -100,44 +166,178 @@ func isHookGrant(g *IdentityGrant) bool {
 	return false
 }
 
-// hookGrantCallAllowed reports whether r is one of the hook calls above made
-// with the hook grant g. When it reads r.Body it always puts an equivalent
-// body back, allowed or not, so the request can continue either way.
-func hookGrantCallAllowed(g *IdentityGrant, r *http.Request) bool {
+// hookGrantCall decides r under the hook grant g. An allowed (or rate-limited)
+// request's body is replaced with the checked body; any other request read
+// here gets its body back as sent, so it can continue to the scope rule.
+func (s *Server) hookGrantCall(g *IdentityGrant, r *http.Request) hookCallVerdict {
 	if !isHookGrant(g) || r.Method != http.MethodPost || r.URL.RawPath != "" || r.URL.RawQuery != "" {
-		return false
+		return hookCallNotAllowed
 	}
-	var check func([]byte) bool
+	var check func([]byte, time.Time) ([]byte, bool)
+	attention := false
 	switch r.URL.Path {
 	case "/v1/bus/send":
 		check = hookBusSendAllowed
 	case "/v1/attention":
-		check = hookAttentionAllowed
+		check, attention = hookAttentionAllowed, true
 	default:
-		return false
+		return hookCallNotAllowed
 	}
 	if r.Body == nil {
-		return false
+		return hookCallNotAllowed
 	}
 	orig := r.Body
 	buf, err := io.ReadAll(io.LimitReader(orig, hookCallMaxBody+1))
-	r.Body = hookRestoredBody{Reader: io.MultiReader(bytes.NewReader(buf), orig), Closer: orig}
 	if err != nil || len(buf) > hookCallMaxBody {
-		return false
+		r.Body = hookRestoredBody{Reader: io.MultiReader(bytes.NewReader(buf), orig), Closer: orig}
+		return hookCallNotAllowed
 	}
-	return check(buf)
+	canon, ok := check(buf, time.Now())
+	if !ok {
+		r.Body = hookRestoredBody{Reader: bytes.NewReader(buf), Closer: orig}
+		return hookCallNotAllowed
+	}
+	r.Body = hookRestoredBody{Reader: bytes.NewReader(canon), Closer: orig}
+	r.ContentLength = int64(len(canon))
+	r.Header.Del("Content-Length")
+	if attention && !s.hookAttention.allow(hookGrantKey(g), time.Now()) {
+		return hookCallRateLimited
+	}
+	return hookCallAllowed
 }
 
-// hookRestoredBody is the body put back after the check: the bytes read,
-// then whatever was left, closed through the original body.
+// hookRestoredBody is the body put back after the check, closed through the
+// original body.
 type hookRestoredBody struct {
 	io.Reader
 	io.Closer
 }
 
+// hookGrantKey names g for the rate limiter.
+func hookGrantKey(g *IdentityGrant) string {
+	if g.GrantID != "" {
+		return g.GrantID
+	}
+	return g.IntegrityHash
+}
+
+// hookRateLimiter is a token bucket per grant. The zero value is ready.
+type hookRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*hookBucket
+}
+
+type hookBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// allow takes one token from key's bucket at now, reporting whether there
+// was one. Buckets refill at hookAttentionBurst per minute up to
+// hookAttentionBurst.
+func (l *hookRateLimiter) allow(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.buckets == nil {
+		l.buckets = map[string]*hookBucket{}
+	}
+	b := l.buckets[key]
+	if b == nil {
+		if len(l.buckets) >= 64 {
+			for k, o := range l.buckets {
+				if now.Sub(o.last) > time.Minute {
+					delete(l.buckets, k) // full again: dropping it changes nothing
+				}
+			}
+		}
+		b = &hookBucket{tokens: hookAttentionBurst, last: now}
+		l.buckets[key] = b
+	}
+	if el := now.Sub(b.last); el > 0 {
+		b.tokens += el.Minutes() * hookAttentionBurst
+		if b.tokens > hookAttentionBurst {
+			b.tokens = hookAttentionBurst
+		}
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// ─── JSON shape ──────────────────────────────────────────────────────────────
+
+// hookNoDupKeys reports whether b is exactly one JSON value in which no
+// object, at any depth, names a key twice (keys compared after unescaping).
+func hookNoDupKeys(b []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	type frame struct {
+		obj     bool
+		wantKey bool
+		keys    map[string]struct{}
+	}
+	var st []*frame
+	done := false
+	valueEnded := func() {
+		if n := len(st); n > 0 && st[n-1].obj {
+			st[n-1].wantKey = true
+		} else if n == 0 {
+			done = true
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return done && len(st) == 0
+		}
+		if err != nil || done {
+			return false
+		}
+		if n := len(st); n > 0 && st[n-1].obj && st[n-1].wantKey {
+			top := st[n-1]
+			if d, ok := tok.(json.Delim); ok && d == '}' {
+				st = st[:n-1]
+				valueEnded()
+				continue
+			}
+			k, ok := tok.(string)
+			if !ok {
+				return false
+			}
+			if _, dup := top.keys[k]; dup {
+				return false
+			}
+			top.keys[k] = struct{}{}
+			top.wantKey = false
+			continue
+		}
+		switch tok {
+		case json.Delim('{'):
+			st = append(st, &frame{obj: true, wantKey: true, keys: map[string]struct{}{}})
+		case json.Delim('['):
+			st = append(st, &frame{})
+		case json.Delim(']'):
+			if len(st) == 0 {
+				return false
+			}
+			st = st[:len(st)-1]
+			valueEnded()
+		default:
+			valueEnded()
+		}
+	}
+}
+
 // hookObject decodes body as one JSON object whose keys are exactly want
-// (spelled exactly, each once). json.Unmarshal refuses trailing data.
+// (spelled exactly, each once, at every depth). json.Unmarshal refuses
+// trailing data.
 func hookObject(body []byte, want ...string) (map[string]json.RawMessage, bool) {
+	if !hookNoDupKeys(body) {
+		return nil, false
+	}
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(body, &m); err != nil || m == nil || len(m) != len(want) {
 		return nil, false
@@ -150,65 +350,202 @@ func hookObject(body []byte, want ...string) (map[string]json.RawMessage, bool) 
 	return m, true
 }
 
-// hookLine is a bounded one-line string: no control characters, valid text.
-func hookLine(s string) bool {
-	if s == "" || len(s) > hookFieldMax {
+// hookRuneRefused reports a rune no hook field may hold: a control character
+// (C0, DEL, C1 including U+0085), a format character (bidi controls such as
+// U+202E and U+2066, U+200B, U+2060, U+FEFF), the line and paragraph
+// separators, or U+FFFD (what invalid UTF-8 decodes to). Every character
+// Python's str.splitlines() breaks on is among them.
+func hookRuneRefused(c rune) bool {
+	return unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || c == '\u2028' || c == '\u2029' || c == utf8.RuneError
+}
+
+// hookLine is a bounded one-line string.
+func hookLine(s string, max int) bool {
+	if s == "" || len(s) > max || !utf8.ValidString(s) {
 		return false
 	}
 	for _, c := range s {
-		if c < 0x20 || c == 0x7f || c == '\uFFFD' || c == '\u2028' || c == '\u2029' {
+		if hookRuneRefused(c) {
 			return false
 		}
 	}
 	return true
 }
 
+// hookPathRune is the path charset: letters (any script), digits, combining
+// marks (decomposed names, as macOS can hand back), space and ._-/@+(),& . No
+// backslash, backtick, pipe, brackets, angle brackets or quotes.
+func hookPathRune(c rune) bool {
+	if c < utf8.RuneSelf {
+		return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.ContainsRune(" ._-/@+(),&", c)
+	}
+	return unicode.IsLetter(c) || unicode.IsDigit(c) || unicode.In(c, unicode.Mn, unicode.Mc)
+}
+
+// hookRelPath reports whether p is a relative path of at most max bytes in
+// the path charset: no leading slash, no empty, "." or ".." segment.
+func hookRelPath(p string, max int) bool {
+	if !hookLine(p, max) || strings.HasPrefix(p, "/") {
+		return false
+	}
+	for _, c := range p {
+		if !hookPathRune(c) {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// hookDocPath is a doc_activity path: repo-relative, with a doc suffix.
+func hookDocPath(p string) bool {
+	if !hookRelPath(p, hookPathMax) {
+		return false
+	}
+	for _, suf := range hookDocSuffixes {
+		if strings.HasSuffix(p, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// hookRepoPath is doc_activity's repo: a root's resolved absolute path.
+func hookRepoPath(p string) bool {
+	rest, ok := strings.CutPrefix(p, "/")
+	return ok && hookRelPath(rest, hookRepoMax-1)
+}
+
+// hookPatternRune is the path charset plus the glob and regex metacharacters
+// a Grep or Glob pattern needs. Backtick, pipe and angle brackets stay out.
+func hookPatternRune(c rune) bool {
+	return hookPathRune(c) || strings.ContainsRune(`*?[]{}\^$!=:#%;~'"`, c)
+}
+
+// hookPattern is a search or glob pattern as the attention hook sends it.
+func hookPattern(p string) bool {
+	if !hookLine(p, hookFieldMax) || utf8.RuneCountInString(p) > hookPatternMax {
+		return false
+	}
+	for _, c := range p {
+		if !hookPatternRune(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// hookFreshTime is an RFC 3339 timestamp within hookClockSkew of now.
+func hookFreshTime(s string, now time.Time) bool {
+	if !hookLine(s, 64) {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return false
+	}
+	d := now.Sub(t)
+	return -hookClockSkew <= d && d <= hookClockSkew
+}
+
 // hookString reads m[k] as a JSON string held to hookLine.
 func hookString(m map[string]json.RawMessage, k string) (string, bool) {
 	var s string
-	if err := json.Unmarshal(m[k], &s); err != nil || !hookLine(s) {
+	if err := json.Unmarshal(m[k], &s); err != nil || !hookLine(s, hookFieldMax) {
 		return "", false
 	}
 	return s, true
 }
 
-// hookOptString reads m[k] as null or a hookString; isNull reports null.
-func hookOptString(m map[string]json.RawMessage, k string) (s string, isNull, ok bool) {
+// hookNullable reads m[k] as null (nil) or a JSON string, which may be "".
+// A non-empty string is held to hookLine.
+func hookNullable(m map[string]json.RawMessage, k string) (*string, bool) {
 	if bytes.Equal(bytes.TrimSpace(m[k]), []byte("null")) {
-		return "", true, true
+		return nil, true
 	}
-	s, ok = hookString(m, k)
-	return s, false, ok
+	var s string
+	if err := json.Unmarshal(m[k], &s); err != nil || (s != "" && !hookLine(s, hookFieldMax)) {
+		return nil, false
+	}
+	return &s, true
 }
 
-// hookBusSendAllowed checks a POST /v1/bus/send body against the hooks' sends.
-func hookBusSendAllowed(body []byte) bool {
+// hookKV is one key and value of a rebuilt object: a string, a *string (nil
+// is null), or a json.RawMessage built here.
+type hookKV struct {
+	k string
+	v any
+}
+
+// hookEncode writes kvs as one compact JSON object, in order, without HTML
+// escaping (the producers send & and non-ASCII text as is).
+func hookEncode(kvs ...hookKV) []byte {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	b.WriteByte('{')
+	for i, kv := range kvs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		_ = enc.Encode(kv.k)
+		b.Truncate(b.Len() - 1) // Encode's newline
+		b.WriteByte(':')
+		_ = enc.Encode(kv.v)
+		b.Truncate(b.Len() - 1)
+	}
+	b.WriteByte('}')
+	return b.Bytes()
+}
+
+// ─── Bus sends ───────────────────────────────────────────────────────────────
+
+// hookBusSendAllowed checks a POST /v1/bus/send body against the hooks' sends
+// and returns the body to hand on: the same envelope keys, with the message
+// rebuilt from its checked fields.
+func hookBusSendAllowed(body []byte, now time.Time) ([]byte, bool) {
 	env, ok := hookObject(body, "bus_id", "from", "type", "message")
 	if !ok {
-		return false
+		return nil, false
 	}
 	busID, ok1 := hookString(env, "bus_id")
 	from, ok2 := hookString(env, "from")
 	typ, ok3 := hookString(env, "type")
 	var message string
-	ok4 := json.Unmarshal(env["message"], &message) == nil && message != "" && len(message) <= hookCallMaxBody
+	ok4 := json.Unmarshal(env["message"], &message) == nil && message != "" && len(message) <= hookMessageMax
 	if !ok1 || !ok2 || !ok3 || !ok4 {
-		return false
+		return nil, false
 	}
+	var inner []byte
 	switch busID {
 	case "presence":
-		return hookPresenceAllowed(typ, from, message)
+		inner, ok = hookPresenceAllowed(typ, from, message)
 	case "bus_doc_activity":
-		return typ == "doc.modified.v1" && from != hookDocCanaryActor && hookDocAllowed(from, message, false)
+		ok = typ == "doc.modified.v1" && from != hookDocCanaryActor
+		if ok {
+			inner, ok = hookDocAllowed(from, message, false, now)
+		}
 	case "bus_doc_activity_canary":
-		return typ == "doc.modified.v1" && from == hookDocCanaryActor && hookDocAllowed(from, message, true)
+		ok = typ == "doc.modified.v1" && from == hookDocCanaryActor
+		if ok {
+			inner, ok = hookDocAllowed(from, message, true, now)
+		}
+	default:
+		return nil, false
 	}
-	return false
+	if !ok {
+		return nil, false
+	}
+	return hookEncode(hookKV{"bus_id", busID}, hookKV{"from", from}, hookKV{"type", typ}, hookKV{"message", string(inner)}), true
 }
 
 // hookPresenceAllowed checks a presence.started / presence.ended send: the
 // sender is the session's harness id and the payload names the same session.
-func hookPresenceAllowed(typ, from, message string) bool {
+func hookPresenceAllowed(typ, from, message string) ([]byte, bool) {
 	var stamp string
 	switch typ {
 	case "presence.started":
@@ -216,88 +553,108 @@ func hookPresenceAllowed(typ, from, message string) bool {
 	case "presence.ended":
 		stamp = "ended_at"
 	default:
-		return false
+		return nil, false
 	}
 	sid, ok := strings.CutPrefix(from, "harness/claude-code:")
 	if !ok || !hookSIDRe.MatchString(sid) {
-		return false
+		return nil, false
 	}
-	m, ok := hookObject([]byte(message), "iss", "sub", "aud", "node_id", "harness_session_id", stamp)
+	keys := []string{"iss", "sub", "aud", "node_id", "harness_session_id", stamp}
+	m, ok := hookObject([]byte(message), keys...)
 	if !ok {
-		return false
+		return nil, false
 	}
-	for _, k := range []string{"iss", "sub", "aud", "node_id", stamp} {
-		if _, ok := hookString(m, k); !ok {
-			return false
+	kvs := make([]hookKV, 0, len(keys))
+	for _, k := range keys {
+		v, ok := hookString(m, k)
+		if !ok {
+			return nil, false
 		}
+		kvs = append(kvs, hookKV{k, v})
 	}
-	got, ok := hookString(m, "harness_session_id")
-	return ok && got == sid
+	if kvs[4].v.(string) != sid {
+		return nil, false
+	}
+	return hookEncode(kvs...), true
 }
 
-// hookDocActor reports whether from is one of doc_activity.py's senders.
-func hookDocActor(from string) bool {
+// hookDocTools maps each tool run_hook reports to its op.
+var hookDocTools = map[string]string{"Edit": "edit", "MultiEdit": "edit", "NotebookEdit": "edit", "Write": "write"}
+
+// hookDocAllowed checks a doc.modified.v1 message against doc_activity.emit's
+// callers and returns it rebuilt from the checked fields. canary is the probe
+// bus, whose sender, root, repo, path and op are the canary's own.
+func hookDocAllowed(from, message string, canary bool, now time.Time) ([]byte, bool) {
+	m, ok := hookObject([]byte(message), "path", "root", "repo", "op", "tool", "actor", "session_id", "sha", "ts")
+	if !ok {
+		return nil, false
+	}
+	path, ok1 := hookString(m, "path")
+	root, ok2 := hookString(m, "root")
+	repo, ok3 := hookString(m, "repo")
+	op, ok4 := hookString(m, "op")
+	actor, ok5 := hookString(m, "actor")
+	ts, ok6 := hookString(m, "ts")
+	tool, ok7 := hookNullable(m, "tool")
+	sid, ok8 := hookNullable(m, "session_id")
+	sha, ok9 := hookNullable(m, "sha")
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 {
+		return nil, false
+	}
+	if actor != from || !hookFreshTime(ts, now) {
+		return nil, false
+	}
+	if canary {
+		// doc_activity_canary.probe: emit(path="__canary__/<marker>.md",
+		// root_id="_canary", repo_root="__canary__", op="canary",
+		// actor="doc-activity-canary", session_id=<marker>).
+		ok = op == "canary" && root == hookDocCanaryRoot && repo == hookDocCanaryRepo &&
+			tool == nil && sha == nil && sid != nil && hookCanarySIDRe.MatchString(*sid) &&
+			path == "__canary__/"+*sid+".md"
+	} else {
+		ok = hookRootIDRe.MatchString(root) && hookDocPath(path) && hookRepoPath(repo) && hookDocSender(from, root, op, tool, sid, sha)
+	}
+	if !ok {
+		return nil, false
+	}
+	return hookEncode(hookKV{"path", path}, hookKV{"root", root}, hookKV{"repo", repo}, hookKV{"op", op},
+		hookKV{"tool", tool}, hookKV{"actor", actor}, hookKV{"session_id", sid}, hookKV{"sha", sha}, hookKV{"ts", ts}), true
+}
+
+// hookDocSender checks the sender against the fields its producer sets:
+//
+//	run_hook      claude-code:<sid|unknown>, op edit|write by tool, sha null
+//	run_commit    git:<sha[:9]>, op commit, tool and session null, sha the
+//	              commit's ("" when given none)
+//	fswatch tier  fswatch:<root>, op write, tool, session and sha null
+func hookDocSender(from, root, op string, tool, sid, sha *string) bool {
 	switch {
 	case strings.HasPrefix(from, "claude-code:"):
-		sid := strings.TrimPrefix(from, "claude-code:")
-		return hookSIDRe.MatchString(sid)
+		who := strings.TrimPrefix(from, "claude-code:")
+		if sid == nil {
+			if who != "unknown" {
+				return false
+			}
+		} else if *sid != who || !hookSIDRe.MatchString(who) {
+			return false
+		}
+		return tool != nil && op != "" && hookDocTools[*tool] == op && sha == nil
 	case strings.HasPrefix(from, "git:"):
-		return hookShortSHARe.MatchString(strings.TrimPrefix(from, "git:"))
+		short := strings.TrimPrefix(from, "git:")
+		if op != "commit" || tool != nil || sid != nil || !hookShortSHARe.MatchString(short) {
+			return false
+		}
+		if sha == nil || *sha == "" {
+			return short == ""
+		}
+		return hookSHARe.MatchString(*sha) && short == (*sha)[:min(9, len(*sha))]
 	case strings.HasPrefix(from, "fswatch:"):
-		return hookRootIDRe.MatchString(strings.TrimPrefix(from, "fswatch:"))
+		return strings.TrimPrefix(from, "fswatch:") == root && op == "write" && tool == nil && sid == nil && sha == nil
 	}
 	return false
 }
 
-// hookDocAllowed checks a doc.modified.v1 message: doc_activity.emit's
-// fields, its actor equal to the sender. canary is the probe bus, whose
-// sender and op are the canary's own.
-func hookDocAllowed(from, message string, canary bool) bool {
-	if !canary && !hookDocActor(from) {
-		return false
-	}
-	m, ok := hookObject([]byte(message), "path", "root", "repo", "op", "tool", "actor", "session_id", "sha", "ts")
-	if !ok {
-		return false
-	}
-	if actor, ok := hookString(m, "actor"); !ok || actor != from {
-		return false
-	}
-	op, ok := hookString(m, "op")
-	if !ok {
-		return false
-	}
-	switch {
-	case canary && op != "canary":
-		return false
-	case !canary && op != "edit" && op != "write" && op != "commit":
-		return false
-	}
-	root, ok := hookString(m, "root")
-	if !ok || !hookRootIDRe.MatchString(root) {
-		return false
-	}
-	for _, k := range []string{"path", "repo", "ts"} {
-		if _, ok := hookString(m, k); !ok {
-			return false
-		}
-	}
-	tool, toolNull, ok := hookOptString(m, "tool")
-	if !ok || (!toolNull && tool != "Edit" && tool != "Write" && tool != "MultiEdit" && tool != "NotebookEdit") {
-		return false
-	}
-	sid, sidNull, ok := hookOptString(m, "session_id")
-	if !ok || (!sidNull && !hookSIDRe.MatchString(sid)) {
-		return false
-	}
-	// sha: null, or the commit's hex sha ("" when the post-commit producer
-	// was given none).
-	if bytes.Equal(bytes.TrimSpace(m["sha"]), []byte(`""`)) {
-		return true
-	}
-	sha, shaNull, ok := hookOptString(m, "sha")
-	return ok && (shaNull || hookSHARe.MatchString(sha))
-}
+// ─── Attention ───────────────────────────────────────────────────────────────
 
 // hookAttentionSignals maps each tool the attention hook reports to its
 // signal type and the target URI prefixes it builds (extract_target).
@@ -313,69 +670,61 @@ var hookAttentionSignals = map[string]struct {
 }
 
 // hookAttentionAllowed checks a POST /v1/attention body against
-// 16-attention-signal.py's emit_signal.
-func hookAttentionAllowed(body []byte) bool {
+// 16-attention-signal.py's emit_signal and returns it rebuilt from the
+// checked fields.
+func hookAttentionAllowed(body []byte, now time.Time) ([]byte, bool) {
 	m, ok := hookObject(body, "participant_id", "target_uri", "signal_type", "context", "occurred_at")
 	if !ok {
-		return false
+		return nil, false
 	}
 	participant, ok := hookString(m, "participant_id")
 	if !ok {
-		return false
+		return nil, false
 	}
 	if sid, ok := strings.CutPrefix(participant, "claude-code:"); !ok || !hookSIDRe.MatchString(sid) {
-		return false
+		return nil, false
 	}
 	ctx, ok := hookObject(m["context"], "tool")
 	if !ok {
-		return false
+		return nil, false
 	}
 	tool, ok := hookString(ctx, "tool")
 	if !ok {
-		return false
+		return nil, false
 	}
 	want, known := hookAttentionSignals[tool]
 	if !known {
-		return false
+		return nil, false
 	}
-	if signal, ok := hookString(m, "signal_type"); !ok || signal != want.signal {
-		return false
+	signal, ok := hookString(m, "signal_type")
+	if !ok || signal != want.signal {
+		return nil, false
 	}
-	if _, ok := hookString(m, "occurred_at"); !ok {
-		return false
+	at, ok := hookString(m, "occurred_at")
+	if !ok || !hookFreshTime(at, now) {
+		return nil, false
 	}
 	target, ok := hookString(m, "target_uri")
-	if !ok {
-		return false
+	if !ok || !hookAttentionTarget(target, want.prefixes) {
+		return nil, false
 	}
-	for _, p := range want.prefixes {
+	return hookEncode(hookKV{"participant_id", participant}, hookKV{"target_uri", target}, hookKV{"signal_type", signal},
+		hookKV{"context", json.RawMessage(hookEncode(hookKV{"tool", tool}))}, hookKV{"occurred_at", at}), true
+}
+
+// hookAttentionTarget reports whether target is one of prefixes followed by
+// what extract_target puts there: a workspace-relative path ("." for a Grep
+// of the workspace root) or a pattern of at most 80 characters.
+func hookAttentionTarget(target string, prefixes []string) bool {
+	for _, p := range prefixes {
 		rest, ok := strings.CutPrefix(target, p)
 		if !ok || rest == "" {
 			continue
 		}
-		if p == "cog://workspace/" && !hookWorkspaceRel(rest) {
-			return false
+		if p == "cog://workspace/" {
+			return rest == "." || hookRelPath(rest, hookPathMax)
 		}
-		return true
+		return hookPattern(rest)
 	}
 	return false
-}
-
-// hookWorkspaceRel reports whether rel is a plain relative path inside the
-// workspace (the attention handler boosts filepath.Join(root, rel)): "." (a
-// Grep of the workspace root), or no leading slash, no backslash, no empty,
-// "." or ".." segment.
-func hookWorkspaceRel(rel string) bool {
-	if rel == "." {
-		return true
-	}
-	if strings.HasPrefix(rel, "/") || strings.ContainsRune(rel, '\\') {
-		return false
-	}
-	for _, seg := range strings.Split(rel, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return false
-		}
-	}
-	return true
 }

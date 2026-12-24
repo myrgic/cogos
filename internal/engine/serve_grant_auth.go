@@ -1042,8 +1042,13 @@ func (s *Server) grantAuthMiddleware(next http.Handler) http.Handler {
 		// The hook grant's own bus sends and attention signals, checked on
 		// the body (serve_hook_scope.go). Anything else it sends falls
 		// through to the scope rule below.
-		if hookGrantCallAllowed(grant, r) {
+		switch s.hookGrantCall(grant, r) {
+		case hookCallAllowed:
 			next.ServeHTTP(w, r.WithContext(s.withVerifiedGrant(r.Context(), grant)))
+			return
+		case hookCallRateLimited:
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limited",
+				"too many attention signals for this grant; see hookAttentionBurst in serve_hook_scope.go")
 			return
 		}
 
