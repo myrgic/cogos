@@ -354,21 +354,21 @@ func (r *SimpleRouter) Route(ctx context.Context, req *CompletionRequest) (Provi
 	return selected, decision, nil
 }
 
-// routePureInference selects the provider for a PureInference request. Such
-// a request names the model "local" and nothing else (the routes refuse every
-// other model string before resolution), so it carries no provider or model
-// choice: a request that does anyway is refused with
-// ErrPureInferenceModelRefused rather than honoured. The provider is the
-// node's local one (pureLocalProvider); it must be on-device by where it runs
-// (pureInferenceOnDevice: a model server on a loopback endpoint), serve no
-// cloud-hosted model (pureInferenceModelAllowed), be allowed by policy and be
-// available. There is no fallback: a CLI or remote provider behind "local" is
+// routePureInference selects the provider for a PureInference request. The
+// provider is always the node's local one (pureLocalProvider): the routes
+// admit only model strings that name it (pureInferenceModelOverride) and
+// pass no provider choice, so a request that carries one anyway is refused
+// with ErrPureInferenceProviderRefused rather than honoured. The provider must
+// be on-device by where it runs (pureInferenceOnDevice: a model server on a
+// loopback endpoint), serve the requested model (its own when there is no
+// override; pureInferenceModelAllowed, never a cloud-hosted one, else
+// ErrPureInferenceModelRefused), be allowed by policy and be available. There
+// is no fallback: a CLI or remote provider behind "local" is
 // ErrPureInferenceProviderRefused, and a missing or unavailable on-device
 // provider is ErrPureInferenceNoLocalProvider. No other provider is tried.
 func (r *SimpleRouter) routePureInference(ctx context.Context, req *CompletionRequest, start time.Time) (Provider, *RoutingDecision, error) {
-	if req.Metadata.PreferProvider != "" || req.ModelOverride != "" {
-		return nil, nil, fmt.Errorf("router: %w (an inference-only grant names no provider or model; got provider %q, model %q)",
-			ErrPureInferenceModelRefused, req.Metadata.PreferProvider, req.ModelOverride)
+	if name := req.Metadata.PreferProvider; name != "" {
+		return nil, nil, fmt.Errorf("router: %w (an inference-only grant names no provider; got %q)", ErrPureInferenceProviderRefused, name)
 	}
 	p, err := r.pureLocalProvider(ctx)
 	if err != nil {
@@ -378,10 +378,14 @@ func (r *SimpleRouter) routePureInference(ctx context.Context, req *CompletionRe
 	if !pureInferenceOnDevice(ctx, p) {
 		return nil, nil, fmt.Errorf("router: %w (provider %q)", ErrPureInferenceProviderRefused, name)
 	}
-	if !pureInferenceModelAllowed(p, "") {
-		return nil, nil, fmt.Errorf("router: %w (provider %q, model %q)", ErrPureInferenceModelRefused, name, p.Model())
+	if !pureInferenceModelAllowed(p, req.ModelOverride) {
+		return nil, nil, fmt.Errorf("router: %w (provider %q, model %q)", ErrPureInferenceModelRefused, name, req.ModelOverride)
 	}
-	if _, denied := DeniedByPolicy(name, p.Model()); denied {
+	effectiveModel := req.ModelOverride
+	if effectiveModel == "" {
+		effectiveModel = p.Model()
+	}
+	if _, denied := DeniedByPolicy(name, effectiveModel); denied {
 		return nil, nil, fmt.Errorf("router: %w (provider %q denied by policy)", ErrPureInferenceProviderRefused, name)
 	}
 	if !r.available(ctx, p) {

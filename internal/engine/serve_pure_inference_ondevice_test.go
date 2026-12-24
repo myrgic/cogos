@@ -152,8 +152,8 @@ func TestPureInference_RealRemoteProviderTypesRefused(t *testing.T) {
 		router := NewSimpleRouter(RoutingConfig{Default: p.Name()})
 		router.RegisterProvider(p)
 		_, _, err := router.Route(context.Background(), &CompletionRequest{PureInference: true, Metadata: RequestMetadata{PreferProvider: p.Name()}})
-		if !errors.Is(err, ErrPureInferenceModelRefused) {
-			t.Errorf("%s named: err = %v; want ErrPureInferenceModelRefused (a pure request names no provider)", p.Name(), err)
+		if !errors.Is(err, ErrPureInferenceProviderRefused) {
+			t.Errorf("%s named: err = %v; want ErrPureInferenceProviderRefused", p.Name(), err)
 		}
 		_, _, err = router.Route(context.Background(), &CompletionRequest{PureInference: true})
 		if !errors.Is(err, ErrPureInferenceNoLocalProvider) {
@@ -194,11 +194,11 @@ func TestPureInference_LoopbackLlamaCppServes(t *testing.T) {
 	srv.SetRouter(router)
 	tok := mintScopedTestGrant(t, srv, "pure-review-bot", ScopeInference)
 
-	w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", tok, `{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+	w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", tok, `{"messages":[{"role":"user","content":"hi"}],"stream":false}`)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "LOCAL ANSWER") || hits.Load() != 1 {
 		t.Fatalf("chat: status = %d hits = %d body=%s; want 200 from the loopback server", w.Code, hits.Load(), w.Body.String())
 	}
-	w = sendWithGrant(srv, http.MethodPost, "/v1/messages", tok, `{"model":"local","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	w = sendWithGrant(srv, http.MethodPost, "/v1/messages", tok, `{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 	if w.Code != http.StatusOK || hits.Load() != 2 {
 		t.Fatalf("messages: status = %d hits = %d body=%s; want 200 from the loopback server", w.Code, hits.Load(), w.Body.String())
 	}
@@ -216,7 +216,7 @@ func TestPureInference_DefaultSkipsRemoteFirstByName(t *testing.T) {
 	router.RegisterProvider(local)
 	srv.SetRouter(router)
 
-	for _, model := range []string{"local"} {
+	for _, model := range []string{"", "local"} {
 		local.lastRequest = nil
 		w := httptest.NewRecorder()
 		srv.handleChat(w, grantRequest("/v1/chat/completions",
@@ -298,19 +298,11 @@ func TestPureInference_UnlistedAndCloudModelsRefused(t *testing.T) {
 	if local.lastRequest != nil {
 		t.Fatal("the provider was called with a refused model")
 	}
-	// Even the provider's own configured model is refused by name: an
-	// inference-only grant names "local" and nothing else.
 	w := httptest.NewRecorder()
 	srv.handleAnthropicMessages(w, grantRequest("/v1/messages",
 		`{"model":"llama3:8b","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, fakeInferenceGrant()))
-	if w.Code != http.StatusForbidden || local.lastRequest != nil {
-		t.Errorf("messages listed model by name: status = %d body=%s; want 403, not called", w.Code, w.Body.String())
-	}
-	w = httptest.NewRecorder()
-	srv.handleAnthropicMessages(w, grantRequest("/v1/messages",
-		`{"model":"local","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, fakeInferenceGrant()))
 	if w.Code != http.StatusOK {
-		t.Errorf("messages local: status = %d body=%s; want 200", w.Code, w.Body.String())
+		t.Errorf("messages listed model: status = %d body=%s; want 200", w.Code, w.Body.String())
 	}
 	w = httptest.NewRecorder()
 	srv.handleAnthropicMessages(w, grantRequest("/v1/messages",
@@ -328,7 +320,7 @@ func TestPureInference_UnlistedAndCloudModelsRefused(t *testing.T) {
 	cloudSrv.SetRouter(cr)
 	w = httptest.NewRecorder()
 	cloudSrv.handleChat(w, grantRequest("/v1/chat/completions",
-		`{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":false}`, fakeInferenceGrant()))
+		`{"messages":[{"role":"user","content":"hi"}],"stream":false}`, fakeInferenceGrant()))
 	if w.Code != http.StatusForbidden || cloud.lastRequest != nil {
 		t.Errorf("chat cloud default model: status = %d called = %v; want 403, not called", w.Code, cloud.lastRequest != nil)
 	}
@@ -405,14 +397,14 @@ func TestInferenceOnlyGrant_EscapedPathsRefused(t *testing.T) {
 			t.Errorf("%s %s: status = %d body=%.120s; want 403 inference_only_grant", c[0], c[1], w.Code, w.Body.String())
 		}
 	}
-	w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", tok, `{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+	w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", tok, `{"messages":[{"role":"user","content":"hi"}],"stream":false}`)
 	if w.Code != http.StatusOK {
 		t.Errorf("plain path: status = %d; want 200", w.Code)
 	}
 }
 
-// GET /v1/models for an inference-only grant lists only what it can name:
-// "local", owned by the on-device provider it resolves to.
+// GET /v1/models for an inference-only grant lists only what it can be
+// served: "local", the on-device provider it names and its configured model.
 func TestInferenceOnlyGrant_ModelsListOnDeviceOnly(t *testing.T) {
 	t.Parallel()
 	srv := newGrantAuthTestServer(t)
@@ -445,10 +437,14 @@ func TestInferenceOnlyGrant_ModelsListOnDeviceOnly(t *testing.T) {
 		return out
 	}
 	got := ids(pureTok)
-	if len(got) != 1 || !got["local"] {
-		t.Errorf("pure model list = %v; want only \"local\"", got)
+	for _, want := range []string{"local", "lmstudio", "qwen-local"} {
+		if !got[want] {
+			t.Errorf("pure model list missing %q: %v", want, got)
+		}
 	}
-	for _, never := range []string{"lmstudio", "qwen-local", "ollama-cloudy", "claude-code", "claude-oauth", "deepseek", "gpt-oss:120b-cloud", "kernel-agent"} {
+	// "ollama-cloudy" is on-device but not what "local" names (default_local
+	// is lmstudio), so an inference-only grant cannot name it.
+	for _, never := range []string{"ollama-cloudy", "claude-code", "claude-oauth", "deepseek", "gpt-oss:120b-cloud", "kernel-agent"} {
 		if got[never] {
 			t.Errorf("pure model list offers %q, which it cannot use: %v", never, got)
 		}
@@ -467,7 +463,7 @@ func TestInferenceOnlyGrant_ResponsesShellHasNoTools(t *testing.T) {
 	router := NewSimpleRouter(RoutingConfig{Default: "lmstudio"})
 	router.RegisterProvider(NewStubProvider("lmstudio", "local answer"))
 	srv.SetRouter(router)
-	body := `{"model":"local","input":"hi","tools":[{"type":"function","name":"browser_click","parameters":{"type":"object"}}]}`
+	body := `{"input":"hi","tools":[{"type":"function","name":"browser_click","parameters":{"type":"object"}}]}`
 	shell := func(tok string) (tools []json.RawMessage, choice string) {
 		w := sendWithGrant(srv, http.MethodPost, "/v1/responses", tok, body)
 		if w.Code != http.StatusOK {

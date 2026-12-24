@@ -130,12 +130,9 @@ func internalCallScript() *scriptedToolUseProvider {
 // kernel tool call is never executed; root still executes it.
 func TestPureInference_ToolsDroppedAndNeverExecuted(t *testing.T) {
 	t.Parallel()
-	toolsBody := func(model string) string {
-		return `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":false,` +
-			`"tools":[{"type":"function","function":{"name":"browser_click","parameters":{"type":"object"}}}],` +
-			`"tool_choice":"required"}`
-	}
-	body := toolsBody(pureInferenceModel)
+	body := `{"model":"api","messages":[{"role":"user","content":"hi"}],"stream":false,` +
+		`"tools":[{"type":"function","function":{"name":"browser_click","parameters":{"type":"object"}}}],` +
+		`"tool_choice":"required"}`
 
 	srv := newTestServer(t)
 	prov := internalCallScript()
@@ -173,7 +170,7 @@ func TestPureInference_ToolsDroppedAndNeverExecuted(t *testing.T) {
 	router2.RegisterProvider(prov2)
 	srv2.SetRouter(router2)
 	w = httptest.NewRecorder()
-	srv2.handleChat(w, grantRequest("/v1/chat/completions", toolsBody("api"), fakeRootGrant()))
+	srv2.handleChat(w, grantRequest("/v1/chat/completions", body, fakeRootGrant()))
 	if w.Code != http.StatusOK {
 		t.Fatalf("root: status = %d; body=%s", w.Code, w.Body.String())
 	}
@@ -206,7 +203,7 @@ func TestPureInference_StreamNeverExecutesKernelTool(t *testing.T) {
 	router.RegisterProvider(stub)
 	srv.SetRouter(router)
 
-	body := `{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	body := `{"model":"api","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	w := httptest.NewRecorder()
 	srv.handleChat(w, grantRequest("/v1/chat/completions", body, fakeInferenceGrant()))
 	if w.Code != http.StatusOK {
@@ -253,11 +250,10 @@ func TestPureInference_CLIProviderRefused(t *testing.T) {
 		t.Fatalf("pure named CLI: status = %d; want 403; body=%s", w.Code, w.Body.String())
 	}
 	// Default routing would land on the CLI; an inference-only grant gets
-	// no default routing, and there is no on-device provider behind "local".
+	// no default routing, and there is no on-device provider.
 	dflt := `{"messages":[{"role":"user","content":"hi"}],"stream":false}`
 	w = httptest.NewRecorder()
-	srv.handleChat(w, grantRequest("/v1/chat/completions",
-		`{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":false}`, fakeInferenceGrant()))
+	srv.handleChat(w, grantRequest("/v1/chat/completions", dflt, fakeInferenceGrant()))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("pure default: status = %d; want 503; body=%s", w.Code, w.Body.String())
 	}
@@ -327,17 +323,11 @@ func TestPureInference_LocalProviderUnavailable(t *testing.T) {
 	srv.SetRouter(router)
 
 	for _, model := range []string{"local", "", "lmstudio"} {
-		// "local" is 503 (unavailable); any other name is refused (403)
-		// before routing. Either way no provider is called.
-		want := http.StatusServiceUnavailable
-		if model != pureInferenceModel {
-			want = http.StatusForbidden
-		}
 		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":false}`
 		w := httptest.NewRecorder()
 		srv.handleChat(w, grantRequest("/v1/chat/completions", body, fakeInferenceGrant()))
-		if w.Code != want {
-			t.Fatalf("model %q: status = %d; want %d; body=%s", model, w.Code, want, w.Body.String())
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("model %q: status = %d; want 503; body=%s", model, w.Code, w.Body.String())
 		}
 		if !strings.Contains(w.Body.String(), "inference_only_grant") {
 			t.Errorf("model %q: body = %s; want the inference_only_grant error", model, w.Body.String())
@@ -348,7 +338,7 @@ func TestPureInference_LocalProviderUnavailable(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	srv.handleAnthropicMessages(w, grantRequest("/v1/messages",
-		`{"model":"local","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, fakeInferenceGrant()))
+		`{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, fakeInferenceGrant()))
 	if w.Code != http.StatusServiceUnavailable || cli.lastRequest != nil || oauth.lastRequest != nil {
 		t.Fatalf("messages: status = %d; want 503 and no provider called", w.Code)
 	}
@@ -378,10 +368,8 @@ func TestRoute_PureInferenceNoFallback(t *testing.T) {
 	for _, name := range []string{"claude-code", "claude-oauth"} {
 		_, _, err := router.Route(context.Background(), &CompletionRequest{
 			PureInference: true, Metadata: RequestMetadata{PreferProvider: name}})
-		// A PureInference request carries no provider choice: refused
-		// before any provider is looked at.
-		if !errors.Is(err, ErrPureInferenceModelRefused) {
-			t.Fatalf("pure preferring %s: err = %v; want ErrPureInferenceModelRefused", name, err)
+		if !errors.Is(err, ErrPureInferenceProviderRefused) {
+			t.Fatalf("pure preferring %s: err = %v; want ErrPureInferenceProviderRefused", name, err)
 		}
 	}
 	p, _, err := router.Route(context.Background(), &CompletionRequest{})
@@ -446,7 +434,7 @@ func TestPureInference_NoContextAssembly(t *testing.T) {
 	router.RegisterProvider(stub)
 	srv.SetRouter(router)
 
-	body := `{"model":"local","messages":[{"role":"system","content":"CLIENT-SYS-FAKE"},{"role":"user","content":"review this diff"}],"stream":false}`
+	body := `{"model":"api","messages":[{"role":"system","content":"CLIENT-SYS-FAKE"},{"role":"user","content":"review this diff"}],"stream":false}`
 	w := httptest.NewRecorder()
 	srv.handleChat(w, grantRequest("/v1/chat/completions", body, fakeInferenceGrant()))
 	if w.Code != http.StatusOK {
@@ -497,7 +485,7 @@ func TestPureInference_AnthropicMessages(t *testing.T) {
 		t.Error("pure claude: CLI provider was called")
 	}
 
-	apiBody := `{"model":"local","max_tokens":64,"system":"CLIENT-SYS-FAKE","messages":[{"role":"user","content":"hi"}],` +
+	apiBody := `{"model":"","max_tokens":64,"system":"CLIENT-SYS-FAKE","messages":[{"role":"user","content":"hi"}],` +
 		`"tools":[{"name":"browser_click","input_schema":{"type":"object"}}]}`
 	w = httptest.NewRecorder()
 	srv.handleAnthropicMessages(w, grantRequest("/v1/messages", apiBody, fakeInferenceGrant()))
@@ -644,9 +632,9 @@ func TestInferenceOnlyGrant_ModelRoutesAllowedRootUnchanged(t *testing.T) {
 	rootTok := mintScopedTestGrant(t, srv, nodeRootSurface, nodeRootScope)
 
 	for _, c := range []struct{ method, path, body string }{
-		{http.MethodPost, "/v1/chat/completions", `{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":false}`},
-		{http.MethodPost, "/v1/messages", `{"model":"local","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
-		{http.MethodPost, "/v1/responses", `{"model":"local","input":"hi"}`},
+		{http.MethodPost, "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"stream":false}`},
+		{http.MethodPost, "/v1/messages", `{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+		{http.MethodPost, "/v1/responses", `{"input":"hi"}`},
 		{http.MethodGet, "/v1/models", ``},
 	} {
 		if w := sendWithGrant(srv, c.method, c.path, pureTok, c.body); w.Code != http.StatusOK {

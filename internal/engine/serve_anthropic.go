@@ -430,12 +430,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// An inference-only grant names the model "local" and nothing else
-	// (serve_pure_inference.go), refused before the switch below can map
-	// "claude" or "codex" to a CLI provider or pass a model id through.
-	if pure && !pureInferenceModelNamed(oaiReq.Model) {
-		writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceModelNameMessage)
-		return
+	// An inference-only grant may name only the node's local provider
+	// (pureInferenceModelOverride), refused before the switch below can map
+	// "claude" or "codex" to a CLI provider or pass another model id
+	// through. The router alone picks the provider; only the admitted model
+	// override reaches it.
+	pureOverride := ""
+	if pure {
+		var ok bool
+		if pureOverride, ok = pureInferenceModelOverride(r.Context(), s.router, oaiReq.Model); !ok {
+			writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceModelNameMessage)
+			return
+		}
 	}
 
 	switch oaiReq.Model {
@@ -451,6 +457,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		creq.Metadata.PreferProvider = ResolveModelRequest(s.router, oaiReq.Model, creq.Metadata.RequestID).PreferProvider
 	default:
 		creq.ModelOverride = oaiReq.Model
+	}
+	if pure {
+		creq.Metadata.PreferProvider = ""
+		creq.ModelOverride = pureOverride
 	}
 
 	// Post-resolution: reject the (provider, model) pair the switch above
