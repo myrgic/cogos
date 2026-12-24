@@ -132,7 +132,8 @@ func (m *MCPServer) mcpBlocksReadAuthorized(_ context.Context, req *mcp.CallTool
 
 // mcpContentReadAuth is what a raw content read in this tool call may reach.
 func (m *MCPServer) mcpContentReadAuth(ctx context.Context, req *mcp.CallToolRequest) contentReadAuth {
-	return contentReadAuth{Ledger: m.mcpLedgerReadAuthorized(ctx, req), Blocks: m.mcpBlocksReadAuthorized(ctx, req)}
+	return contentReadAuth{Ledger: m.mcpLedgerReadAuthorized(ctx, req), Blocks: m.mcpBlocksReadAuthorized(ctx, req),
+		Admin: m.mcpCallerHasScope(req, ScopeAdmin)}
 }
 
 // requireToolScope wraps a tool handler so a call whose grant lacks scope is
@@ -157,8 +158,11 @@ func mcpScopeRefusal(tool, scope string) (*mcp.CallToolResult, any, error) {
 }
 
 func scopeContentKind(scope string) string {
-	if scope == ScopeBlocksRead {
+	switch scope {
+	case ScopeBlocksRead:
 		return "block-store"
+	case ScopeAdmin:
+		return "operator-only"
 	}
 	return "ledger-class"
 }
@@ -168,11 +172,12 @@ func scopeContentKind(scope string) string {
 // everything when the grant gate is off.
 func (s *Server) httpContentReadAuth(r *http.Request) contentReadAuth {
 	if s.grantAuthDisabled() {
-		return contentReadAuth{Ledger: true, Blocks: true}
+		return contentReadAuth{Ledger: true, Blocks: true, Admin: true}
 	}
 	g, ok := grantFromContext(r.Context())
 	return contentReadAuth{
 		Ledger: ok && grantHasScope(g, ScopeLedgerRead),
 		Blocks: ok && grantHasScope(g, ScopeBlocksRead),
+		Admin:  ok && grantHasScope(g, ScopeAdmin),
 	}
 }
