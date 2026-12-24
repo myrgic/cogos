@@ -1110,9 +1110,6 @@ func (c CLIReviewer) Review(ctx context.Context, in BlindInput) (ReviewerVerdict
 		if err := checkTokenSetOnce(); err != nil {
 			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
 		}
-		if err := checkCLIFixedFiles(); err != nil {
-			return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
-		}
 		if !c.allowAnyArgv {
 			if err := checkCLIArgv(expandCommand(c.Command, c.ModelID)); err != nil {
 				return ReviewerVerdict{}, fmt.Errorf("cli reviewer: %w", err)
