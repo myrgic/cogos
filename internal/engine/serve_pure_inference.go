@@ -56,6 +56,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // ErrPureInferenceProviderRefused is returned by SimpleRouter.Route when a
@@ -131,7 +132,9 @@ func inferenceOnlyGrant(g *IdentityGrant) bool {
 }
 
 // validateGrantScopeNames refuses scope strings that can only be mistakes:
-// empty, padded with whitespace, or a known scope in the wrong case. Unknown
+// empty, holding whitespace or a control character anywhere (a scope list
+// travels space-joined in places, so "x ledger:read" must never be one
+// name), or a known scope in the wrong case. Unknown
 // scope names are still accepted (existing callers mint their own), they just
 // grant nothing.
 func validateGrantScopeNames(scope []string) error {
@@ -139,8 +142,8 @@ func validateGrantScopeNames(scope []string) error {
 		switch {
 		case sc == "":
 			return fmt.Errorf("scope names must not be empty")
-		case strings.TrimSpace(sc) != sc:
-			return fmt.Errorf("scope %q has surrounding whitespace", sc)
+		case strings.IndexFunc(sc, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0:
+			return fmt.Errorf("scope %q contains whitespace or a control character", sc)
 		case sc != ScopeInference && !wideningScope(sc):
 			if low := strings.ToLower(sc); low == ScopeInference || wideningScope(low) {
 				return fmt.Errorf("scope %q must be spelled %q", sc, low)
