@@ -524,6 +524,18 @@ COMMANDS = {
 # indexed (secrets['X']) or whole (toJSON(secrets), toJSON(github)).
 SECRET_MENTION = re.compile(
     r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[\s*['\"]token['\"]\s*\])|toJSON\(\s*github\s*\)", re.I)
+# The github context read whole, which carries github.token: by a wildcard
+# (join(github.*, ',')), by a computed index (github[env.K]) or passed whole
+# to any function. Matched with string literals blanked, so a literal such
+# as 'github-actions[bot]' is not a mention; github.<name> and
+# github['<name>'] are reads of one field (github.token is SECRET_MENTION's).
+GITHUB_WHOLE = re.compile(r"(?<![.\w-])github(?![\w-])(?!\s*(?:\.\s*[A-Za-z_]|\[\s*'))", re.I)
+LITERAL = re.compile(r"'(?:[^']|'')*'")
+
+
+def mentions_token(expr: str) -> bool:
+    """A secret, the job token or the whole github context in one expression."""
+    return bool(SECRET_MENTION.search(expr) or GITHUB_WHOLE.search(LITERAL.sub("''", expr)))
 # ${{ }} expressions are found by scan_exprs, read as the runner reads them
 # (a `}}` inside a single-quoted literal does not close one), never by a
 # lazy regex: `${{ format('}}{0}', toJSON(secrets)) }}` would end at the
@@ -1237,6 +1249,29 @@ def triggers(doc: dict) -> set[str]:
     return set()
 
 
+def _texts(obj):
+    """_strings, plus every mapping key that is a string, under the key
+    KEY_TEXT: the runner evaluates a ${{ }} in a key too (an env name, say),
+    so a secret read there is a read like any other."""
+    yield from _strings(obj)
+    yield from ((KEY_TEXT, k) for k in _keys(obj))
+
+
+def _keys(obj):
+    """Every mapping key that is a string, at any depth."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                yield k
+            yield from _keys(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _keys(v)
+
+
+KEY_TEXT = "<mapping key>"
+
+
 def has_write(perms) -> bool:
     if perms == "write-all":
         return True
@@ -1286,12 +1321,12 @@ def scan_exprs(v: str) -> tuple[list[str], str | None]:
 def mentions_secret(obj) -> bool:
     """A secret or the job token named in any ${{ }} expression, or in an
     `if:` (which is an expression with or without ${{ }})."""
-    for key, v in _strings(obj):
-        if key == "if" and SECRET_MENTION.search(v):
+    for key, v in _texts(obj):
+        if key == "if" and mentions_token(v):
             return True
         exprs, tail = scan_exprs(v)
         # An unclosed expression fails closed: it counts as a mention.
-        if tail is not None or any(SECRET_MENTION.search(e) for e in exprs):
+        if tail is not None or any(mentions_token(e) for e in exprs):
             return True
     return False
 
@@ -1312,7 +1347,7 @@ def secret_refs(expr: str) -> list[str | None]:
 def expr_texts(obj):
     """(key, expression) for every ${{ }} expression in a YAML value, and
     every `if:` (an expression with or without ${{ }})."""
-    for key, v in _strings(obj):
+    for key, v in _texts(obj):
         exprs, tail = scan_exprs(v)
         # An unclosed expression's text is scanned too (and is a finding of
         # its own, see unclosed_exprs).
@@ -1322,7 +1357,7 @@ def expr_texts(obj):
 
 def unclosed_exprs(obj):
     """(key, text after the `${{`) for every ${{ that is never closed."""
-    for key, v in _strings(obj):
+    for key, v in _texts(obj):
         _, tail = scan_exprs(v)
         if tail is not None:
             yield key, tail
@@ -1418,13 +1453,18 @@ def if_conjuncts(cond, wrapped: bool = False) -> tuple[list[str], bool]:
     top-level conjunct and does not count. == and the other comparisons
     bind tighter than &&, so a conjunct that is exactly `x == 'true'` is
     compared with nothing else, and a negated one (`!x == 'true'`) is
-    another text. With wrapped, an optional outer ${{ }} is stripped first
-    (the R11/R18 guard checks); without it (the conditions pinned exactly)
-    a ${{ }} fails to parse, as does any ${{ or }} left after stripping."""
-    s = str(cond or "").strip()
-    if wrapped and s.startswith("${{"):
-        exprs, tail = scan_exprs(s)
-        if tail is not None or len(exprs) != 1 or s != "${{" + exprs[0] + "}}":
+    another text. With wrapped (the R11/R18 guard checks), a ${{ }} must
+    be the whole value, with no whitespace around it, and is stripped;
+    without it (the conditions pinned exactly) a ${{ }} fails to parse, as
+    does any ${{ or }} left after stripping."""
+    raw = str(cond or "")
+    s = raw.strip()
+    if wrapped and "${{" in raw:
+        # Compared unstripped: the runner reads " ${{ x }}", "${{ x }} " and
+        # a | block's "${{ x }}\n" as text plus an expression, a non-empty
+        # string, so the step always runs.
+        exprs, tail = scan_exprs(raw)
+        if tail is not None or len(exprs) != 1 or raw != "${{" + exprs[0] + "}}":
             return [], True
         s = exprs[0]
     toks = if_tokens(s)
@@ -1644,8 +1684,10 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
 
     # R11: an `if:` that is not one whole ${{ }} expression. Text outside it
     # (`${{ a }} && b`) makes the condition a non-empty string: always true.
+    # Whitespace counts as text too (" ${{ a }}", a | block's trailing
+    # newline), so the value is read unstripped.
     for where, cond in [("job if", job.get("if"))] + [(f"step {i} if", s.get("if")) for i, s in enumerate(steps)]:
-        c = str(cond or "").strip()
+        c = str(cond or "")
         if "${{" in c and not (c.startswith("${{") and c.endswith("}}") and c.count("${{") == 1 and c.count("}}") == 1):
             fail("R11", where, f"text outside ${{{{ }}}} makes the condition always true: {c}")
 
@@ -2864,7 +2906,12 @@ def _ungroup(head: str, cond: str, form: str) -> tuple[str, str]:
     old = head + "        if: " + cond + "\n"
     new = {"negated": '"!(false && ' + cond + ' && true)"',
            "compared": "(true && " + cond + " && true) == false",
-           "wrapped": "${{ !(false && " + cond + " && true) }}"}[form]
+           "wrapped": "${{ !(false && " + cond + " && true) }}",
+           # Text beside the ${{ }}, whitespace included, makes the value a
+           # format() of text and the expression: a non-empty string.
+           "leading space": '" ${{ ' + cond + ' }}"',
+           "trailing space": '"${{ ' + cond + ' }} "',
+           "block": "|\n          ${{ " + cond + " }}"}[form]
     return old, head + "        if: " + new + "\n"
 
 
@@ -3282,6 +3329,21 @@ MUTATIONS = [
       for label, head, cond in GUARDED_STEPS for form in ("negated", "compared")],
     *[(f"{label} step runs when the guard is false: wrapped group", *_ungroup(head, cond, "wrapped"), "R18")
       for label, head, cond in (GUARDED_STEPS[4], GUARDED_STEPS[9])],
+    # Round 10: whitespace beside a wrapped ${{ }} is text, so the step
+    # always runs (R18, and R11 for text outside the expression).
+    *[(f"{label} step always runs: {form} beside its ${{{{ }}}}", *_ungroup(head, cond, form), "R18")
+      for label, head, cond in GUARDED_STEPS for form in ("leading space", "trailing space", "block")],
+    # Round 10: an expression in a mapping key (an env name) is evaluated
+    # too; the whole github context carries github.token.
+    ("a pull_request job reads a secret in an env name and runs ./x.sh", "jobs:\n  mechanical:\n",
+     "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./x.sh\n        env:\n"
+     "          ${{ secrets.DEPLOY_KEY }}: x\n  mechanical:\n", "R5"),
+    ("a pull_request job joins github.* and runs ./x.sh", "jobs:\n  mechanical:\n",
+     "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./x.sh\n        env:\n"
+     "          X: ${{ join(github.*, ',') }}\n  mechanical:\n", "R5"),
+    ("a pull_request job indexes github by a computed name and runs ./x.sh", "jobs:\n  mechanical:\n",
+     "jobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./x.sh\n        env:\n"
+     "          X: ${{ github[env.K] }}\n  mechanical:\n", "R5"),
     # Round 9: a `}}` inside a quoted literal does not end an expression,
     # so the secrets read after it is seen and the job is privileged.
     ("a pull_request job reads a secret past a quoted }} and runs ./x.sh", "jobs:\n  mechanical:\n",
@@ -3383,6 +3445,9 @@ LOCK_BLIND = {"U+2028 before the trusted checkout's ref: (a comment to a YAML 1.
 # Edits that must NOT be findings of the named rule: R15 skips only the
 # job's and a step's own name, and a step's name posts no check.
 NEGATIVE_MUTATIONS = [
+    ("an unprivileged job whose if: names 'github-actions[bot]' in a literal", "jobs:\n  mechanical:\n",
+     "jobs:\n  bots:\n    if: ${{ github.actor != 'github-actions[bot]' }}\n    runs-on: ubuntu-latest\n"
+     "    steps:\n      - run: ./x.sh\n  mechanical:\n", "R5"),
     ("a step named cog-review in another job", "      # Squash-merge uses the PR title",
      "      - name: cog-review\n        run: echo ok\n      # Squash-merge uses the PR title", "R15"),
     ("an em dash, an accented letter and an emoji in a run-body comment", _LEAK_CHECK,
@@ -3466,6 +3531,8 @@ PUSH_MUTATIONS = [
     ("a push job reads another secret past an escaped quote and a quoted }}", _PUSH_SECRET,
      "${{ format('it''s }}{0}', secrets.DEPLOY_KEY) }}"),
     ("a push job's expression is never closed", _PUSH_SECRET, "${{ 'x }}"),
+    ("a push job reads another secret in an env name", "          GH_TOKEN: " + _PUSH_SECRET + "\n",
+     "          GH_TOKEN: " + _PUSH_SECRET + "\n          ${{ secrets.DEPLOY_KEY }}: x\n"),
 ]
 PUSH_NEGATIVE = [
     ("the job token by literal index", _PUSH_SECRET, "${{ secrets['GITHUB_TOKEN'] }}"),

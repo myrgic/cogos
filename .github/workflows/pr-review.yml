@@ -970,11 +970,17 @@ jobs:
         # that the successor run may never overwrite. A superseded run must stay
         # silent and let its replacement speak.
         #
-        # This does NOT fail open. A cancelled run publishes nothing, so
-        # `cog-review` is ABSENT on that SHA, and a missing required check blocks
-        # the merge exactly like a failing one — with the difference that the
-        # successor's real verdict can still land. Only an explicit approve ever
-        # passes; silence is still not approval.
+        # This does not fail open on a new head. A cancelled run publishes
+        # nothing, so `cog-review` is ABSENT on that SHA, and a missing required
+        # check blocks the merge exactly like a failing one — with the
+        # difference that the successor's real verdict can still land. Only an
+        # explicit approve ever passes; silence is still not approval. One gap:
+        # a re-review of a description edit cancelled before its in-progress
+        # check posts leaves the head's older approve standing, for a
+        # description it never judged (the code head is unchanged). Concurrency
+        # groups are repository-wide, so any workflow on a pushed branch, or a
+        # PR's own copy on `pull_request` (a fork's included), can pick this
+        # group and cancel that run.
         #
         # steps.gate.outputs.should_run == 'true' is required explicitly here,
         # not inferred from steps.cred/.canary: when the "Skip stale edits"
@@ -1060,12 +1066,13 @@ jobs:
           # block can turn an approve into a post the guard does not see. An
           # approve is downgraded to comment (blocking check, COMMENT review,
           # findings kept) when:
-          #  - the PR changes the gate itself. On `pull_request` this run is
-          #    the PR's own copy of the workflow, so such a PR is being judged
-          #    by the gate it changes and needs review outside it (code-owner
-          #    review; see the header). This binds a PR that leaves the guard
-          #    intact; a hostile edit can delete it, which only a repo setting
-          #    closes. The file list is read NUL-terminated with quoting off,
+          #  - the PR changes the gate itself. This run is the default
+          #    branch's copy (pull_request_target), so a gate change is judged
+          #    by the gate it would replace, and once merged it runs with the
+          #    token: such a PR needs review outside the gate (code-owner
+          #    review; see the header). The PR's own copy can still delete
+          #    this guard on `pull_request`, but that copy never gets the
+          #    token; a forged check from it is closed only by a repo setting. The file list is read NUL-terminated with quoting off,
           #    so a non-ASCII or special-character name is matched as itself.
           #  - the file list is missing, not NUL-terminated, or holds a name
           #    that is empty, still quoted or has a control character in it:
