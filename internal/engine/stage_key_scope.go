@@ -7,7 +7,8 @@
 // room. A home key (surface stage/home/..., no Room) reaches the rooms its
 // actor holds a live room key for (ShareLinkStore.LiveRoomsOf), read live on
 // every check, so revoking a room key takes the room out of the home key's
-// view at once. A link with neither shape has no scope and is refused at the
+// view at once. An IRC seat key (surface stage/irc/<account>) reaches no room:
+// it is served irc_sync and irc_send only. A link with none of these shapes has no scope and is refused at the
 // door. Room visibility (stageRoomVisible) and so every tool that takes a room
 // (through attach_room, a binding or a room listing) is limited to that scope.
 //
@@ -42,6 +43,8 @@ type stageKeyScope struct {
 	// Room is the Python room id of a room key; "" for a home key.
 	Room string
 	Home bool
+	// IRC is the IRC account of an IRC seat key; "" for every other key.
+	IRC string
 	// homeRooms answers, live, the rooms a home key reaches. nil reaches none.
 	homeRooms func() map[string]bool
 }
@@ -49,6 +52,9 @@ type stageKeyScope struct {
 // stageKeyScopeOf derives the scope of l, or ok=false when it has none. links
 // is the store l came from; a home key's rooms are read from it on each use.
 func stageKeyScopeOf(l *ShareLink, links *ShareLinkStore) (stageKeyScope, bool) {
+	if account, ok := stageIRCLinkAccount(l); ok {
+		return stageKeyScope{LinkID: l.LinkID, Actor: l.Actor, IRC: account}, true
+	}
 	if l == nil || l.LinkID == "" || l.Kind != ShareLinkKindShare || !validActorID(l.Actor) {
 		return stageKeyScope{}, false
 	}
@@ -171,8 +177,8 @@ var stageToolPolicies = map[string]stageToolPolicy{
 	"fetch_attachment": {stageToolRead, stageKeyOpen, "reads one file"},
 	"upload_file":      {stageToolRoomWrite, stageKeyOpen, "adds one file and its line"},
 	"review_sign_ins":  {stageToolOwnerOnly, stageKeyClosed, "answers pending sign-ins"},
-	"irc_sync":         {stageToolOwnerOnly, stageKeyClosed, "reads the IRC bridge for a configured OAuth seat"},
-	"irc_send":         {stageToolOwnerOnly, stageKeyClosed, "sends on the IRC bridge for a configured OAuth seat"},
+	"irc_sync":         {stageToolOwnerOnly, stageKeyClosed, "reads the IRC bridge for a configured OAuth seat or IRC seat key"},
+	"irc_send":         {stageToolOwnerOnly, stageKeyClosed, "sends on the IRC bridge for a configured OAuth seat or IRC seat key"},
 	"append_log":       {stageToolOwnerOnly, stageKeyClosed, "writes a log on the node's ledger, not in a room"},
 	"read_log":         {stageToolOwnerOnly, stageKeyClosed, "reads a log on the node's ledger, not a room"},
 	"revoke_keys":      {stageToolOwnerOnly, stageKeyClosed, "revokes share keys"},
@@ -213,10 +219,12 @@ const stageKeyBriefRefusal = "brief is not available on a share-key connector: i
 // a share-key caller, a tools/call for a tool stageKeyToolRefusal refuses
 // answers with an error result and the tool's handler never runs, and a
 // tools/list leaves those tools out, so a key is not offered what it may not
-// call. Any other method, and any caller with no key scope, passes unchanged.
+// call. An IRC seat key is the mirror image: only the IRC tools pass. Any other
+// method, and any caller with no key scope, passes unchanged.
 func stageKeyToolGate(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if stageKeyScopeFromContext(ctx) == nil {
+		scope := stageKeyScopeFromContext(ctx)
+		if scope == nil {
 			return next(ctx, method, req)
 		}
 		switch method {
@@ -225,7 +233,7 @@ func stageKeyToolGate(next mcp.MethodHandler) mcp.MethodHandler {
 			if r, ok := req.(*mcp.CallToolRequest); ok && r.Params != nil {
 				name = r.Params.Name
 			}
-			if msg := stageKeyToolRefusal(name); msg != "" {
+			if msg := scope.toolRefusal(name); msg != "" {
 				var res mcp.CallToolResult
 				res.SetError(errors.New(msg))
 				return &res, nil
@@ -233,7 +241,7 @@ func stageKeyToolGate(next mcp.MethodHandler) mcp.MethodHandler {
 		case "tools/list":
 			res, err := next(ctx, method, req)
 			if lr, ok := res.(*mcp.ListToolsResult); ok && err == nil {
-				lr.Tools = stageKeyListedTools(lr.Tools)
+				lr.Tools = scope.listedTools(lr.Tools)
 			}
 			return res, err
 		}
@@ -241,12 +249,23 @@ func stageKeyToolGate(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
-// stageKeyListedTools is tools without the ones a share key is refused. It
+// toolRefusal is the refusal this key's caller gets for tool, or "".
+func (s *stageKeyScope) toolRefusal(tool string) string {
+	if s.IRC == "" {
+		return stageKeyToolRefusal(tool)
+	}
+	if tool == "irc_sync" || tool == "irc_send" {
+		return ""
+	}
+	return tool + " is not available on an IRC seat key, which opens irc_sync and irc_send only; nothing was done"
+}
+
+// listedTools is tools without the ones this key is refused. It
 // returns a new slice and leaves the server's own list untouched.
-func stageKeyListedTools(tools []*mcp.Tool) []*mcp.Tool {
+func (s *stageKeyScope) listedTools(tools []*mcp.Tool) []*mcp.Tool {
 	out := make([]*mcp.Tool, 0, len(tools))
 	for _, t := range tools {
-		if t != nil && stageKeyToolRefusal(t.Name) == "" {
+		if t != nil && s.toolRefusal(t.Name) == "" {
 			out = append(out, t)
 		}
 	}

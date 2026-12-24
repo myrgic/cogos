@@ -255,8 +255,12 @@ func (c *Client) identify(w ircWire, channel string) error {
 		return err
 	}
 	return w.until("JOIN", func(f frame) bool {
+		// An always-on account is in the channel already: the server replays its
+		// JOIN when this connection attaches, without an account tag. SASL (903)
+		// and the nick in 001 have already tied this connection to the account.
+		account, tagged := f.tags["account"]
 		return len(f.args) >= 1 && strings.EqualFold(f.args[0], channel) &&
-			strings.EqualFold(f.nick(), c.account) && strings.EqualFold(f.tags["account"], c.account)
+			strings.EqualFold(f.nick(), c.account) && (!tagged || strings.EqualFold(account, c.account))
 	})
 }
 
