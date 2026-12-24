@@ -184,6 +184,7 @@ type Server struct {
 	// responses is the /v1/responses conversation index over the
 	// content-addressed log (serve_responses_store.go), built on first use.
 	responses     *responseLog
+	ledgerStreams ledgerStreamStore
 	responsesOnce sync.Once
 
 	// oauth is the ledger-backed OAuth grant/token store (serve_oauth_store.go),
@@ -450,6 +451,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.route(mux, "GET /v1/ledger", s.handleLedger)
 	s.route(mux, "POST /v1/ledger/append", s.handleLedgerAppend)
 	s.route(mux, "GET /v1/ledger/entry", s.handleLedgerEntry)
+	s.route(mux, "GET /v1/ledger/entries", s.handleLedgerEntries)
 	s.route(mux, "GET /v1/traces", s.handleTraces)
 	s.route(mux, "GET /v1/lightcone", s.handleLightCone)
 	s.route(mux, "POST /v1/context/foveated", s.handleFoveatedContext)
@@ -3053,6 +3055,7 @@ func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
 		SessionID:      q.Get("session_id"),
 		EventType:      q.Get("event_type"),
 		SinceTimestamp: q.Get("since_timestamp"),
+		StreamContent:  true, // the route takes ScopeLedgerRead
 	}
 	if v := q.Get("after_seq"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)

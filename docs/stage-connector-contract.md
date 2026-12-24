@@ -41,6 +41,7 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 | `list_pending` | approvals that wait (read only) | no | |
 | `review_sign_ins` | show the person a form for pending sign-ins | no | |
 | `revoke_keys` | revoke connector keys, or list what would be revoked (the owner's own seats, see [Approvals](#approvals)) | no | |
+| `append_log`, `read_log` | keep a log of your own on this kernel, see [Your own log](#your-own-log) | no | |
 | `irc_sync`, `irc_send` | the IRC bridge (configured seats only) | no | |
 
 **Result shape.** A tool returns one text block that holds a JSON string, and the same string under `structuredContent.result`. Parse that string. A refusal is an ordinary result (see [Refusals](#refusals)), not an MCP error. The exceptions:
@@ -48,7 +49,7 @@ Keep three things on disk: the credential, the binding and the cursor. All state
 - the two searches can answer with plain text (see [Documents](#documents)), and `review_sign_ins` answers in sentences, not JSON;
 - `irc_sync` and `irc_send` return their object itself as `structuredContent`, with no `result` around it, and refuse with an MCP error result whose text is the reason.
 
-**Arguments.** Most tools are lenient: integers and booleans may come as strings, and an unknown argument is ignored, so a misspelt one does nothing and says nothing. Five are strict: `research_search`, `read_cogdoc`, `irc_sync`, `irc_send` and `revoke_keys` answer an unknown argument, or a value of the wrong JSON type, with an MCP error result. Send real integers and booleans and only the arguments a tool lists, and both kinds work. A `limit` of 0 means the default (1 in the two searches), and one over the cap is cut to it.
+**Arguments.** Most tools are lenient: integers and booleans may come as strings, and an unknown argument is ignored, so a misspelt one does nothing and says nothing. Seven are strict: `research_search`, `read_cogdoc`, `irc_sync`, `irc_send`, `revoke_keys`, `append_log` and `read_log` answer an unknown argument, or a value of the wrong JSON type, with an MCP error result. Send real integers and booleans and only the arguments a tool lists, and both kinds work. A `limit` of 0 means the default (1 in the two searches), and one over the cap is cut to it.
 
 ## Joining
 
@@ -77,7 +78,7 @@ A caller on the key door is its link, not a shared name:
 - **Rooms.** A room key reaches the room it was issued for. A home key reaches the rooms its actor holds a live room key for, read on every call, so revoking a room key takes that room out of the home key's reach at once. Nothing else is listed, attachable or readable, whatever its privacy setting. A link with neither scope is refused at the door.
 - **No runs.** `delegate_task` and `stop_work` are refused. `post_message` takes only `turn: "none"`, with no `to` and no line that starts with `/` or `!`; the default turn is `"reply"`, so pass `"none"`. `attach_room` takes no `brief`.
 - **Owner tools.** `create_room`, `revoke_keys`, `review_sign_ins`, `irc_sync` and `irc_send` are refused.
-- **Rooms, not the node.** `memory_search`, `research_search` and `read_cogdoc` read across the whole node rather than a room, so they are owner-only by default and refused on the key door.
+- **Rooms, not the node.** `memory_search`, `research_search` and `read_cogdoc` read across the whole node rather than a room, so they are owner-only by default and refused on the key door. So are `append_log` and `read_log`, whose logs belong to the node, not to a room.
 - **Listing.** `tools/list` on the key door offers only the tools a key may call. A refused tool named anyway still answers with an MCP error result that says so, and nothing is written.
 - **Attribution.** Every line, card and file a key writes carries `origin: {kind: "share-link", label: <actor>, link: <link id>}`, so two keys of the same actor are told apart; the tools show `origin.link` too.
 - Everything else (the room reads, `write_board`, `upload_file`, `attach_room` without a brief) works as on the OAuth door, behind the same write fence.
@@ -134,6 +135,7 @@ Which writes can be repeated safely:
 | `create_room`, `delegate_task` | safe with the same `request_id` and the same other arguments: it returns the first call's room or run, `created: false`. With a different title, task or model it is refused |
 | `upload_file` | safe: the same content and name is one file and one line |
 | `write_board` | safe: an old `board_rev` is refused |
+| `append_log` | safe: an entry is stored once |
 | `post_message` | posts twice |
 
 `await_run(binding_id, run_id, timeout_s)` holds for up to 55 seconds (default 30) and returns `{run_id, state, cursor}`. `state` is `running` when time is up: call again.
@@ -313,6 +315,16 @@ The result comes to the room for everyone: a line from `work` with the state and
 
 Caps: 6 runs at a time in a room, 20 starts an hour per seat.
 
+## Your own log
+
+A client that keeps a log of what it did can keep it here. It belongs to your seat, not to a room: other seats cannot read it through these tools. Clients that share a seat share its logs, claude.ai's among them, so give yours a name that is its own. Both tools need the OAuth door; a share key is refused.
+
+- `append_log(stream, entries)` returns `{stream, stored, duplicates, conflicts, last_seq}`. `stream` is 1 to 64 of `a-z 0-9 . _ -`. Each entry is `{entry_id, content, observed_at}`: your own id for it, its text, and optionally when it happened (RFC 3339). At most 100 entries and 1 MiB of content a call.
+- Repeating a call is safe: an `entry_id` with the same content is stored once. With different content it is not stored, and is named in `conflicts`. An answer without `error` means that everything else is on disk.
+- `read_log(stream, after_seq, limit, verify)` returns `{stream, entries, last_seq, more, next_after_seq}`, oldest first. While `more` is true, call again with `after_seq` set to `next_after_seq`. A stream that does not exist is an empty page. With `verify`, `verified` says whether the whole log's hash chain is intact.
+
+The kernel records which seat wrote each entry; it does not sign it. The node's owner can read every log.
+
 ## Approvals
 
 `list_pending` is read only. It lists what waits only to the owner's own Stage page, signed in as an OAuth client. Every other seat gets an empty list and no error, the seats of the owner's agents included. So an empty list does not tell a client that nothing waits. No tool answers an approval, and a line that looks like an answer is refused. That is the design: an approval is given on the owner's paired screen, and nothing a client or an agent can say through the connector stands for it. Where you know that something waits, show the person, and stop there.
@@ -347,6 +359,7 @@ A call refused before step 8 does not count toward the rate. Neither does one an
 |---|---|---|
 | `post_message`, `upload_file`, `create_room`, `delegate_task`, `stop_work` together | 20 a minute | client: each key link has its own budget; claude.ai's OAuth client has one |
 | `write_board` | 20 a minute | the same |
+| `append_log` | 60 a minute; 100 entries and 1 MiB a call | seat; call |
 | `create_room` | 10 an hour | seat |
 | `delegate_task` | 20 an hour; 6 running | seat; room |
 | live bindings | 500 | seat |
