@@ -207,6 +207,7 @@ func TestOAuthElicitConsent_RefusedApprovers(t *testing.T) {
 		"agent seat duet":  connectorGrant(t, env, stageOAuthDuetClient, OAuthApprovedViaPairedDevice).GrantID,
 		"agent seat codex": connectorGrant(t, env, stageOAuthCodexClient, OAuthApprovedViaPairedDevice).GrantID,
 		"stage-web":        connectorGrant(t, env, stageOAuthStageWebClient, OAuthApprovedViaPairedDevice).GrantID,
+		"stage-android":    connectorGrant(t, env, stageOAuthAndroidClient, OAuthApprovedViaPairedDevice).GrantID,
 		"unknown grant":    "oag-0000000000000000",
 		"malformed":        "not-a-grant",
 	}

@@ -523,7 +523,7 @@ func (m *MCPServer) stageUploadFileText(ctx context.Context, in stageUploadFileI
 		slog.Warn("stage: upload_file could not store a blob", "digest", hash[:12], "err", err)
 		return stageErr(stageFilesUnwritable, true)
 	}
-	now := w.now()
+	now, stamp := w.now(), a.stageStamp(binding.Session, b.callsigns())
 	var rec RoomFile
 	added := false
 	if i := slices.IndexFunc(shown, func(f RoomFile) bool { return f.BlobHash == hash && f.Name == name }); i >= 0 {
@@ -538,7 +538,7 @@ func (m *MCPServer) stageUploadFileText(ctx context.Context, in stageUploadFileI
 		// The record the index keeps beside the file, with the keys list_files
 		// reads (ts, by, origin) as the line has them.
 		meta := map[string]any{"id": id, "name": name, "mime": mimeType, "size": len(content), "ts": now.Unix(),
-			"by": a.By, "source": a.Source}
+			"by": a.By, "source": a.Source, "stamp": stamp}
 		if a.Origin != nil {
 			meta["origin"] = a.Origin
 		}
@@ -560,7 +560,7 @@ func (m *MCPServer) stageUploadFileText(ctx context.Context, in stageUploadFileI
 
 	// The record is in; its line may not be, on a repeat too: an earlier call
 	// may have failed or stopped right here.
-	line := a.stageLineBody("m-"+stageRandHex(4), "uploaded "+rec.Name, binding.Session)
+	line := a.stageLineBody("m-"+stageRandHex(4), "uploaded "+rec.Name, binding.Session, stamp)
 	line["files"] = []any{map[string]any{"id": rec.ID, "name": rec.Name, "mime": rec.ContentType, "size": len(content), "digest": "sha256:" + hash}}
 	mid, wrote, err := b.Rooms.AppendStageFileLine(binding.RoomID, rec.ID, line, now, RoomCaller{Admin: true})
 	if err != nil {

@@ -145,7 +145,8 @@ func stageWorkPrompt(r *Run) string {
 	if r.Stage == nil {
 		return r.Brief
 	}
-	label, ok := stageFrontFromLabel(stageFrontOwnerPeople, StageTurnItem{Who: r.Stage.Who, Origin: r.Stage.Origin})
+	label, ok := stageFrontFromLabel(stageFrontOwnerPeople, StageTurnItem{Who: r.Stage.Who, Origin: r.Stage.Origin,
+		Callsign: stageStampCallsign(r.Stage.Stamp)})
 	if !ok {
 		return r.Brief
 	}
@@ -295,12 +296,15 @@ func (k *stageWork) card(r *Run) error {
 	if r.Stage.Origin != nil {
 		fields["origin"] = stageBoardJSONText(r.Stage.Origin)
 	}
+	if len(r.Stage.Stamp) > 0 {
+		fields["stamp"] = stageBoardJSONText(r.Stage.Stamp)
+	}
 	return k.rooms.EnsureStageCard(r.Room, stageWorkCardID(r), fields, r.End != nil, RoomCaller{Admin: true})
 }
 
 // line appends the run's result line, once.
 func (k *stageWork) line(r *Run) error {
-	body := r.Stage.attribution().stageLineBody("m-"+stageWorkKey(r), k.resultText(r), r.Stage.Session)
+	body := r.Stage.attribution().stageLineBody("m-"+stageWorkKey(r), k.resultText(r), r.Stage.Session, r.Stage.Stamp)
 	body["kind"], body["source"], body["run"] = stageWorkLineKind, stageWorkLineKind, r.ID
 	_, err := k.rooms.AppendStageLineOnce(r.Room, body, k.now(), RoomCaller{Admin: true})
 	return err

@@ -157,6 +157,7 @@ type connectorAuth struct {
 	// closed: no connector_actor the key door may admit (unset with no
 	// default, malformed, or the owner's own identity). Every key is refused.
 	closed   bool
+	native   bool // no upstream: the kernel's own key door answers
 	links    func() *ShareLinkStore
 	oauth    func() *OAuthStore
 	resource func() string // the kernel's oauth.resource: where the challenge points for metadata
@@ -234,7 +235,7 @@ func newConnectorAuth(mode, actor string, noDefault bool, links func() *ShareLin
 	case !validActorID(actor) && noDefault:
 		closed, actor = true, ""
 	}
-	return &connectorAuth{mode: mode, actor: actor, closed: closed, links: links, oauth: oauth, resource: resource, now: time.Now}
+	return &connectorAuth{mode: mode, actor: actor, closed: closed, native: noDefault, links: links, oauth: oauth, resource: resource, now: time.Now}
 }
 
 // stageConnectorKeySegment returns the first segment under /mcp-connector/.
@@ -319,6 +320,14 @@ func (c *connectorAuth) verdict(r *http.Request, info *stageReqInfo) (v connecto
 	case "":
 		// The Stage refuses an empty key too; nothing to look up.
 		return connectorVerdict{door: "key", known: false, reason: "empty"}, true
+	}
+	if c.native {
+		// An IRC seat key does not depend on connector_actor (stageNativeToolSetFor).
+		if st := c.links(); st != nil {
+			if l, found := st.Resolve(seg); found && isStageIRCLink(l) {
+				return connectorVerdict{door: "key", known: true, hash8: hash8(seg)}, true
+			}
+		}
 	}
 	if c.closed {
 		// Fail closed: there is no actor a key could resolve to.

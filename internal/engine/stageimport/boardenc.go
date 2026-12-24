@@ -19,7 +19,8 @@ import (
 //	Stage id goes as "stage_id".
 
 // boardJSONFields is board_sync.py's JSON_FIELDS (and the kernel's
-// stageBoardJSONFields). Change all three together.
+// stageBoardJSONFields, which adds the kernel's own "stamp": no Python item has
+// one). Change all three together.
 var boardJSONFields = map[string]bool{
 	"ts": true, "created": true, "turn": true, "set_turn": true, "dispatched": true,
 	"options": true, "by": true, "set_by": true, "sparse": true, "pending": true,

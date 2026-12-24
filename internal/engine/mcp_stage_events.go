@@ -89,7 +89,7 @@ const stageRoomEventsDescription = "Replay the bound room from its recorded log,
 	"    Output JSON: {room_id, cursor, events: [{log, seq, kind, actor, hlc, message?, item?}, ...], more, gaps?}.\n" +
 	"    `log` and `seq` together name an event for good. `actor` signed it; a message's `from` is who spoke. kind\n" +
 	"    \"line\" has `message`, as stage_sync shows it ({id, rev, from, text, ts, thread, ...}; an edit is a new event\n" +
-	"    with the same message id; truncated:true: fetch_message has the full text). An item.* kind has `item`:\n" +
+	"    with the same message id; a cut text has `cut`, how to read on, and truncated:true). An item.* kind has `item`:\n" +
 	"    {id, op, fields?, superseded?, truncated?}, the fields it wrote that the board still shows (null: cleared;\n" +
 	"    superseded: some have changed since; truncated: read_board has the item in full). An event that is only\n" +
 	"    {log, seq, withheld:true} is one no stage tool shows, such as one about an item that has left the board: if\n" +

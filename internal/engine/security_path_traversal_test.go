@@ -26,11 +26,11 @@ func TestSearchMemoryGrep_SectorContainment(t *testing.T) {
 	writeFileForTest(t, filepath.Join(root, ".cog", "mem", "semantic", "a.md"), "hello secret")
 	writeFileForTest(t, filepath.Join(root, "outside", "b.md"), "hello secret")
 
-	if _, err := searchMemoryGrep(root, "secret", 10, "semantic"); err != nil {
+	if _, err := searchMemoryGrep(root, "secret", memorySearchOpts{Limit: 10, Sector: "semantic"}); err != nil {
 		t.Fatalf("valid sector errored: %v", err)
 	}
 	for _, bad := range []string{"../../outside", "../outside", "../../../etc", "a/../../outside"} {
-		if _, err := searchMemoryGrep(root, "secret", 10, bad); err == nil {
+		if _, err := searchMemoryGrep(root, "secret", memorySearchOpts{Limit: 10, Sector: bad}); err == nil {
 			t.Errorf("searchMemoryGrep sector %q: expected containment error, got nil", bad)
 		}
 	}

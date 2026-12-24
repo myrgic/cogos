@@ -96,14 +96,14 @@ func TestStageContractDoc_NamesExist(t *testing.T) {
 // `gaps`, which only a damaged log has (TestStageRoomEvents_SaysWhereALogIsBroken).
 var contractLoopFields = map[string][]string{
 	"list_rooms":  {"rooms.id", "total", "offset", "more"},
-	"attach_room": {"binding_id", "room_id", "error", "retryable", "rooms.id"},
+	"attach_room": {"binding_id", "room_id", "error", "retryable", "rooms.id", "callsign"},
 	"room_events": {"cursor", "more", "events.log", "events.seq", "events.kind", "events.actor", "events.hlc", "events.withheld",
-		"events.message.id", "events.message.rev", "events.message.from", "events.message.origin.actor", "events.message.text",
+		"events.message.id", "events.message.rev", "events.message.from", "events.message.origin.actor", "events.message.origin.callsign", "events.message.text",
 		"events.message.truncated", "events.message.files.digest",
 		"events.item.id", "events.item.op", "events.item.fields", "events.item.superseded"},
 	"stage_sync": {"cursor", "more", "older", "filtered", "board_changed", "board",
-		"inbox.id", "inbox.rev", "inbox.from", "inbox.origin.actor", "inbox.text", "inbox.ts", "inbox.thread", "inbox.truncated", "inbox.files.digest"},
-	"read_board":       {"board_rev", "items.id", "offset", "more", "item.id", "item.author", "item.by.role", "item.origin.actor"},
+		"inbox.id", "inbox.rev", "inbox.from", "inbox.origin.actor", "inbox.origin.callsign", "inbox.text", "inbox.ts", "inbox.thread", "inbox.truncated", "inbox.files.digest"},
+	"read_board":       {"board_rev", "items.id", "offset", "more", "item.id", "item.author", "item.by.role", "item.origin.actor", "item.stamp.callsign"},
 	"write_board":      {"item_id", "board_rev", "written", "error", "retryable"},
 	"post_message":     {"message_id", "run_id"},
 	"await_run":        {"state", "cursor"},
@@ -113,7 +113,7 @@ var contractLoopFields = map[string][]string{
 	"upload_file":      {"digest"},
 	"fetch_attachment": {"content", "encoding", "next_offset", "more"},
 	"list_files":       {"files.digest", "offset", "more"},
-	"fetch_message":    {"text"},
+	"fetch_message":    {"text", "rev", "offset", "total", "next_offset"},
 }
 
 // TestStageContractDoc_LoopFields: the contract names each field that a client

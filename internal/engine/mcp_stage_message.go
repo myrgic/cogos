@@ -17,6 +17,10 @@
 // caller, with the same refusal texts byte for byte. Only the bound room's
 // lines are searched, so a message of another room reads as an unknown id.
 //
+// A long text can be read in parts with offset and limit, in characters, from
+// where stage_sync's `cut` note says the shown part ends. The caller keeps its
+// own place: nothing here records who has read what.
+//
 // It is a read, as read_board: it does not slide the binding, and writes no
 // line, item or ledger event.
 package engine
@@ -25,6 +29,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -36,11 +41,18 @@ import (
 const stageMessageIDEchoMax = 128
 
 const stageFetchMessageDescription = "Read one message of the bound room in full, by its `id` from stage_sync's inbox (or post_message's\n" +
-	"    message_id). Use it when stage_sync marks a message truncated:true: `text` here is never cut. An edited\n" +
-	"    message is returned at its latest rev. Read-only: it changes nothing (it does not even refresh the\n" +
-	"    binding).\n" +
-	"    Output JSON: {id, rev, from, by, text, ts, thread, origin?, files?, room_id}. `by` is the full author\n" +
-	"    record: {role, session} when the message was posted with a session. `files` is the attachments' metadata\n" +
+	"    message_id). Use it when stage_sync cuts a message (`cut`, truncated:true): `text` here is never cut unless you\n" +
+	"    ask for a part. `offset` skips that many characters, so the offset in `cut` reads on from where the inbox\n" +
+	"    stopped; `limit` returns at most that many (default 0: all the rest). When either is above 0 the output also\n" +
+	"    has offset, total (the whole text's characters) and next_offset, which is null at the end. A message is always\n" +
+	"    returned at its latest rev, so when `rev` is not that of the line or part you are reading on from, the message\n" +
+	"    was edited: start again from 0.\n" +
+	"    Read-only: it changes nothing (it does not even refresh the binding).\n" +
+	"    Output JSON: {id, rev, from, by, text, offset?, total?, next_offset?, ts, thread, origin?, stamp?, files?, room_id}.\n" +
+	"    `by` is the full author record: {role, session} when the message was posted with a session.\n" +
+	"    `stamp` is where the sender's name came from, as recorded when the message was written: how it got in (door),\n" +
+	"    its seat, the session it gave, and its callsign with the list that callsign is from. It does not prove who\n" +
+	"    typed. `files` is the attachments' metadata\n" +
 	"    ({id, name, mime, size, w?, h?}), not their contents."
 
 // registerStageMessageTools adds fetch_message. Called from
@@ -57,6 +69,8 @@ func (m *MCPServer) registerStageMessageTools() {
 			Properties: map[string]*jsonschema.Schema{
 				"binding_id": {Type: "string", Title: "Binding Id"},
 				"message_id": {Type: "string", Title: "Message Id"},
+				"offset":     {Type: "integer", Title: "Offset", Default: json.RawMessage("0")},
+				"limit":      {Type: "integer", Title: "Limit", Default: json.RawMessage("0")},
 			},
 			Required: []string{"binding_id", "message_id"},
 		},
@@ -66,10 +80,11 @@ func (m *MCPServer) registerStageMessageTools() {
 
 type stageFetchMessageIn struct {
 	BindingID, MessageID string
+	Offset, Limit        int // in characters; Limit 0 is no limit
 }
 
 // stageFetchMessageArgs is FastMCP's handling of fetch_message(binding_id:
-// str, message_id: str).
+// str, message_id: str), plus the kernel's own offset and limit.
 func stageFetchMessageArgs(raw json.RawMessage) (stageFetchMessageIn, error) {
 	var in stageFetchMessageIn
 	args, err := stageArgObject(raw)
@@ -79,8 +94,48 @@ func stageFetchMessageArgs(raw json.RawMessage) (stageFetchMessageIn, error) {
 	if in.BindingID, err = stageStrArg(args, "binding_id", nil); err != nil {
 		return in, err
 	}
-	in.MessageID, err = stageStrArg(args, "message_id", nil)
-	return in, err
+	if in.MessageID, err = stageStrArg(args, "message_id", nil); err != nil {
+		return in, err
+	}
+	for _, a := range []struct {
+		name string
+		dst  *int
+	}{{"offset", &in.Offset}, {"limit", &in.Limit}} {
+		if v, ok := args[a.name]; ok {
+			n, err := stageLaxNat(v, math.MaxInt32)
+			if err != nil {
+				return in, fmt.Errorf("%s: %v", a.name, err)
+			}
+			*a.dst = int(n)
+		}
+	}
+	return in, nil
+}
+
+// stageCutNote is what an inbox line cut at shown of total characters says
+// beside its text. It stays out of the text itself, so that the text is still
+// the start of the message, word for word.
+func stageCutNote(shown, total int) string {
+	return fmt.Sprintf("%d of %d characters shown; read on with fetch_message(message_id, offset=%d)", shown, total, shown)
+}
+
+// stageTextPart is the part of text from offset, at most limit characters of
+// it (0: all the rest), and the keys that say where it stands. A call that
+// asks for no part gets the whole text and no such keys.
+func stageTextPart(text string, offset, limit int) (string, pyObj) {
+	if offset == 0 && limit == 0 {
+		return text, nil
+	}
+	r := []rune(text)
+	from, to := min(offset, len(r)), len(r)
+	if limit > 0 && limit < to-from {
+		to = from + limit
+	}
+	var next any
+	if to < len(r) {
+		next = to
+	}
+	return string(r[from:to]), pyObj{{"offset", from}, {"total", len(r)}, {"next_offset", next}}
 }
 
 // stageFindMessage is the line with that id at its highest rev (the later
@@ -123,10 +178,15 @@ func (m *MCPServer) stageFetchMessageText(ctx context.Context, in stageFetchMess
 	if spec, ok := w.b.Rooms.Spec(binding.RoomID); ok {
 		owner = spec.Owner
 	}
+	text, part := stageTextPart(stagePyStr(h.get("text")), in.Offset, in.Limit)
 	out := pyObj{{"id", h.id()}, {"rev", pyValue(h.get("rev"))}, {"from", stageSender(owner, h)}, {"by", stageMessageBy(h)},
-		{"text", stagePyStr(h.get("text"))}, {"ts", pyValue(h.get("ts"))}, {"thread", pyValue(h.get("thread"))}}
+		{"text", text}}
+	out = append(append(out, part...), pyKV{"ts", pyValue(h.get("ts"))}, pyKV{"thread", pyValue(h.get("thread"))})
 	if origin := stageOriginMeta(h); origin != nil {
 		out = append(out, pyKV{"origin", origin})
+	}
+	if stamp, _ := h.get("stamp").(map[string]any); len(stamp) > 0 {
+		out = append(out, pyKV{"stamp", pyValue(stamp)})
 	}
 	if files := stageAttachmentMeta(h); len(files) > 0 {
 		out = append(out, pyKV{"files", files})

@@ -32,6 +32,11 @@
 //	                           out of its tools/list and refused on tools/call
 //	                           before the handler runs (stageKeyToolGate). Every
 //	                           line it writes carries its link id in origin.link.
+//	                           An IRC seat key (a "connector" link on
+//	                           stage/irc/<account>, any actor but the owner)
+//	                           opens here too, with the IRC tool set only, and
+//	                           whatever connector_actor is: its own switch is
+//	                           link_seats in the IRC configuration.
 //	                           Every write is fenced while group:stage-writes is
 //	                           python.
 //	/mcp                       SERVED: the OAuth sign-in door
@@ -142,6 +147,9 @@ func stageConnectorActorIsOwner(actor string) bool {
 // set. The set is chosen by the kernel from a link it resolved itself: never
 // from a header, query parameter or body the caller controls.
 func stageNativeToolSetFor(l *ShareLink, actor string) (MCPToolSet, bool) {
+	if isStageIRCLink(l) {
+		return MCPToolSetIRC, true
+	}
 	if !validActorID(actor) || l == nil || l.Kind != ShareLinkKindShare || !strings.HasPrefix(l.Surface, stageSurfacePrefix) || l.Actor != actor {
 		return "", false
 	}

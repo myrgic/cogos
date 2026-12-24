@@ -121,6 +121,8 @@ var stageBoardJSONFields = map[string]bool{
 	"unread": true, "collected": true, "acked_at": true, "parked": true,
 	"truncated": true, "action_done": true, "answer": true, "answered_to": true,
 	"relay": true, "action": true, "reported": true,
+
+	"stamp": true, // the kernel's own (stage_callsigns.go); board_sync.py has no such field
 }
 
 // stageBoardTaskStates are board.py STATES["tasks"], in its order.

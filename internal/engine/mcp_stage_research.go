@@ -18,10 +18,17 @@ type stageResearchSearchIn struct {
 	Scope *string `json:"scope,omitempty"`
 }
 
+// stageResearchDirs are the directories under .cog/mem of scope research, and
+// stageAllDirs that of scope all: everything there, and nothing outside.
+var (
+	stageResearchDirs = []string{"semantic/research/", "semantic/observations/arxiv/"}
+	stageAllDirs      = []string{""}
+)
+
 func (m *MCPServer) registerStageResearchSearch() {
 	addScopedTool(m, &mcp.Tool{
 		Name: "research_search", Title: "Search research library",
-		Description:  "Search memory CogDocs: scope research (default) keeps research and arXiv notes, and scope all includes the full memory corpus. Scope is applied to the top-20 index window. PDF matches are filename-only.",
+		Description:  "Search memory CogDocs in plain words: scope research (default) searches research notes and paper notes, and scope all the full memory corpus. Best match first; match is all when a document has every meaningful word and partial when it has only some. PDF matches are filename-only.",
 		Annotations:  &mcp.ToolAnnotations{Title: "Search research library", ReadOnlyHint: true, DestructiveHint: stageBool(false)},
 		OutputSchema: stageTextOutputSchema("research_search"),
 	}, withToolObserver(m, "research_search", m.toolStageResearchSearch))
@@ -45,11 +52,17 @@ func (m *MCPServer) toolStageResearchSearch(ctx context.Context, _ *mcp.CallTool
 	// Research Search contains only CogDocs, not transcript hits from the
 	// general connector search. In particular a transcript pointer is not
 	// a path that the Stage CogDoc reader can open.
-	out, err := SearchMemory(m.cfg.WorkspaceRoot, in.Query, stageMemorySearchFetch, "")
+	//
+	// The scope is part of the question to the index. Cutting the scope out of
+	// a finished top 20 lost research notes whenever other documents filled it.
+	dirs := stageAllDirs
+	if scope == "research" {
+		dirs = stageResearchDirs
+	}
+	bag, err := searchMemoryResults(m.cfg.WorkspaceRoot, in.Query, memorySearchOpts{Limit: max(limit, stageMemorySearchWindow), MemDirs: dirs, Excerpts: true})
 	if err != nil {
 		return stageTextResult(pyJSON(append(base, pyObj{{"count", 0}, {"results", []pyObj{}}, {"error", "memory index unavailable"}}...)))
 	}
-	bag, _ := out.(map[string]any)
 	hits, _ := bag["results"].([]map[string]any)
 	results := make([]pyObj, 0, limit)
 	memRoot := filepath.Join(m.cfg.WorkspaceRoot, ".cog", "mem")
@@ -59,12 +72,10 @@ func (m *MCPServer) toolStageResearchSearch(ctx context.Context, _ *mcp.CallTool
 			continue
 		}
 		rel = filepath.ToSlash(rel)
-		if scope == "research" && !strings.HasPrefix(rel, "semantic/research/") && !strings.HasPrefix(rel, "semantic/observations/arxiv/") {
-			continue
-		}
 		results = append(results, pyObj{{"path", rel}, {"score", stageScore(h["score"])},
-			{"title", clipRunes(stageHitString(h, "title"), 200)}, {"uri", stageHitString(h, "uri")},
-			{"kind", "cogdoc"}, {"searchable", true}, {"readable", true}})
+			{"title", stageHitTitle(h, "title")}, {"uri", stageHitString(h, "uri")},
+			{"kind", "cogdoc"}, {"searchable", true}, {"readable", true},
+			{"match", stageHitString(h, "match")}, {"excerpt", clipRunes(stageHitString(h, "excerpt"), stageExcerptRunes)}})
 		if len(results) >= limit {
 			break
 		}
