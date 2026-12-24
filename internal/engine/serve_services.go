@@ -140,6 +140,10 @@ func (s *Server) handleServicesGet(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(view)
 }
 
+// servicesLaunchdStatusTimeout bounds one launchd liveness lookup made while
+// answering GET /v1/services or GET /v1/services/{name}.
+const servicesLaunchdStatusTimeout = 2 * time.Second
+
 // projectServiceLive projects one service for the HTTP API, filling the two
 // gaps the health snapshot alone leaves:
 //
@@ -155,13 +159,18 @@ func (s *Server) handleServicesGet(w http.ResponseWriter, r *http.Request) {
 //     service declares a launchd label, ask the launchctl controller (a
 //     read-only `launchctl list`) for the truth. The health block stays
 //     "unknown": launchd says the process is alive, not that it is healthy.
+//     External services are left alone: the kernel never probes them, whatever
+//     label they declare. The lookup is bounded by servicesLaunchdStatusTimeout
+//     so a hung launchctl cannot hold a read route open.
 func (s *Server) projectServiceLive(ctx context.Context, name string, def ServiceDef, h ServiceHealth) serviceView {
 	if def.Port != 0 && def.Port == s.cfg.Port {
 		h = ServiceHealth{Port: def.Port, Status: "healthy", At: time.Now().UTC()}
 		return projectService(name, def, h)
 	}
 	view := projectService(name, def, h)
-	if h.Status == "unknown" && def.Launchd != "" {
+	if h.Status == "unknown" && def.Launchd != "" && def.Kind.EffectiveKind() != ServiceKindExternal {
+		ctx, cancel := context.WithTimeout(ctx, servicesLaunchdStatusTimeout)
+		defer cancel()
 		if st, err := s.supervisorFromServer().Status(ctx, name, def); err == nil && st != nil && st.Running {
 			view.Running = true
 			if st.PID > 0 {

@@ -416,10 +416,11 @@ func TestServicesUnknownHealthAsksLaunchd(t *testing.T) {
 	m := testManifest()
 	m.Services["vault"] = ServiceDef{Kind: ServiceKindObserved, Port: 8222, Launchd: "com.cogos.vault"}
 	m.Services["vault-down"] = ServiceDef{Kind: ServiceKindObserved, Port: 8223, Launchd: "com.cogos.vault-down"}
+	m.Services["remote"] = ServiceDef{Kind: ServiceKindExternal, Port: 8225, Launchd: "com.example.gateway"}
 	m.Services["nolabel"] = ServiceDef{Kind: ServiceKindObserved, Port: 8224}
 	nh := NewNodeHealth()
 	nh.mu.Lock()
-	for _, n := range []string{"vault", "vault-down", "nolabel"} {
+	for _, n := range []string{"vault", "vault-down", "remote", "nolabel"} {
 		nh.services[n] = ServiceHealth{Port: m.Services[n].Port, Status: "unknown"}
 	}
 	nh.mu.Unlock()
@@ -443,6 +444,10 @@ func TestServicesUnknownHealthAsksLaunchd(t *testing.T) {
 	}
 	if nl := getServiceView(t, h, "nolabel"); nl.Running {
 		t.Error("service with no launchd label running = true; there is nothing to ask launchd")
+	}
+
+	if e := getServiceView(t, h, "remote"); e.Running || e.PID != nil {
+		t.Errorf("external service running = %v pid = %v; the kernel must not ask launchd about it", e.Running, e.PID)
 	}
 
 	// A loaded-but-not-running job stays not running.
