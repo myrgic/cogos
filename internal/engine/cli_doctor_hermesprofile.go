@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +110,24 @@ func loadHermesProfiles(home string) []hermesProfile {
 		}
 		out = append(out, p)
 	}
+	return out
+}
+
+// envRefs lists the distinct env var names referenced by providers.*.api_key,
+// as (provider, var) pairs sorted for stable output.
+func (p hermesProfile) envRefs() [][2]string {
+	var out [][2]string
+	for name, pr := range p.Providers {
+		for _, m := range hermesEnvRefRE.FindAllStringSubmatch(pr.APIKey, -1) {
+			out = append(out, [2]string{name, m[1]})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return out[i][1] < out[j][1]
+	})
 	return out
 }
 
