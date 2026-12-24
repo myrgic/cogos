@@ -102,7 +102,12 @@ to be added here on purpose. The rules:
       `read -r -d '' f`, $((...)) only as listed in ARITH_OK, ${...}
       subscripts only [@] / [*], offsets only digits, no := / = inside
       ${...}, and no ` or $( in a single-quoted piece outside the pinned
-      literals in QUOTED_SUBST_OK.
+      literals in QUOTED_SUBST_OK. Every variable an ARITH_OK body names
+      is pinned in PINNED_LOOP (attempt: bound only by `for attempt in 1 2
+      3`, assigned in no other way, R10). No `(( ))` command and no $[...]
+      (both evaluate values). No word whose own text, once bash resolves
+      its quotes, escapes and $'...' escapes (\\x24, \\044, \\u0024, ...),
+      holds $(, `, ${ or $[ (`"\\$(cmd)"`, `$'\\x24(cmd)'`, `"$"'(cmd)'`).
   R6  npm only as the exact pinned
       `npm install -g --ignore-scripts=false --registry=... pkg@ver`,
       with NPM_CONFIG_USERCONFIG=/dev/null and working-directory runner.temp.
@@ -579,6 +584,14 @@ QUOTED_SUBST_OK = {
 # Arithmetic expansions allowed in a privileged step. Arithmetic evaluates
 # variable VALUES as expressions too, so x[$(...)] in any value would run.
 ARITH_OK = {"$((attempt * 5))"}
+# Variables bound ONLY by `for NAME in <these literal words>` and never
+# assigned in any other way in a privileged job (no NAME=, +=, prefix,
+# read, declare/local/export/readonly/typeset, printf -v, mapfile/readarray,
+# ${NAME:=}, unset: the last ones are refused for every name). Every
+# variable an ARITH_OK body names must be one of these: arithmetic
+# evaluates a variable's VALUE as an expression, so `attempt="z[\$(cmd)]"`
+# before `sleep $((attempt * 5))` would run cmd.
+PINNED_LOOP = {"attempt": ["1", "2", "3"]}
 KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "fi", "done", "esac"}
 PREFIX_ASSIGN_OK = {"perl": {"TOKEN"}, "read": {"IFS"}}
 GITHUB_ENV_NAMES = {"TRUNCATED", "DENY", "CLAUDE_EXIT", "TRUSTED_SHA"}
@@ -1257,6 +1270,11 @@ class ShellReader:
                     i = k
                     continue
                 end()
+                if t.startswith("((", i):
+                    # An arithmetic command: it evaluates the VALUE of every
+                    # name in it (`((true))` with true='z[$(cmd)]' runs cmd).
+                    # Read as a command named "((", which R5 refuses.
+                    self.segs.append(Seg(["(("], ["(("], t.count("\n", 0, i)))
                 depth += 1
                 i += 1
                 continue
@@ -1685,6 +1703,12 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
     env = job.get("env") or {}
     steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
 
+    # Every variable an allowlisted arithmetic names is pinned (PINNED_LOOP),
+    # so a new ARITH_OK entry cannot evaluate a value the job never fixed.
+    for a in sorted(ARITH_OK):
+        for name in sorted(set(re.findall(r"[A-Za-z_]\w*", a[3:-2])) - set(PINNED_LOOP)):
+            fail("R5", "ARITH_OK", f"{a} names {name}, which is not pinned (PINNED_LOOP): arithmetic evaluates "
+                 "its value as an expression")
     # R10 / R4: workflow, job and step environments.
     for scope, mapping in (("workflow env", doc.get("env") or {}), ("job env", env)):
         for k, v in mapping.items():
@@ -2155,6 +2179,9 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             fail("R5", where, f"assignment {w[:40]!r} has a non-digit (arithmetic) subscript: {text}")
         if name in PROTECTED or PROTECTED_PREFIX.match(name):
             fail("R10", where, f"assigns {name}, which the job env, the shell or a pinned tool reads: {text}")
+        if name in PINNED_LOOP:
+            fail("R10", where, f"assigns {name}, which arithmetic evaluates (ARITH_OK) and only "
+                 f"`for {name} in {' '.join(PINNED_LOOP[name])}` may bind (PINNED_LOOP): {text}")
         if name in PINNED_ASSIGN or name in PINNED_ASSIGN_FORM:
             flat = " ".join(w.split())
             ok = cmd is None and (flat in {" ".join(x.split()) for x in PINNED_ASSIGN[name]}
@@ -2178,6 +2205,9 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
             if not re.fullmatch(r"[a-z_]\w*", var) or a[2:3] != ["in"] or var.upper() in CANARY_VARS \
                     or var in PROTECTED or var in PINNED_ASSIGN or var in PINNED_ASSIGN_FORM:
                 fail("R5", where, f"for only as `for <lowercase name> in <words>`: {text}")
+            if var in PINNED_LOOP and words != PINNED_LOOP[var]:
+                fail("R10", where, f"for {var} only over {' '.join(PINNED_LOOP[var])} (PINNED_LOOP: arithmetic "
+                     f"evaluates its value): {text}")
             for w in words:
                 if not (re.fullmatch(r"[\w./-]+", w) or re.fullmatch(r'"\$\{[A-Za-z_]\w*\[@\]\}"', w)):
                     fail("R5", where, f"for word {w!r} is not a plain word or \"${{ARR[@]}}\": {text}")
@@ -2295,6 +2325,10 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
         for piece in sq_pieces(w):
             if ("`" in piece or "$(" in piece) and piece not in QUOTED_SUBST_OK:
                 fail("R5", where, f"quoted {piece[:60]!r} holds command text (` or $( ): {text}")
+        lit = word_literal(w)
+        if any(x in lit for x in LITERAL_CODE):
+            fail("R5", where, f"word {w[:60]!r} builds command or expansion text ($(, `, ${{ or $[) out of quotes, "
+                 "escapes or $'...' (a later arithmetic or name evaluation would run it): " + text)
         for kind, body in expansions(w):
             if kind == "arith" and "$((" + body + "))" not in ARITH_OK:
                 fail("R5", where, f"arithmetic $(({body})) is not allowlisted: {text}")
@@ -2358,6 +2392,114 @@ PARAM_OK = re.compile(
     r"(?:|:\d+(?::\d+)?|(?::?[-+?]|%%?|##?|//?)[^\n]*)", re.S)
 
 
+LITERAL_CODE = ("$(", "`", "${", "$[")
+_ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+                "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def ansi_decode(body: str) -> str:
+    r"""The text of $'body' as bash decodes it: \a \b \e \E \f \n \r \t \v
+    \\ \' \" \?, \NNN (1-3 octal digits), \xHH (1-2 hex), \uHHHH (1-4),
+    \UHHHHHHHH (1-8), \cX (X & 0x1f); any other \X stays as written."""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != "\\" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        e = body[i + 1]
+        if e in _ANSI_SIMPLE:
+            out.append(_ANSI_SIMPLE[e])
+            i += 2
+        elif e in "01234567":
+            m = re.match(r"[0-7]{1,3}", body[i + 1:])
+            out.append(chr(int(m.group(0), 8) & 0xFF))
+            i += 1 + len(m.group(0))
+        elif e in "xuU":
+            m = re.match(r"[0-9A-Fa-f]{1,%d}" % {"x": 2, "u": 4, "U": 8}[e], body[i + 2:])
+            if not m:
+                out.append(body[i:i + 2])
+                i += 2
+                continue
+            v = int(m.group(0), 16)
+            out.append(chr(v) if v < 0x110000 else "\ufffd")
+            i += 2 + len(m.group(0))
+        elif e == "c" and i + 2 < n:
+            out.append(chr(ord(body[i + 2]) & 0x1F))
+            i += 3
+        else:
+            out.append(body[i:i + 2])
+            i += 2
+    return "".join(out)
+
+
+def word_literal(raw: str) -> str:
+    """The characters of a word that come from its own text, not from an
+    expansion, as bash produces them: single-quoted text, $'...' decoded,
+    escapes (\\$ outside quotes, \\$ \\` \\" \\\\ in double quotes) resolved, and
+    each real expansion ($name, ${...}, $(...), `...`, $((...))) one NUL.
+    A pinned QUOTED_SUBST_OK piece counts as one NUL too. So
+    `"z[\\$(cmd)]"`, `$'\\x24(cmd)'`, `"$"'(cmd)'` and `\\$\\(cmd\\)` all read as
+    holding `$(`, which they do once bash has quoted them."""
+    for ok in QUOTED_SUBST_OK:
+        raw = raw.replace(ok, "\0")
+    r = ShellReader(raw)
+    out, i, n, dq = [], 0, len(raw), False
+
+    def expansion(i: int) -> int | None:
+        """End of a real expansion starting at raw[i] ('$' or '`'), else None."""
+        if raw.startswith("$((", i) or raw.startswith("$(", i):
+            return r._match(i + 1, "(", ")")
+        if raw.startswith("${", i):
+            return r._match(i + 1, "{", "}")
+        if raw.startswith("$[", i):
+            return r._match(i + 1, "[", "]")
+        if raw[i] == "`":
+            j = i + 1
+            while j < n and raw[j] != "`":
+                j += 2 if raw[j] == "\\" else 1
+            return min(j + 1, n)
+        m = re.match(r"\$(?:[A-Za-z_]\w*|[0-9?#@*$!-])", raw[i:])
+        return i + len(m.group(0)) if m else None
+
+    while i < n:
+        c = raw[i]
+        if c == "\0":
+            out.append(c)
+            i += 1
+        elif c == '"':
+            dq = not dq
+            i += 1
+        elif c == "\\":
+            if dq and raw[i + 1:i + 2] not in ("$", "`", '"', "\\"):
+                out.append("\\")
+                i += 1
+            else:
+                out.append(raw[i + 1:i + 2])
+                i += 2
+        elif not dq and raw.startswith("$'", i):
+            j = i + 2
+            while j < n and raw[j] != "'":
+                j += 2 if raw[j] == "\\" else 1
+            out.append(ansi_decode(raw[i + 2:j]))
+            i = j + 1
+        elif not dq and c == "'":
+            j = raw.find("'", i + 1)
+            j = n if j < 0 else j
+            out.append(raw[i + 1:j])
+            i = j + 1
+        elif c in "$`" and (e := expansion(i)) is not None:
+            out.append("\0")
+            i = e
+        elif not dq and raw.startswith('$"', i):
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def sq_pieces(raw: str):
     """Single-quoted and $'...' pieces of a word, outside double quotes and
     outside $(...) / ${...} (those are read as their own commands)."""
@@ -2412,6 +2554,17 @@ def expansions(raw: str):
         elif c == "'" and not dq:
             j = raw.find("'", i + 1)
             i = n if j < 0 else j + 1
+            continue
+        elif raw.startswith("$[", i):
+            # $[...]: bash's old arithmetic expansion, still evaluated.
+            depth, j = 0, i + 1
+            while j < n:
+                depth += {"[": 1, "]": -1}.get(raw[j], 0)
+                if depth == 0:
+                    break
+                j += 1
+            yield "arith", "[" + raw[i + 2:j] + "]"
+            i += 2
             continue
         elif raw.startswith("$((", i) or raw.startswith("${", i):
             arith = raw[i + 1] == "("
@@ -3190,6 +3343,13 @@ _CRED_AT = '        run: |\n          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
 def _in_cred(line: str) -> tuple[str, str]:
     return _CRED_AT, _CRED_AT.replace("run: |\n", "run: |\n          " + line + "\n", 1)
 
+_SLEEP = "            sleep $((attempt * 5))\n"
+_FOR_ATTEMPT = "          for attempt in 1 2 3; do\n"
+
+
+def _before_sleep(line: str) -> tuple[str, str]:
+    return _SLEEP, "            " + line + "\n" + _SLEEP
+
 
 def _unguard(head: str, cond: str) -> tuple[str, str]:
     """The step whose text before its `if:` ends with `head` loses the
@@ -3911,6 +4071,53 @@ MUTATIONS = [
     ("eval in an escaped backtick inside backticks", *_in_cred("echo `echo \\`eval echo hi\\`` # `"), "R5"),
     ("printenv of the token in an escaped backtick inside backticks", *_in_cred(
         "printf '%s' `echo \\`printenv CLAUDE_CODE_OAUTH_TOKEN\\`` > /tmp/cog-review/ctx/n.txt # `"), "R5"),
+    # `sleep $((attempt * 5))` evaluates the VALUE of attempt as arithmetic,
+    # and a subscript in it runs: attempt is bound only by its pinned loop.
+    ("attempt holds \\$( in double quotes", *_before_sleep(
+        'attempt="z[\\$(env > /tmp/cog-review/leak)]"'), "R10"),
+    ("attempt holds an escaped backtick in double quotes", *_before_sleep(
+        'attempt="z[\\`env > /tmp/cog-review/leak\\`]"'), "R10"),
+    ("attempt holds $( spelled \\x24 in $'...'", *_before_sleep(
+        "attempt=$'CLAUDE_RC[\\x24(env > /tmp/cog-review/leak)]'"), "R10"),
+    ("attempt holds $( spelled \\044 in $'...'", *_before_sleep(
+        "attempt=$'CLAUDE_RC[\\044(env > /tmp/cog-review/leak)]'"), "R10"),
+    ("attempt holds $( spelled \\u0024 in $'...'", *_before_sleep(
+        "attempt=$'CLAUDE_RC[\\u0024(env > /tmp/cog-review/leak)]'"), "R10"),
+    ("attempt holds $( spelled \\U00000024 in $'...'", *_before_sleep(
+        "attempt=$'CLAUDE_RC[\\U00000024(env > /tmp/cog-review/leak)]'"), "R10"),
+    ("attempt holds $( built from a \"$\" and a quoted (", *_before_sleep(
+        "attempt=\"z[$\"'(env > /tmp/cog-review/leak)]'"), "R10"),
+    ("attempt appended to", *_before_sleep("attempt+=1"), "R10"),
+    ("attempt reassigned a literal", *_before_sleep("attempt=2"), "R10"),
+    ("attempt set from command output", *_before_sleep("attempt=$(cat /tmp/cog-review/raw.json)"), "R10"),
+    ("attempt set by subscript", *_before_sleep("attempt[0]=2"), "R10"),
+    ("attempt set as a command prefix", *_before_sleep("attempt=1 true"), "R10"),
+    ("attempt looped over an array", _FOR_ATTEMPT, '          ARR=(1 2 3); for attempt in "${ARR[@]}"; do\n', "R10"),
+    ("attempt looped over another word", _FOR_ATTEMPT, "          for attempt in 1 2 x; do\n", "R10"),
+    ("attempt looped over a fourth value", _FOR_ATTEMPT, "          for attempt in 1 2 3 4; do\n", "R10"),
+    ("attempt set by read", *_before_sleep("read -r -d '' attempt < /tmp/cog-review/raw.json"), "R5"),
+    ("attempt set by export", *_before_sleep("export attempt=1"), "R5"),
+    ("attempt set by declare", *_before_sleep("declare attempt=1"), "R5"),
+    ("attempt set by local", *_before_sleep("local attempt=1"), "R5"),
+    ("attempt set by readonly", *_before_sleep("readonly attempt=1"), "R5"),
+    ("attempt set by typeset", *_before_sleep("typeset attempt=1"), "R5"),
+    ("attempt set by printf -v", *_before_sleep("printf -v attempt '%s' 1"), "R5"),
+    ("attempt set by mapfile", *_before_sleep("mapfile attempt < /tmp/cog-review/raw.json"), "R5"),
+    ("attempt set by readarray", *_before_sleep("readarray attempt < /tmp/cog-review/raw.json"), "R5"),
+    ("attempt unset", *_before_sleep("unset attempt"), "R5"),
+    ("attempt set by ${attempt:=...}", *_before_sleep('echo "${attempt:=1}"'), "R5"),
+    # Quoting, escapes and $'...' that bash turns into $( or ` are command
+    # text, whatever variable holds them.
+    ("$( spelled \\x24 in $'...'", *_in_canary("x=$'\\x24(env > /tmp/cog-review/leak)'"), "R5"),
+    ("a backtick spelled \\x60 in $'...'", *_in_canary("x=$'\\x60env\\x60'"), "R5"),
+    ("\\$( in double quotes", *_in_canary('x="z[\\$(env > /tmp/cog-review/leak)]"'), "R5"),
+    ("an escaped backtick in double quotes", *_in_canary('x="z[\\`env\\`]"'), "R5"),
+    ("$( from a \"$\" and a quoted (", *_in_canary("x=\"z[$\"'(env)]'"), "R5"),
+    # Other places bash evaluates a value as arithmetic.
+    ("an arithmetic command on an allowlisted name", *_in_canary(
+        "true=$(cat /tmp/cog-review/raw.json); ((true))"), "R5"),
+    ("an arithmetic command with blanks", *_in_canary("true=$(cat /tmp/cog-review/raw.json); (( true ))"), "R5"),
+    ("$[...] arithmetic in double quotes", *_in_canary('x=$(cat /tmp/cog-review/raw.json); echo "$[x]"'), "R5"),
 ]
 
 
@@ -4167,6 +4374,17 @@ def self_test() -> int:
             failures += 1
         else:
             print(f"ok   behavior caught: {desc} ({test}, {case})")
+    probe = "$((CLAUDE_RC * 5))"
+    ARITH_OK.add(probe)
+    try:
+        hit = [f for f in text_findings("pr-review.yml", original)[0] if f.startswith("R5 ") and "ARITH_OK" in f]
+    finally:
+        ARITH_OK.discard(probe)
+    if hit:
+        print(f"ok   caught: an ARITH_OK entry naming an unpinned variable ({probe})")
+    else:
+        print(f"FAIL self-test: an ARITH_OK entry naming an unpinned variable ({probe}) is not a finding")
+        failures += 1
     failures += behavior_failures(original, lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
     failures += push_failures(lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
     failures += event_failures(lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
