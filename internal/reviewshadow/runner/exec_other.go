@@ -16,3 +16,9 @@ type cliExec struct {
 func planCLIExec(string) (cliExec, error) {
 	return cliExec{}, errors.New("who can write the program and its PATH cannot be checked off unix")
 }
+
+// checkCLIFixedFiles always refuses off unix, where every review given the
+// login token is refused anyway (see exec_unix.go).
+func checkCLIFixedFiles() error {
+	return errors.New("who can write the files the Claude Code CLI reads at fixed paths cannot be checked off unix")
+}
