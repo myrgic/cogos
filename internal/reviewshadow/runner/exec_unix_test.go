@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -337,6 +338,118 @@ func TestEnvShebangOptions(t *testing.T) {
 	}
 	p = writeExe(t, safe, "claude", "#!/usr/bin/env -S sh-like --flag\n", 0o700)
 	wantRefused(t, "env -S sh-like --flag", p, "after the program")
+}
+
+// With the token in the runner's environment, a workdir below a shared
+// directory is refused outright (checkPrivateAncestors), and with no
+// workdir there is no review at all; where a shared sticky directory is let
+// through anyway (stickyAncestorsAllowed, as the suite does for the system
+// temp directory), a .git above the review folder still stops the review
+// before the command starts: the CLI would run git there.
+func TestGitAboveTheReviewFolderIsRefused(t *testing.T) {
+	t.Setenv(ClaudeOAuthEnv, "FAKE-TOKEN-123")
+	shared := privateDir(t, "shared", 0o777|os.ModeSticky)
+	marker := filepath.Join(t.TempDir(), "started")
+	review := func(pass bool, workdir string) error {
+		os.Remove(marker)
+		c := cli(t, "touch", marker)
+		c.PassClaudeOAuth, c.Workdir = pass, workdir
+		_, err := c.Review(context.Background(), blindIn)
+		if _, statErr := os.Stat(marker); err != nil && statErr == nil {
+			t.Errorf("refused (%v) but the command started", err)
+		}
+		return err
+	}
+	t.Setenv("TMPDIR", shared)
+	for _, pass := range []bool{true, false} {
+		if err := review(pass, ""); err == nil || !strings.Contains(err.Error(), "no workdir is configured") {
+			t.Errorf("no workdir, token passed %v: %v", pass, err)
+		}
+	}
+	wd := filepath.Join(shared, "wd")
+	if err := os.Mkdir(wd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := review(true, wd); err == nil || !strings.Contains(err.Error(), "sticky or not") {
+		t.Errorf("a workdir below a shared directory: %v", err)
+	}
+	allowed := stickyAncestorsAllowed
+	t.Cleanup(func() { stickyAncestorsAllowed = allowed })
+	stickyAncestorsAllowed = append(append([]string{}, allowed...), realOf(t, shared))
+	if err := review(true, wd); err != nil {
+		t.Fatalf("no .git, the shared directory let through: %v", err)
+	}
+	gitDir := filepath.Join(shared, ".git")
+	for what, plant := range map[string]func() error{
+		"directory": func() error { return os.Mkdir(gitDir, 0o700) },
+		"file":      func() error { return os.WriteFile(gitDir, []byte("gitdir: /elsewhere\n"), 0o600) },
+	} {
+		if err := plant(); err != nil {
+			t.Fatal(err)
+		}
+		for _, pass := range []bool{true, false} {
+			if err := review(pass, wd); err == nil || !strings.Contains(err.Error(), "would run git") {
+				t.Errorf(".git %s, token passed %v: %v", what, pass, err)
+			}
+		}
+		// Without the token anywhere it is not checked.
+		withoutToken(t, func() {
+			if err := review(false, ""); err != nil {
+				t.Errorf(".git %s without the token: %v", what, err)
+			}
+		})
+		os.RemoveAll(gitDir)
+	}
+}
+
+// recheck, just before each run, refuses a review folder whose path now
+// passes through a different directory or a link, though the folder
+// itself is the one made: the command's working directory and HOME are
+// used by path.
+func TestRecheckCatchesAReplacedAncestor(t *testing.T) {
+	base := privateDir(t, "base", 0o700)
+	a := filepath.Join(base, "a")
+	wd := filepath.Join(a, "wd")
+	if err := os.MkdirAll(wd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := CLIReviewer{Command: []string{"claude"}, Workdir: wd}
+	d, err := c.newReviewDirs(wd, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.private = true
+	if err := d.recheck(); err != nil {
+		t.Fatalf("a fresh review folder: %v", err)
+	}
+	// Move the folder, with its parent, under a new directory of the same
+	// name: the folder is the same file, an ancestor is not.
+	moved := filepath.Join(base, "a-old")
+	if err := os.Rename(a, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(a, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(moved, "wd"), wd); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recheck(); err == nil || !strings.Contains(err.Error(), "was replaced") {
+		t.Errorf("an ancestor replaced: %v", err)
+	}
+	// Put the old directory back behind a link of the same name.
+	if err := os.Rename(wd, filepath.Join(moved, "wd")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recheck(); err == nil || !strings.Contains(err.Error(), "links are refused") {
+		t.Errorf("an ancestor turned into a link: %v", err)
+	}
 }
 
 // A link in a PATH directory drops it when its target's directory, or a
