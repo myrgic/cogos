@@ -274,6 +274,11 @@ func TestStageSyncToolsListMatchPython(t *testing.T) {
 			t.Fatalf("%s is not listed for the stage set", name)
 		}
 		n++
+		// The kernel's one difference: attach_room can post (`brief`), so it is
+		// not read-only. go-sdk leaves a false hint out, and false is the default.
+		if name == "attach_room" {
+			delete(want["annotations"].(map[string]any), "readOnlyHint")
+		}
 		wantJSON, _ := json.Marshal(want)
 		if g := stageCanonJSON(t, asJSONValue(t, tool)); string(g) != string(wantJSON) {
 			t.Errorf("%s tools/list entry differs from Python's\n got: %s\nwant: %s", name, g, wantJSON)

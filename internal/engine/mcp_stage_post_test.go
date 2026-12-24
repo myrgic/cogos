@@ -54,16 +54,29 @@ func TestStagePostToolsListMatchPython(t *testing.T) {
 		if ann, _ := want["annotations"].(map[string]any); ann["readOnlyHint"] == false {
 			delete(ann, "readOnlyHint")
 		}
-		// The kernel's one addition to Python's contract: post_message takes
-		// `to` and says so at the end of its description (stage_relay_wake.go).
+		// The descriptions are the kernel's own: Python's explained the retired
+		// Stage's internals (TestStageRunDescriptionsAreTheKernels).
+		want["description"] = map[string]string{"post_message": stagePostMessageDescription, "await_run": stageAwaitRunDescription}[name]
+		// The kernel's one addition to Python's arguments: post_message takes
+		// `to` (stage_relay_wake.go).
 		if name == "post_message" {
-			want["description"] = want["description"].(string) + stagePostToDescription
 			want["inputSchema"].(map[string]any)["properties"].(map[string]any)["to"] = map[string]any{
 				"type": "array", "title": "To", "items": map[string]any{"type": "string"}, "default": []any{}}
 		}
 		wantJSON, _ := json.Marshal(want)
 		if g := stageCanonJSON(t, asJSONValue(t, tool)); string(g) != string(wantJSON) {
 			t.Errorf("%s tools/list entry differs from Python's\n got: %s\nwant: %s", name, g, wantJSON)
+		}
+	}
+}
+
+// No description a client reads explains the retired Python Stage.
+func TestStageRunDescriptionsAreTheKernels(t *testing.T) {
+	for name, d := range map[string]string{"post_message": stagePostMessageDescription, "await_run": stageAwaitRunDescription} {
+		for _, old := range []string{"frontloop", "STAGE_RUNS_KERNEL", "asyncio", "docstring", "INFERRED"} {
+			if strings.Contains(d, old) {
+				t.Errorf("%s's description still says %q", name, old)
+			}
 		}
 	}
 }
@@ -528,6 +541,16 @@ func TestStagePostReplyQueuesTurnAndAwaitFollowsIt(t *testing.T) {
 	if el := time.Since(start); el > 3*time.Second {
 		t.Fatalf("await took %v after the turn ended", el)
 	}
+	// Its cursor is one stage_sync reads, and the reply is after it even though
+	// the reply came before await_run answered.
+	if _, err := f.rooms.AppendStageLine(f.roomID, map[string]any{"id": "m-reply", "kind": "cog", "text": "the answer"}, time.Now(), RoomCaller{Admin: true}); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := await(rid, 0.01)["cursor"].(string)
+	d := stageDigestHistory("chaz", stageRoomHistory(f.rooms, f.roomID), cur, 20, "")
+	if len(d.inbox) != 1 || !strings.Contains(pyJSON(d.inbox[0]), `"id": "m-reply"`) || d.older {
+		t.Fatalf("stage_sync from await_run's cursor %q = %v, want the reply alone", cur, d.inbox)
+	}
 	// Done stays done even if the front is busy again with something else.
 	f.turner.busy.Store(true)
 	if a := await(rid, 0.01); a["state"] != "done" {
@@ -573,11 +596,15 @@ func TestStagePostRefusalsDoNotSpendTheCap(t *testing.T) {
 func TestStagePostRelayAttribution(t *testing.T) {
 	f := newStagePostFixture(t, true)
 	// claude-web: the relay mark and the turn note.
-	f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "his words", "relay": true})
+	if out := f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "his words", "relay": true}); strings.Contains(out["summary"].(string), "relay") {
+		t.Errorf("an honoured relay is reported as dropped: %v", out)
+	}
 	// a registered non-legacy client: relay is dropped, origin recorded.
 	origin := map[string]any{"kind": "oauth-client", "client_id": "https://duet.example/client", "label": "duet.example"}
 	f.attr.Store(&StageAttribution{By: "connector", Source: "connector", Origin: origin, ClientID: "https://duet.example/client"})
-	f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "client words", "relay": true})
+	if out := f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "client words", "relay": true}); !strings.HasSuffix(out["summary"].(string), stageRelayDropped) {
+		t.Errorf("a dropped relay is not reported: %v", out)
+	}
 	// a guest: relay dropped, recorded as the person.
 	f.attr.Store(&StageAttribution{Guest: "rook", GuestRateMax: 6, Who: "rook", By: "rook", Source: "connector",
 		Origin: map[string]any{"kind": "guest-connector", "label": "Rook", "actor": "rook"}})
@@ -800,7 +827,7 @@ func TestStageFrontRunsCapAndGC(t *testing.T) {
 	}
 	now = now.Add(time.Second)
 	r.begin("room", "m-new")
-	if r.has("room", first) {
+	if _, ok := r.message("room", first); ok {
 		t.Error("at the cap the oldest finished run should be dropped first")
 	}
 	if n := len(r.runs["room"]); n != stageFrontRunMax {
@@ -811,7 +838,9 @@ func TestStageFrontRunsCapAndGC(t *testing.T) {
 	running := r.begin("other", "m")
 	now = now.Add(2 * time.Hour)
 	r.gc("other")
-	if r.has("other", old) || !r.has("other", running) {
+	_, hasOld := r.message("other", old)
+	_, hasRunning := r.message("other", running)
+	if hasOld || !hasRunning {
 		t.Error("gc drops finished runs past the TTL and keeps running ones")
 	}
 }

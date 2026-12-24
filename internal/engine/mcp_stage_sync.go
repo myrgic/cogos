@@ -155,7 +155,8 @@ func (m *MCPServer) registerStageSyncTools() {
 		Name:        "attach_room",
 		Title:       "Attach to a stage room",
 		Description: stageAttachRoomDescription,
-		Annotations: &mcp.ToolAnnotations{Title: "Attach to a stage room", ReadOnlyHint: true, DestructiveHint: stageBool(false)},
+		// Not read-only: `brief` posts a line and gives Cog a turn.
+		Annotations: &mcp.ToolAnnotations{Title: "Attach to a stage room", ReadOnlyHint: false, DestructiveHint: stageBool(false)},
 		InputSchema: &jsonschema.Schema{
 			Type:  "object",
 			Title: "attach_roomArguments",

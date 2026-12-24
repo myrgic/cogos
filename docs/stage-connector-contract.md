@@ -122,7 +122,7 @@ A binding
 | `"none"` | the line is written; `run_id` is null |
 
 - `to` names up to 8 seats to wake; the answer then has `wakes`, a state per seat.
-- `relay` says that the text is the person's own words. It is honoured only for claude.ai's OAuth client.
+- `relay` says that the text is the person's own words. It is honoured only for claude.ai's OAuth client; from any other caller the line is posted without the mark, and `summary` says so.
 - Text shaped like an answer to an approval is refused.
 - **There is no idempotency key.** If the answer was lost, read `room_events` from your cursor before you send again.
 - `the line was recorded as <id>, but its turn was not queued` means just that. Do not post it again.
@@ -143,7 +143,7 @@ Which writes can be repeated safely:
 | a turn, from `post_message` | the kernel has no turn left for that line. The turn may have [ended in an error](#a-turn-that-ended-in-an-error) | never | `unknown run` |
 | a worker, from `delegate_task` | it ended well and its result line is in the room | it ended any other way | still known |
 
-A finished turn is an `unknown run` once it is forgotten: from an hour after its post on, or sooner in a busy room, where each new turn past 200 drops the oldest, finished ones first. **Do not pass on `await_run`'s `cursor`**: it is a bare revision, which `stage_sync` does not recognise and takes for a first sync. Read on from the cursor you already had.
+A finished turn is an `unknown run` once it is forgotten: from an hour after its post on, or sooner in a busy room, where each new turn past 200 drops the oldest, finished ones first. `cursor` is one for `stage_sync`. For a turn it stands at your post, so `stage_sync` answers with every line after it; for a worker run that has ended, just before the report line. Lines that others wrote before that point are not in the answer, so a client that wants every line reads on from the cursor it already had.
 
 ### A turn that ended in an error
 
@@ -295,7 +295,7 @@ These read the node, not the room.
 | `research_search(query, limit, scope)` | documents only: research notes, or all memory documents with `scope: "all"`. PDFs match by file name only |
 | `read_cogdoc(path, section, max_chars)` | `{path, kind, readable, section, content, truncated, total_chars}`; 8000 characters by default, at most 40000 |
 
-Pass a result's `uri` or `path` to `read_cogdoc`. Any seat may read memory documents. Other indexed documents open only for the owner's registered OAuth clients (not for a key link or claude.ai's client), so a hit may not be readable for you; neither is a transcript hit or a PDF. These tools are looser about errors: an empty `query` answers with the plain text `error: query required`, not JSON, and `read_cogdoc` refusals have no `retryable`.
+Pass a result's `uri` or `path` to `read_cogdoc`. `section` is a heading's title or its explicit anchor (`{#name}`). Any seat may read memory documents. Other indexed documents open only for the owner's registered OAuth clients (not for a key link or claude.ai's client), so a hit may not be readable for you; neither is a transcript hit or a PDF. These tools are looser about errors: an empty `query` answers with the plain text `error: query required`, not JSON, and `read_cogdoc` refusals have no `retryable`.
 
 ## Work
 
