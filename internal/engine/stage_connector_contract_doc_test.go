@@ -57,8 +57,13 @@ func TestStageContractDoc_NamesExist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The irc_ tools answer with the relay's own types.
+	relay, err := filepath.Glob("../providers/ircrelay/*.go")
+	if err != nil || len(relay) == 0 {
+		t.Fatalf("no relay sources: %v", err)
+	}
 	var code strings.Builder
-	for _, f := range files {
+	for _, f := range append(files, relay...) {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
 		}
