@@ -201,7 +201,8 @@ The first two also have `log`, `seq`, `actor` and `hlc`. A `message` is the same
 |---|---|
 | `id`, `rev` | the line, and the room's revision when it was written or last edited |
 | `from` | what kind of speaker, see [Who spoke](#who-spoke) |
-| `text` | at most 1500 characters |
+| `text` | at most 1500 characters, always the start of the message word for word |
+| `cut` | only when `text` was cut: a sentence saying how much is shown and the `offset` to read on from |
 | `ts`, `thread` | Unix seconds, for show; the thread, or null |
 | `origin` | the client it came through: `{kind, label}`, with `actor` (the seat's name) and `principal` for a registered OAuth client; `{kind: "share-link", label: <the link's actor>}` for a key link. Absent for claude.ai's OAuth client |
 | `truncated` | true when `text` was cut. Absent otherwise |
@@ -253,7 +254,9 @@ The board here is a summary: 20 cards, titles cut at 120 characters. `read_board
 
 ### Long lines
 
-A line longer than 1500 characters is cut in `stage_sync` and `room_events` and marked `truncated: true`. `fetch_message(binding_id, message_id)` returns it whole, with its files, for a line of the bound room only. Agent replies are often this long.
+A line longer than 1500 characters is cut in `stage_sync` and `room_events`. It then has `cut` right after its `text`, for a reader ("1500 of 4310 characters shown; read on with fetch_message(message_id, offset=1500)"), and `truncated: true`, for a program. Do not parse `cut`; its wording may change. Agent replies are often this long.
+
+`fetch_message(binding_id, message_id)` returns the line whole, with its files, for a line of the bound room only. To read it in parts, add `offset`, `limit` or both, in characters. The answer then also has `offset`, `total` and `next_offset`, which is null at the end. You keep your own place: the Stage does not record who has read what. A line can be edited between two parts, so if `rev` changed, start again from 0.
 
 ## Board
 

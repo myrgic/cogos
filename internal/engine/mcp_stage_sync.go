@@ -576,12 +576,17 @@ func stageInboxItem(owner string, h stageHistLine) pyObj {
 	if v, ok := h.body["rev"]; ok {
 		rev = pyValue(v)
 	}
-	item := pyObj{{"id", h.id()}, {"rev", rev}, {"from", stageSender(owner, h)},
-		{"text", clipRunes(full, stageInboxTextCap)}, {"ts", pyValue(h.get("ts"))}, {"thread", pyValue(h.get("thread"))}}
+	item := pyObj{{"id", h.id()}, {"rev", rev}, {"from", stageSender(owner, h)}, {"text", clipRunes(full, stageInboxTextCap)}}
+	total := len([]rune(full))
+	if total > stageInboxTextCap {
+		// Right after the text, where a reader is when the text stops.
+		item = append(item, pyKV{"cut", stageCutNote(stageInboxTextCap, total)})
+	}
+	item = append(item, pyKV{"ts", pyValue(h.get("ts"))}, pyKV{"thread", pyValue(h.get("thread"))})
 	if origin := stageOriginMeta(h); origin != nil {
 		item = append(item, pyKV{"origin", origin})
 	}
-	if len([]rune(full)) > stageInboxTextCap {
+	if total > stageInboxTextCap {
 		item = append(item, pyKV{"truncated", true})
 	}
 	if files := stageAttachmentMeta(h); len(files) > 0 {
