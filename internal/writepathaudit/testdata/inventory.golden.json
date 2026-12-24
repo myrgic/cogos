@@ -3185,10 +3185,42 @@
       "dir_known": false
     },
     {
+      "file": "internal/engine/cli_doctor_claudecode.go",
+      "func": "doctorClaudeCode",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(vctx, kernelHit, \"--version\")",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/engine/cli_doctor_inference.go",
-      "func": "checkArgvContracts",
+      "func": "checkArgvContractsOnPath",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binPath, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "discoverKernelPATHDarwin",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"plutil\", \"-convert\", \"xml1\", \"-o\", \"-\", f)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "func literal",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"launchctl\", \"list\", label)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "func literal",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"ps\", \"-o\", \"lstart=\", \"-p\", string(m[1]))",
       "dir": "",
       "dir_known": false
     },

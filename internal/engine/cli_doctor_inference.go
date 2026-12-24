@@ -62,7 +62,7 @@ func doctorInferenceSurface(report *DoctorReport, root string, opts DoctorOption
 	g := report.addGroup("inference surface")
 
 	doctorProviderEndpoints(g, root, opts)
-	doctorProviderArgvVsCLI(g, opts)
+	doctorProviderArgvVsCLI(g, root, opts)
 	doctorAliasTargetsInCatalog(g, root, opts)
 	doctorExternalClientsToKernel(g, root, opts)
 }
@@ -298,13 +298,13 @@ func cliArgvContracts() []cliArgvContract {
 // cliHelpTimeout bounds each `<bin> <subcmd> --help` subprocess call.
 const cliHelpTimeout = 5 * time.Second
 
-func doctorProviderArgvVsCLI(g *DoctorGroup, opts DoctorOptions) {
+func doctorProviderArgvVsCLI(g *DoctorGroup, root string, opts DoctorOptions) {
 	if opts.SkipNetwork {
 		// --help spawns subprocesses; treat like the other external probes.
 		g.add("argv vs CLI", StatusUnknown, "skipped (--skip-network)")
 		return
 	}
-	checkArgvContracts(g, cliArgvContracts())
+	checkArgvContractsOnPath(g, cliArgvContracts(), discoverKernelPATH(root, opts))
 }
 
 // checkArgvContracts is the testable core of doctorProviderArgvVsCLI: it
@@ -312,13 +312,44 @@ func doctorProviderArgvVsCLI(g *DoctorGroup, opts DoctorOptions) {
 // contract pointing at a fake `--help` script instead of depending on the
 // real codex/pi/claude binaries being installed in CI.
 func checkArgvContracts(g *DoctorGroup, contracts []cliArgvContract) {
+	checkArgvContractsOnPath(g, contracts, kernelPathInfo{})
+}
+
+// checkArgvContractsOnPath is checkArgvContracts resolving each CLI against
+// the kernel service's PATH when kp.Found (the kernel is what execs these
+// binaries, not the caller's shell), and saying which PATH was used.
+func checkArgvContractsOnPath(g *DoctorGroup, contracts []cliArgvContract, kp kernelPathInfo) {
 	for _, c := range contracts {
-		paths := resolveCLIBinary(c.bin)
-		if len(paths) == 0 {
+		var binPath, pathNote string
+		callerPaths := resolveCLIBinary(c.bin)
+		if kp.Found {
+			if hits := lookPathInKernel(c.bin, kp.PATH); len(hits) > 0 {
+				binPath = hits[0]
+				if kp.OtherUser {
+					g.add("argv vs CLI: "+c.provider, StatusUnknown, binPath+kernelOtherUserNote)
+					continue
+				}
+				pathNote = " [resolved on the kernel's PATH: " + kp.Source + "]"
+			} else {
+				detail := fmt.Sprintf("%s is not on the kernel's PATH (from %s); a request routed to this provider fails to spawn it.", c.bin, kp.Source)
+				if len(callerPaths) > 0 {
+					detail += fmt.Sprintf(" This shell finds it at %s. Fix: add %s to the kernel unit/plist PATH and restart the kernel.", callerPaths[0], filepath.Dir(callerPaths[0]))
+					g.add("argv vs CLI: "+c.provider, StatusWarn, detail)
+				} else {
+					g.add("argv vs CLI: "+c.provider, StatusWarn, detail+" Not on this shell's PATH either. Fix: install it where the kernel can exec it, or add its directory to the kernel unit/plist PATH.")
+				}
+				continue
+			}
+		} else if len(callerPaths) > 0 {
+			binPath = callerPaths[0]
+			pathNote = " [kernel PATH not discoverable (" + kp.Source + "); resolved on this shell's PATH]"
+			if kp.Source == "" {
+				pathNote = ""
+			}
+		} else {
 			g.add("argv vs CLI: "+c.provider, StatusUnknown, fmt.Sprintf("%s not found on PATH or ~/.nvm/versions/node/*/bin", c.bin))
 			continue
 		}
-		binPath := paths[0]
 
 		args := append(append([]string{}, c.subcmd...), "--help")
 		ctx, cancel := context.WithTimeout(context.Background(), cliHelpTimeout)
@@ -340,12 +371,12 @@ func checkArgvContracts(g *DoctorGroup, contracts []cliArgvContract) {
 		if len(missing) > 0 {
 			sort.Strings(missing)
 			g.add("argv vs CLI: "+c.provider, StatusFail,
-				fmt.Sprintf("%s: buildArgs() emits flag(s) not advertised by `%s %s --help`: %s",
-					binPath, c.bin, strings.Join(c.subcmd, " "), strings.Join(missing, ", ")))
+				fmt.Sprintf("%s: buildArgs() emits flag(s) not advertised by `%s %s --help`: %s%s",
+					binPath, c.bin, strings.Join(c.subcmd, " "), strings.Join(missing, ", "), pathNote))
 			continue
 		}
 		g.add("argv vs CLI: "+c.provider, StatusOK,
-			fmt.Sprintf("%s: every buildArgs() flag present in `%s %s --help`", binPath, c.bin, strings.Join(c.subcmd, " ")))
+			fmt.Sprintf("%s: every buildArgs() flag present in `%s %s --help`%s", binPath, c.bin, strings.Join(c.subcmd, " "), pathNote))
 	}
 }
 

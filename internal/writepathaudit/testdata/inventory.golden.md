@@ -51,14 +51,14 @@ Total sites: 308  (cog: 130, home: 2, elsewhere: 12, unanchored: 115, dynamic: 4
 | `<Home>/.cog/vault/node-root-grant` | persistNodeRootGrant (`os.Rename`) | internal/engine/boot_node_root_grant.go:299 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/bus` | (*ConsumerRegistry).persistLocked (`os.MkdirAll`) | internal/engine/bus_consumers.go:161 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/bus/<call:pathsafe.SanitizeComponent>.cursors.jsonl` | (*ConsumerRegistry).persistLocked (`os.OpenFile`) | internal/engine/bus_consumers.go:166 | internal:engine |
-| `{root}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | doctorIndexHealth (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1035 | internal:engine |
+| `{root}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | doctorIndexHealth (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1029 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/maintenance/events.jsonl` | recordMaintenance (`engine.AppendEvent(bucket)`) | internal/engine/cli_maintenance.go:209 | internal:engine |
 | `{home}/.cog/bin/cogos` | (*selfUpdater).runApply (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:299 | internal:engine |
 | `{home}/.cog/bin/cogos` | (*selfUpdater).runApply (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:303 | internal:engine |
 | `{home}/.cog/bin/cogos.bak.tmp` | copyFileMode (`os.OpenFile`) | internal/engine/cli_selfupdate_unix.go:730 | internal:engine |
 | `{home}/.cog/bin/cogos.bak.tmp` | copyFileMode (`io.Copy`) | internal/engine/cli_selfupdate_unix.go:734 | internal:engine |
 | `{home}/.cog/bin/cogos.bak` | copyFileMode (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:747 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/connector-bindings/events.jsonl` | connectorBindingsCutTornTail (`os.OpenFile`) | internal/engine/connector_bindings.go:745 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/connector-bindings/events.jsonl` | connectorBindingsCutTornTail (`os.OpenFile`) | internal/engine/connector_bindings.go:768 | internal:engine |
 | `dirname(<expr>/.cog/run/cogos.log)` | detachProcess (`os.MkdirAll`) | internal/engine/daemon_detach_unix.go:36 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/run/daemon/state.yaml)` | saveDaemonState (`os.MkdirAll`) | internal/engine/daemon_lifecycle.go:126 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/daemon/state.yaml` | saveDaemonState (`os.WriteFile`) | internal/engine/daemon_lifecycle.go:133 | internal:engine |
@@ -83,7 +83,7 @@ Total sites: 308  (cog: 130, home: 2, elsewhere: 12, unanchored: 115, dynamic: 4
 | `dirname(<WorkspaceRoot>/.cog/run/proprioceptive.jsonl)` | NewProprioceptiveLogger (`os.MkdirAll`) | internal/engine/proprioceptive.go:54 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/proprioceptive.jsonl` | (*ProprioceptiveLogger).Log (`os.OpenFile`) | internal/engine/proprioceptive.go:72 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/rooms/events.jsonl` | (*RoomBoardStore).appendRoomEntryLocked (`engine.AppendEvent(bucket)`) | internal/engine/room_board.go:479 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/runs/events.jsonl` | (*RunBoardStore).commitLocked (`engine.AppendEvent(bucket)`) | internal/engine/run_board.go:405 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/runs/events.jsonl` | (*RunBoardStore).commitLocked (`engine.AppendEvent(bucket)`) | internal/engine/run_board.go:407 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.MkdirAll`) | internal/engine/run_exec_hermes.go:635 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/run/runs/{runID}/report.md)` | writeRunReport (`os.CreateTemp`) | internal/engine/run_exec_hermes.go:642 | internal:engine |
 | `<WorkspaceRoot>/.cog/run/runs/{runID}/report.md` | writeRunReport (`os.Rename`) | internal/engine/run_exec_hermes.go:655 | internal:engine |
@@ -99,7 +99,7 @@ Total sites: 308  (cog: 130, home: 2, elsewhere: 12, unanchored: 115, dynamic: 4
 | `<WorkspaceRoot>/.cog/ledger/identity-oauth/events.jsonl` | (*OAuthStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_oauth_store.go:859 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/identity-pairing/events.jsonl` | (*pairingStore).append (`engine.AppendEvent(bucket)`) | internal/engine/serve_pairing.go:155 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/responses/events.jsonl` | (*responseLog).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_responses_store.go:395 | internal:engine |
-| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:600 | internal:engine |
+| `<WorkspaceRoot>/.cog/ledger/identity-share-links/events.jsonl` | (*ShareLinkStore).appendLocked (`engine.AppendEvent(bucket)`) | internal/engine/serve_share_links.go:602 | internal:engine |
 | `dirname(<WorkspaceRoot>/.cog/ledger/stage-room-map/events.jsonl)` | lockStageRoomMapBucket (`os.MkdirAll`) | internal/engine/stage_room_map.go:439 | internal:engine |
 | `<TempDir>/.cog/config` | verifyStageUICandidate (`os.MkdirAll`) | internal/engine/stage_ui_render.go:713 | internal:engine |
 | `<TempDir>/.cog/config/kernel.yaml` | verifyStageUICandidate (`os.WriteFile`) | internal/engine/stage_ui_render.go:716 | internal:engine |
@@ -171,7 +171,7 @@ Total sites: 308  (cog: 130, home: 2, elsewhere: 12, unanchored: 115, dynamic: 4
 | `<TempDir>` | (*modalityProxy).playAudio (`os.CreateTemp`) | internal/engine/mcp_modality_proxy.go:853 | internal:engine |
 | `<TempDir>` | streamFetch (`os.CreateTemp`) | internal/engine/remote_hydrate_spike.go:195 | internal:engine |
 | `<TempDir>` | streamFetch (`io.Copy`) | internal/engine/remote_hydrate_spike.go:204 | internal:engine |
-| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1830 | internal:engine |
+| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1831 | internal:engine |
 | `<TempDir>` | writeTempMCPConfig (`os.CreateTemp`) | internal/engine/serve_claude_code.go:460 | internal:engine |
 | `<TempDir>` | verifyStageUICandidate (`os.MkdirTemp`) | internal/engine/stage_ui_render.go:708 | internal:engine |
 | `<TempDir>` | (*ghPagesStrategy).Deploy (`os.MkdirTemp`) | internal/providers/site/site.go:741 | provider:site |
@@ -195,7 +195,7 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{path}` | writeFileSynced (`os.OpenFile`) | internal/engine/bus_snapshot_crash.go:77 | internal:engine |
 | `{eventsFile}.snapshot.tmp.corrupt` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:158 | internal:engine |
 | `{eventsFile}` | recoverSnapshotStage (`os.Rename`) | internal/engine/bus_snapshot_crash.go:161 | internal:engine |
-| `{path}?mode=ro&_busy_timeout=3000` | doctorOneStore (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1420 | internal:engine |
+| `{path}?mode=ro&_busy_timeout=3000` | doctorOneStore (`sql.Open(sqlite3)`) | internal/engine/cli_doctor.go:1414 | internal:engine |
 | `dirname({home}/.zshrc)` | addCogBinToPath (`os.MkdirAll`) | internal/engine/cli_install_unix.go:44 | internal:engine |
 | `{home}/.zshrc` | addCogBinToPath (`os.OpenFile`) | internal/engine/cli_install_unix.go:48 | internal:engine |
 | `{binPath}` | (*selfUpdater).rollback (`os.Rename`) | internal/engine/cli_selfupdate_unix.go:346 | internal:engine |
@@ -361,7 +361,7 @@ These sites write to disk but this tool could not structurally resolve their pat
 
 v1 counts direct filesystem primitives + sqlite only (see the package doc). A spawned process can write anywhere its own logic chooses, which this tool cannot see without executing it — these sites are enumerated for visibility, with cmd.Dir resolved where possible, but are NOT classified into any bin above and do not contribute to the totals at the top of this document. Non-Go writers (shell/Python scripts this repo runs) are not enumerable by a Go source scanner at all and are not listed here either — see the package doc.
 
-Total subprocess sites: 93
+Total subprocess sites: 97
 
 | cmd.Dir | call | file:line | subsystem |
 |---|---|---|---|
@@ -375,7 +375,11 @@ Total subprocess sites: 93
 | `<unresolved>` | `exec.CommandContext(ctx, ClaudeCommand, args...)` | harness/harness.go:856 | harness |
 | `{opts.Cwd}` | `exec.CommandContext(ctx, bin, args...)` | internal/acp/claudecli.go:99 | internal:acp |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "git", args...)` | internal/coherence/coherence.go:95 | internal:coherence |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, binPath, args...)` | internal/engine/cli_doctor_inference.go:325 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(vctx, kernelHit, "--version")` | internal/engine/cli_doctor_claudecode.go:79 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, binPath, args...)` | internal/engine/cli_doctor_inference.go:356 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.Command("plutil", "-convert", "xml1", "-o", "-", f)` | internal/engine/cli_doctor_kernelpath.go:216 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.Command("launchctl", "list", label)` | internal/engine/cli_doctor_kernelpath.go:234 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.Command("ps", "-o", "lstart=", "-p", string(m[1]))` | internal/engine/cli_doctor_kernelpath.go:242 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("git", "-C", dir, "ls-files", "--error-unmatch", filepath.Base(path))` | internal/engine/cli_doctor_secrets.go:382 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("git", "-C", dir, "check-ignore", "-q", filepath.Base(path))` | internal/engine/cli_doctor_secrets.go:389 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("tasklist", "/FI", "IMAGENAME eq syncthing.exe", "/FO", "CSV", "/NH")` | internal/engine/cli_doctor_syncthing.go:85 | internal:engine |
@@ -410,8 +414,8 @@ Total subprocess sites: 93
 | `{home}` | `exec.CommandContext(ctx, binary, "auth", "status", "--json")` | internal/engine/provider_claudecode.go:69 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, p.cliBinary, "--version")` | internal/engine/provider_claudecode.go:208 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(cmd, "--version")` | internal/engine/provider_claudeoauth.go:224 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "security", "find-generic-password", "-s", "Claude Code-credentials", "-w")` | internal/engine/provider_claudeoauth.go:302 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(runCtx, actuatorPath)` | internal/engine/provider_claudeoauth.go:560 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "security", "find-generic-password", "-s", "Claude Code-credentials", "-w")` | internal/engine/provider_claudeoauth.go:306 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(runCtx, actuatorPath)` | internal/engine/provider_claudeoauth.go:564 | internal:engine |
 | `{home}` | `exec.CommandContext(ctx, binary, "login", "status")` | internal/engine/provider_codex.go:132 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, binary, "--version")` | internal/engine/provider_codex.go:371 | internal:engine |
 | `{opts.Dir}` | `exec.CommandContext(ctx, binary, args...)` | internal/engine/provider_env.go:44 | internal:engine |
