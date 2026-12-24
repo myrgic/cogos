@@ -37,10 +37,16 @@
 // repeated or case-variant key could carry a value nothing here looked at.
 // Every string is one bounded line: no control or format character (C0, C1
 // and DEL, bidi and zero-width marks, the BOM), no U+2028, U+2029 or U+FFFD,
-// so nothing Python's str.splitlines() breaks on. Each value is held to its
-// producer's shape: senders, ops and tools from fixed sets, repo-relative doc
-// paths and identity fields in conservative charsets, timestamps in UTC, in
-// the producer's own layout and within ten minutes of the kernel's clock.
+// so nothing Python's str.splitlines() breaks on, and no character that
+// renders as nothing (variation selectors, default-ignorable code points,
+// Hangul fillers). Each value is held to its producer's shape: senders, ops
+// and tools from fixed sets, repo-relative doc paths and identity fields in
+// conservative charsets, timestamps in UTC, in the producer's own layout, at
+// most ten minutes old and at most a minute ahead of the kernel's clock. An
+// attention target under cog://workspace/ must name a file or directory that
+// exists under the workspace root, reached without a symlink that leaves it:
+// the handler boosts that path in the attentional field, and a boost on a
+// path the field does not hold adds an entry that stays until the next scan.
 // Attention signals and bus sends are each limited per grant (token buckets of
 // hookAttentionBurst and hookBusSendBurst, each refilled at that many per
 // minute); over a limit the gate answers 429, unless the grant also carries
@@ -76,7 +82,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -120,10 +129,12 @@ const (
 	// in characters), applied to glob patterns too.
 	hookPatternMax = 80
 
-	// hookClockSkew bounds how far a timestamp may sit from the kernel's
-	// clock. The producers stamp datetime.now(timezone.utc) at send time on
-	// the same node.
-	hookClockSkew = 10 * time.Minute
+	// hookClockSkew bounds how old a timestamp may be, and hookClockAhead how
+	// far it may sit ahead of the kernel's clock. The producers stamp
+	// datetime.now(timezone.utc) at send time on the same node, so a stamp
+	// is never meant to be in the future; a minute covers clock steps.
+	hookClockSkew  = 10 * time.Minute
+	hookClockAhead = time.Minute
 
 	// hookAttentionBurst is the per-grant attention budget: a bucket of this
 	// many signals, refilled at the same number per minute. The hook grant is
@@ -200,7 +211,9 @@ func (s *Server) hookGrantCall(g *IdentityGrant, r *http.Request) hookCallVerdic
 	case "/v1/bus/send":
 		check, limiter, burst = hookBusSendAllowed, &s.hookBusSends, hookBusSendBurst
 	case "/v1/attention":
-		check, limiter, burst = hookAttentionAllowed, &s.hookAttention, hookAttentionBurst
+		root := s.hookWorkspaceRoot()
+		check = func(b []byte, now time.Time) ([]byte, bool) { return hookAttentionAllowed(b, now, root) }
+		limiter, burst = &s.hookAttention, hookAttentionBurst
 	default:
 		return hookCallNotAllowed
 	}
@@ -227,6 +240,15 @@ func (s *Server) hookGrantCall(g *IdentityGrant, r *http.Request) hookCallVerdic
 		return hookCallRateLimited
 	}
 	return hookCallAllowed
+}
+
+// hookWorkspaceRoot is the root attention targets resolve under, or "" (every
+// workspace target refused) when the server has no config.
+func (s *Server) hookWorkspaceRoot() string {
+	if s.cfg == nil {
+		return ""
+	}
+	return s.cfg.WorkspaceRoot
 }
 
 // hookRestoredBody is the body put back after the check, closed through the
@@ -365,10 +387,26 @@ func hookObject(body []byte, want ...string) (map[string]json.RawMessage, bool) 
 // hookRuneRefused reports a rune no hook field may hold: a control character
 // (C0, DEL, C1 including U+0085), a format character (bidi controls such as
 // U+202E and U+2066, U+200B, U+2060, U+FEFF), the line and paragraph
-// separators, or U+FFFD (what invalid UTF-8 decodes to). Every character
-// Python's str.splitlines() breaks on is among them.
+// separators, U+FFFD (what invalid UTF-8 decodes to), or a character that
+// renders as nothing (hookInvisibleRune). Every character Python's
+// str.splitlines() breaks on is among them.
 func hookRuneRefused(c rune) bool {
-	return unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || c == '\u2028' || c == '\u2029' || c == utf8.RuneError
+	return unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || c == '\u2028' || c == '\u2029' || c == utf8.RuneError || hookInvisibleRune(c)
+}
+
+// hookInvisibleRune reports a character that is not a control or format
+// character but renders as nothing, so a string can differ from what a reader
+// sees: variation selectors (U+FE00-FE0F, U+E0100-E01EF and the Mongolian
+// free variation selectors U+180B-180D, U+180F), the other default-ignorable
+// code points (U+034F, U+17B4, U+17B5, the Hangul fillers U+115F, U+1160,
+// U+3164 and U+FFA0, and more), and U+180E.
+func hookInvisibleRune(c rune) bool {
+	switch {
+	case c == '\u034f', c == '\u115f', c == '\u1160', c == '\u17b4', c == '\u17b5',
+		'\u180b' <= c && c <= '\u180f', c == '\u3164', c == '\uffa0':
+		return true
+	}
+	return unicode.In(c, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
 }
 
 // hookLine is a bounded one-line string.
@@ -385,19 +423,24 @@ func hookLine(s string, max int) bool {
 }
 
 // hookPathRune is the path charset: letters (any script), digits, combining
-// marks (decomposed names, as macOS can hand back), space and ._-/@+(),& . No
-// backslash, backtick, pipe, brackets, angle brackets or quotes.
+// marks (decomposed names, as macOS can hand back), space and ._-/@+(),&[] .
+// No backslash, backtick, pipe, braces, angle brackets or quotes. Square
+// brackets are in for names such as "[1909.10863] Introduction.md" and
+// "app/[id]/page.tsx"; hookRelPath refuses "](", so a path cannot hold a
+// markdown inline link or image ("[x](y)", "![x](y)") where the doc table
+// or the Active Attention table shows it. A pipe would split a table cell.
 func hookPathRune(c rune) bool {
 	if c < utf8.RuneSelf {
-		return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.ContainsRune(" ._-/@+(),&", c)
+		return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.ContainsRune(" ._-/@+(),&[]", c)
 	}
 	return unicode.IsLetter(c) || unicode.IsDigit(c) || unicode.In(c, unicode.Mn, unicode.Mc)
 }
 
 // hookRelPath reports whether p is a relative path of at most max bytes in
-// the path charset: no leading slash, no empty, "." or ".." segment.
+// the path charset: no leading slash, no empty, "." or ".." segment, and no
+// "](" (a markdown link's join; see hookPathRune).
 func hookRelPath(p string, max int) bool {
-	if !hookLine(p, max) || strings.HasPrefix(p, "/") {
+	if !hookLine(p, max) || strings.HasPrefix(p, "/") || strings.Contains(p, "](") {
 		return false
 	}
 	for _, c := range p {
@@ -433,9 +476,12 @@ func hookRepoPath(p string) bool {
 }
 
 // hookPatternRune is the path charset plus the glob and regex metacharacters
-// a Grep or Glob pattern needs. Backtick, pipe and angle brackets stay out.
+// a Grep or Glob pattern needs, alternation's pipe among them. Backtick and
+// angle brackets stay out. A pattern target is not a path: it is never shown
+// in a table (the peer-awareness packet lists targets on a plain line), and
+// uriToFSPath maps no cog://search/ or cog://glob/ URI to a field path.
 func hookPatternRune(c rune) bool {
-	return hookPathRune(c) || strings.ContainsRune(`*?[]{}\^$!=:#%;~'"`, c)
+	return hookPathRune(c) || strings.ContainsRune(`*?[]{}\^$!=:#%;~'"|`, c)
 }
 
 // hookPattern is a search or glob pattern as the attention hook sends it.
@@ -451,14 +497,15 @@ func hookPattern(p string) bool {
 	return true
 }
 
-// hookFresh reports whether t is within hookClockSkew of now.
+// hookFresh reports whether t is at most hookClockSkew before now and at most
+// hookClockAhead after it.
 func hookFresh(t, now time.Time) bool {
 	d := now.Sub(t)
-	return -hookClockSkew <= d && d <= hookClockSkew
+	return -hookClockAhead <= d && d <= hookClockSkew
 }
 
-// hookISOTime checks an RFC 3339 timestamp in UTC ("+00:00" or "Z") within
-// hookClockSkew of now, and returns it as Python's
+// hookISOTime checks an RFC 3339 timestamp in UTC ("+00:00" or "Z"), fresh
+// by hookFresh, and returns it as Python's
 // datetime.now(timezone.utc).isoformat() writes it, which is what the doc and
 // attention producers send: "2006-01-02T15:04:05.000000+00:00", or with no
 // fraction when the microseconds are zero. Another offset is refused: the
@@ -494,7 +541,7 @@ func hookISOFormat(t time.Time) string {
 const hookPresenceLayout = "2006-01-02T15:04:05Z"
 
 // hookPresenceTime checks a presence stamp: exactly hookPresenceLayout (no
-// fraction, no other offset) and within hookClockSkew of now.
+// fraction, no other offset) and fresh by hookFresh.
 func hookPresenceTime(s string, now time.Time) bool {
 	t, err := time.Parse(hookPresenceLayout, s)
 	return err == nil && t.Format(hookPresenceLayout) == s && hookFresh(t, now)
@@ -732,8 +779,9 @@ var hookAttentionSignals = map[string]struct {
 
 // hookAttentionAllowed checks a POST /v1/attention body against
 // 16-attention-signal.py's emit_signal and returns it rebuilt from the
-// checked fields.
-func hookAttentionAllowed(body []byte, now time.Time) ([]byte, bool) {
+// checked fields. root is the workspace root a cog://workspace/ target must
+// exist under.
+func hookAttentionAllowed(body []byte, now time.Time, root string) ([]byte, bool) {
 	m, ok := hookObject(body, "participant_id", "target_uri", "signal_type", "context", "occurred_at")
 	if !ok {
 		return nil, false
@@ -769,7 +817,7 @@ func hookAttentionAllowed(body []byte, now time.Time) ([]byte, bool) {
 		return nil, false
 	}
 	target, ok := hookString(m, "target_uri")
-	if !ok || !hookAttentionTarget(target, want.prefixes) {
+	if !ok || !hookAttentionTarget(target, want.prefixes, root) {
 		return nil, false
 	}
 	return hookEncode(hookKV{"participant_id", participant}, hookKV{"target_uri", target}, hookKV{"signal_type", signal},
@@ -778,17 +826,49 @@ func hookAttentionAllowed(body []byte, now time.Time) ([]byte, bool) {
 
 // hookAttentionTarget reports whether target is one of prefixes followed by
 // what extract_target puts there: a workspace-relative path ("." for a Grep
-// of the workspace root) or a pattern of at most 80 characters.
-func hookAttentionTarget(target string, prefixes []string) bool {
+// of the workspace root) naming an entry that exists under root, or a pattern
+// of at most 80 characters.
+func hookAttentionTarget(target string, prefixes []string, root string) bool {
 	for _, p := range prefixes {
 		rest, ok := strings.CutPrefix(target, p)
 		if !ok || rest == "" {
 			continue
 		}
 		if p == "cog://workspace/" {
-			return rest == "." || hookRelPath(rest, hookPathMax)
+			return (rest == "." || hookRelPath(rest, hookPathMax)) && hookWorkspaceEntry(root, rest)
 		}
 		return hookPattern(rest)
 	}
 	return false
+}
+
+// hookWorkspaceEntry reports whether rel (already a checked relative path, or
+// ".") names a regular file or a directory that exists under root, with every
+// symlink on the way resolving inside root. The PostToolUse hook names what
+// Read, Edit and Write just touched and the directory or file a Grep searched,
+// so each exists when the signal is sent; a name that does not is not theirs.
+func hookWorkspaceEntry(root, rel string) bool {
+	if root == "" || !filepath.IsAbs(root) {
+		return false
+	}
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if _, err := os.Lstat(full); err != nil {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return false
+	}
+	if resolved != realRoot && !strings.HasPrefix(resolved, realRoot+string(filepath.Separator)) {
+		return false
+	}
+	fi, err := os.Lstat(resolved)
+	if err != nil {
+		return false
+	}
+	return fi.Mode().IsRegular() || fi.Mode().Type() == fs.ModeDir
 }

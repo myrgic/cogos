@@ -1,7 +1,7 @@
 # Generates calls.json: runs cog-workspace's real hook producers with the
 # kernel send stubbed and records each request body. Timestamps are replaced
 # with @@TS@@ (isoformat) and @@TSZ@@ (presence); the Go test rewrites them to
-# now. Generated from chazmaniandinkle/cog-workspace 2f2e97d0:
+# now. Generated from the workspace repo's main at 2f2e97d0:
 #   python3 -I capture.py <cog-workspace checkout> <out>/calls.json
 # then keep the entries that have a body.
 """Run cog-workspace's real hook producers with the HTTP send stubbed; print captured calls as JSON."""
