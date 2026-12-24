@@ -25,8 +25,3 @@ func checkConfigDir(string) error { return nil }
 func checkAncestors(string) error {
 	return errors.New("the owner and access of the directories above the review folder cannot be checked off unix")
 }
-
-// checkPrivateAncestors always refuses off unix, for the same reason.
-func checkPrivateAncestors(string) error {
-	return errors.New("the owner and access of the directories above the workdir cannot be checked off unix")
-}

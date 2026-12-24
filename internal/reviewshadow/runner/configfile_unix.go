@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"syscall"
 )
 
@@ -78,33 +77,6 @@ func checkAncestors(dir string) error {
 		}
 		if st.Mode().Perm()&0o022 != 0 && st.Mode()&fs.ModeSticky == 0 {
 			return fmt.Errorf("directory %s is writable by its group or by others and not sticky", d)
-		}
-		if err := ownedByUserOrRoot(st); err != nil {
-			return fmt.Errorf("directory %s: %w", d, err)
-		}
-		if next := filepath.Dir(d); next == d {
-			return nil
-		}
-	}
-}
-
-// checkPrivateAncestors refuses dir, or any directory above it, that is a
-// link or not a directory, that its group or others can write (sticky or
-// not: a sticky directory still lets them add a name beside what is below
-// it, such as a .git or an instruction file above a review folder), or
-// that is owned by anyone but this user or root. dir should have its links
-// resolved.
-func checkPrivateAncestors(dir string) error {
-	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
-		st, err := os.Lstat(d)
-		if err != nil {
-			return err
-		}
-		if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
-			return fmt.Errorf("%s is not a directory (links are refused)", d)
-		}
-		if st.Mode().Perm()&0o022 != 0 && !(st.Mode()&fs.ModeSticky != 0 && slices.Contains(stickyAncestorsAllowed, d)) {
-			return fmt.Errorf("directory %s, above the workdir, is writable by its group or by others (sticky or not, they could add a .git or an instruction file above the review folder); use a workdir below directories only this user or root can write", d)
 		}
 		if err := ownedByUserOrRoot(st); err != nil {
 			return fmt.Errorf("directory %s: %w", d, err)
