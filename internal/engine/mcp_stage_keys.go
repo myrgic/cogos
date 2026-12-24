@@ -15,9 +15,11 @@
 // Who may call. Only the owner principal, on the OAuth door: a registered
 // OAuth seat (stageOAuthSeats) whose door-recorded principal is oauthActor
 // (chaz), with the door's own grant record on the context and naming the same
-// client. A guest, the key door and the claude.ai client (both legacy
-// claude-web), a relayed non-owner principal, an unregistered client and a
-// caller no door attributed (an operator on the main listener) are refused.
+// client. A guest, a key-door caller (attributed to its own share link, with
+// Who set, and refused this tool before its handler, stage_key_scope.go), the
+// claude.ai client (legacy claude-web), a relayed non-owner principal, an
+// unregistered client and a caller no door attributed (an operator on the main
+// listener) are refused.
 // Nothing a caller passes is read for this: only what the door recorded.
 //
 // Who may revoke for real. A dry run is open to every owner seat above. A

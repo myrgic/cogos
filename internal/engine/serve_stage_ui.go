@@ -34,7 +34,12 @@
 //	local_actor: <operator>       # the actor a /local grant must name (enforce)
 //	connector_auth: shadow        # off (default) | shadow | enforce: the kernel checks
 //	                              # /mcp tokens and /mcp-connector/<key> keys at the edge
-//	connector_actor: claude-web   # the principal the key door admits (default claude-web)
+//	connector_actor: claude-web   # the principal the key door admits. Unset: the edge
+//	                              # check of a listener that proxies to the Python
+//	                              # Stage defaults to claude-web (the Stage's own);
+//	                              # with upstream: none the edge check and the native
+//	                              # key door admit no key. The owner's own identity
+//	                              # is refused everywhere: no key is admitted
 //	app:                          # optional: one page served as an MCP App (off when absent)
 //	  path: /srv/stage/app.html   # absolute; one self-contained HTML file, at most 8 MiB
 //	  sha256: <64 hex digits>     # its digest; any other content is not served
@@ -242,7 +247,7 @@ type StageUIConfig struct {
 	LocalAuth      string   // /local grant mode: off (default) | enforce
 	LocalActor     string   // the actor a /local grant must name under enforce (empty refuses all)
 	ConnectorAuth  string   // connector door checks: off (default) | shadow | enforce (serve_stage_ui_connector.go)
-	ConnectorActor string   // the principal the /mcp-connector/<key> door admits; empty = claude-web
+	ConnectorActor string   // the principal the /mcp-connector/<key> door admits; empty = claude-web at the edge check, nothing on the native door
 
 	// NativeDoors turns on the kernel's own Stage connector doors
 	// (serve_stage_ui_native_doors.go). Honoured only with Upstream: none; on a
@@ -305,6 +310,12 @@ type StageUIConfig struct {
 	// nativeMCP supplies the kernel MCP server the native doors hand a
 	// resolved caller to. Set by startStageUI when NativeDoors is honoured.
 	nativeMCP func() *MCPServer
+
+	// connectorActorRefused is set by the stage_ui_listeners builder when the
+	// entry's connector_actor names the owner (stageConnectorActorIsOwner):
+	// the builder clears ConnectorActor, and the edge check and the native
+	// key door then admit no key at all, whatever the upstream.
+	connectorActorRefused bool
 
 	// mcpEvents supplies the MCP Events service the OAuth door answers
 	// events/* with (stage_mcp_events.go). Set with nativeMCP; nil serves no
@@ -690,7 +701,20 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		if links == nil {
 			links = func() *ShareLinkStore { return nil }
 		}
-		guard.connector = newConnectorAuth(connMode, c.ConnectorActor, links, c.oauth, c.oauthResource)
+		// No default actor where the native door has none either: a listener
+		// with no upstream, or an entry whose connector_actor was refused.
+		// A listener that proxies to the Python Stage keeps the Stage's own
+		// claude-web default (DefaultStageConnectorActor).
+		noDefault := noUpstream || c.connectorActorRefused
+		guard.connector = newConnectorAuth(connMode, c.ConnectorActor, noDefault, links, c.oauth, c.oauthResource)
+		if guard.connector.closed {
+			if stageConnectorActorIsOwner(c.ConnectorActor) {
+				slog.Error("stage-ui: the edge check refuses every key: stage_ui.connector_actor names the owner, and a share key never acts as the owner",
+					"addr", c.Addr)
+			} else {
+				slog.Warn("stage-ui: the edge check refuses every key: stage_ui.connector_actor is not set to an actor id", "addr", c.Addr)
+			}
+		}
 	}
 	prefixes := c.StaticPrefixes
 	if len(prefixes) == 0 {

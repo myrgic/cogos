@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type streamClient struct {
@@ -275,6 +277,43 @@ func TestLedgerStreamContentWithheldFromEventReaders(t *testing.T) {
 	}
 	if full.Count != 1 || full.Events[0].Data["content"] != secret {
 		t.Errorf("ledger:read must return the content: %+v", full.Events)
+	}
+}
+
+// The raw file tools read a stream's file only with ledger:read
+// (cogdoc_read_guard.go).
+func TestLedgerStreamRawFileNeedsLedgerRead(t *testing.T) {
+	srv, client := newStreamTest(t)
+	const secret = "private-tool-result"
+	res, code := client("harness", ScopeLedgerAppend).append("log", "a", secret)
+	if code != http.StatusOK {
+		t.Fatalf("append: %d", code)
+	}
+	path := ledgerBucketFile(srv.cfg.WorkspaceRoot, res.Bucket)
+	m := guardTestServer(t, srv.cfg.WorkspaceRoot)
+	call := func(name string, scopes ...string) string {
+		h := http.Header{}
+		h.Set(mcpCallerScopesHeader, encodeMCPCallerScopes(scopes))
+		req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: h}}
+		var out *mcp.CallToolResult
+		var err error
+		if name == "cog_read_file" {
+			out, _, err = m.toolReadFile(t.Context(), req, readFileInput{Path: path, Res: "full"})
+		} else {
+			out, _, err = m.toolGrepFiles(t.Context(), req, grepFilesInput{Pattern: secret, Path: path, Res: "full"})
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return extractTextContent(out)
+	}
+	for _, tool := range []string{"cog_read_file", "cog_grep_files"} {
+		if text := call(tool, ScopeWrite); strings.Contains(text, res.EventHash) {
+			t.Errorf("%s returned a stream line to a write grant: %.300q", tool, text)
+		}
+		if text := call(tool, ScopeWrite, ScopeLedgerRead); !strings.Contains(text, res.EventHash) {
+			t.Errorf("%s with ledger:read: %.300q", tool, text)
+		}
 	}
 }
 

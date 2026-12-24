@@ -328,14 +328,16 @@ func TestMCPToolSetScopedResource(t *testing.T) {
 }
 
 // checkNoStageApp checks that an admitted seat has the plain stage set only.
-func checkNoStageApp(t *testing.T, who string, sess *mcp.ClientSession) {
+// want is the number of tools the caller is offered: the whole stage set for
+// an OAuth client, the share-key subset (stageKeyListedNames) for a key.
+func checkNoStageApp(t *testing.T, who string, sess *mcp.ClientSession, want int) {
 	t.Helper()
 	if got := appResources(t, sess); len(got) != 0 {
 		t.Errorf("%s: resources/list = %v, want none", who, got)
 	}
 	wantNoResource(t, who, sess, testAppURI(sha256Hex(testAppPage)))
 	res, err := sess.ListTools(t.Context(), nil)
-	if err != nil || hasTool(res.Tools, "open_desktop") || len(res.Tools) != len(stageToolNames) {
+	if err != nil || hasTool(res.Tools, "open_desktop") || len(res.Tools) != want {
 		t.Errorf("%s: tools/list = %d tools (err %v), want the stage set alone", who, len(res.Tools), err)
 	}
 	if _, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "open_desktop"}); err == nil {
@@ -379,7 +381,7 @@ func TestStageApp_KeyDoor(t *testing.T) {
 		t.Fatalf("the page is not served (set %q): the checks below prove nothing", set)
 	}
 	sess := f.connect(nativeKeyWeb)
-	checkNoStageApp(t, "key door", sess)
+	checkNoStageApp(t, "key door", sess, len(stageKeyListedNames()))
 
 	hdr := map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
 	for _, body := range stageAppAsks() {
@@ -442,7 +444,7 @@ func TestStageApp_OnlyListedClients(t *testing.T) {
 		}
 	}
 	dot, _ := e.connect(e.signIn(stageOAuthDotClient, doorChatGPTCB, testVerifier).AccessToken)
-	checkNoStageApp(t, "unlisted client", dot)
+	checkNoStageApp(t, "unlisted client", dot, len(stageToolNames))
 	duet, _ := e.connect(e.signIn(stageOAuthDuetClient, doorClaudeCB, doorVerifierAlt).AccessToken)
 	checkStageAppDoor(t, duet)
 

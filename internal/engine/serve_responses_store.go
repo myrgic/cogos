@@ -74,6 +74,10 @@ type responseRecord struct {
 	Input         []responseItemRef
 	Output        []responseItemRef
 	Deleted       bool
+	// InferenceOnly marks a response stored for an inference-only grant's
+	// request (serve_pure_inference.go). Such a request may continue only a
+	// chain made entirely of these (history with inferenceOnly set).
+	InferenceOnly bool
 }
 
 // ── content holders (storage tiers) ─────────────────────────────────────────
@@ -368,6 +372,7 @@ func (rl *responseLog) applyLocked(env *EventEnvelope) {
 		rec.ObjectAddress, _ = d["object_address"].(string)
 		rec.Input = refsFromData(d["input"])
 		rec.Output = refsFromData(d["output"])
+		rec.InferenceOnly, _ = d["inference_only"].(bool)
 		rl.records[id] = rec
 	case evtResponseDeleted:
 		if rec, ok := rl.records[id]; ok {
@@ -396,8 +401,9 @@ func (rl *responseLog) appendLocked(eventType string, data map[string]any) (stri
 }
 
 // record stores a finished response: its items and object by address, then
-// one ledger event that names them.
-func (rl *responseLog) record(owner, parentID string, obj responsesObject, input []json.RawMessage) (*responseRecord, error) {
+// one ledger event that names them. inferenceOnly marks a response stored for
+// an inference-only grant's request (responseRecord.InferenceOnly).
+func (rl *responseLog) record(owner, parentID string, obj responsesObject, input []json.RawMessage, inferenceOnly bool) (*responseRecord, error) {
 	inRefs, err := rl.storeItems(input)
 	if err != nil {
 		return nil, err
@@ -448,6 +454,9 @@ func (rl *responseLog) record(owner, parentID string, obj responsesObject, input
 		data["parent_id"] = parentID
 		data["parent_ref"] = parentRef
 	}
+	if inferenceOnly {
+		data["inference_only"] = true
+	}
 	if _, err := rl.appendLocked(evtResponseStored, data); err != nil {
 		return nil, err
 	}
@@ -465,10 +474,25 @@ func (rl *responseLog) lookupLocked(owner, id string) (*responseRecord, error) {
 	return rec, nil
 }
 
-// object returns a stored response object, with its ledger binding attached.
-func (rl *responseLog) object(owner, id string) (responsesObject, error) {
-	rl.mu.Lock()
+// lookupForLocked is lookupLocked for a caller that may be an inference-only
+// request (inferenceOnly set): such a caller finds only records stored for
+// an inference-only request (responseRecord.InferenceOnly). Any other
+// record, even one with the same owner (a surface re-minted from a write
+// grant to a non-write one), is reported as not found.
+func (rl *responseLog) lookupForLocked(owner, id string, inferenceOnly bool) (*responseRecord, error) {
 	rec, err := rl.lookupLocked(owner, id)
+	if err == nil && inferenceOnly && !rec.InferenceOnly {
+		return nil, errResponseNotFound
+	}
+	return rec, err
+}
+
+// object returns a stored response object, with its ledger binding attached.
+// With inferenceOnly (the request is an inference-only grant's), only a
+// response stored for such a request is returned (lookupForLocked).
+func (rl *responseLog) object(owner, id string, inferenceOnly bool) (responsesObject, error) {
+	rl.mu.Lock()
+	rec, err := rl.lookupForLocked(owner, id, inferenceOnly)
 	var cp responseRecord
 	if err == nil {
 		cp = *rec
@@ -504,8 +528,13 @@ func (e *chainError) Error() string {
 func (e *chainError) Unwrap() error { return e.cause }
 
 // history returns the items of the chain ending at id, oldest first: each
-// response's input items followed by its output items.
-func (rl *responseLog) history(owner, id string) ([]json.RawMessage, error) {
+// response's input items followed by its output items. With inferenceOnly
+// (the request is an inference-only grant's), every response in the chain
+// must have been stored for such a request too; any other link is reported
+// as not found, so an inference-only request never gets a broader grant's
+// history (tool results, assembled context) put into its prompt, even when
+// both grants share a surface and actor.
+func (rl *responseLog) history(owner, id string, inferenceOnly bool) ([]json.RawMessage, error) {
 	rl.mu.Lock()
 	var chain []responseRecord
 	cur := id
@@ -514,7 +543,7 @@ func (rl *responseLog) history(owner, id string) ([]json.RawMessage, error) {
 			rl.mu.Unlock()
 			return nil, &chainError{missingID: cur, cause: errors.New("chain too deep")}
 		}
-		rec, err := rl.lookupLocked(owner, cur)
+		rec, err := rl.lookupForLocked(owner, cur, inferenceOnly)
 		if err != nil {
 			rl.mu.Unlock()
 			return nil, &chainError{missingID: cur, cause: err}
@@ -539,11 +568,13 @@ func (rl *responseLog) history(owner, id string) ([]json.RawMessage, error) {
 	return items, nil
 }
 
-// delete appends a tombstone for id.
-func (rl *responseLog) delete(owner, id string) error {
+// delete appends a tombstone for id. With inferenceOnly (the request is an
+// inference-only grant's), only a response stored for such a request may be
+// deleted (lookupForLocked); any other is not found and stays live.
+func (rl *responseLog) delete(owner, id string, inferenceOnly bool) error {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	rec, err := rl.lookupLocked(owner, id)
+	rec, err := rl.lookupForLocked(owner, id, inferenceOnly)
 	if err != nil {
 		return err
 	}

@@ -26,6 +26,7 @@ func TestStageUIListeners_NativeDoorsOnSecondListener(t *testing.T) {
 		c.StageUI = StageUIConfig{Addr: "127.0.0.1:0", Upstream: py.URL, PublicHost: k5PublicHost}
 		c.StageUIListeners = []StageUIListenerConfig{{Name: "stage-next", UpstreamSet: true, StageUI: StageUIConfig{
 			Addr: "127.0.0.1:0", Upstream: StageUIUpstreamNone, PublicHost: k5PublicHost, NativeDoors: true,
+			ConnectorActor: DefaultStageConnectorActor,
 		}}}
 	})
 	nextAddr = f.s.stageUIListenerAddr("stage-next")
@@ -54,10 +55,9 @@ func TestStageUIListeners_NativeDoorsOnSecondListener(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	slices.Sort(names)
-	want := slices.Clone(stageToolNames)
-	slices.Sort(want)
+	want := stageKeyListedNames()
 	if !slices.Equal(names, want) {
-		t.Fatalf("stage-next tools/list = %v, want exactly the native stage set %v", names, want)
+		t.Fatalf("stage-next tools/list = %v, want exactly the native stage set a share key may call %v", names, want)
 	}
 	if n := upstreamStatsOf(t, nextAddr).Requests[stageUpstreamProxy]; n != 0 {
 		t.Fatalf("stage-next proxy count %d, want 0", n)
