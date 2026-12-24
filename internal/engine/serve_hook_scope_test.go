@@ -130,9 +130,9 @@ func hookCalls() []hookCall {
 		{"doc fswatch", "/v1/bus/send", hookDocBody("bus_doc_activity", "fswatch:ttd", hookDocMessage("chapters/one.md", "ttd", "write", "", "fswatch:ttd", "", ""))},
 		{"doc canary", "/v1/bus/send", hookDocBody("bus_doc_activity_canary", "doc-activity-canary", hookCanaryMessage())},
 		{"presence.ended 9m old", "/v1/bus/send", hookPresenceBodyWith("presence.ended", "ended_at", "harness/claude-code:"+hookTestSID, hookTestSID, "cog.os/v1", "claude", "claude-code", "node-fake", time.Now().Add(-9*time.Minute).UTC().Format(hookPresenceLayout))},
-		{"presence hostname node id", "/v1/bus/send", hookPresenceIdent("cog.os/v1", "claude", "claude-code", "Chazs-MacBook-Pro")},
+		{"presence hostname node id", "/v1/bus/send", hookPresenceIdent("cog.os/v1", "claude", "claude-code", "Fake-Laptop-01")},
 		{"presence unknown-node", "/v1/bus/send", hookPresenceIdent("cog.os/v1", "claude", "claude-code", "unknown-node")},
-		{"presence overridden identity", "/v1/bus/send", hookPresenceIdent("cog.os/v2", "agent:claude@eclipse", "claude-code_beta", "eclipse.lan")},
+		{"presence overridden identity", "/v1/bus/send", hookPresenceIdent("cog.os/v2", "agent:claude@host-fake", "claude-code_beta", "host-fake.lan")},
 		{"doc ts Z", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessageRepo("research/x.md", "cog", "/home/u/workspaces/cog", "edit", "Edit", cc, hookTestSID, "", time.Now().UTC().Format(time.RFC3339Nano)))},
 		{"doc ts 9m old", "/v1/bus/send", hookDocBody("bus_doc_activity", cc, hookDocMessageRepo("research/x.md", "cog", "/home/u/workspaces/cog", "edit", "Edit", cc, hookTestSID, "", hookTS(-9*time.Minute)))},
 		{"attention Read", "/v1/attention", hookAttentionBody(cc, "cog://workspace/research/x.md", "read", "Read")},
@@ -829,7 +829,7 @@ func TestHookGrant_TimestampRebuilt(t *testing.T) {
 // env overrides take, and nothing outside hookIdentRe.
 func TestHookPresenceIdent(t *testing.T) {
 	t.Parallel()
-	for _, v := range []string{"cog.os/v1", "claude", "claude-code", "unknown-node", "Chazs-MacBook-Pro", "node_7", "eclipse.lan", "agent:claude@eclipse", strings.Repeat("n", 128)} {
+	for _, v := range []string{"cog.os/v1", "claude", "claude-code", "unknown-node", "Fake-Laptop-01", "node_7", "host-fake.lan", "agent:claude@host-fake", strings.Repeat("n", 128)} {
 		if !hookIdentRe.MatchString(v) {
 			t.Errorf("%q refused", v)
 		}
