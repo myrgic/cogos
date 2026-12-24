@@ -14,6 +14,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const guardBlobMarker = "FAKE-BLOB-GUARD-PROBE-c41d"
+
 // callDeferred calls a deferred tool the way cog_tool_invoke does, so the
 // scope gate applied at registration runs.
 func callDeferred(t *testing.T, m *MCPServer, name string, req *mcp.CallToolRequest, args any) string {
