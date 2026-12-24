@@ -146,8 +146,18 @@ to be added here on purpose. The rules:
           continue do not evaluate.
       (d) The step log, by ALLOWLIST. The runner reads ::workflow-
           commands:: (::set-output, ::stop-commands, ::add-mask) from stdout
-          and stderr. A command whose stdout reaches them (not $(...), a
-          pipe or a file, a `{ ...; } > FILE` group included) is one of
+          and stderr. Where each command's stdout ends up is computed, not
+          guessed from its position (round 12, stdout_dest): from the
+          step's streams (both the log), each enclosing $(...) or <(...)
+          (stdout a value, stderr the shell's), subshell and compound
+          command ({ }, if, while, until, for, case: its pipe, then its
+          redirections), then the command's own pipe and redirections
+          applied in order (>&2, 2>&1, 3>&1, /dev/stderr, /dev/fd/N; an fd
+          never opened reads as the log). So `$(jq ... >&2)`,
+          `{ jq ... >&2; } > /dev/null`, `cmd > /dev/null >&2` and
+          `cmd >&2 | wc -l` reach the log, and a compound command never
+          closed (or closed twice in one command that redirects) is itself
+          a finding. A command whose stdout reaches the log is one of
           LOG_STDOUT_OK in its allowed form: commands that print nothing or
           only digits and hex, claude only --version, grep only -q, find
           only -delete, git only rev-parse / merge-base; never cat, jq,
@@ -155,10 +165,16 @@ to be added here on purpose. The rules:
           expand only LOG_OK names (HEAD_SHA, DEFAULT_BRANCH, TRUSTED_SHA,
           BASE_SHA, PR_SHA, DENIED_N, ALLOWED_N, LEAKED, attempt,
           CLAUDE_RC, WHY, HOLD_TEXT; no $(...), no special parameter),
-          each of which has a pinned source (job env, PINNED_ASSIGN,
-          PINNED_ASSIGN_FORM, CANARY_LINES, PINNED_LOOP: a LOG_OK name
-          without one is itself a finding), so a copy (cn="$CANARY") or
-          any other value is refused. The one line that names more
+          each of which has a source CHECKED to hold no PR or model text
+          (round 12, log_ok_findings: an event-pinned job env name, the
+          PINNED_LOOP variable, a CANARY_COUNTS count whose CANARY_LINES
+          assignments are numbers or count pipelines, a PINNED_ASSIGN name
+          whose every pinned value expands only such names and runs only
+          digit, hex or literal producers, or a literal-only
+          PINNED_ASSIGN_FORM); a LOG_OK name without one, or one also in
+          LOG_NEVER (RES, CANARY, PR_BODY, ...), is itself a finding, so a
+          copy (cn="$CANARY"), any other value or a pin widened with model
+          text (WHY="subtype=$RES") is refused. The one line that names more
           (LOG_PINNED: the verdict line) stands only in the publish step
           after the approve guard, on a line of its own.
       Together these mean no evaluation sink (an arithmetic, a test or
@@ -185,8 +201,15 @@ to be added here on purpose. The rules:
       --add-dir "$PR_DIR", --allowedTools "Read" "Grep", --settings "$DENY")
       plus only --max-turns N, --model "$COG_*_MODEL", --output-format json.
       Any other flag (--mcp-config, --plugin-dir, --dangerously-skip-
-      permissions, ...) is a finding. It runs after a `cd` to /tmp and under
-      `env -u GH_TOKEN` when its step holds GH_TOKEN. Before the first
+      permissions, ...) is a finding. It runs after an unconditional,
+      top-level `cd /tmp/cog-review/ctx` in its step (CLAUDE_CWD: not
+      /tmp/cog-review or /tmp, whose CLAUDE.md or .claude/ it would load;
+      a cd in $(...), a subshell or a pipe moves nothing, one in a
+      compound command or after && / || may not run) and under
+      `env -u GH_TOKEN` when its step holds GH_TOKEN. Every model call but
+      the canary's runs in a step after the canary whose `if:` is exactly
+      REVIEW_IF (should_run, into_default, cred not skipped, and
+      steps.canary.outputs.sandbox == 'ok'; no ||). Before the first
       claude call, a step removes every symlink from the PR checkout and
       fails if any is left (SYMLINK_BLOCK), in the step that writes the
       reviewer's diff. The canary is pinned
@@ -208,7 +231,11 @@ to be added here on purpose. The rules:
       rubric, anything under .github/) are only named under $TRUSTED_DIR.
   R10 env names and values on the allowlist: secrets only as the exact
       GH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN step values (never job or workflow
-      env), and CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD nowhere. No
+      env), every other step env name only with its STEP_ENV_EXACT value
+      (EVENT_ACTION, BASE_CHANGED, GATE_LOOKUP, NPM_CONFIG_USERCONFIG and
+      the model names; a STEP_ENV name with no pinned value is itself a
+      finding), a step that reads one carrying it in its own env, and
+      CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD nowhere. No
       free-text event field in any env (EVENT_ENV_OK lists the fixed-format
       ones): Linux caps one env string at 128 KiB, a runner that cannot
       start a step makes the run an error, and an error stands down. The
@@ -225,7 +252,8 @@ to be added here on purpose. The rules:
       DENY as --settings, the GITHUB_ENV values, FINDINGS_N, TITLE; from
       round 11 the verdict's sources RESULT, REVIEW, VERDICT, EVENT and
       CONCLUSION, and the LOG_OK names WHY, BASE_SHA, PR_SHA, HOLD_TEXT and
-      HOLD) is assigned only by its pinned words, in no other form; DENY is built
+      HOLD; from round 12 the verdict marker's MARKER and MARKER_JSON) is
+      assigned only by its pinned words, in no other form; DENY is built
       only by DENY_BLOCK in the canary (R7). A gh -f value expands only
       GH_FIELD_VARS, never command output (R5).
   R11 the default-branch guard exists, runs before any checkout, matches
@@ -387,7 +415,11 @@ for every member of every rule set from the set itself (a known-bad edit per
 deny-set member, a benign edit per allow-set member, and a log case per name
 outside LOG_OK), and a meta-test drops each member in turn and requires
 the self-test to fail (also alone: --self-test-sets), so a member the rule
-does not depend on is named. It also checks that every mutation of the
+does not depend on is named. It also WIDENS (round 12): every PINNED_ASSIGN
+pin gains the model's reply as an allowed value, every PINNED_ASSIGN_FORM
+form the FORM_PROBES, LOG_OK each LOG_NEVER name (refused by the source
+check alone, not only by the overlap) and CANARY_COUNTS CANARY and
+SENTINEL, and each widening must fail the self-test too. It also checks that every mutation of the
 privileged job also trips the lock (LOCK_EXEMPT lists the ones that touch
 only the unprivileged job; LOCK_BLIND the ones PyYAML parses to the same
 nodes, which only the rules see; COERCED lists edits YAML 1.1 cannot see, checked
@@ -539,8 +571,19 @@ JOB_ENV_EXACT = {
 }
 STEP_ENV = {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "EVENT_ACTION", "BASE_CHANGED",
             "NPM_CONFIG_USERCONFIG", "COG_CANARY_MODEL", "COG_REVIEW_MODEL", "GATE_LOOKUP"}
-# Step env names with exactly one allowed value.
-STEP_ENV_EXACT = {"GATE_LOOKUP": "${{ steps.gate.outputs.lookup }}"}
+# Step env names with exactly one allowed value (R10), in every step that
+# sets them: every STEP_ENV name that is not a secret (SECRET_ENV pins
+# those) is here, so no step's env value is pinned by its name alone (the
+# gate's EVENT_ACTION and BASE_CHANGED decide whether an edit is reviewed;
+# the model names pick the canary's and the reviewer's model).
+STEP_ENV_EXACT = {
+    "GATE_LOOKUP": "${{ steps.gate.outputs.lookup }}",
+    "EVENT_ACTION": "${{ github.event.action }}",
+    "BASE_CHANGED": "${{ github.event.changes.base && 'true' || 'false' }}",
+    "NPM_CONFIG_USERCONFIG": "/dev/null",
+    "COG_CANARY_MODEL": "${{ vars.COG_CANARY_MODEL || 'claude-haiku-5-5' }}",
+    "COG_REVIEW_MODEL": "${{ vars.COG_REVIEW_MODEL || 'claude-sonnet-5-5' }}",
+}
 # Job-level keys a privileged job may have (R14). container:, services: and
 # strategy: change where and how many times the steps run with the tokens
 # (another image, sidecars on the job network, a matrix of copies); the
@@ -720,7 +763,7 @@ def assign_ok(name: str, cmd, word: str) -> bool:
     if name in ASSIGN_EXACT:
         return word in ASSIGN_EXACT[name]
     return name in ASSIGN_OK or (re.fullmatch(r"[a-z_][a-z0-9_]*", name) is not None and name not in LOWER_SPECIAL)
-KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "fi", "done", "esac"}
+KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "fi", "done", "esac", "(", ")"}
 PREFIX_ASSIGN_OK = {"perl": {"TOKEN"}, "read": {"IFS"}}
 GITHUB_ENV_NAMES = {"TRUNCATED", "DENY", "CLAUDE_EXIT", "TRUSTED_SHA"}
 GITHUB_ENV_VARS = {"DENY", "CLAUDE_RC", "TRUSTED_SHA"}
@@ -735,6 +778,8 @@ CLAUDE_OPTIONAL = {
 }
 # The canary's prompt is a literal; the review's comes on stdin from the
 # prompt file (never as argv, which an oversized PR body could overflow).
+# R7: every model call runs here (an unconditional, top-level `cd` in its step).
+CLAUDE_CWD = "/tmp/cog-review/ctx"
 REVIEW_REDIRS = [(">", "/tmp/cog-review/raw.json"), ("2>", "/tmp/cog-review/stderr.log"),
                  ("<", "/tmp/cog-review/prompt.md")]
 CANARY_REDIRS = [("2>", "/dev/null"), ("<", "/dev/null")]
@@ -827,6 +872,16 @@ PINNED_ASSIGN = {
     "WHY": {"WHY=$(jq -r '\"subtype=\\(.subtype // \"none\") turns=\\(.num_turns // \"?\")\"' "
             "/tmp/cog-review/raw.json 2>/dev/null || echo \"subtype=no-envelope\")"},
     "HOLD_TEXT": {"HOLD_TEXT=$(printf '%s; ' \"${HOLD[@]}\")"},
+    # The verdict marker standing-verdict.sh reads back (round 12): its
+    # opening text, and its JSON built from the parsed, sanitised REVIEW
+    # with the workflow's own verdict and head (or slimmed from itself).
+    "MARKER": {"MARKER='<!-- cog-review:v1'"},
+    "MARKER_JSON": {
+        "MARKER_JSON=$(printf '%s' \"$REVIEW\" | jq -c --arg v \"$VERDICT\" --arg sha \"$HEAD_SHA\" '{verdict:$v, "
+        "head_sha:$sha, findings:(.findings // []), unverified_notes:(.unverified_notes // [])}')",
+        "MARKER_JSON=$(printf '%s' \"$MARKER_JSON\" | jq -c '{verdict, head_sha, truncated: true, findings_count: "
+        "((.findings // []) | length)}')",
+    },
 }
 # TITLE (the failure checks' title, a gh -f value) only ever a literal, and
 # HOLD (whose words HOLD_TEXT joins for the log) only ever literal text.
@@ -1030,6 +1085,12 @@ gh api "repos/$REPO_FULL/check-runs" -f name='cog-review' -f head_sha="$HEAD_SHA
 """.strip().splitlines()
 IN_PROGRESS_IF = ["steps.gate.outputs.should_run == 'true'", "steps.base.outputs.into_default == 'true'",
                   "github.event.action != 'synchronize'"]
+# R7: a step that makes a model call other than the canary's (the review)
+# runs on exactly these conjuncts (no ||), after the canary step: the
+# reviewer never runs unless the canary showed the confinement holds.
+CANARY_OK = "steps.canary.outputs.sandbox == 'ok'"
+REVIEW_IF = ["steps.gate.outputs.should_run == 'true'", "steps.base.outputs.into_default == 'true'",
+             "steps.cred.outputs.skip != 'true'", CANARY_OK]
 # Large text never goes on argv (one string over 128 KiB stops gh with
 # E2BIG): no gh -f value may expand one of these.
 ARGV_TEXT_VARS = {"BODY", "SUMMARY", "CHECK_SUMMARY", "FINDINGS_MD", "NOTES_MD", "MARKER_JSON", "REVIEW", "RESULT",
@@ -1130,11 +1191,25 @@ class Seg:
     def __init__(self, words: list[str], flats: list[str], line: int):
         self.words, self.flats, self.line = words, flats, line
         self.redirs: list[tuple[str, str]] = []
-        # captured: inside $(...), <(...), >(...) or backticks, so its stdout
-        # is a value, not the step log. piped: its stdout feeds a `|`.
+        # captured: inside $(...), <(...), >(...) or backticks. piped: its
+        # stdout feeds a `|` (set before its own redirections, as bash does).
+        # Where its stdout ENDS UP is stdout_dest(): the enclosing frames and
+        # its own redirections applied in order, so `$(jq ... >&2)` and
+        # `{ jq ... >&2; } > /dev/null` reach the step log.
         self.captured = False
         self.piped = False
         self.heredoc = False
+        # pos: offset of its first word in the text its reader read. frames:
+        # the command substitutions, subshells and compound commands around
+        # it, outermost first (ShellReader.read fills them). after_andor: it
+        # follows && or ||, so it may not run. foreign: read by a nested
+        # reader (a backtick body), whose own frames are already in `frames`.
+        # fd_unclear: why its compound structure could not be placed.
+        self.pos = -1
+        self.frames: list[Frame] = []
+        self.after_andor = False
+        self.foreign = False
+        self.fd_unclear = ""
         args, flats_args = [], []
         i = 0
         while i < len(words):
@@ -1158,6 +1233,31 @@ class Seg:
         return " ".join(self.fargs + [o + " " + t for o, t in self.redirs])
 
 
+class Frame:
+    """A region of a run body that changes where the commands in it write:
+    a command substitution or <(...) ("cap": stdout is a value), a >(...)
+    ("procout": stdout is the shell's), a subshell ("sub") or a compound
+    command ({ }, if, while, until, for, case: "group"), whose redirections
+    and pipe (`} > FILE`, `done | cmd`) apply to everything inside it."""
+
+    def __init__(self, kind: str, start: int, end: int | None = None, seq: int = 0, opener: str = ""):
+        self.kind, self.start, self.end, self.seq, self.opener = kind, start, end, seq, opener
+        self.redirs: list[tuple[str, str]] = []
+        self.piped = False
+
+    def holds(self, pos: int) -> bool:
+        if self.end is None:
+            return False
+        if self.kind in ("cap", "procout"):
+            return self.start < pos < self.end
+        return self.start <= pos < self.end
+
+
+GROUP_OPEN = {"{": "}", "if": "fi", "while": "done", "until": "done", "for": "done", "select": "done",
+              "case": "esac", "(": ")"}
+GROUP_CLOSE = set(GROUP_OPEN.values())
+
+
 class ShellReader:
     def __init__(self, text: str):
         self.t = text
@@ -1173,6 +1273,8 @@ class ShellReader:
         self.joins: set[int] = set()
         self.nested_joins: set[int] = set()
         self._nest = 0
+        # Command substitutions and process substitutions, as Frames.
+        self.regions: list[Frame] = []
 
     def _join(self, j: int) -> bool:
         """True (and recorded) if t[j] is a backslash that continues the line."""
@@ -1183,7 +1285,67 @@ class ShellReader:
 
     def read(self) -> list[Seg]:
         self.parse(0, None)
+        self._frame_segs()
         return self.segs
+
+    def _cap(self, kind: str, start: int, open_len: int) -> int:
+        """Read the command substitution (or process substitution) whose
+        opening text starts at `start`, recording it as a Frame."""
+        fr = Frame(kind, start)
+        self.regions.append(fr)
+        fr.end = self.parse(start + open_len, ")")
+        return fr.end
+
+    def _frame_segs(self) -> None:
+        """Give every segment its frames, outermost first: the command
+        substitutions around it, and the subshells and compound commands
+        ({ }, if, while, until, for, case) whose redirections and pipe apply
+        to it. Openers and closers are matched per substitution level, in
+        text order; a closer that closes nothing, an opener never closed, or
+        one segment that closes two compounds and carries a redirection is
+        marked fd_unclear (check_seg reports it)."""
+        caps = list(self.regions)
+
+        def level(pos: int):
+            inner = [c for c in caps if c.holds(pos)]
+            return max(inner, key=lambda c: c.start) if inner else None
+
+        stacks: dict[int, list[Frame]] = {}
+        groups: list[Frame] = []
+        seq = 0
+        own = sorted((s for s in self.segs if not s.foreign), key=lambda s: s.pos)
+        for s in own:
+            st = stacks.setdefault(id(level(s.pos)), [])
+            closed = 0
+            for w in s.args:
+                if w in GROUP_CLOSE:
+                    if not st or GROUP_OPEN[st[-1].opener] != w:
+                        s.fd_unclear = f"{w!r} closes no open compound command"
+                        break
+                    fr = st.pop()
+                    fr.end, fr.redirs, fr.piped = s.pos, list(s.redirs), s.piped
+                    groups.append(fr)
+                    closed += 1
+                elif w in GROUP_OPEN:
+                    seq += 1
+                    st.append(Frame("sub" if w == "(" else "group", s.pos, seq=seq, opener=w))
+                    if w in ("for", "case", "select"):
+                        break
+                elif w in KEYWORDS or (w.endswith(")") and "(" not in w and not ASSIGN.match(w)):
+                    continue
+                else:
+                    break
+            if closed > 1 and (s.redirs or s.piped):
+                s.fd_unclear = "one command closes two compound commands and redirects or pipes them"
+        for st in stacks.values():
+            for fr in st:
+                opener = next((s for s in own if s.pos == fr.start), None)
+                if opener is not None:
+                    opener.fd_unclear = f"{fr.opener!r} is never closed"
+        regions = caps + groups
+        for s in self.segs:
+            outer = sorted((r for r in regions if r.holds(s.pos)), key=lambda r: (r.start, r.seq))
+            s.frames = outer + s.frames
 
     def _quoted_sq(self, i: int) -> int:
         j = self.t.find("'", i + 1)
@@ -1245,7 +1407,7 @@ class ShellReader:
                 j = k
                 continue
             if t.startswith("$(", j):
-                k = self.parse(j + 2, ")")
+                k = self._cap("cap", j, 2)
                 raw += t[j:k]
                 flat += "$(_)"
                 j = k
@@ -1282,7 +1444,7 @@ class ShellReader:
                 if t.startswith("$((", j):
                     j += 3
                 elif t.startswith("$(", j) or (procsub and t.startswith(("<(", ">("), j)):
-                    j = self.parse(j + 2, ")")
+                    j = self._cap("procout" if t[j] == ">" else "cap", j, 2)
                 elif t[j] == "`":
                     j = self._backtick(j)
                 else:
@@ -1304,8 +1466,11 @@ class ShellReader:
         j = min(j, len(t))
         body = t[i + 1:j]
         sub = ShellReader(re.sub(r"\\([\\`$])", r"\1", body))
+        self.regions.append(Frame("cap", i, j + 1))
         for sg in sub.read():
             sg.captured = True
+            # Inside this backtick (pos i + 1), with its own frames already.
+            sg.pos, sg.foreign = i + 1, True
             self.segs.append(sg)
         self.nested_joins |= {i + 1 + m.start() for m in re.finditer(r"\\\n", body)}
         return j + 1
@@ -1319,6 +1484,9 @@ class ShellReader:
         depth = 0
         cond = False  # inside [[ ... ]]: && || ( ) and newlines are part of it
         seg_line = t.count("\n", 0, i)
+        seg_pos = i
+        andor = False  # the next segment follows && or ||
+        subs: list[str] = []  # per open paren: "sub" (a subshell) or "arith" (the first of `((`)
 
         def flush() -> None:
             nonlocal raw, flat, in_word, cond
@@ -1333,18 +1501,31 @@ class ShellReader:
             in_word = False
 
         def end() -> None:
-            nonlocal words, flats, seg_line
+            nonlocal words, flats, seg_line, andor
             flush()
             if words:
                 self.segs.append(Seg(words, flats, seg_line))
                 self.segs[-1].captured = closer == ")"
+                self.segs[-1].pos = seg_pos
+                self.segs[-1].after_andor = andor
+                andor = False
             words, flats = [], []
             seg_line = t.count("\n", 0, i)
+
+        def mark(word: str) -> None:
+            # A subshell's ( and ) as keyword words of their own segments,
+            # like { and }: ShellReader.read pairs them into a Frame, and the
+            # redirections after `)` land on the `)` segment.
+            nonlocal seg_pos, seg_line
+            words.append(word)
+            flats.append(word)
+            seg_pos, seg_line = i, t.count("\n", 0, i)
 
         while i < n:
             c = t[i]
             if not in_word and not words:
                 seg_line = t.count("\n", 0, i)
+                seg_pos = i
             if c == "\\":
                 if self._join(i):
                     # Deleted by bash before it splits words: neither a
@@ -1386,7 +1567,7 @@ class ShellReader:
                 i = k
                 continue
             if t.startswith("$(", i):
-                k = self.parse(i + 2, ")")
+                k = self._cap("cap", i, 2)
                 raw += t[i:k]
                 flat += "$(_)"
                 in_word = True
@@ -1445,6 +1626,8 @@ class ShellReader:
                 end()
                 if pipe and len(self.segs) > before:
                     self.segs[-1].piped = True
+                if c in "&|" and t[i + 1:i + 2] == c:
+                    andor = True
                 i += 1
                 continue
             if c == "(":
@@ -1472,6 +1655,11 @@ class ShellReader:
                     # name in it (`((true))` with true='z[$(cmd)]' runs cmd).
                     # Read as a command named "((", which R5 refuses.
                     self.segs.append(Seg(["(("], ["(("], t.count("\n", 0, i)))
+                    self.segs[-1].pos = i
+                    subs.append("arith")
+                else:
+                    subs.append("sub")
+                    mark("(")
                 depth += 1
                 i += 1
                 continue
@@ -1479,6 +1667,8 @@ class ShellReader:
                 if depth > 0:
                     end()
                     depth -= 1
+                    if (subs.pop() if subs else "sub") == "sub":
+                        mark(")")
                     i += 1
                     continue
                 if closer == ")":
@@ -1552,23 +1742,86 @@ def continuation_problems(script: str) -> list[str]:
 
 
 def read_shell(script: str) -> list[Seg]:
-    return mark_group_output(ShellReader(join_continuations(script)).read())
+    return ShellReader(join_continuations(script)).read()
 
 
-def mark_group_output(segs: list[Seg]) -> list[Seg]:
-    """A `{ ...; } > FILE` or `{ ...; } | cmd` group: mark every segment in
-    it as piped, since its stdout goes where the closing brace sends it."""
-    stack = []
-    for i, seg in enumerate(segs):
-        _, k, _ = command_of(seg)
-        if seg.args[:1] != ["}"]:
-            stack.extend([i] * seg.args[:k].count("{"))
-        elif stack:
-            start = stack.pop()
-            if seg.piped or stdout_to_file(seg):
-                for s in segs[start:i]:
-                    s.piped = True
-    return segs
+# Where a stream ends up (stdout_dest): the step log, a captured value, a
+# pipe, a file (or /dev/null), or closed.
+FD_LOG, FD_VALUE, FD_PIPE, FD_FILE, FD_CLOSED = "log", "value", "pipe", "file", "closed"
+FD_REDIR = re.compile(r"(\d*)(&>>|&>|>>|>\||>&|<&|<>|<<<|<<|>|<)(\d+|-)?")
+FD_DEV = re.compile(r"/(?:dev/fd|proc/self/fd)/(\d+)")
+
+
+def _fd_target(target: str, fds: dict) -> str:
+    """Where a redirection to `target` sends a stream: /dev/stdout,
+    /dev/stderr, /dev/fd/N and /proc/self/fd/N reopen what that fd points
+    to now; /dev/null, /tmp/cog-review and the Actions files are files;
+    anything else (an expansion, /dev/tty, another path: R4 refuses them)
+    counts as the step log."""
+    t = norm(target)
+    m = FD_DEV.fullmatch(t)
+    n = {"/dev/stdout": 1, "/dev/stderr": 2, "/dev/stdin": 0}.get(t, int(m.group(1)) if m else None)
+    if n is not None:
+        return fds.get(n, FD_LOG)
+    if REDIR_TARGET.fullmatch(target) or READ_TARGET.fullmatch(target):
+        return FD_FILE
+    return FD_LOG
+
+
+def apply_redirs(fds: dict, redirs) -> dict:
+    """The fd table after `redirs`, applied left to right as bash applies
+    them: `> /dev/null >&2` points stdout at the log (stderr), and
+    `2>&1 > F` leaves stderr where stdout was. An fd never opened here is
+    read as the log (the conservative reading), as is any form this cannot
+    read."""
+    fds = dict(fds)
+    for op, target in redirs:
+        m = FD_REDIR.fullmatch(op)
+        if not m:
+            fds[1] = fds[2] = FD_LOG
+            continue
+        n, kind, dup = m.groups()
+        if kind in ("&>", "&>>"):
+            fds[1] = fds[2] = _fd_target(target, fds)
+        elif kind in (">&", "<&"):
+            fd = int(n) if n else (1 if kind == ">&" else 0)
+            word = dequote(target)
+            if dup == "-" or (not dup and word == "-"):
+                fds[fd] = FD_CLOSED
+            elif dup or word.isdigit():
+                fds[fd] = fds.get(int(dup or word), FD_LOG)
+            elif not n and kind == ">&" and target and "$" not in target and "`" not in target:
+                # `>& FILE` (no fd number, a file name): both streams.
+                fds[1] = fds[2] = _fd_target(target, fds)
+            else:
+                fds[fd] = FD_LOG
+        elif kind in ("<<", "<<<"):
+            fds[int(n) if n else 0] = FD_FILE
+        else:
+            fds[int(n) if n else (0 if kind in ("<", "<>") else 1)] = _fd_target(target, fds)
+    return fds
+
+
+def stdout_dest(seg: Seg) -> str:
+    """Where a command's stdout ends up (FD_*). Start from the step's
+    streams (stdout and stderr both the log), apply each enclosing frame
+    outermost first (a command substitution's stdout is a value, its stderr
+    the shell's; a subshell or compound command's pipe, then its
+    redirections), then the command's own pipe and redirections, in order.
+    A command substitution's stderr is the shell's, not the enclosing
+    command's: bash expands words before it performs that command's
+    redirections, so `x=$(jq ... >&2) 2>/dev/null` logs jq's output."""
+    fds = {0: FD_FILE, 1: FD_LOG, 2: FD_LOG}
+    for fr in seg.frames:
+        if fr.kind == "cap":
+            fds[1] = FD_VALUE
+        elif fr.kind in ("group", "sub"):
+            if fr.piped:
+                fds[1] = FD_PIPE
+            fds = apply_redirs(fds, fr.redirs)
+    if seg.piped:
+        fds[1] = FD_PIPE
+    return apply_redirs(fds, seg.redirs).get(1, FD_LOG)
 
 
 def squash(line: str) -> str:
@@ -1925,11 +2178,14 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
     # Every name the log rule lets through (LOG_OK) has a pinned source, so
     # it can never hold PR or model text: adding SUMMARY to LOG_OK is a
     # finding here, not a silent hole.
-    for name in sorted(LOG_OK):
-        if not (name in JOB_ENV_EXACT or name in PINNED_ASSIGN or name in PINNED_ASSIGN_FORM or name in CANARY_VARS
-                or name in PINNED_LOOP):
-            fail("R5", "LOG_OK", f"{name} has no pinned source (JOB_ENV_EXACT, PINNED_ASSIGN, PINNED_ASSIGN_FORM, "
-                 "CANARY_VARS or PINNED_LOOP), so the log rule cannot know it holds no PR or model text")
+    for msg in log_ok_findings():
+        fail("R5", "LOG_OK", msg)
+    # Every step env name has its value pinned (a secret by SECRET_ENV, any
+    # other by STEP_ENV_EXACT): a name allowlisted with any value is a
+    # finding here, not a silent hole.
+    for name in sorted(STEP_ENV - set(SECRET_ENV) - set(STEP_ENV_EXACT)):
+        fail("R10", "STEP_ENV", f"{name} has no pinned value (STEP_ENV_EXACT or SECRET_ENV): any expression would "
+             "pass as long as the name is allowlisted")
     # R10 / R4: workflow, job and step environments.
     for scope, mapping in (("workflow env", doc.get("env") or {}), ("job env", env)):
         for k, v in mapping.items():
@@ -2144,6 +2400,13 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
                 fail("R10", where, f"{k} must be exactly {SECRET_ENV[k]}")
             if k in STEP_ENV_EXACT and str(v) != STEP_ENV_EXACT[k]:
                 fail("R10", where, f"{k} must be exactly {STEP_ENV_EXACT[k]}")
+        # A step that reads a step env name carries it itself, with its
+        # pinned value: nothing else may supply it (no job env, GITHUB_ENV
+        # or run body sets one, R8 / R10), and a missing one is unset.
+        run_text = "\n".join(logical_lines(str(step.get("run", "")))) if isinstance(step.get("run"), str) else ""
+        for name in sorted(set(VAR_REF.findall(run_text)) & (set(STEP_ENV_EXACT) | set(SECRET_ENV)) - set(senv)):
+            fail("R10", where, f"reads ${name} without {name} in its own env (pinned to "
+                 f"{STEP_ENV_EXACT.get(name) or SECRET_ENV.get(name)})")
             if k not in SECRET_ENV and mentions_secret({k: v}):
                 fail("R10", where, f"{k} carries a secret")
             if "PR_DIR" in str(v) or "workspace" in str(v) or any(r.search(str(v)) for r in tree_res):
@@ -2173,7 +2436,13 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
             check_seg(seg, step, senv, wd, where, fail, tree_res, last_cd)
             cmd, k, _ = command_of(seg)
             if cmd == "cd":
-                last_cd = seg.args[k + 1] if k + 1 < len(seg.args) else ""
+                # A cd in $(...), a subshell or a pipeline runs in a subshell
+                # and moves nothing; one inside a compound command or after
+                # && / || may not run, so what follows has no known cwd.
+                sub = seg.piped or any(fr.kind in ("cap", "procout", "sub") for fr in seg.frames)
+                to = seg.args[k + 1] if k + 1 < len(seg.args) else ""
+                if not sub:
+                    last_cd = to if not seg.frames and not seg.after_andor else f"<a conditional cd {to}>"
             if cmd == "gh" and seg.args[k + 1:k + 3][-1:] == [REVIEWS_URL]:
                 review_posters.append(idx)
         # R13: any diff of the PR tree comes after the parent check.
@@ -2375,6 +2644,18 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
             if i < start and VERDICT_ASSIGN.search(line) and not (case_at <= i < case_end) \
                     and line not in VERDICT_ASSIGN_OK:
                 fail("R12", where, f"'{line}' sets the verdict outside the pinned lines and case block")
+    # R7: the review runs only on the canary's ok (REVIEW_IF), after it.
+    canary_idx = next((i for i, s in enumerate(steps) if s.get("id") == "canary"), None)
+    model_steps = sorted({i for i, sg in all_segs if re.search(r"(?:^| )claude -p(?: |$)", " ".join(sg.args))})
+    for i in model_steps:
+        if steps[i].get("id") == "canary":
+            continue
+        conj, has_or = if_conjuncts(steps[i].get("if"), wrapped=True)
+        if has_or or sorted(conj) != sorted(REVIEW_IF) or canary_idx is None or canary_idx > i:
+            fail("R7", f"step {i} ({steps[i].get('name', '<unnamed>')})",
+                 f"a model call outside the canary runs after the canary step and on exactly "
+                 f"{' && '.join(REVIEW_IF)} (no ||): {CANARY_OK} is what keeps the reviewer from running when the "
+                 "confinement is not shown")
     want_logs = sum(1 for _, sg in all_segs if command_of(sg)[0] == "echo"
                     and squash(" ".join(sg.args[command_of(sg)[1]:])) in LOG_PINNED)
     if want_logs != pinned_logs:
@@ -2651,12 +2932,18 @@ def check_seg(seg: Seg, step: dict, senv: dict, wd, where: str, fail, tree_res, 
                      f"value's words into argv as options or operators; quote it: {text}")
     # R5(d): the step log, by allowlist. The runner reads workflow commands
     # (::set-output, ::stop-commands, ::add-mask) from stdout and stderr, so
-    # a command whose stdout reaches the log (not $(...), a pipe or a file)
-    # is one of LOG_STDOUT_OK in its allowed form, and echo / printf there
-    # expand only LOG_OK names (no command output, no special parameter),
-    # unless the whole line is LOG_PINNED. Copying text to another name
+    # a command whose stdout reaches the log is one of LOG_STDOUT_OK in its
+    # allowed form, and echo / printf there expand only LOG_OK names (no
+    # command output, no special parameter), unless the whole line is
+    # LOG_PINNED. Where stdout ends up is computed (stdout_dest): every
+    # enclosing $(...), pipe, subshell and compound command, then the
+    # command's own redirections in order, so `$(jq ... >&2)`,
+    # `{ jq ... >&2; } > /dev/null`, `cmd > /dev/null >&2` and
+    # `cmd >&2 | wc -l` all reach the log. Copying text to another name
     # (cn="$CANARY"; echo "$cn") does not help: cn is not on the list.
-    if cmd is not None and cmd != "for" and not seg.captured and not seg.piped and not stdout_to_file(seg):
+    if seg.fd_unclear:
+        fail("R5", where, f"{seg.fd_unclear}, so the log rule cannot tell where its commands write: {text}")
+    if cmd is not None and cmd != "for" and stdout_dest(seg) == FD_LOG:
         form = LOG_STDOUT_OK.get(cmd, False)
         if form is False or (form is not None and not form(args)):
             fail("R5", where, f"{cmd} writes to the step log in a form not on LOG_STDOUT_OK (what it prints is file, "
@@ -2995,13 +3282,43 @@ def expansions(raw: str):
 # own subtype and turn count) and HOLD_TEXT (the guard's literal reasons)
 # have pinned assignments (PINNED_ASSIGN, HOLD by PINNED_ASSIGN_FORM);
 # DENIED_N, ALLOWED_N and LEAKED are counts set only by CANARY_LINES;
-# attempt is bound only by PINNED_LOOP. check_job refuses a LOG_OK name
-# with no such pin, so adding SUMMARY here is itself a finding.
+# attempt is bound only by PINNED_LOOP. log_ok_findings (round 12) refuses
+# a LOG_OK name unless that source is CHECKED to hold no PR or model text:
+# a job env name pinned to the event's fixed-format value, the PINNED_LOOP
+# variable, a CANARY_COUNTS count (each of its CANARY_LINES assignments a
+# digit or a count pipeline's output), a PINNED_ASSIGN name whose every
+# pinned value expands only such names and runs only digit-or-hex producers
+# (log_pin_problem), or a PINNED_ASSIGN_FORM name whose form admits only
+# literal text. So adding SUMMARY, RES or CANARY here, or widening WHY's pin
+# with 'WHY="subtype=$RES"', is itself a finding.
 LOG_OK = {"HEAD_SHA", "DEFAULT_BRANCH", "TRUSTED_SHA", "PR_SHA", "BASE_SHA", "DENIED_N", "ALLOWED_N", "LEAKED",
           "attempt", "CLAUDE_RC", "WHY", "HOLD_TEXT"}
 # Log lines that expand a name outside LOG_OK, pinned whole, each allowed
 # only where check_job says (the verdict line: in the publish step, after
 # the approve guard, where VERDICT is one of four literals).
+# Names that hold PR, model, API or secret text, which the log rule must
+# refuse: no LOG_OK member may be one (log_ok_findings), and each is
+# echoed to the log by a generated case besides every name the real job
+# assigns outside LOG_OK (gathered from the workflow at test time).
+LOG_NEVER = {"PR_TITLE", "PR_BODY", "RES", "RESULT", "REVIEW", "VERDICT", "SUMMARY", "CANARY", "BODY", "FINDINGS_MD",
+             "NOTES_MD", "MARKER_JSON", "REVIEWED_META", "LIVE_META", "SENTINEL", "DENY", "GH_TOKEN",
+             "CLAUDE_CODE_OAUTH_TOKEN"}
+# The canary's counts (round 12): CANARY_VARS names (so CANARY_ASSIGN keeps
+# every assignment of them to CANARY_LINES) whose every CANARY_LINES
+# assignment is a literal number or the output of a pipeline that ends in a
+# count (wc -l, optionally | tr -d ' ', or grep -c). CANARY_VARS membership
+# alone proves nothing: CANARY is the model's reply, SENTINEL a secret.
+CANARY_COUNTS = {"DENIED_N", "ALLOWED_N", "LEAKED"}
+# The CLI envelope's own fields (not the model's .result): the one jq a
+# LOG_OK pin may run on raw.json interpolates only these, into a string.
+ENVELOPE_FIELDS = ("subtype", "num_turns")
+ENVELOPE_JQ = re.compile(r"""'"(?:[\w =:;,.-]|\\\(\.(?:%s) // "[\w ?-]*"\))*"'""" % "|".join(ENVELOPE_FIELDS))
+# The model-text value the meta-test widens each pin with (round 12): a
+# pinned assignment of the model's reply.
+WIDEN_VALUE = '{n}="$CANARY"'
+# Values a literal-only PINNED_ASSIGN_FORM must refuse (log_ok_findings).
+FORM_PROBES = ('{n}="$CANARY"', "{n}=$(cat /tmp/cog-review/raw.json)", '{n}+=("$CANARY")', '{n}=("$CANARY")',
+               "{n}=`cat /tmp/cog-review/raw.json`", "{n}=$CANARY", '{n}+=("$(cat /tmp/cog-review/raw.json)")')
 LOG_PINNED = {'echo "cog-review verdict: $VERDICT \u2192 review ${EVENT:-none}, check-run $CONCLUSION"'}
 # Commands whose stdout may reach the step log, and in what form (None: any
 # form the command's own rule accepts; they print nothing, or only digits
@@ -3017,6 +3334,137 @@ LOG_STDOUT_OK = {
     "find": lambda a: a == ['"$PR_DIR"', "-type", "l", "-delete"],
     "git": lambda a: a == ["-C", '"$TRUSTED_DIR"', "rev-parse", "HEAD"] or a[:2] == ["-C", '"$PR_DIR"'] and a[2:] in GIT_PR_FORMS,
 }
+def _value_problem(flat: str, sources: set) -> str | None:
+    """Why a word's own text (command substitutions read as $(_), each
+    checked on its own) may hold PR or model text: a name outside
+    `sources`, a backtick, or a special parameter other than $?."""
+    rest = flat
+    for piece in sq_pieces(flat):
+        rest = rest.replace(piece, "", 1)
+    rest = re.sub(r"\$\{#[A-Za-z_]\w*(?:\[[@*]\])?\}", "", rest.replace("$(_)", "").replace("$?", ""))
+    bad = sorted(set(VAR_REF.findall(rest)) - sources)
+    if bad:
+        return f"expands {', '.join(bad)}"
+    if "`" in rest or "$(" in rest or re.search(r"\$(?:[0-9#@*$!-]|\{[0-9?#@*$!-])", rest):
+        return "expands command text or a special parameter"
+    return None
+
+
+def log_pin_problem(name: str, value: str, sources: set) -> str | None:
+    """Why the pinned assignment `value` (a whole NAME=... word) could give
+    the LOG_OK name `name` PR or model text, or None: its own text expands
+    only `sources` (and $?), and each command it runs in $(...) prints
+    digits, hex or such names only: echo / printf of those names, git in its
+    LOG_STDOUT_OK forms (rev-parse, merge-base), jq on raw.json with
+    ENVELOPE_JQ, true / :, and nothing that sends stderr into the value."""
+    segs = read_shell(value)
+    top = [sg for sg in segs if not any(fr.kind in ("cap", "procout") for fr in sg.frames)]
+    if len(top) != 1 or command_of(top[0])[0] is not None:
+        return "is not one assignment"
+    sg = top[0]
+    words = [(w, f) for w, f in zip(sg.args, sg.flats) if ASSIGN.match(w) and ASSIGN.match(w).group(1) == name]
+    if len(words) != 1 or sg.redirs:
+        return "is not one assignment"
+    w, f = words[0]
+    why = _value_problem(f[ASSIGN.match(w).end():], sources)
+    if why:
+        return why
+    for inner in segs:
+        if inner is sg:
+            continue
+        cmd, k, _ = command_of(inner)
+        args = inner.args[k + 1:]
+        if inner.piped or inner.redirs not in ([], [("2>", "/dev/null")]):
+            return f"pipes or redirects a command in it ({inner.text()[:60]})"
+        if cmd is None or cmd in ("true", ":"):
+            continue
+        if cmd in ("echo", "printf"):
+            why = next((_value_problem(fl, sources) for fl in inner.flats[k + 1:] if _value_problem(fl, sources)), None)
+            if why:
+                return f"{cmd} {why}"
+        elif cmd == "git":
+            if not LOG_STDOUT_OK["git"](args):
+                return f"runs git outside its digit-and-hex forms ({inner.text()[:60]})"
+        elif cmd == "jq":
+            if not (len(args) == 3 and args[0] == "-r" and ENVELOPE_JQ.fullmatch(args[1])
+                    and args[2] == "/tmp/cog-review/raw.json"):
+                return f"runs jq other than on the CLI envelope's own fields ({inner.text()[:60]})"
+        else:
+            return f"runs {cmd}, whose output is not known to be digits, hex or literal text"
+    return None
+
+
+def count_problem(name: str) -> str | None:
+    """Why the canary count `name` (CANARY_COUNTS) may hold other than a
+    number: it is not a CANARY_VARS name, or a CANARY_LINES assignment of it
+    is neither digits nor `$(PIPELINE [|| true])` ending in wc -l (and
+    tr -d ' ') or grep -c."""
+    if name not in CANARY_VARS:
+        return "is not a CANARY_VARS name (only those are held to CANARY_LINES)"
+    seen = 0
+    for line in CANARY_LINES:
+        for sg in read_shell(line):
+            cmd, k, _ = command_of(sg)
+            for w in assign_words(sg, k, cmd):
+                if ASSIGN.match(w).group(1) != name:
+                    continue
+                seen += 1
+                v = w[ASSIGN.match(w).end():]
+                if v.isdigit():
+                    continue
+                if not (v.startswith("$(") and v.endswith(")")):
+                    return f"is assigned {v[:40]!r}, not a number or a count"
+                inner = read_shell(v[2:-1])
+                if any(s.frames for s in inner) or any(s.redirs for s in inner):
+                    return f"is assigned {v[:40]!r}, not a plain count pipeline"
+                if len(inner) > 1 and inner[-1].args == ["true"] and inner[-1].after_andor:
+                    inner = inner[:-1]
+                if not inner or any(not s.piped for s in inner[:-1]) or inner[-1].piped:
+                    return f"is assigned {v[:40]!r}, not one pipeline"
+                last, prev = inner[-1].args, (inner[-2].args if len(inner) > 1 else [])
+                if not (last == ["wc", "-l"] or (last == ["tr", "-d", "' '"] and prev == ["wc", "-l"])
+                        or (last[:1] == ["grep"] and len(last) == 3 and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", last[1])
+                            and "o" not in last[1] and re.fullmatch(r"'[^']*'", last[2]))):
+                    return f"is assigned {v[:40]!r}, which does not end in a count"
+    return None if seen else "has no assignment in CANARY_LINES"
+
+
+def log_ok_findings() -> list[str]:
+    """R5(d), structural (round 12): every LOG_OK name has a source CHECKED
+    to hold no PR or model text, LOG_OK holds no LOG_NEVER name, every
+    CANARY_COUNTS member is a count. Returned as messages for check_job."""
+    out = []
+    for name in sorted(LOG_OK & LOG_NEVER):
+        out.append(f"{name} is in LOG_OK and LOG_NEVER: it holds PR, model, API or secret text")
+    for name in sorted(CANARY_COUNTS):
+        why = count_problem(name)
+        if why:
+            out.append(f"CANARY_COUNTS member {name} {why}")
+    forms_ok = {n for n, form in PINNED_ASSIGN_FORM.items()
+                if not any(form.fullmatch(p.format(n=n)) for p in FORM_PROBES)}
+    sources = LOG_OK | set(JOB_ENV_EXACT) | set(PINNED_LOOP) | forms_ok
+    for name in sorted(LOG_OK):
+        if name in JOB_ENV_EXACT or name in PINNED_LOOP:
+            continue
+        if name in CANARY_COUNTS:
+            if count_problem(name) is None:
+                continue
+            out.append(f"{name} is in CANARY_COUNTS but is not shown to be a count")
+        elif name in PINNED_ASSIGN:
+            for v in sorted(PINNED_ASSIGN[name]):
+                why = log_pin_problem(name, v, sources)
+                if why:
+                    out.append(f"{name}'s pinned value {v[:60]!r} {why}, so the log rule cannot know it holds no "
+                               "PR or model text")
+        elif name in PINNED_ASSIGN_FORM:
+            if name not in forms_ok:
+                out.append(f"{name}'s PINNED_ASSIGN_FORM admits an expansion or command text")
+        else:
+            out.append(f"{name} has no pinned source (JOB_ENV_EXACT, PINNED_ASSIGN, PINNED_ASSIGN_FORM, "
+                       "CANARY_COUNTS or PINNED_LOOP), so the log rule cannot know it holds no PR or model text")
+    return out
+
+
 # R5(a)/(b), multi-word expansions (round 11). "${x[@]}", "${x[*]}", "$@",
 # "$*" (and ${@...}, ${*...}, ${!...}) expand to any number of words, so
 # double quotes do not make them one argv word. They stand only in these
@@ -3236,11 +3684,6 @@ def check_test(cmd, args, where, fail, text) -> None:
         fail("R5", where, f"{cmd} only as `operand`, `U operand`, `operand B operand`, `! U operand` or "
              f"`! operand B operand`, with U in {sorted(TEST_UNARY)}, B in {sorted(TEST_BINARY)} written plainly "
              f"and each operand a literal or one quoted expansion: {text}")
-
-
-def stdout_to_file(seg: Seg) -> bool:
-    return any(op in (">", ">>", ">|", "1>", "1>>", "&>", "&>>") and t and t not in ("/dev/stdout", "/dev/stderr")
-               for op, t in seg.redirs)
 
 
 def check_text_tool(cmd, args, where, fail, text) -> None:
@@ -3509,8 +3952,19 @@ def check_claude(seg, args, prefix, senv, wd, where, fail, allowed, last_cd, tex
         fail("R7", where, "claude runs under a step working-directory")
     if last_cd is None:
         fail("R7", where, "claude runs without a prior cd out of the workspace")
+    elif last_cd.startswith("<"):
+        fail("R7", where, f"claude runs after {last_cd[1:-1]} (inside a compound command or after && / ||, so it may "
+             "not run): the working directory is unknown")
     elif not re.fullmatch(r"/tmp(?:/[\w.-]+)*", last_cd) or ".." in last_cd:
         fail("R7", where, f"claude runs after cd {last_cd} (must be a literal /tmp path)")
+    elif args[:1] == ["-p"] and last_cd != CLAUDE_CWD:
+        # The model calls run in the reviewer's own working directory, the
+        # one the canary probes (its symlinks live there) and that holds
+        # only pr.diff: not /tmp/cog-review (prompt.md, raw.json, the
+        # request files) or /tmp, whose CLAUDE.md or .claude/ Claude Code
+        # would load as the working directory's parent or itself.
+        fail("R7", where, f"claude -p runs after cd {last_cd}, not the pinned working directory {CLAUDE_CWD} "
+             f"(an unconditional top-level cd in its step)")
     if len(args) < 2 or args[0] != "-p":
         fail("R7", where, f"claude must start `-p`: {text}")
         return
@@ -5020,6 +5474,86 @@ MUTATIONS = [
      "R11|PR_NUMBER must be exactly"),
     ("r11 REPO_FULL: another repository", "\n      REPO_FULL: ${{ github.repository }}\n", "\n      REPO_FULL: octo/other\n",
      "R11|REPO_FULL must be exactly"),
+    # Round 12. Where a command's stdout ends up is computed from its frames
+    # and its redirections in order (stdout_dest): a $(...), a pipe, a group
+    # or an earlier file redirection does not keep a later >&2 off the log.
+    ("r12 log: PR title and body to stderr inside the prompt group",
+     "            printf 'Title: %s\\n\\nDescription:\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\"\n",
+     "            printf 'Title: %s\\n\\nDescription:\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" >&2\n",
+     "R5|printf writes PR_BODY to the step log"),
+    ("r12 log: jq of the PR body to stderr inside $(...)", "          NONCE=$(openssl rand -hex 12)\n",
+     "          NONCE=$(jq -r '.body // \"\"' /tmp/cog-review/reviewed-pr.json >&2)\n", "R5|jq writes to the step log"),
+    ("r12 log: jq to stderr inside { } > /dev/null",
+     *_ins("{ jq -r '.body // \"\"' /tmp/cog-review/reviewed-pr.json >&2; } > /dev/null"), "R5|jq writes to the step log"),
+    ("r12 log: the canary reply > /dev/null >&2", "          LEAKED=0\n",
+     "          printf '%s\\n' \"$CANARY\" > /dev/null >&2\n          LEAKED=0\n", "R5|printf writes CANARY to the step log"),
+    ("r12 log: raw.json > /dev/null >&2", *_in_publish("cat /tmp/cog-review/raw.json > /dev/null >&2"),
+     "R5|cat writes to the step log"),
+    ("r12 log: the PR body >&2 on the left of a pipe",
+     "          PR_BODY=$(jq -r '.body // \"\"' /tmp/cog-review/reviewed-pr.json)\n",
+     "          PR_BODY=$(jq -r '.body // \"\"' /tmp/cog-review/reviewed-pr.json)\n"
+     "          printf '%s' \"$PR_BODY\" >&2 | wc -l > /dev/null\n", "R5|printf writes PR_BODY to the step log"),
+    ("r12 log: >&2 in $(...) under the command's own 2> /dev/null",
+     *_in_publish("x=$(jq -r '.result // empty' /tmp/cog-review/raw.json >&2) 2> /dev/null"), "R5|jq writes to the step log"),
+    ("r12 log: >&2 in backticks", *_in_publish("x=`jq -r '.result // empty' /tmp/cog-review/raw.json >&2`"),
+     "R5|jq writes to the step log"),
+    ("r12 log: >&2 in a subshell sent to /dev/null",
+     *_in_publish("( jq -r '.result // empty' /tmp/cog-review/raw.json >&2 ) > /dev/null"), "R5|jq writes to the step log"),
+    ("r12 log: an if block sent to stderr",
+     *_in_publish("if true; then jq -r '.result // empty' /tmp/cog-review/raw.json; fi >&2"), "R5|jq writes to the step log"),
+    ("r12 log: a group's 3>&1 reached by >&3",
+     *_in_publish("{ jq -r '.result // empty' /tmp/cog-review/raw.json >&3; } 3>&1 > /dev/null"), "R5|jq writes to the step log"),
+    ("r12 log: stdout reopened as /dev/stderr in $(...)",
+     *_in_publish("x=$(jq -r '.result // empty' /tmp/cog-review/raw.json > /dev/stderr)"), "R5|jq writes to the step log"),
+    ("r12 log: a compound command never closed", *_in_publish("{ jq -r '.result // empty' /tmp/cog-review/raw.json >&2"),
+     "R5|is never closed"),
+    # Round 12. The review runs only on the canary's ok (REVIEW_IF, R7).
+    ("r12 review step runs without the canary's ok",
+     " && steps.cred.outputs.skip != 'true' && steps.canary.outputs.sandbox == 'ok'\n",
+     " && steps.cred.outputs.skip != 'true'\n", "R7|a model call outside the canary runs after the canary step"),
+    ("r12 review step runs unless the canary failed",
+     " && steps.cred.outputs.skip != 'true' && steps.canary.outputs.sandbox == 'ok'\n",
+     " && steps.cred.outputs.skip != 'true' && steps.canary.outputs.sandbox != 'fail'\n",
+     "R7|a model call outside the canary runs after the canary step"),
+    # Round 12. The model calls run in /tmp/cog-review/ctx (CLAUDE_CWD, R7).
+    ("r12 reviewer runs in /tmp/cog-review", _REVIEW_LOOP, _REVIEW_LOOP.replace("cog-review/ctx", "cog-review"),
+     "R7|not the pinned working directory"),
+    ("r12 reviewer runs in /tmp", _REVIEW_LOOP, _REVIEW_LOOP.replace("/tmp/cog-review/ctx", "/tmp"),
+     "R7|not the pinned working directory"),
+    ("r12 canary runs in /tmp", _CANARY_AT, _CANARY_AT.replace("/tmp/cog-review/ctx", "/tmp"),
+     "R7|not the pinned working directory"),
+    ("r12 reviewer's cd only after ||", _REVIEW_LOOP,
+     _REVIEW_LOOP.replace("cd /tmp/cog-review/ctx", "cd /tmp\n          true || cd /tmp/cog-review/ctx"), "R7|may not run"),
+    ("r12 reviewer's cd inside an if", _REVIEW_LOOP,
+     _REVIEW_LOOP.replace("cd /tmp/cog-review/ctx", "cd /tmp\n          if false; then cd /tmp/cog-review/ctx; fi"),
+     "R7|may not run"),
+    ("r12 reviewer's cd only in $(...)", _REVIEW_LOOP,
+     _REVIEW_LOOP.replace("cd /tmp/cog-review/ctx", "cd /tmp\n          x=$(cd /tmp/cog-review/ctx)"),
+     "R7|not the pinned working directory"),
+    # Round 12. Every step env value is pinned (STEP_ENV_EXACT, R10), and a
+    # step that reads one carries it.
+    ("r12 gate's EVENT_ACTION a constant", "        id: gate\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"
+     "          EVENT_ACTION: ${{ github.event.action }}\n",
+     "        id: gate\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n          EVENT_ACTION: opened\n",
+     "R10|EVENT_ACTION must be exactly"),
+    ("r12 gate's BASE_CHANGED always true",
+     "          BASE_CHANGED: ${{ github.event.changes.base && 'true' || 'false' }}\n",
+     "          BASE_CHANGED: ${{ 'true' }}\n", "R10|BASE_CHANGED must be exactly"),
+    ("r12 gate's EVENT_ACTION dropped", "        id: gate\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"
+     "          EVENT_ACTION: ${{ github.event.action }}\n",
+     "        id: gate\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
+     "R10|reads $EVENT_ACTION without EVENT_ACTION in its own env"),
+    ("r12 canary model from another variable", "          COG_CANARY_MODEL: ${{ vars.COG_CANARY_MODEL || 'claude-haiku-5-5' }}\n",
+     "          COG_CANARY_MODEL: ${{ vars.OTHER_MODEL }}\n", "R10|COG_CANARY_MODEL must be exactly"),
+    # Round 12. MARKER and MARKER_JSON are pinned (PINNED_ASSIGN, R10).
+    ("r12 MARKER changed", "          MARKER='<!-- cog-review:v1'\n", "          MARKER='<!-- cog-review:v2'\n",
+     "R10|assigns MARKER, which the rules trust by name"),
+    ("r12 MARKER_JSON built from RESULT",
+     "          MARKER_JSON=$(printf '%s' \"$REVIEW\" | jq -c --arg v",
+     "          MARKER_JSON=$(printf '%s' \"$RESULT\" | jq -c --arg v", "R10|assigns MARKER_JSON, which the rules trust"),
+    ("r12 WHY from the reviewer's result, echoed to stderr", _SLEEP,
+     '            WHY="subtype=$RES"; echo "attempt $attempt: $WHY" >&2\n' + _SLEEP,
+     "R10|assigns WHY, which the rules trust by name"),
 ]
 
 
@@ -5260,11 +5794,6 @@ LOG_SAMPLE_BAD = {
     "find": 'find "$PR_DIR" -type l -print -quit',
     "git": 'git -C "$PR_DIR" diff --text --no-textconv --no-ext-diff --no-renames --end-of-options "$BASE_SHA" "$MERGE_SHA"',
 }
-# Variables the log rule must refuse, besides every name the real job
-# assigns outside LOG_OK (gathered from the workflow at test time).
-LOG_NEVER = {"PR_TITLE", "PR_BODY", "RES", "RESULT", "REVIEW", "VERDICT", "SUMMARY", "CANARY", "BODY", "FINDINGS_MD",
-             "NOTES_MD", "MARKER_JSON", "REVIEWED_META", "LIVE_META", "SENTINEL", "DENY", "GH_TOKEN",
-             "CLAUDE_CODE_OAUTH_TOKEN"}
 
 
 def _gen_line(where, line: str) -> tuple[str, str]:
@@ -5314,9 +5843,25 @@ def generated_cases(original: str) -> dict:
     for m in sorted(PINNED_ASSIGN):
         add("PINNED_ASSIGN", "deny", m, f"{m} assigned outside its pin", *_gen_line("publish", f"{m}=forged"),
             f"R10|assigns {m}, which the rules trust by name", True)
+        # The value the meta-test widens the pin with (WIDEN_VALUE): the
+        # model's reply.
+        add("PINNED_ASSIGN", "deny", m, f"{m} given the model's reply", *_gen_line("publish", WIDEN_VALUE.format(n=m)),
+            f"R10|assigns {m}, which the rules trust by name", True)
     for m, line in (("TITLE", 'TITLE="$PR_TITLE"'), ("HOLD", 'HOLD+=("$SUMMARY")')):
         add("PINNED_ASSIGN_FORM", "deny", m, f"{m} assigned outside its form", *_gen_line("publish", line),
             f"R10|assigns {m}, which the rules trust by name", True)
+    for m in sorted(PINNED_ASSIGN_FORM):
+        for probe in FORM_PROBES:
+            add("PINNED_ASSIGN_FORM", "deny", m, f"{m} assigned as {probe.format(n=m)}",
+                *_gen_line("publish", probe.format(n=m)), f"R10|assigns {m}, which the rules trust by name", True)
+    for m in sorted(STEP_ENV_EXACT):
+        v = STEP_ENV_EXACT[m]
+        old = f"\n          {m}: {v}\n"
+        old = old if old in original else f"\n<missing {m}>\n"
+        new = old.replace(f": {v}\n", f": {v[:-2] + 'x }}' if v.endswith('}}') else v + 'x'}\n", 1)
+        add("STEP_ENV_EXACT", "deny", m, f"{m} given another value", old, new, f"R10|{m} must be exactly", True)
+    for m in sorted(CANARY_COUNTS):
+        add("CANARY_COUNTS", "allow", m, f"{m} in LOG_OK as a canary count", original, original, "R5", False)
     for m in sorted(PINNED_ASSIGN_FORM):
         if m not in ("TITLE", "HOLD"):
             add("PINNED_ASSIGN_FORM", "deny", m, f"{m} has no generated case", "<none>", "<none>", "R10", True)
@@ -5426,6 +5971,58 @@ def _meta_one(job) -> tuple[str, str, str | None]:
         _DERIVED.get(set_name, lambda: None)()
 
 
+def widen_jobs(original: str, gen: dict) -> list:
+    """The meta-test's widenings (round 12): each must fail the self-test,
+    by a finding on the unmodified workflow or by a generated case that no
+    longer holds. Every PINNED_ASSIGN pin gains WIDEN_VALUE (the model's
+    reply) and every PINNED_ASSIGN_FORM form the FORM_PROBES; LOG_OK gains
+    each LOG_NEVER name, which the structural check must refuse by itself
+    (log_ok_findings: a source not shown clean, not only the LOG_NEVER
+    overlap); CANARY_COUNTS gains CANARY (the model's reply) and SENTINEL."""
+    cases = lambda name, m: gen.get(name, ("", {}))[1].get(m, [])
+    jobs = [(original, "PINNED_ASSIGN", m, WIDEN_VALUE.format(n=m), cases("PINNED_ASSIGN", m), False)
+            for m in sorted(PINNED_ASSIGN)]
+    jobs += [(original, "PINNED_ASSIGN_FORM", m, None, cases("PINNED_ASSIGN_FORM", m), False)
+             for m in sorted(PINNED_ASSIGN_FORM)]
+    jobs += [(original, "LOG_OK", m, None, [], True) for m in sorted(LOG_NEVER)]
+    jobs += [(original, "CANARY_COUNTS", m, None, [], False) for m in ("CANARY", "SENTINEL")]
+    return jobs
+
+
+def _widen_one(job) -> tuple[str, str, str | None]:
+    """Widen one rule set by one model-text value (in this process), and
+    say whether the self-test would then fail: None if it would, else why
+    not. With `structural`, only a finding other than the LOG_NEVER overlap
+    counts, so the overlap check alone cannot carry it."""
+    original, set_name, member, value, cases, structural = job
+    s = globals()[set_name]
+    if set_name == "PINNED_ASSIGN":
+        s[member] = s[member] | {value}
+        undo = lambda: s.__setitem__(member, s[member] - {value})
+    elif set_name == "PINNED_ASSIGN_FORM":
+        saved = s[member]
+        s[member] = re.compile("(?:%s)|%s" % (saved.pattern, "|".join(re.escape(p.format(n=member))
+                                                                         for p in FORM_PROBES)))
+        undo = lambda: s.__setitem__(member, saved)
+    else:
+        s.add(member)
+        undo = lambda: s.discard(member)
+    label = f"{member} + {value}" if value else member
+    try:
+        found = text_findings("pr-review.yml", original)[0]
+        if structural:
+            found = [f for f in found if "is in LOG_OK and LOG_NEVER" not in f]
+        if found:
+            return set_name, label, None
+        if any(not _case_ok(original, c) for c in cases):
+            return set_name, label, None
+        return set_name, label, "no finding and no case fails"
+    except Exception:  # the checker itself breaks: --self-test fails
+        return set_name, label, None
+    finally:
+        undo()
+
+
 def _pool_map(fn, jobs: list) -> list:
     try:
         import multiprocessing
@@ -5440,9 +6037,10 @@ def _case_result(job) -> bool:
     return _case_ok(*job)
 
 
-def set_failures(original: str, say, meta: bool = True) -> tuple[int, int, int]:
-    """Run every generated case, then (meta) the member-drop meta-test.
-    Returns (failures, cases run, members dropped)."""
+def set_failures(original: str, say, meta: bool = True) -> tuple[int, int, int, int]:
+    """Run every generated case, then (meta) the member-drop meta-test and
+    the widening meta-test. Returns (failures, cases run, members dropped,
+    sets widened)."""
     failures = 0
     gen = generated_cases(original)
     flat = [(name, c) for name, (_, members) in gen.items() for cs in members.values() for c in cs]
@@ -5460,7 +6058,15 @@ def set_failures(original: str, say, meta: bool = True) -> tuple[int, int, int]:
             say(False, f"meta-test: dropping {m!r} from {n} leaves the self-test green ({why})")
         failures += len(bad)
         say(not bad, f"meta-test: dropping any one of {dropped} member(s) of {len(gen)} rule sets fails the self-test")
-    return failures, len(flat), dropped
+        wjobs = widen_jobs(original, gen)
+        widened = len(wjobs)
+        wbad = [(n, m, why) for n, m, why in _pool_map(_widen_one, wjobs) if why]
+        for n, m, why in wbad:
+            say(False, f"meta-test: widening {n} with {m!r} leaves the self-test green ({why})")
+        failures += len(wbad)
+        say(not wbad, f"meta-test: widening any of {widened} pin(s) and allowlist(s) with model text fails the self-test")
+        return failures, len(flat), dropped, widened
+    return failures, len(flat), dropped, 0
 
 
 def _v11_job(text: str):
@@ -5591,8 +6197,32 @@ def self_test() -> int:
         LOG_OK.discard("SUMMARY")
     failures += not hit
     print(("ok   caught: " if hit else "FAIL self-test: not caught: ") + "a LOG_OK name with no pinned source (SUMMARY)")
+    # Round 12. A pin widened with model text, together with the line it
+    # admits, is a finding by itself: WHY's pins must be shown clean.
+    widened, line = 'WHY="subtype=$RES"', '            WHY="subtype=$RES"; echo "attempt $attempt: $WHY" >&2\n'
+    PINNED_ASSIGN["WHY"].add(widened)
+    try:
+        hit = _hits(text_findings("pr-review.yml", original.replace(_SLEEP, line + _SLEEP, 1))[0],
+                    "R5|WHY's pinned value")
+    finally:
+        PINNED_ASSIGN["WHY"].discard(widened)
+    failures += not hit
+    print(("ok   caught: " if hit else "FAIL self-test: not caught: ")
+          + f"WHY's pin widened with {widened!r} and used in the review loop")
+    # LOG_OK gains RES or CANARY: refused by the overlap with LOG_NEVER and,
+    # on its own, by the source check.
+    for name in ("RES", "CANARY"):
+        LOG_OK.add(name)
+        try:
+            got = text_findings("pr-review.yml", original)[0]
+        finally:
+            LOG_OK.discard(name)
+        hit = _hits(got, f"R5|{name} is in LOG_OK and LOG_NEVER") and _hits(got, f"R5|{name} has no pinned source")
+        failures += not hit
+        print(("ok   caught: " if hit else "FAIL self-test: not caught: ")
+              + f"{name} added to LOG_OK (LOG_NEVER overlap and no checked source)")
     say = lambda ok, line: print(("ok   " if ok else "FAIL ") + line)
-    set_fail, n_cases, n_dropped = set_failures(original, say)
+    set_fail, n_cases, n_dropped, n_widened = set_failures(original, say)
     failures += set_fail
     failures += behavior_failures(original, lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
     failures += push_failures(lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
@@ -5607,7 +6237,8 @@ def self_test() -> int:
           f"flagged, {len(BEHAVIOR_MUTATIONS)} behavior mutation(s) caught, {len(PUSH_MUTATIONS)} push-workflow "
           f"mutation(s) caught and {len(PUSH_NEGATIVE)} not flagged, {len(EVENT_PROBES)} workflow_run/issue_comment "
           f"probe(s) caught; {n_cases} generated rule-set case(s) met and the meta-test dropped each of {n_dropped} "
-          f"rule-set member(s) in turn and failed every time; PR script not executed.")
+          f"rule-set member(s) in turn and widened {n_widened} pin(s) and allowlist(s) with model text, and failed "
+          f"every time; PR script not executed.")
     return 0
 
 
