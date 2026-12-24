@@ -36,7 +36,61 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == helperArg {
 		os.Exit(helper(os.Args[2], os.Args[3:]))
 	}
-	os.Exit(m.Run())
+	// The suite sets only fake credential values. os.Unsetenv would leave
+	// a real login token in /proc/self/environ, where the fake reviewers
+	// this suite starts could read it, so a binary started with the
+	// variable set runs itself again without it (dropLoginToken); the go
+	// command that started it still holds it.
+	dropLoginToken()
+	// The CLI's fixed-path files (checkCLIFixedFiles) live under a home
+	// this host may give another user; the suite checks a path no one has,
+	// and TestCLIFixedFilesAreChecked the check itself.
+	cliFixedHome = "/nonexistent-cog-review-shadow-fixed-home"
+	cliManagedDirs = []string{"/nonexistent-cog-review-shadow-managed"}
+	cliSystemFiles = []string{"/nonexistent-cog-review-shadow-gitconfig"}
+	// Workdirs the suite makes with t.TempDir sit below the system temp
+	// directory, which is sticky and writable by all; checkPrivateAncestors
+	// refuses that outside tests (TestOAuthAncestorsAreChecked checks
+	// it does).
+	if tmp, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
+		stickyAncestorsAllowed = []string{tmp}
+	}
+	// A config given the login token resolves a bare "claude" in PATH and
+	// checks who can write it; put a harmless fake first in PATH so those
+	// configs load without any real CLI installed.
+	bin, err := fakeClaudeDir()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake claude:", err)
+		os.Exit(2)
+	}
+	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code := m.Run()
+	os.RemoveAll(bin)
+	os.Exit(code)
+}
+
+// drainStdin reads the prompt with shell builtins only: a fake reviewer
+// must not depend on a host program (cat, touch) being in the checked PATH
+// the child gets, which on some hosts (a CI runner, say) can leave out
+// every system directory.
+const drainStdin = "while IFS= read -r _; do :; done\n"
+
+// fakeClaudeScript is a stand-in Claude Code CLI: it reads the prompt and
+// prints an approving verdict, whatever it is asked.
+const fakeClaudeScript = "#!/bin/sh\n" + drainStdin + "printf '%s' '{\"verdict\":\"approve\",\"summary\":\"fake claude\",\"findings\":[],\"escalate\":false}'\n"
+
+// fakeClaudeDir makes a fresh 0700 directory holding an executable fake
+// "claude" (fakeClaudeScript) and returns it.
+func fakeClaudeDir() (string, error) {
+	dir, err := os.MkdirTemp("", "cog-review-shadow-test-bin-")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(fakeClaudeScript), 0o700); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
 }
 
 func helper(mode string, args []string) int {
