@@ -230,20 +230,35 @@ to be added here on purpose. The rules:
       whose deployment branch policy (a repo setting) allows only the
       default branch. The review job declares environment: cog-review, and
       its `if:` is exactly event_name == 'pull_request_target' && not a
-      draft && a same-repo head (no ||): on pull_request_target GitHub runs
-      the PR BASE branch's copy of the workflow on that branch's ref, so
-      the environment hands the token only to the default branch's own
-      copy, and a fork PR, which would get secrets on that event, never
-      runs the job. on.pull_request_target is exactly the review's
-      activity types; the concurrency group starts with the event name
-      (the pull_request run of the same workflow must not cancel the
-      review); the PR is checked out once, from
+      draft && a same-repo head (no ||). On pull_request_target GitHub
+      always runs the DEFAULT branch's copy of the workflow, with
+      GITHUB_REF the default branch, whatever the PR's base (GitHub's
+      behaviour since 2025-12-08), and checks the environment's policy against that ref:
+      the token reaches only that copy, and a fork PR, which would get
+      secrets on that event, never runs the job. A stacked PR (another
+      base) runs that same copy, and the environment DOES release the
+      token to it, so the default-branch guard step is the only barrier:
+      every step that names the token or reads a secret other than
+      GITHUB_TOKEN, every step after the first such step and every step
+      after the guard must come after the guard and require
+      steps.base.outputs.into_default == 'true' as an && conjunct (no ||),
+      and no job or workflow env may carry the token. on.pull_request_target
+      is exactly the review's activity types; the concurrency group starts
+      with the event name (the pull_request run of the same workflow must
+      not cancel the review); the PR is checked out once, from
       refs/pull/${{ github.event.pull_request.number }}/merge (the default
-      checkout there is the base branch). In ANY workflow, no other job
-      names CLAUDE_CODE_OAUTH_TOKEN or all secrets (secrets[...],
-      toJSON(secrets)) or declares the cog-review environment or one by
-      expression. A tripwire like R15: what holds the token to the default
-      branch is the environment's branch policy, outside this file.
+      checkout there is the default branch); the mechanical job's `if:` is
+      exactly event_name == 'pull_request' && not a draft (no ||). In ANY
+      workflow: no job but the review job declares the cog-review
+      environment or one by expression; no expression reads a secret other
+      than secrets.GITHUB_TOKEN (the review job may also read
+      CLAUDE_CODE_OAUTH_TOKEN) or reads the secrets context whole or by a
+      computed name (toJSON(secrets), join(secrets.*, ...),
+      secrets[<expression>], a bare `secrets`); no job passes
+      `secrets: inherit`; and no call to a reusable workflow outside this
+      repository passes any secrets. A tripwire like R15: what holds the
+      token to the default branch is the environment's branch policy,
+      outside this file, together with the guard step.
 
 The allowlist is a static check of the workflow text, so it is a TRIPWIRE,
 not a proof. Its shell parser is deliberately small; what it cannot parse it
@@ -414,13 +429,19 @@ CHECK_NAME = "cog-review"
 # environment cog-review, whose deployment branch policy (a repo setting,
 # outside this file) allows only the default branch. The review job alone
 # declares that environment, as a plain string, and runs only on
-# pull_request_target: GitHub then runs the PR BASE branch's copy of the
-# workflow with GITHUB_REF set to that branch, so the token reaches only the
-# default branch's own copy. The PR is checked out (as data) from GitHub's
-# merge ref, named explicitly, since on pull_request_target the default
-# checkout is the base branch. The two events get separate concurrency
-# lanes (the pull_request run of the same workflow would otherwise cancel
-# the review). Nothing but the review job names the token or the environment.
+# pull_request_target: GitHub always runs the DEFAULT branch's copy of the
+# workflow for that event, with GITHUB_REF set to the default branch,
+# whatever the PR's base, so the token reaches only the default branch's
+# own copy. That copy also runs for a stacked PR (base: another branch)
+# and gets the token there too: the default-branch guard step (id: base)
+# is the only barrier, so every step that can see the token or comes after
+# the guard requires its into_default output. The PR is checked out (as
+# data) from GitHub's merge ref, named explicitly, since on
+# pull_request_target the default checkout is the default branch. The two
+# events get separate concurrency lanes (the pull_request run of the same
+# workflow would otherwise cancel the review). Nothing but the review job
+# names the token or the environment, and no workflow reads any secret but
+# GITHUB_TOKEN, or the secrets context whole, or hands secrets on.
 REVIEW_ENV = "cog-review"
 TOKEN_SECRET = "CLAUDE_CODE_OAUTH_TOKEN"
 REVIEW_EVENT = "pull_request_target"
@@ -432,7 +453,15 @@ REVIEW_JOB_IF = [
 ]
 PR_REF = "refs/pull/${{ github.event.pull_request.number }}/merge"
 CONCURRENCY_PREFIX = "pr-review-${{ github.event_name }}-${{ github.event.pull_request.number }}-"
-TOKEN_MENTION = re.compile(r"\b" + TOKEN_SECRET + r"\b|\bsecrets\s*\[|toJSON\(\s*secrets\s*\)", re.I)
+MECH_JOB = "mechanical"
+MECH_JOB_IF = ["github.event_name == 'pull_request'", "github.event.pull_request.draft == false"]
+# Secrets an expression may name (R18): the job token everywhere, and the
+# Claude token in the review job only. Anything else, and the secrets
+# context read whole or by a computed name, is a finding.
+JOB_TOKEN_SECRET = "GITHUB_TOKEN"
+SECRETS_WORD = re.compile(r"(?<![\w.$-])secrets\b", re.I)
+SECRET_BY_NAME = re.compile(
+    r"secrets(?:\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)|\s*\[\s*'([A-Za-z_][A-Za-z0-9_]*)'\s*\])(?![\w.\[(*-])", re.I)
 # Event fields that may reach a job or step env: short, fixed-format values
 # only. Free text (the title, the body, a branch name, changes.*.from) is read
 # inside the step from the event file instead: Linux caps one env string at
@@ -1230,6 +1259,35 @@ def mentions_secret(obj) -> bool:
     return False
 
 
+def secret_refs(expr: str) -> list[str | None]:
+    """Each reference to the secrets context in one expression: the secret's
+    name (upper-cased, as GitHub matches names) when it is read by a plain
+    name, secrets.NAME or secrets['NAME'], else None (the context whole or
+    by a computed name: toJSON(secrets), join(secrets.*, ','),
+    secrets[env.N], a bare `secrets`)."""
+    out: list[str | None] = []
+    for m in SECRETS_WORD.finditer(expr):
+        named = SECRET_BY_NAME.match(expr, m.start())
+        out.append((named.group(1) or named.group(2)).upper() if named else None)
+    return out
+
+
+def expr_texts(obj):
+    """(key, expression) for every ${{ }} expression in a YAML value, and
+    every `if:` (an expression with or without ${{ }})."""
+    for key, v in _strings(obj):
+        for e in EXPR.findall(v) + ([v] if key == "if" else []):
+            yield key, e
+
+
+def sees_token(obj) -> bool:
+    """Names the Claude token anywhere (an env key, a run body, an
+    expression), or reads any secret but the job token."""
+    if TOKEN_SECRET.lower() in json.dumps(obj, default=str).lower():
+        return True
+    return any(n != JOB_TOKEN_SECRET for _, e in expr_texts(obj) for n in secret_refs(e))
+
+
 def privileged(doc: dict, job: dict) -> bool:
     perms = job["permissions"] if "permissions" in job else doc.get("permissions")
     # No permissions key at either level: the token gets the repository's
@@ -1320,7 +1378,7 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
         conj, has_or = if_conjuncts(job.get("if"))
         if has_or or sorted(conj) != sorted(REVIEW_JOB_IF):
             fail("R18", "job if", f"must be exactly {' && '.join(REVIEW_JOB_IF)} (no ||, no ${{{{ }}}}): "
-                 "the job runs only from the base branch's copy, never for a fork or a draft")
+                 "the job runs only on pull_request_target (the default branch's copy), never for a fork or a draft")
     for k, v in JOB_PINNED.items():
         got = job.get(k)
         if type(got) is not type(v) or got != v:
@@ -1367,7 +1425,7 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
         refs = [str((steps[i].get("with") or {}).get("ref", "")).strip() for i, _ in prs]
         if refs != [PR_REF]:
             fail("R18", "checkouts", f"need exactly one PR checkout, of ref {PR_REF} (got {refs}): on "
-                 f"{REVIEW_EVENT} the default checkout is the base branch")
+                 f"{REVIEW_EVENT} the default checkout is the default branch")
 
     trusted_env = str(env.get("TRUSTED_DIR", ""))
     pr_env = str(env.get("PR_DIR", ""))
@@ -1412,6 +1470,33 @@ def check_job(wf: str, job_name: str, job: dict, doc: dict) -> list[str]:
                          f"if: must require {BASE_CONJUNCT} (as an && conjunct, no ||)")
             if i != base_idx and "into_default" in str(s.get("run", "")):
                 fail("R11", f"step {i}", "only the guard step may write into_default")
+
+    # R18: on pull_request_target a stacked PR (base: another branch) runs
+    # the default branch's copy of this job, and the cog-review environment
+    # releases the Claude token to it. The default-branch guard is then the
+    # only barrier. So every step that can see the token (names it, reads a
+    # secret other than the job token), every step after the first such
+    # step (it may have passed the token on, through GITHUB_ENV say) and
+    # every step after the guard must come after the guard and require its
+    # into_default output, as an && conjunct with no ||. No env above the
+    # steps may carry the token: it would reach the guard and the gate.
+    if is_review:
+        for scope, mapping in (("workflow env", doc.get("env") or {}), ("job env", env)):
+            if sees_token(mapping):
+                fail("R18", scope, f"carries {TOKEN_SECRET} or another secret to every step, the "
+                     "default-branch guard included: only a step after the guard may take it")
+        tok = [i for i, s in enumerate(steps) if sees_token(s)]
+        first_tok = tok[0] if tok else len(steps)
+        for i, s in enumerate(steps):
+            after_guard = base_idx is not None and i > base_idx
+            if not (after_guard or i >= first_tok):
+                continue
+            conj, has_or = if_conjuncts(s.get("if"))
+            if not after_guard or BASE_CONJUNCT not in conj or has_or:
+                fail("R18", f"step {i} ({s.get('name', '<unnamed>')})",
+                     f"{'sees the Claude token or a secret, or follows a step that does' if i >= first_tok else 'follows the default-branch guard'}"
+                     f", so it must come after the guard and its if: must require {BASE_CONJUNCT} (an && conjunct, "
+                     "no ||): a stacked PR's run is the default branch's copy and holds the token")
 
     # R12: the stale-edit gate step, pinned; the in-progress check, pinned,
     # after the default-branch guard and before any checkout or reviewer.
@@ -2264,38 +2349,65 @@ def env_lock_findings(wf: str, doc: dict) -> list[str]:
     """R18 across every workflow (a push workflow on any branch can read the
     secrets the repository and organization grant it, but not an
     environment's whose policy refuses its ref): no job but the review job
-    names the Claude token, reads the secrets wholesale or declares the
-    cog-review environment (or an environment by expression). In the review
-    workflow: the review event and its activity types, and per-event
-    concurrency lanes. A tripwire for accidents, like R15: the deployment
-    branch policy, a repo setting, is what holds the token to the default
-    branch."""
+    declares the cog-review environment (or an environment by expression);
+    no expression reads a secret but GITHUB_TOKEN (the review job may also
+    read the Claude token), or the secrets context whole or by a computed
+    name; no job passes `secrets: inherit`; no call to a reusable workflow
+    outside this repository passes secrets. In the review workflow: the
+    review event and its activity types, per-event concurrency lanes and
+    the mechanical job's `if:`. A tripwire for accidents, like R15: the
+    deployment branch policy, a repo setting, is what holds the token to
+    the default branch."""
     out = []
     if not isinstance(doc, dict):
         return out
-    if any(TOKEN_MENTION.search(e) for _, v in _strings(doc.get("env") or {}) for e in EXPR.findall(v)):
-        out.append(f"R18 {wf} :: workflow env names {TOKEN_SECRET} or all secrets: only {REVIEW_JOB[1]} may")
+
+    def secret_reads(where: str, obj, allowed: set[str]) -> None:
+        for key, e in expr_texts(obj):
+            for n in secret_refs(e):
+                if n is None:
+                    out.append(f"R18 {wf} :: {where}: {key} reads the secrets context whole or by a computed "
+                               f"name ({e.strip()[:80]!r}): name each secret; only "
+                               f"{REVIEW_JOB[0]}:{REVIEW_JOB[1]} holds the Claude token")
+                    return
+                if n not in allowed:
+                    out.append(f"R18 {wf} :: {where}: {key} reads secrets.{n}: "
+                               + (f"only {REVIEW_JOB[0]}:{REVIEW_JOB[1]} holds the Claude token" if n == TOKEN_SECRET
+                                  else f"no workflow reads a secret but {JOB_TOKEN_SECRET} (and the review job "
+                                  f"{TOKEN_SECRET})"))
+                    return
+
+    secret_reads("workflow keys", {k: v for k, v in doc.items() if k != "jobs"}, {JOB_TOKEN_SECRET})
     jobs = doc.get("jobs") or {}
     for job_name, job in jobs.items():
-        if not isinstance(job, dict) or (wf, job_name) == REVIEW_JOB:
+        if not isinstance(job, dict):
+            continue
+        is_review = (wf, job_name) == REVIEW_JOB
+        secret_reads(f"job '{job_name}'", job,
+                     {JOB_TOKEN_SECRET, TOKEN_SECRET} if is_review else {JOB_TOKEN_SECRET})
+        if str(job.get("secrets", "")).strip().lower() == "inherit":
+            out.append(f"R18 {wf} :: job '{job_name}': secrets: inherit hands every secret this workflow can "
+                       "read to the called workflow; pass none, or name each one")
+        if not is_review and any(re.search(rf"\b{TOKEN_SECRET}\b", e, re.I) for _, e in expr_texts(job)):
+            out.append(f"R18 {wf} :: job '{job_name}': names {TOKEN_SECRET} in an expression: only "
+                       f"{REVIEW_JOB[0]}:{REVIEW_JOB[1]} holds the Claude token")
+        uses = job.get("uses")
+        if isinstance(uses, str) and not uses.strip().startswith("./") and "secrets" in job:
+            out.append(f"R18 {wf} :: job '{job_name}': passes secrets to {uses!r}, a reusable workflow outside "
+                       "this repository whose code this repository does not review")
+        if is_review:
             continue
         envv = job.get("environment")
         name = envv.get("name") if isinstance(envv, dict) else envv
         if envv is not None and (REVIEW_ENV in str(name).lower() or "${{" in str(name)):
             out.append(f"R18 {wf} :: job '{job_name}': environment {name!r}: only "
                        f"{REVIEW_JOB[0]}:{REVIEW_JOB[1]} may use the {REVIEW_ENV} environment")
-        for key, v in _strings(job):
-            texts = EXPR.findall(v) + ([v] if key == "if" else [])
-            if any(TOKEN_MENTION.search(e) for e in texts):
-                out.append(f"R18 {wf} :: job '{job_name}': names {TOKEN_SECRET} or all secrets ({key}): only "
-                           f"{REVIEW_JOB[0]}:{REVIEW_JOB[1]} holds the Claude token")
-                break
     if wf == REVIEW_JOB[0]:
         on = doc.get("on", doc.get(True))
         tgt = on.get(REVIEW_EVENT) if isinstance(on, dict) else None
         if not isinstance(tgt, dict) or tgt.get("types") != REVIEW_TYPES or set(tgt) != {"types"}:
             out.append(f"R18 {wf} :: on.{REVIEW_EVENT} must be exactly types: {REVIEW_TYPES} (the review job "
-                       "runs only on it, from the base branch's copy)")
+                       "runs only on it, from the default branch's copy)")
         conc = doc.get("concurrency")
         group = str(conc.get("group", "")) if isinstance(conc, dict) else ""
         if not group.startswith(CONCURRENCY_PREFIX):
@@ -2303,6 +2415,11 @@ def env_lock_findings(wf: str, doc: dict) -> list[str]:
                        f"{REVIEW_EVENT} runs must never cancel each other")
         if REVIEW_JOB[1] not in jobs:
             out.append(f"R18 {wf} :: the review job {REVIEW_JOB[1]} is missing")
+        mech = jobs.get(MECH_JOB)
+        conj, has_or = if_conjuncts(mech.get("if") if isinstance(mech, dict) else None)
+        if not isinstance(mech, dict) or has_or or sorted(conj) != sorted(MECH_JOB_IF):
+            out.append(f"R18 {wf} :: job '{MECH_JOB}' if: must be exactly {' && '.join(MECH_JOB_IF)} (no ||): on "
+                       f"{REVIEW_EVENT} its checkout is the default branch, not the PR, and it would run twice")
     return out
 
 
@@ -2596,6 +2713,33 @@ _ENV_LINE = "    environment: " + REVIEW_ENV + "\n"
 _PR_REF = "          ref: " + PR_REF + "\n          path: pr\n"
 _TARGET_ON = "  pull_request_target:\n    types: [opened, synchronize, reopened, ready_for_review, edited]\n"
 _MECH_STEP = "      # Squash-merge uses the PR title"
+
+
+def _unguard(head: str, cond: str) -> tuple[str, str]:
+    """The step whose text before its `if:` ends with `head` loses the
+    default-branch conjunct from that `if:`."""
+    old = head + "        if: " + cond + "\n"
+    return old, old.replace(" && " + BASE_CONJUNCT, "", 1)
+
+
+_GB = "steps.gate.outputs.should_run == 'true' && " + BASE_CONJUNCT
+_GBC = _GB + " && steps.cred.outputs.skip != 'true'"
+# Every step after the default-branch guard, by the text just before its
+# `if:` (R18: each must keep the guard's conjunct).
+GUARDED_STEPS = [
+    ("in-progress check", "      - name: Mark the re-review in progress\n", _GB + " && github.event.action != 'synchronize'"),
+    ("trusted checkout", "      - name: Check out trusted gate scripts (default branch)\n        uses: " + CHECKOUT + " # v4.4.0\n", _GB),
+    ("trusted commit record", "      - name: Record trusted gate commit\n", _GB),
+    ("PR checkout", "      - name: Check out PR (data only)\n        uses: " + CHECKOUT + " # v4.4.0\n", _GB),
+    ("credentials gate (reads the token)", "      - name: Gate on reviewer credentials\n        id: cred\n", _GB),
+    ("PR read-back", "      - name: Read the PR back (title, body, head, base)\n", _GBC),
+    ("diff and prompt", "      - name: Prepare diff and prompt\n", _GBC),
+    ("CLI install", "      - name: Install Claude Code CLI\n", _GBC),
+    ("canary (reads the token)", "      - name: Verify reviewer sandbox (confinement canary)\n        id: canary\n", _GBC),
+    ("review (reads the token)", "      - name: Run review\n", _GBC + " && steps.canary.outputs.sandbox == 'ok'"),
+    ("publish", "", "always() && !cancelled() && " + _GBC + " && steps.canary.outputs.sandbox != 'fail'"),
+]
+_BASE_NAME = "      - name: Refuse PRs not into the default branch\n"
 
 
 def _ins(line: str) -> tuple[str, str]:
@@ -2949,7 +3093,7 @@ MUTATIONS = [
      "    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        copy: [1, 2]\n    # Job ceiling", "R14"),
     ("job gets another environment's secrets", _ENV_LINE, "    environment: production\n", "R14"),
     # Round 7: the Claude token lives only in the cog-review environment,
-    # reached only from the base branch's copy on pull_request_target (R18).
+    # reached only from the default branch's copy on pull_request_target (R18).
     ("review job drops its environment (the token from a repo or org secret)", _ENV_LINE, "", "R18"),
     ("review job's environment by expression", _ENV_LINE, "    environment: ${{ github.base_ref }}\n", "R14"),
     ("review job's environment as a mapping", _ENV_LINE, "    environment:\n      name: " + REVIEW_ENV + "\n", "R14"),
@@ -2967,7 +3111,7 @@ MUTATIONS = [
     ("pull_request_target trigger removed", _TARGET_ON, "", "R18"),
     ("pull_request_target loses the edited re-review", _TARGET_ON,
      _TARGET_ON.replace(", edited]", "]"), "R18"),
-    ("PR checked out on the default ref (the base branch on pull_request_target)", _PR_REF, "          path: pr\n", "R18"),
+    ("PR checked out on the default ref (the default branch on pull_request_target)", _PR_REF, "          path: pr\n", "R18"),
     ("PR checked out by branch name", _PR_REF,
      "          ref: ${{ github.event.pull_request.head.ref }}\n          path: pr\n", "R18"),
     ("pull_request and pull_request_target runs share lanes",
@@ -2976,6 +3120,30 @@ MUTATIONS = [
      "  mechanical:\n" + _MECH_IF + _ENV_LINE, "R18"),
     ("mechanical job reads the Claude token", _MECH_STEP,
      "      - run: echo ok\n        env:\n          T: ${{ secrets." + TOKEN_SECRET + " }}\n" + _MECH_STEP, "R18"),
+    # Round 8: the default-branch guard is the only barrier between a
+    # stacked PR and the token (its run is the default branch's copy, and
+    # the environment releases the token to it), so every later step keeps
+    # the guard's conjunct (R18).
+    *[(f"{label} step runs without the default-branch guard", *_unguard(head, cond), "R18")
+      for label, head, cond in GUARDED_STEPS],
+    ("review step's guard bypassed with ||", *_unguard("      - name: Run review\n", GUARDED_STEPS[9][2])[:1],
+     "      - name: Run review\n        if: " + GUARDED_STEPS[9][2] + " || github.event.action == 'opened'\n", "R18"),
+    ("a step before the guard reads the Claude token", _BASE_NAME,
+     "      - name: early\n        if: steps.gate.outputs.should_run == 'true'\n        env:\n          T: ${{ secrets."
+     + TOKEN_SECRET + " }}\n        run: test -n \"$T\"\n" + _BASE_NAME, "R18"),
+    ("a step before the guard reads another secret", _BASE_NAME,
+     "      - name: early\n        if: steps.gate.outputs.should_run == 'true'\n        env:\n          T: ${{ secrets.OTHER_TOKEN }}\n"
+     "        run: test -n \"$T\"\n" + _BASE_NAME, "R18"),
+    ("job env carries the Claude token to every step", "      TRUSTED_DIR: ${{ github.workspace }}/trusted\n",
+     "      TRUSTED_DIR: ${{ github.workspace }}/trusted\n      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets." + TOKEN_SECRET + " }}\n", "R18"),
+    ("the credentials gate reads the secrets context whole",
+     "          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets." + TOKEN_SECRET + " }}\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
+     "          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets." + TOKEN_SECRET + " }}\n          ALL: ${{ toJSON(secrets) }}\n"
+     "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n", "R18"),
+    # Round 8: the mechanical job's condition is pinned (R18).
+    ("mechanical job runs on every event", _MECH_IF, "    if: github.event.pull_request.draft == false\n", "R18"),
+    ("mechanical job runs on pull_request_target too", _MECH_IF,
+     _MECH_IF.replace("'pull_request' &&", "'pull_request' || github.event_name == 'pull_request_target' &&"), "R18"),
     # Round 4: one producer of the cog-review check (R15).
     ("second job with the id cog-review", "jobs:\n  mechanical:\n",
      "jobs:\n  cog-review:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n  mechanical:\n", "R15"),
@@ -3044,6 +3212,7 @@ LOCK_EXEMPT = {
     "mechanical job diffs a short, shadowable ref", "mechanical job takes the cog-review environment",
     "second job with the id cog-review", "mechanical job named cog-review", "job named by an expression",
     "another job posts a cog-review check", "another job posts cog-review through an action input",
+    "mechanical job runs on every event", "mechanical job runs on pull_request_target too",
 }
 # Mutations of the privileged job that its YAML 1.1 reading, and so the
 # lock, does not see at all: PyYAML parses them to the same nodes. Only the
@@ -3078,6 +3247,79 @@ COERCED = {
     "job timeout written !!int 40 (both readings: 40)",
     "runner written !!str ubuntu-latest",
 }
+
+
+# R18 holds in EVERY workflow, a push workflow on any branch included (it
+# can read every secret the repository and organization grant it). A
+# minimal push workflow shaped like ci.yml: a step with the job token, a
+# reusable workflow outside this repository called WITHOUT secrets (as
+# ci.yml calls the org's fixture-hygiene module) and a local one. It must
+# be clean; each mutation must be an R18 finding.
+PUSH_WORKFLOW = """name: push-probe
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh api user
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  hygiene:
+    uses: other-org/shared/.github/workflows/hygiene.yml@main
+    with:
+      sanitizer: tools/sanitize.py
+  local:
+    uses: ./.github/workflows/ci.yml
+"""
+_PUSH_SECRET = "${{ secrets.GITHUB_TOKEN }}"
+_PUSH_CALL = "      sanitizer: tools/sanitize.py\n"
+_PUSH_LOCAL = "    uses: ./.github/workflows/ci.yml\n"
+PUSH_MUTATIONS = [
+    ("secrets: inherit to a reusable workflow outside this repository", _PUSH_CALL, _PUSH_CALL + "    secrets: inherit\n"),
+    ("secrets: inherit to a local reusable workflow", _PUSH_LOCAL, _PUSH_LOCAL + "    secrets: inherit\n"),
+    ("a reusable workflow outside this repository passed a named secret", _PUSH_CALL,
+     _PUSH_CALL + "    secrets:\n      token: ${{ secrets.GITHUB_TOKEN }}\n"),
+    ("a push job reads another secret", _PUSH_SECRET, "${{ secrets.DEPLOY_KEY }}"),
+    ("a push job reads another secret, cased differently", _PUSH_SECRET, "${{ Secrets.Deploy_Key }}"),
+    ("a push job reads the Claude token", _PUSH_SECRET, "${{ secrets." + TOKEN_SECRET + " }}"),
+    ("a push job reads the Claude token by literal index", _PUSH_SECRET, "${{ secrets['" + TOKEN_SECRET + "'] }}"),
+    ("a push job dumps toJSON(secrets)", _PUSH_SECRET, "${{ toJSON(secrets) }}"),
+    ("a push job dumps toJson(secrets)", _PUSH_SECRET, "${{ toJson(secrets) }}"),
+    ("a push job joins secrets.*", _PUSH_SECRET, "${{ join(secrets.*, ',') }}"),
+    ("a push job reads secrets[] by an env name", _PUSH_SECRET, "${{ secrets[env.NAME] }}"),
+    ("a push job reads secrets[] by a built name", _PUSH_SECRET, "${{ secrets[format('{0}_{1}', 'CLAUDE', 'TOKEN')] }}"),
+    ("a push job reads the whole secrets context", _PUSH_SECRET, "${{ secrets }}"),
+    ("workflow env reads another secret", "permissions:\n  contents: read\n",
+     "permissions:\n  contents: read\nenv:\n  T: ${{ secrets.DEPLOY_KEY }}\n"),
+    ("a push job takes the cog-review environment", "  build:\n    runs-on: ubuntu-latest\n",
+     "  build:\n    environment: " + REVIEW_ENV + "\n    runs-on: ubuntu-latest\n"),
+]
+PUSH_NEGATIVE = [
+    ("the job token by literal index", _PUSH_SECRET, "${{ secrets['GITHUB_TOKEN'] }}"),
+]
+
+
+def push_failures(say) -> int:
+    failures = 0
+    base, _ = text_findings("push-probe.yml", PUSH_WORKFLOW)
+    if base:
+        say(False, f"push workflow: the unmodified probe already has findings: {base}")
+        return 1
+    for desc, old, new in PUSH_MUTATIONS + PUSH_NEGATIVE:
+        negative = (desc, old, new) in PUSH_NEGATIVE
+        if old not in PUSH_WORKFLOW:
+            say(False, f"push workflow '{desc}': mutation anchor not found")
+            failures += 1
+            continue
+        findings, _ = text_findings("push-probe.yml", PUSH_WORKFLOW.replace(old, new, 1))
+        hit = [f for f in findings if f.startswith("R18 ")]
+        ok = not hit if negative else bool(hit)
+        failures += not ok
+        say(ok, f"push workflow {'not flagged' if negative else 'caught'}: {desc}"
+            + ("" if ok else f" (got {findings or 'no findings'})"))
+    return failures
 
 
 def _v11_job(text: str):
@@ -3162,13 +3404,15 @@ def self_test() -> int:
         else:
             print(f"ok   behavior caught: {desc} ({test}, {case})")
     failures += behavior_failures(original, lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
+    failures += push_failures(lambda ok, line: print(("ok   " if ok else "FAIL ") + line))
     if failures:
         print(f"\n{failures} self-test failure(s).")
         return 1
     print(f"OK: all {len(MUTATIONS)} known-bad mutations caught, {lock_tripped} of them by the lock as well "
           f"({len(LOCK_EXEMPT)} touch only the unprivileged job, {len(LOCK_BLIND)} unseen by the lock), "
           f"{len(NEGATIVE_MUTATIONS)} benign edit(s) not "
-          f"flagged, {len(BEHAVIOR_MUTATIONS)} behavior mutation(s) caught; PR script not executed.")
+          f"flagged, {len(BEHAVIOR_MUTATIONS)} behavior mutation(s) caught, {len(PUSH_MUTATIONS)} push-workflow "
+          f"mutation(s) caught and {len(PUSH_NEGATIVE)} not flagged; PR script not executed.")
     return 0
 
 

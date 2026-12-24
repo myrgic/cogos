@@ -22,15 +22,20 @@ name: PR Review Gate
 # repository ENVIRONMENT cog-review, whose deployment branch policy allows
 # only the default branch, and nowhere else (not a repo or org secret). The
 # review-agent job declares `environment: cog-review` and runs only on
-# pull_request_target, so GitHub runs the copy of this file on the PR's
-# BASE branch with GITHUB_REF set to that branch: for a PR into the default
-# branch that is the default branch's own copy, and the environment hands
-# over the token. Any other copy (a pushed branch that edits this file, a
-# push workflow, the PR's own copy on `pull_request`, a stacked PR whose
-# base is another branch) runs on a ref the policy refuses, so the job
-# fails before its first step and the token never reaches it. The
-# mechanical job stays on `pull_request` (it needs no secret), and the two
-# events never share a concurrency group.
+# pull_request_target. For that event GitHub always runs the DEFAULT
+# branch's copy of this file, with GITHUB_REF set to the default branch,
+# whatever the PR's base is (GitHub changed this on 2025-12-08; before, it
+# ran the base branch's copy), and the environment's branch policy is
+# checked against that ref. So the environment hands the token to the
+# default branch's own copy, and to nothing else: a pushed branch that
+# edits this file, a push workflow, and the PR's own copy on
+# `pull_request` all run on a ref the policy refuses, so such a job fails
+# before its first step. A stacked PR (base: another branch) is NOT one
+# of these: its pull_request_target run is the default branch's copy and
+# gets the token. What keeps that run from reviewing is the "Refuse PRs
+# not into the default branch" step alone (see the trust boundary below).
+# The mechanical job stays on `pull_request` (it needs no secret), and the
+# two events never share a concurrency group.
 #
 # Fail-closed contract: the cog-review check-run reaches `success` ONLY on an
 # explicit `approve` verdict. Everything else — request_changes, comment,
@@ -59,7 +64,7 @@ name: PR Review Gate
 # PR controls. The PR is checked out at pr/ as DATA only (read by git and by
 # the reviewer's Read/Grep tools), checked out from GitHub's merge ref
 # refs/pull/<n>/merge (on pull_request_target the default checkout is the
-# base branch). Every script the job runs, and the rubric
+# default branch). Every script the job runs, and the rubric
 # it feeds the reviewer, comes from the repository's DEFAULT BRANCH checked
 # out at trusted/ (its resolved SHA is logged). Not the PR's base: the PR
 # author picks the base, so a pushed, unprotected branch with an edited
@@ -68,11 +73,11 @@ name: PR Review Gate
 # The job reviews only PRs INTO the default branch. Any other base (stacked
 # PRs) gets no review and no cog-review check: never approve, never success,
 # and nothing that would read as a pass after a retarget. On
-# pull_request_target such a PR's run uses the other branch's copy of this
-# file on that branch's ref, which the cog-review environment refuses, so
-# the job normally fails before its first step and posts nothing; the
-# default-branch guard step (and its one-time comment) stays as defence in
-# depth for a policy that is ever widened.
+# pull_request_target such a PR's run is the default branch's copy of this
+# file on the default branch's ref, so the environment DOES release the
+# token to it. The default-branch guard step is the only barrier: every
+# step after it requires into_default == 'true' (the trust check pins this,
+# R18), and the guard posts its one-time comment on such a PR.
 #
 # The reviewer CLI (pinned to 2.1.355; the isolation depends on what these
 # flags mean in that version) runs from a directory outside the PR tree with
@@ -116,11 +121,12 @@ on:
     # per-run, whether this particular edit warrants a re-review; see that
     # step and the concurrency-lanes comment below for the exact rule.
     types: [opened, synchronize, reopened, ready_for_review, edited]
-  # review-agent runs ONLY on this event: GitHub runs the base branch's copy
-  # of this file, so the job that holds the Claude token is the default
-  # branch's own (see "Where the Claude token lives" above). Same activity
-  # types and the same payload as pull_request, so the edited-event gate,
-  # the concurrency lanes and the approve guard read it unchanged.
+  # review-agent runs ONLY on this event: GitHub runs the default branch's
+  # copy of this file for it, whatever the PR's base, so the job that holds
+  # the Claude token is the default branch's own (see "Where the Claude
+  # token lives" above). Same activity types and the same payload as
+  # pull_request, so the edited-event gate, the concurrency lanes and the
+  # approve guard read it unchanged.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review, edited]
 
@@ -177,6 +183,9 @@ jobs:
   mechanical:
     if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    # pull_request only (the `if:` above is pinned by the trust check, R18):
+    # on pull_request_target the default checkout is the default branch, not
+    # the PR, and every PR event would run this job twice.
     # No secrets and a read-only token; the only things run here are git and
     # grep over the PR's title and file names, never a file from the PR.
     steps:
@@ -255,9 +264,11 @@ jobs:
     # content without further hardening, so this condition is load-bearing
     # (the trust check pins it). Skipping is explicit, not incidental.
     #
-    # pull_request_target only, from the base branch's copy of this file;
-    # the environment's deployment branch policy (the default branch only)
-    # is what keeps the Claude token away from every other copy.
+    # pull_request_target only, which always runs the default branch's copy
+    # of this file; the environment's deployment branch policy (the default
+    # branch only) keeps the Claude token away from every other copy. It
+    # does not keep it from a stacked PR's run (also the default branch's
+    # copy): the default-branch guard step does that.
     if: >-
       github.event_name == 'pull_request_target' &&
       github.event.pull_request.draft == false &&
@@ -376,9 +387,11 @@ jobs:
       # (the "Skip stale edits" step lets a base change through).
       # The comment is posted on open/reopen/ready/retarget, not on every
       # push, so a stacked PR gets it once per state change, not per commit.
-      # With the token in the cog-review environment this step is defence
-      # in depth: a stacked PR's run normally fails before its first step
-      # (see the header), so the comment is rarely posted now.
+      # This step is the ONLY barrier between a stacked PR and the Claude
+      # token: on pull_request_target a stacked PR's run is the default
+      # branch's copy, and the cog-review environment releases the token
+      # to it. Every later step requires into_default == 'true' in its
+      # `if:` (the trust check pins it, R18), so none of them runs.
       # Nothing is checked out yet, so nothing from the PR or its base can
       # run here. If this step itself fails, into_default is never "true"
       # and every later step skips: fail closed by omission.
@@ -464,7 +477,7 @@ jobs:
       # The PR under review, as data. persist-credentials: false keeps the
       # job's write-capable GITHUB_TOKEN out of pr/.git/config. GitHub's
       # merge ref, named explicitly: on pull_request_target the default ref
-      # is the base branch. The prepare step checks that its parents are
+      # is the default branch. The prepare step checks that its parents are
       # this run's head and base, so a merge ref GitHub has not yet
       # recomputed fails closed.
       - name: Check out PR (data only)
