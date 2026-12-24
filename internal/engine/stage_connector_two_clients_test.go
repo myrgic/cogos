@@ -590,10 +590,6 @@ func ledgerRoomView(t *testing.T, root, roomID string) *roomView {
 			if err := json.Unmarshal([]byte(val.(string)), &obj); err != nil {
 				t.Fatal(err)
 			}
-			if name == "stamp" { // the tools do not show the sign-in
-				delete(obj, "client")
-				delete(obj, "grant")
-			}
 			val = obj
 		}
 		if err := v.field(public[card], name, val); err != nil {
@@ -936,7 +932,11 @@ func TestStageConnector_TwoClientsOneRoom(t *testing.T) {
 	originB := map[string]any{"kind": "oauth-client", "client_id": stageOAuthDuetClient, "label": doorHost, "actor": "cog-duet", "principal": oauthActor}
 	// The cards were added while B's session was called Laptop.
 	stampA := map[string]any{"door": "share-link", "actor": "claude-web", "link": linkA.LinkID, "session": "laptop"}
-	stampB := map[string]any{"door": "oauth", "principal": oauthActor, "seat": "cog-duet", "session": "laptop", "callsign": "Laptop",
+	signInB, ok := k.s.oauth.Resolve(b.bearer)
+	if !ok {
+		t.Fatal("client B's token is not in the sign-in store")
+	}
+	stampB := map[string]any{"door": "oauth", "principal": oauthActor, "seat": "cog-duet", "sign_in": stageSignIn(signInB.Grant.GrantID), "session": "laptop", "callsign": "Laptop",
 		"callsign_from": map[string]any{"list": stageCallsignsPath, "sha256": sha256Hex(callsignBlock("Laptop", "cog-duet", "laptop"))}}
 	edited := map[string]map[string]any{
 		a.name: {"section": "tasks", "text": "reworded by client B", "state": "queued", "author": "claude-web", "by": byA, "origin": originA, "stamp": stampA},

@@ -106,6 +106,11 @@ const (
 // stageSysKeep is _SYS_KEEP (re.I).
 var stageSysKeep = regexp.MustCompile(`(?i)error:|\x{26a0}|refused this turn|returned no reply|couldn't rewind|killed by the server`)
 
+// stageAttachRoomCallsignNote ends the description with what Python's connector
+// did not have (stage_callsigns.go).
+const stageAttachRoomCallsignNote = "\n\n    Callsigns: when this node's callsign list names your seat with this exact `session`, the output also has\n" +
+	"    `callsign`, the name rooms show beside your seat on what this binding writes. It is a label, not a permission."
+
 const stageAttachRoomDescription = "Bind this connector session (claude.ai, ChatGPT/Cog Dot, or any registered OAuth client) to a stage room; returns a short binding_id to carry on every\n" +
 	"    later call. Pass `room` (an existing room id) OR `title` (a unique, case-insensitive match on the\n" +
 	"    room's title) -- `session` is OPTIONAL and almost always safe to omit entirely; leave it blank unless the\n" +
@@ -126,7 +131,7 @@ const stageAttachRoomDescription = "Bind this connector session (claude.ai, Chat
 	"    events/subscribe with {\"name\": \"room.cog_message\", \"arguments\": {}, \"delivery\": {\"mode\": \"webhook\", \"url\": <https\n" +
 	"    callback>, \"secret\": \"whsec_...\"}} -- `room` defaults to e354e6. For Home pass \"arguments\": {\"room\": \"a1c4ef\"}. You\n" +
 	"    can subscribe for any other room only if you opened it or hold a binding for it (attach_room it first). The wake goes\n" +
-	"    to YOUR client only; the callback is verified with a signed challenge. events/list shows the exact schema."
+	"    to YOUR client only; the callback is verified with a signed challenge. events/list shows the exact schema." + stageAttachRoomCallsignNote
 
 const stageSyncDescription = "The single per-turn catch-up call. Returns every message added OR edited since `cursor` (inbox; a reply\n" +
 	"    written into a line you already saw comes back with the same id and a higher rev), the board ONLY when it\n" +
@@ -286,16 +291,6 @@ func (m *MCPServer) stageAttachRoomText(ctx context.Context, in stageAttachIn) s
 		return stageErr(errText, errText == stageNotReady || errText == stageImportInProcess || errText == stageBindingSeatCapText)
 	}
 	rtitle := stageRoomTitle(*target)
-	if brief := strings.TrimFunc(in.Brief, pyIsSpace); brief != "" {
-		res := m.stagePostMessageText(ctx, stagePostIn{BindingID: bid, Text: brief, Turn: "reply"})
-		var got struct {
-			Error *string `json:"error"`
-		}
-		if json.Unmarshal([]byte(res), &got) == nil && got.Error != nil {
-			return pyJSON(pyObj{{"binding_id", bid}, {"room_id", target.PythonID}, {"room_title", rtitle},
-				{"summary", fmt.Sprintf("bound to %s, but the brief turn failed: %s", rtitle, *got.Error)}})
-		}
-	}
 	boundAs, callsign := "this connector", ""
 	if a, ok := w.b.Attribute(ctx); ok {
 		if a.Legacy {
@@ -304,12 +299,23 @@ func (m *MCPServer) stageAttachRoomText(ctx context.Context, in stageAttachIn) s
 		// What the next line would carry; it is looked up again when written.
 		callsign = w.b.callsigns().name(a.Seat, strings.TrimFunc(in.Session, pyIsSpace))
 	}
-	out := pyObj{{"binding_id", bid}, {"room_id", target.PythonID}, {"room_title", rtitle},
-		{"summary", fmt.Sprintf("bound to room %s (%s) as %s", rtitle, target.PythonID, boundAs)}}
-	if callsign != "" {
-		out = append(out, pyKV{"callsign", callsign})
+	bound := func(summary string) string {
+		out := pyObj{{"binding_id", bid}, {"room_id", target.PythonID}, {"room_title", rtitle}, {"summary", summary}}
+		if callsign != "" {
+			out = append(out, pyKV{"callsign", callsign})
+		}
+		return pyJSON(out)
 	}
-	return pyJSON(out)
+	if brief := strings.TrimFunc(in.Brief, pyIsSpace); brief != "" {
+		res := m.stagePostMessageText(ctx, stagePostIn{BindingID: bid, Text: brief, Turn: "reply"})
+		var got struct {
+			Error *string `json:"error"`
+		}
+		if json.Unmarshal([]byte(res), &got) == nil && got.Error != nil {
+			return bound(fmt.Sprintf("bound to %s, but the brief turn failed: %s", rtitle, *got.Error))
+		}
+	}
+	return bound(fmt.Sprintf("bound to room %s (%s) as %s", rtitle, target.PythonID, boundAs))
 }
 
 // ─── stage_sync ──────────────────────────────────────────────────────────

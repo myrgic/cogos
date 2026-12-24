@@ -117,7 +117,8 @@ var stageBoardQuestionStates = []string{"open", "answered"}
 var stageBoardDoneStates = map[string]string{"tasks": "done", "questions": "answered"}
 
 const stageReadBoardDescription = "Read the bound room's board in full. Read-only: it changes nothing (it does not even refresh the\n" +
-	"    binding). With `item_id`, returns that one item with every field (full text, brief, by/set_by).\n" +
+	"    binding). With `item_id`, returns that one item with every field (full text, brief, by/set_by, and `stamp`: how\n" +
+	"    whoever added it signed in, and its callsign).\n" +
 	"    Without it, pages the board's live items in board order: `section` (tasks|questions|decisions|pinned)\n" +
 	"    filters, `limit` (default 50) is capped at 50, `offset` (default 0) skips. Item text is cut at 1500\n" +
 	"    characters here (truncated:true); read the item by id for all of it.\n" +

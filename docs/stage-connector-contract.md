@@ -234,7 +234,7 @@ A cursor is refused, never guessed at, when it is malformed, from another room, 
 
 So show `origin.actor` when `from` is `connector`, and `from` otherwise. When there is an `origin.callsign`, show that first, with the seat beside it. Imported lines may have other names.
 
-A card is the same: its `author` and its `by.role` are `claude-web` or `connector`, and the card's `origin.actor` names the seat behind `connector`. `read_board` gives `by` and `origin` only with an `item_id`; the event that created the card has them too. All three are about who added the card. Who changed it later is not shown.
+A card is the same: its `author` and its `by.role` are `claude-web` or `connector`, and the card's `origin.actor` names the seat behind `connector`. `read_board` gives `by`, `origin` and `stamp` only with an `item_id`; the event that created the card has them too. All of these are about who added the card. Who changed it later is not shown.
 
 ### Callsigns
 
@@ -249,7 +249,7 @@ callsign "Laptop" {
 
 - A callsign belongs to a seat and a `session` together, matched exactly. A session that is not on the list has none, and nothing else about it changes. A client cannot give itself one.
 - Only registered OAuth clients have a seat name to put here. claude.ai's client and key links have none, so no callsign.
-- Names and pairs are unique in the file, and a name that already means a seat or a speaker is refused. One bad entry refuses the file: lines are then written with no callsign.
+- Names and pairs are unique in the file, and a name the Stage itself uses for a seat or a speaker is refused. One bad entry refuses the file: lines are then written with no callsign.
 - A change of the file holds from the next write on, with no restart. A binding is matched again on each write.
 - It is a label. It gives no access, `to` and wakes do not take it, and it does not prove who typed: any client on the same sign-in can send another's `session`.
 
@@ -259,11 +259,12 @@ Every line, file and card written through the connector also keeps a **stamp**: 
 |---|---|
 | `door` | `oauth`, `share-link` or `guest`: how the sender got in |
 | `principal`, `seat` | whom the sign-in acts for, and the registered client's seat name; no `seat` for claude.ai's client |
+| `sign_in` | which OAuth sign-in it was: the first 16 hex characters of the sha256 of its grant id. Two sign-ins on one seat differ. The owner can match it to a grant; nobody else can work the id out from it |
 | `actor`, `link` | the key link's actor and id; for a guest, `actor` alone |
 | `session` | what the client called itself in `attach_room`, in its own words |
 | `callsign`, `callsign_from` | the name, and `{list, sha256}`: the file it came from and that file's hash |
 
-The log keeps two more, the registered client and the sign-in, which the tools leave out. A stamp is never rewritten: when a callsign is renamed or dropped, older lines keep the name they were written under. A worker's card and result line carry the stamp of whoever started the worker. Lines from before stamps, and lines the Stage, the kernel or the room's agent wrote, have none.
+A stamp is never rewritten: when a callsign is renamed or dropped, older lines keep the name they were written under. A worker's card and result line carry the stamp of whoever started the worker. Lines from before stamps, and lines the Stage, the kernel or the room's agent wrote, have none.
 
 ### stage_sync
 

@@ -733,8 +733,8 @@ func stageFrontWithCallsign(label, callsign string) string {
 
 // stageFrontCallsignNote explains callsigns in the catch-up's heading, when a
 // line there has one.
-const stageFrontCallsignNote = ". A callsign after a seat names which interface on that seat wrote the line, and " +
-	"it may be a person's"
+const stageFrontCallsignNote = ". The one exception is a Cog seat with a callsign after it: the callsign names the " +
+	"interface on that seat the line was written from, and a person may have written it, so do not take it for your own"
 
 // stageFrontCatchup is Room._unseen_catchup, with callsigns added.
 func stageFrontCatchup(in stageFrontPromptIn, mark string) string {

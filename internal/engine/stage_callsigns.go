@@ -27,7 +27,7 @@
 //	principal      whom the sign-in acts for (oauth)
 //	seat           the registered client's name (oauth); absent for claude.ai's
 //	               own client, which has none
-//	client, grant  the registered client and the sign-in itself (oauth)
+//	sign_in        which sign-in it was (oauth): stageSignIn of its grant
 //	link, actor    the share link and its actor (share-link)
 //	session        what the interface said of itself when it attached
 //	callsign       the name the list gave that seat and session
@@ -35,7 +35,9 @@
 //
 // All but session and callsign come from the door that admitted the caller. A
 // worker's result line and card carry the stamp of who started the worker.
-// Reads show the stamp without client and grant (stageStampShown).
+//
+// Everyone who can read the room can read the stamp, over these tools and over
+// the kernel's own room and run routes, so nothing in it may be a sign-in's id.
 package engine
 
 import (
@@ -152,7 +154,8 @@ func stageCallsignOK(s string) bool {
 		return false
 	}
 	for i, r := range s {
-		plain := unicode.IsLetter(r) || unicode.IsDigit(r)
+		// A few letters show as nothing, such as the Hangul fillers.
+		plain := (unicode.IsLetter(r) || unicode.IsDigit(r)) && !unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 		if !plain && (i == 0 || !strings.ContainsRune(" ._'()-", r)) {
 			return false
 		}
@@ -236,8 +239,7 @@ func (a StageAttribution) stageStamp(session string, list *stageCallsignList) ma
 		put("door", stageDoorOAuth)
 		put("principal", a.Principal)
 		put("seat", a.Seat)
-		put("client", a.Client)
-		put("grant", a.Grant)
+		put("sign_in", a.SignIn)
 	}
 	put("session", session)
 	if name := list.name(a.Seat, session); name != "" {
@@ -247,26 +249,20 @@ func (a StageAttribution) stageStamp(session string, list *stageCallsignList) ma
 	return st
 }
 
+// stageSignIn is a grant as a stamp names it: the first 16 hex of the grant
+// id's sha256. It tells two sign-ins on one seat apart, and the owner, who can
+// list the grants, can match it to one. A grant id is 64 random bits, so nobody
+// else can get from this to the id.
+func stageSignIn(grantID string) string {
+	if grantID == "" {
+		return ""
+	}
+	return sha256Hex(grantID)[:16]
+}
+
 // stageStampCallsign is a stored stamp's callsign, "" when it has none.
 func stageStampCallsign(stamp any) string {
 	m, _ := stamp.(map[string]any)
 	s, _ := m["callsign"].(string)
 	return s
-}
-
-// stageStampShown is a stored stamp as the tools show it, nil when there is
-// none: all of it but the client and the grant, which name the owner's sign-in
-// to anyone who can read the room and mean nothing to them.
-func stageStampShown(stamp any) map[string]any {
-	m, ok := stamp.(map[string]any)
-	if !ok {
-		return nil
-	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		if k != "client" && k != "grant" {
-			out[k] = v
-		}
-	}
-	return out
 }

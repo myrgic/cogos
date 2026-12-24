@@ -185,7 +185,7 @@ func (m *MCPServer) stageFetchMessageText(ctx context.Context, in stageFetchMess
 	if origin := stageOriginMeta(h); origin != nil {
 		out = append(out, pyKV{"origin", origin})
 	}
-	if stamp := stageStampShown(h.get("stamp")); stamp != nil {
+	if stamp, _ := h.get("stamp").(map[string]any); len(stamp) > 0 {
 		out = append(out, pyKV{"stamp", pyValue(stamp)})
 	}
 	if files := stageAttachmentMeta(h); len(files) > 0 {

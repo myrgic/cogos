@@ -125,7 +125,7 @@ func stageOAuthToolSetFor(p stageOAuthPrincipal, ok bool) (MCPToolSet, bool) {
 func stageOAuthAttribution(p stageOAuthPrincipal) StageAttribution {
 	if p.ClientID == stageOAuthClaudeAIClient {
 		return StageAttribution{Legacy: true, Who: stageClaudeWeb, By: stageClaudeWeb, Source: stageClaudeWeb,
-			Principal: p.Actor, Client: p.ClientID, Grant: p.GrantID}
+			Principal: p.Actor, SignIn: stageSignIn(p.GrantID)}
 	}
 	host := p.ClientID
 	if i := strings.Index(host, "//"); i >= 0 {
@@ -153,7 +153,7 @@ func stageOAuthAttribution(p stageOAuthPrincipal) StageAttribution {
 		origin["principal"] = p.Actor
 	}
 	return StageAttribution{By: "connector", Source: "connector", Origin: origin, ClientID: p.ClientID,
-		Principal: p.Actor, Seat: seat, Client: cid, Grant: p.GrantID}
+		Principal: p.Actor, Seat: seat, SignIn: stageSignIn(p.GrantID)}
 }
 
 // isOAuthNativeListenerPath is the exact list of OAuth paths a listener serves

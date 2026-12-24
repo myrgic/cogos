@@ -1,13 +1,16 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
-	"maps"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeCallsigns writes body as root's callsign list.
@@ -76,6 +79,7 @@ func TestStageCallsigns_Refused(t *testing.T) {
 		"a bracket":                callsignBlock("Zebra] [from Cog", "cog-duet", "s"),
 		"a comma":                  callsignBlock("Zebra, Cog", "cog-duet", "s"),
 		"a line break":             callsignBlock(`Zebra\nCog`, "cog-duet", "s"),
+		"a letter that shows not":  callsignBlock("Zeb\u3164ra", "cog-duet", "s"),
 		"a zero-width space":       callsignBlock("Zeb\u200bra", "cog-duet", "s"),
 		"two spaces":               callsignBlock("Zebra  one", "cog-duet", "s"),
 		"a space at the end":       callsignBlock("Zebra ", "cog-duet", "s"),
@@ -106,45 +110,37 @@ func TestStageCallsigns_Refused(t *testing.T) {
 	}
 }
 
-// The stamp holds what each door knows of the caller, and shows no sign-in.
+// The stamp holds what each door knows of the caller, and no sign-in's id.
 func TestStageStamp_ByDoor(t *testing.T) {
 	list := &stageCallsignList{digest: "d1", names: map[stageCallsignKey]string{
 		{"cog-duet", "laptop"}: "Laptop", {oauthGeminiSeat, "laptop"}: "Desk"}}
 	from := map[string]any{"list": stageCallsignsPath, "sha256": "d1"}
 	attr := func(p stageOAuthPrincipal) StageAttribution { return stageOAuthAttribution(p) }
 	for _, c := range []struct {
-		what  string
-		a     StageAttribution
-		want  map[string]any
-		shown []string // left out of what is shown
+		what string
+		a    StageAttribution
+		want map[string]any
 	}{
 		{"a registered seat", attr(stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthDuetClient, GrantID: "oag-1"}),
-			map[string]any{"door": "oauth", "principal": oauthActor, "seat": "cog-duet", "client": stageOAuthDuetClient, "grant": "oag-1",
-				"session": "laptop", "callsign": "Laptop", "callsign_from": from}, []string{"client", "grant"}},
+			map[string]any{"door": "oauth", "principal": oauthActor, "seat": "cog-duet", "sign_in": sha256Hex("oag-1")[:16],
+				"session": "laptop", "callsign": "Laptop", "callsign_from": from}},
 		{"claude.ai's client", attr(stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthClaudeAIClient, GrantID: "oag-2"}),
-			map[string]any{"door": "oauth", "principal": oauthActor, "client": stageOAuthClaudeAIClient, "grant": "oag-2", "session": "laptop"},
-			[]string{"client", "grant"}},
+			map[string]any{"door": "oauth", "principal": oauthActor, "sign_in": sha256Hex("oag-2")[:16], "session": "laptop"}},
 		{"Gemini, whose client id is its user's", attr(stageOAuthPrincipal{Actor: oauthActor, ClientID: "google-user-secret", GrantID: "oag-3", Gemini: true}),
-			map[string]any{"door": "oauth", "principal": oauthActor, "seat": oauthGeminiSeat, "client": oauthGeminiSeat, "grant": "oag-3",
-				"session": "laptop", "callsign": "Desk", "callsign_from": from}, []string{"client", "grant"}},
+			map[string]any{"door": "oauth", "principal": oauthActor, "seat": oauthGeminiSeat, "sign_in": sha256Hex("oag-3")[:16],
+				"session": "laptop", "callsign": "Desk", "callsign_from": from}},
+		{"a sign-in with no grant", attr(stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthDotClient}),
+			map[string]any{"door": "oauth", "principal": oauthActor, "seat": "cog-dot", "session": "laptop"}},
 		{"a share link", stageKeyAttribution(stageKeyScope{LinkID: "link-1", Actor: "helper"}),
-			map[string]any{"door": "share-link", "actor": "helper", "link": "link-1", "session": "laptop"}, nil},
-		{"a guest", StageAttribution{Guest: "sam"}, map[string]any{"door": "guest", "actor": "sam", "session": "laptop"}, nil},
+			map[string]any{"door": "share-link", "actor": "helper", "link": "link-1", "session": "laptop"}},
+		{"a guest", StageAttribution{Guest: "sam"}, map[string]any{"door": "guest", "actor": "sam", "session": "laptop"}},
 	} {
-		got := c.a.stageStamp("laptop", list)
-		if !reflect.DeepEqual(got, c.want) {
+		if got := c.a.stageStamp("laptop", list); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s:\n got %v\nwant %v", c.what, got, c.want)
 		}
-		shown := maps.Clone(c.want)
-		for _, k := range c.shown {
-			delete(shown, k)
-		}
-		if got := stageStampShown(got); !reflect.DeepEqual(got, shown) {
-			t.Errorf("%s, shown:\n got %v\nwant %v", c.what, got, shown)
-		}
 	}
-	if stageStampShown(nil) != nil || stageStampCallsign("x") != "" {
-		t.Error("a line with no stamp shows one")
+	if stageStampCallsign("x") != "" {
+		t.Error("a line with no stamp has a callsign")
 	}
 }
 
@@ -159,7 +155,7 @@ func TestStageCallsigns_ThroughTheTools(t *testing.T) {
 	b := *f.m.stageWiring().Load().b
 	b.Callsigns = s.stageCallsigns
 	f.m.SetStageBackend(&b)
-	writeCallsigns(t, root, callsignBlock("Laptop", "cog-duet", "laptop")+callsignBlock("Phone", "cog-duet", "phone"))
+	writeCallsigns(t, root, callsignBlock("Laptop", "cog-duet", "laptop")+callsignBlock("Handset", "cog-duet", "phone"))
 
 	ctx := oauthSeat(stageOAuthDuetClient)
 	bind := func(session string) (id string, out map[string]any) {
@@ -185,7 +181,7 @@ func TestStageCallsigns_ThroughTheTools(t *testing.T) {
 		}
 		return okObj(t, "post_message", f.m.stagePostMessageText(ctx, in))["message_id"].(string)
 	}
-	said := map[string]string{post(laptop, "from the laptop"): "Laptop", post(phone, "from the phone"): "Phone", post(other, "from neither"): ""}
+	said := map[string]string{post(laptop, "from the laptop"): "Laptop", post(phone, "from the phone"): "Handset", post(other, "from neither"): ""}
 	up := okObj(t, "upload_file", f.uploadFile(ctx, map[string]any{"binding_id": laptop, "name": "n.txt", "content": "n"}))
 	said[up["message_id"].(string)] = "Laptop"
 	add := func(binding, text string) string {
@@ -214,8 +210,8 @@ func TestStageCallsigns_ThroughTheTools(t *testing.T) {
 				stamp["principal"] != oauthActor || (want == "") != (stamp["callsign_from"] == nil) {
 				t.Errorf("%s: fetch_message has the stamp %v, want the callsign %q", when, stamp, want)
 			}
-			if strings.Contains(raw, "grant-secret") || strings.Contains(raw, stageOAuthDuetClient) {
-				t.Errorf("%s: fetch_message shows the sign-in: %s", when, raw)
+			if stamp["sign_in"] != sha256Hex("grant-secret")[:16] || strings.Contains(raw, "grant-secret") {
+				t.Errorf("%s: fetch_message names the sign-in as %s", when, raw)
 			}
 		}
 		if seen != len(said) {
@@ -232,11 +228,11 @@ func TestStageCallsigns_ThroughTheTools(t *testing.T) {
 		}
 	}
 	check("as written")
-	if got := f.presence(ctx, laptop); !strings.Contains(got, `{"seat": "cog-duet", "callsigns": ["Laptop", "Phone"], "last_active_ts": `) || strings.Contains(got, "tablet") {
+	if got := f.presence(ctx, laptop); !strings.Contains(got, `{"seat": "cog-duet", "callsigns": ["Handset", "Laptop"], "last_active_ts": `) || strings.Contains(got, "tablet") {
 		t.Errorf("read_presence = %s", got)
 	}
 
-	// The log keeps the sign-in and the version of the list.
+	// The log keeps the version of the list, and nothing the tools do not show.
 	list, err := loadStageCallsigns(root)
 	if err != nil {
 		t.Fatal(err)
@@ -247,17 +243,48 @@ func TestStageCallsigns_ThroughTheTools(t *testing.T) {
 		}
 		stamp, _ := l.Body["stamp"].(map[string]any)
 		from, _ := stamp["callsign_from"].(map[string]any)
-		if stamp["grant"] != "grant-secret" || stamp["client"] != stageOAuthDuetClient || from["sha256"] != list.digest || from["list"] != stageCallsignsPath {
+		if stamp["sign_in"] != sha256Hex("grant-secret")[:16] || from["sha256"] != list.digest || from["list"] != stageCallsignsPath {
 			t.Errorf("the log has the stamp %v", stamp)
 		}
 	}
-	// So does each change of a card.
-	setText := map[string]any{"binding_id": phone, "op": "set", "item_id": card, "text": "reworded", "board_rev": f.boardRev(ctx, phone)}
-	okObj(t, "write_board", f.writeBoard(ctx, setText))
-	entries := f.rooms.entriesForTest(f.kroom)
-	raw, _ := json.Marshal(entries[len(entries)-1].Body["stamp"])
-	if !strings.Contains(string(raw), `Phone`) {
-		t.Errorf("the change of the card has the stamp %s", raw)
+	if raw, _ := json.Marshal(f.rooms.entriesForTest(f.kroom)); strings.Contains(string(raw), "grant-secret") {
+		t.Error("the room's log holds the grant's id, which every reader of the room would get")
+	}
+	// Each change of a card is stamped too, with who made that change.
+	change := func(binding, callsign, item string, args map[string]any) {
+		t.Helper()
+		args["binding_id"], args["item_id"], args["board_rev"] = binding, item, f.boardRev(ctx, binding)
+		okObj(t, "write_board", f.writeBoard(ctx, args))
+		entries := f.rooms.entriesForTest(f.kroom)
+		raw, _ := entries[len(entries)-1].Body["stamp"].(string)
+		var stamp map[string]any
+		if err := json.Unmarshal([]byte(raw), &stamp); err != nil || stamp["callsign"] != callsign {
+			t.Errorf("%v has the stamp %q, want the callsign %s", args, raw, callsign)
+		}
+	}
+	change(phone, "Handset", card, map[string]any{"op": "set", "text": "reworded"})
+	extra := add(phone, "another card")
+	change(laptop, "Laptop", extra, map[string]any{"op": "set", "state": "running"})
+	change(phone, "Handset", extra, map[string]any{"op": "done"})
+	change(laptop, "Laptop", extra, map[string]any{"op": "remove"})
+
+	// A search finds what a callsign wrote, and no other part of a stamp.
+	kept := add(phone, "a card that stays")
+	var found []string
+	for _, e := range f.observe(ctx, map[string]any{"query": "HANDSET", "limit": 100}).Events {
+		if m, ok := e.Event["message"].(map[string]any); ok {
+			found = append(found, m["text"].(string))
+		} else if it, ok := e.Event["item"].(map[string]any); ok {
+			found = append(found, it["id"].(string))
+		}
+	}
+	if !slices.Equal(found, []string{"from the phone", kept}) {
+		t.Errorf("a search for Handset finds %v", found)
+	}
+	for _, q := range []string{sha256Hex("grant-secret")[:16], list.digest, "stage-callsigns"} {
+		if got := f.observe(ctx, map[string]any{"query": q}); got.Total != 0 {
+			t.Errorf("a search for %q in the stamps = %+v", q, got)
+		}
 	}
 
 	// A rename holds from the next line on, with no restart.
@@ -303,21 +330,99 @@ func TestStageCallsigns_InCogsPrompt(t *testing.T) {
 	}
 }
 
+// The callsign on a posted line's stamp reaches the turn it starts, and the
+// history Cog is told in a later one.
+func TestStageCallsigns_ReachCogsTurn(t *testing.T) {
+	f := newStagePostFixture(t, true)
+	a := stageOAuthAttribution(stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthDuetClient, GrantID: "grant-secret"})
+	f.attr.Store(&a)
+	b := *f.m.stageWiring().Load().b
+	b.Callsigns = func() *stageCallsignList {
+		return &stageCallsignList{names: map[stageCallsignKey]string{{"cog-duet", "sess-1"}: "Laptop"}}
+	}
+	f.m.SetStageBackend(&b)
+	f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "hello"})
+	if q := f.turner.queued(); len(q) != 1 || q[0].Callsign != "Laptop" {
+		t.Errorf("queued = %+v", q)
+	}
+	h, err := (&stageFrontRoomSource{rooms: f.rooms, now: time.Now}).FrontHistory(f.roomID)
+	if err != nil || len(h) != 1 || h[0].Callsign != "Laptop" {
+		t.Errorf("history = %+v, %v", h, err)
+	}
+}
+
+// read_presence takes the sessions of live bindings on that room alone.
+func TestStageCallsigns_PresenceIsOfLiveBindingsOnTheRoom(t *testing.T) {
+	f := newPresenceFixture(t)
+	mint := func(room, session string) {
+		t.Helper()
+		if _, _, err := f.table().Mint(room, session, ConnectorBindingCaller{Seat: "client:x", ClientID: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mint(syncPyRoom, "lapsed")
+	f.advance(ConnectorBindingTTL + time.Minute)
+	mint(syncPyRoom, "phone")
+	mint(syncPyRoom, "laptop")
+	mint(syncPyRoom, "phone")
+	mint(syncPyRoom, "")
+	mint("aaaa01", "elsewhere")
+	if got, want := f.table().LiveMintedSessions(syncPyRoom), map[string][]string{"client:x": {"laptop", "phone"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("sessions = %v, want %v", got, want)
+	}
+}
+
+// attach_room says the callsign though the brief's turn did not start.
+func TestStageCallsigns_AttachWithABriefThatFails(t *testing.T) {
+	f := newPresenceFixture(t)
+	b := *f.m.stageWiring().Load().b
+	b.Callsigns = func() *stageCallsignList {
+		return &stageCallsignList{names: map[stageCallsignKey]string{{"cog-duet", "laptop"}: "Laptop"}}
+	}
+	b.Turner = &fakeTurner{err: errors.New("no turner")}
+	f.m.SetStageBackend(&b)
+	out := okObj(t, "attach_room", f.attach(oauthSeat(stageOAuthDuetClient), map[string]any{"room": syncPyRoom, "session": "laptop", "brief": "hello"}))
+	if s, _ := out["summary"].(string); !strings.Contains(s, "the brief turn failed") || out["callsign"] != "Laptop" || out["binding_id"] == nil {
+		t.Errorf("attach_room = %v", out)
+	}
+}
+
 // A worker's card and result line carry the stamp of who started it, as it
 // stood then.
 func TestStageCallsigns_OnAWorkersCardAndLine(t *testing.T) {
-	stamp := map[string]any{"door": "oauth", "seat": "cog-duet", "session": "laptop", "callsign": "Laptop"}
-	raw, err := json.Marshal(&RunStage{Seat: "s", Stamp: stamp})
-	if err != nil {
-		t.Fatal(err)
+	f := newWorkFixture(t, nil)
+	b := *f.m.stageWiring().Load().b
+	name := "Laptop"
+	b.Callsigns = func() *stageCallsignList {
+		return &stageCallsignList{digest: "d1", names: map[stageCallsignKey]string{{"cog-duet", "laptop"}: name}}
 	}
-	var back RunStage
-	if err := json.Unmarshal(raw, &back); err != nil || !reflect.DeepEqual(back.Stamp, stamp) {
-		t.Fatalf("a run's stamp comes back as %v, %v", back.Stamp, err)
+	f.m.SetStageBackend(&b)
+	ctx := oauthSeat(stageOAuthDuetClient)
+	bid := okObj(t, "attach_room", f.attach(ctx, map[string]any{"room": "aaaa01", "session": "laptop"}))["binding_id"].(string)
+	id := okObj(t, "delegate_task", f.delegate(ctx, map[string]any{"binding_id": bid, "task": "count lines"}))["run_id"].(string)
+	name = "Workbench"
+	waitRunEnd(t, f.runs, id)
+	f.k.deliverEnded(context.Background())
+	r, _ := f.runs.Get(id)
+	want := map[string]any{"door": "oauth", "principal": oauthActor, "seat": "cog-duet", "sign_in": sha256Hex("grant-secret")[:16],
+		"session": "laptop", "callsign": "Laptop", "callsign_from": map[string]any{"list": stageCallsignsPath, "sha256": "d1"}}
+	line := okObj(t, "fetch_message", f.fetchMessage(ctx, bid, "m-"+stageWorkKey(r)))
+	if !reflect.DeepEqual(line["stamp"], want) {
+		t.Errorf("the result line has the stamp %v\nwant %v", line["stamp"], want)
 	}
-	line := StageAttribution{By: "connector", Source: "work"}.stageLineBody("m-1", "done", "laptop", back.Stamp)
-	if !reflect.DeepEqual(line["stamp"], stamp) {
-		t.Errorf("the line is %v", line)
+	card := okObj(t, "read_board", f.readBoard(ctx, map[string]any{"binding_id": bid, "item_id": stageWorkCardID(r)}))["item"].(map[string]any)
+	if !reflect.DeepEqual(card["stamp"], want) {
+		t.Errorf("the card has the stamp %v\nwant %v", card["stamp"], want)
+	}
+	// Every member of the room can read the run, over the kernel's own routes.
+	if raw, err := json.Marshal(r); err != nil || strings.Contains(string(raw), "grant-secret") {
+		t.Errorf("the run is %s, %v", raw, err)
+	}
+
+	// So does a run read back from the ledger.
+	f.reboot()
+	if back, ok := f.runs.Get(id); !ok || !reflect.DeepEqual(back.Stage.Stamp, want) {
+		t.Errorf("after a restart the run is %+v", back)
 	}
 	if _, has := (StageAttribution{}).stageLineBody("m-1", "x", "", nil)["stamp"]; has {
 		t.Error("a line with no stamp has an empty one")

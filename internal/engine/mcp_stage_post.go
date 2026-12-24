@@ -108,11 +108,11 @@ type StageAttribution struct {
 	Origin map[string]any
 	// ClientID is the rate-limit bucket of a non-legacy, non-guest caller.
 	ClientID string
-	// Principal, Seat, Client and Grant are the OAuth sign-in as the line's
-	// stamp records it (stageStamp): whom it acts for, the registered client's
-	// seat name ("" for claude.ai's, which has none), the client and the grant.
+	// Principal, Seat and SignIn are the OAuth sign-in as the line's stamp
+	// records it (stageStamp): whom it acts for, the registered client's seat
+	// name ("" for claude.ai's, which has none) and stageSignIn of its grant.
 	// Empty off the OAuth door.
-	Principal, Seat, Client, Grant string
+	Principal, Seat, SignIn string
 	// Key is the scope of the share link that admitted a key-door caller, or
 	// nil off the key door (stage_key_scope.go).
 	Key *stageKeyScope

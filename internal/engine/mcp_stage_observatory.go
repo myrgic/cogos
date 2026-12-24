@@ -555,8 +555,23 @@ func stageObsSearched(event pyObj, f func(string)) {
 		case "item":
 			item, _ := kv.V.(pyObj)
 			for _, kv := range item {
-				if kv.K == "id" || kv.K == "fields" {
+				if kv.K == "id" {
 					stageObsStrings(kv.V, f)
+				}
+				if kv.K != "fields" {
+					continue
+				}
+				fields, _ := kv.V.(pyObj)
+				for _, kv := range fields {
+					if kv.K != "stamp" {
+						stageObsStrings(kv.V, f)
+					} else if stamp, ok := kv.V.(pyObj); ok {
+						for _, kv := range stamp { // the rest of it is no name
+							if kv.K == "callsign" {
+								stageObsStrings(kv.V, f)
+							}
+						}
+					}
 				}
 			}
 		}

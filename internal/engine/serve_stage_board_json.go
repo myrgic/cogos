@@ -360,10 +360,6 @@ func stageBoardItem(it *room.Item) map[string]any {
 			continue
 		}
 		v, keep := stageBoardValue(name, f.Values[0].Value)
-		if name == "stamp" {
-			shown := stageStampShown(v)
-			v, keep = shown, len(shown) > 0
-		}
 		if name == stageBoardStageIDField {
 			if sid, _ := v.(string); keep && sid != "" {
 				id = sid
