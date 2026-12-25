@@ -540,15 +540,17 @@ type ProvidersConfig struct {
 	Routing     RoutingConfig             `yaml:"routing" json:"routing"`
 	ClaudeOAuth ClaudeOAuthAutoConfig     `yaml:"claude_oauth,omitempty" json:"claude_oauth,omitempty"`
 
-	// Set by loadProvidersConfig (router_hidden.go), never by YAML.
-	// hiddenClaims lists the endpoints routable: false entries dial (kept,
-	// dropped or disabled), which auto-discovery and the harness legacy
-	// probe leave alone. droppedHidden maps each dropped entry to why.
-	// localUntrusted means a broken providers.local.yaml may hide a local
-	// server, so nothing probes local ports.
-	hiddenClaims   []string
-	droppedHidden  map[string]string
-	localUntrusted bool
+	// Set by loadProvidersConfig and applyHiddenConfig (router_hidden.go),
+	// never by YAML. hiddenClaims lists the endpoints that entries of
+	// providers.hidden.yaml dial (kept, dropped or disabled) and those of
+	// entries dropped for carrying a routable key elsewhere; auto-discovery
+	// registers no provider there. dropped lists every entry load dropped,
+	// with its file and why. hiddenBroken is the error of a
+	// providers.hidden.yaml that exists and does not load: no hidden
+	// provider and no mapping then, and no local auto-discovery.
+	hiddenClaims []string
+	dropped      []droppedEntry
+	hiddenBroken string
 }
 
 // ClaudeOAuthAutoConfig controls discovery-based auto-registration of the
@@ -585,16 +587,18 @@ type ProviderConfig struct {
 	Headers       map[string]string      `yaml:"headers,omitempty" json:"headers,omitempty"`
 	Options       map[string]interface{} `yaml:"options,omitempty" json:"options,omitempty"`
 	Enabled       *bool                  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	// Routable, when explicitly false, keeps the provider out of every
-	// routing path: it is registered on the side (SimpleRouter.hidden), not
-	// in the routing pool, so no default, fallback chain, fallback tail,
-	// process-state route, alias ("local", "kernel-agent", "ollama"),
-	// provider name, "<provider>/<model>" id, model id, GET /v1/models menu,
-	// local_model override or harness dispatch can reach it. The only way in
-	// is routing.pure_inference_surface_providers. Absent means true. Load
-	// drops an entry that general routing could still reach, and nothing
-	// else (sanitizeHiddenProviders, router_hidden.go).
-	Routable *bool `yaml:"routable,omitempty" json:"routable,omitempty"`
+	// Routable false keeps the provider out of every routing path: it is
+	// registered on the side (SimpleRouter.hidden), not in the routing pool,
+	// so no default, fallback chain, fallback tail, process-state route,
+	// alias ("local", "kernel-agent", "ollama"), provider name,
+	// "<provider>/<model>" id, model id, GET /v1/models menu, local_model
+	// override or harness dispatch can reach it. The only way in is a surface
+	// in pure_inference_surface_providers. It is never read from
+	// providers.yaml or providers.local.yaml (an entry there that carries a
+	// routable key is dropped at load): it is set only for the entries of
+	// providers.hidden.yaml, and nil (routable) everywhere else
+	// (router_hidden.go).
+	Routable *bool `yaml:"-" json:"-"`
 }
 
 // IsEnabled returns whether the provider is active (default: true).
@@ -629,12 +633,14 @@ type RoutingConfig struct {
 	ProcessStateRouting map[string]string `yaml:"process_state_routing,omitempty" json:"process_state_routing,omitempty"`
 	// PureInferenceSurfaceProviders maps a grant surface to the provider an
 	// inference-only request on that surface is served by
-	// (SimpleRouter.pureLocalProvider). The target must be an enabled
-	// provider with routable: false, registered and on-device
+	// (SimpleRouter.pureLocalProvider). It is read only from
+	// providers.hidden.yaml (routing.pure_inference_surface_providers there),
+	// never from providers.yaml or providers.local.yaml. The target must be
+	// a kept entry of providers.hidden.yaml, registered and on-device
 	// (pureInferenceOnDevice); otherwise the request gets 503 and no other
 	// provider is tried. Surfaces not listed, and every request that is not
 	// inference-only, are unaffected.
-	PureInferenceSurfaceProviders map[string]string `yaml:"pure_inference_surface_providers,omitempty" json:"pure_inference_surface_providers,omitempty"`
+	PureInferenceSurfaceProviders map[string]string `yaml:"-" json:"-"`
 }
 
 // ── Ledger integration ────────────────────────────────────────────────────────

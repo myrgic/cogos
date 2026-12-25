@@ -99,6 +99,10 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 	}
 	pcfg, err := loadProvidersConfig(cfg)
 	if err != nil {
+		// providers.hidden.yaml is read on its own, as BuildRouter does.
+		var hp ProvidersConfig
+		applyHiddenConfig(cfg, &hp, loadHiddenConfig(cfg))
+		doctorHiddenState(g, hp)
 		if os.IsNotExist(err) {
 			g.add("providers.yaml endpoints", StatusUnknown, fmt.Sprintf("no providers.yaml at .cog/config: %v", err))
 		} else {
@@ -113,14 +117,7 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 	}
 	sort.Strings(names)
 
-	dropped := make([]string, 0, len(pcfg.droppedHidden))
-	for name := range pcfg.droppedHidden {
-		dropped = append(dropped, name)
-	}
-	sort.Strings(dropped)
-	for _, name := range dropped {
-		g.add("providers.yaml hidden provider: "+name, StatusWarn, "dropped at load, its mapped surfaces answer 503: "+pcfg.droppedHidden[name])
-	}
+	doctorHiddenState(g, pcfg)
 
 	outer := g
 	var hiddenChecks []*DoctorGroup
@@ -137,13 +134,14 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 		if pc.Endpoint == "" || cliProviderTypes[typ] {
 			continue
 		}
-		// A routable: false provider is listed, labelled hidden, and never
-		// counted as routing health: no result of its probe is WARN or FAIL.
+		// An entry of providers.hidden.yaml is listed, labelled hidden, and
+		// never counted as routing health: no result of its probe is WARN or
+		// FAIL.
 		g := outer
 		if !pc.IsRoutable() {
 			g = &DoctorGroup{}
 			hiddenChecks = append(hiddenChecks, g)
-			name += " (hidden, routable: false; not routing health)"
+			name += " (hidden, providers.hidden.yaml; not routing health)"
 		} else {
 			checked++
 		}
@@ -1175,4 +1173,42 @@ func isAuthRejectedErr(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403")
+}
+
+// doctorHiddenState reports what providers.hidden.yaml changed at load: a
+// file that does not load (no hidden provider, no mapping, no local
+// auto-discovery), each entry load dropped (labelled by the file it came
+// from), and each default local address auto-discovery or the harness
+// legacy probe leaves alone because a hidden entry may use it.
+func doctorHiddenState(g *DoctorGroup, pcfg ProvidersConfig) {
+	if pcfg.hiddenBroken != "" {
+		g.add(providersHiddenFileName, StatusWarn,
+			"does not load, so no hidden provider and no mapping are active and local auto-discovery is off: "+pcfg.hiddenBroken)
+	}
+	dropped := append([]droppedEntry(nil), pcfg.dropped...)
+	sort.Slice(dropped, func(i, j int) bool {
+		if dropped[i].file != dropped[j].file {
+			return dropped[i].file < dropped[j].file
+		}
+		return dropped[i].name < dropped[j].name
+	})
+	for _, d := range dropped {
+		detail := "dropped at load: " + d.reason
+		if d.file == providersHiddenFileName {
+			detail = "dropped at load, its mapped surfaces answer 503: " + d.reason
+		}
+		g.add(d.file+" entry: "+d.name, StatusWarn, detail)
+	}
+	if target := resolveLocalLLMEndpoint(""); claimedByHidden(pcfg, target) {
+		g.add("harness legacy local probe", StatusWarn,
+			fmt.Sprintf("%s may be a server providers.hidden.yaml uses, so the legacy probe treats it as unreachable", target))
+	}
+	if pcfg.hiddenBroken == "" {
+		for _, ep := range openaiCompatWellKnownEndpoints {
+			if claimedByHidden(pcfg, ep.endpoint) {
+				g.add("auto-discovery: "+ep.name, StatusWarn,
+					fmt.Sprintf("skips %s, which providers.hidden.yaml may use", ep.endpoint))
+			}
+		}
+	}
 }

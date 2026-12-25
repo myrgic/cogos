@@ -16,7 +16,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -54,7 +53,7 @@ type SimpleRouter struct {
 	providers []Provider // ordered by registration sequence
 	byName    map[string]Provider
 
-	// hidden holds the providers configured with routable: false. They are
+	// hidden holds the entries of providers.hidden.yaml (Routable false). They are
 	// kept out of providers and byName on purpose, so every path that ranges
 	// over the routing pool (Route's preferred slot, chain and tail,
 	// ProviderForName/ProviderForModel, LocalProvider, RangeProviders and the
@@ -62,6 +61,9 @@ type SimpleRouter struct {
 	// inference view) never sees them. Only pureLocalProvider reads it, for
 	// a surface listed in routing.pure_inference_surface_providers.
 	hidden map[string]Provider
+
+	// warnedGrants holds the grant ids noteNonPureMappedGrant has logged.
+	warnedGrants sync.Map
 
 	cfg RoutingConfig
 
@@ -77,7 +79,7 @@ type SimpleRouter struct {
 	// (it was probed inline in Route); now that cost is paid in the background,
 	// concurrently, once per availTTL, and never on a request.
 	avail atomic.Pointer[availSnapshot]
-	// hiddenAvail is the same for the routable: false providers, kept apart
+	// hiddenAvail is the same for the hidden providers, kept apart
 	// so their probes never hold up avail (probeHidden).
 	hiddenAvail atomic.Pointer[availSnapshot]
 	availTTL    time.Duration
@@ -125,7 +127,7 @@ func (r *SimpleRouter) RegisterProvider(p Provider) {
 }
 
 // RegisterHiddenProvider adds a provider that general routing must never
-// select (ProviderConfig.Routable false). It is not part of the routing
+// select (an entry of providers.hidden.yaml, ProviderConfig.Routable false). It is not part of the routing
 // pool: only a surface mapped in routing.pure_inference_surface_providers
 // reaches it (pureLocalProvider). Its availability is probed on its own
 // goroutine (probeHidden), never by probeAll, so it cannot delay routing.
@@ -236,11 +238,12 @@ func (r *SimpleRouter) RangeProviders(fn func(p Provider)) {
 // Route selects the best available provider for the request.
 func (r *SimpleRouter) Route(ctx context.Context, req *CompletionRequest) (Provider, *RoutingDecision, error) {
 	start := time.Now()
+	r.noteNonPureMappedGrant(ctx)
 
 	// An inference-only grant routes to one on-device provider or nowhere
 	// (serve_pure_inference.go): no fallback chain, no default routing. A
 	// request on a surface mapped in pure_inference_surface_providers is
-	// served by a routable: false provider and is left out of Stats.
+	// served by a hidden provider and is left out of Stats.
 	if req.PureInference {
 		count := !r.surfaceMapped(ctx)
 		if count {
@@ -456,7 +459,7 @@ func (r *SimpleRouter) routePureInference(ctx context.Context, req *CompletionRe
 // Before all three, a request whose grant's surface is listed in
 // routing.pure_inference_surface_providers (pureSurfaceProvider) is served
 // by the provider listed for it or by none. Steps 1-3 never consider a
-// provider with routable: false: it is not in byName or providers.
+// hidden provider (providers.hidden.yaml): it is not in byName or providers.
 func (r *SimpleRouter) pureLocalProvider(ctx context.Context) (Provider, error) {
 	if p, mapped, err := r.pureSurfaceProvider(ctx); mapped {
 		return p, err
@@ -514,11 +517,11 @@ func (r *SimpleRouter) surfaceMapped(ctx context.Context) bool {
 // apply unchanged, unless ctx carries a grant that makes the request
 // PureInference (isPureInferenceContext: no kernel authority, not a listed
 // seat grant) and its surface is listed. A listed surface gets the
-// routable: false provider it names when that provider is registered and
+// hidden provider it names when that provider is registered and
 // on-device (pureInferenceOnDevice); an empty, missing, routable, disabled or
 // off-device target is ErrPureInferenceNoLocalProvider, with no fallback to
 // steps 1-3. Load (validateSurfaceMappings) already clears every target but
-// a kept routable: false provider; the lookup in hidden alone holds the same
+// a kept hidden entry; the lookup in hidden alone holds the same
 // rule for a router built some other way.
 func (r *SimpleRouter) pureSurfaceProvider(ctx context.Context) (p Provider, mapped bool, err error) {
 	if !isPureInferenceContext(ctx) {
@@ -600,7 +603,7 @@ func (r *SimpleRouter) probeAll(ctx context.Context) {
 	r.avail.Store(probeProviders(ctx, ps))
 }
 
-// probeHidden probes the routable: false providers into their own snapshot
+// probeHidden probes the hidden providers into their own snapshot
 // (hiddenAvail). It runs on its own goroutine (Start), never inside
 // probeAll, so a hung hidden endpoint cannot delay BuildRouter's warm-up or
 // a routing tick.
@@ -915,23 +918,19 @@ func BuildRouter(cfg *Config, opts ...BuildRouterOption) (Router, error) {
 	}
 
 	pcfg, err := loadProvidersConfig(cfg)
-	probeLocal := true
-	switch {
-	case errors.Is(err, ErrProvidersConfigUnsafe):
-		// The broken file may hide a server on a local port, so probing
-		// :1234/:11434 (defaultProvidersConfig, auto-discovery) could route
-		// general traffic to it. Start with no local backend; discovery
-		// that dials no local port (claude-oauth from node credentials)
-		// still runs, so general inference stays up where it can.
-		slog.Error("router: providers.yaml does not parse and declares hidden providers; starting with no local backends and no local port probes", "err", err)
-		pcfg = ProvidersConfig{}
-		probeLocal = false
-	case err != nil:
+	if err != nil {
 		slog.Warn("router: providers.yaml not found, probing local backends", "err", err)
-		pcfg = defaultProvidersConfig(cfg.LocalModel)
-	case pcfg.localUntrusted:
-		probeLocal = false
+		// providers.hidden.yaml is read on its own, so its entries and
+		// mapping hold (and the probe skips what they claim) without a
+		// providers.yaml. With no hidden file this is main's fallback.
+		hc := loadHiddenConfig(cfg)
+		pcfg = defaultProvidersConfigSkipping(cfg.LocalModel, hc.skipsDiscovery)
+		applyHiddenConfig(cfg, &pcfg, hc)
 	}
+	// A broken providers.hidden.yaml leaves the hidden servers' addresses
+	// unknown, so no local auto-discovery runs: it only adds providers
+	// nobody configured. Everything configured still loads.
+	probeLocal := pcfg.hiddenBroken == ""
 
 	router := NewSimpleRouter(pcfg.Routing)
 
@@ -946,7 +945,7 @@ func BuildRouter(cfg *Config, opts ...BuildRouterOption) (Router, error) {
 		}
 		if !pc.IsRoutable() {
 			router.RegisterHiddenProvider(p)
-			slog.Info("router: registered outside routing (routable: false)", "name", name, "model", pc.Model)
+			slog.Info("router: registered outside routing (providers.hidden.yaml)", "name", name, "model", pc.Model)
 			continue
 		}
 		router.RegisterProvider(p)
@@ -1026,11 +1025,12 @@ func loadProvidersConfig(cfg *Config) (ProvidersConfig, error) {
 	}
 	var pcfg ProvidersConfig
 	if err := yaml.Unmarshal(data, &pcfg); err != nil {
-		if mentionsHiddenKeys(data) {
-			return ProvidersConfig{}, fmt.Errorf("parse providers.yaml: %w: %w", ErrProvidersConfigUnsafe, err)
-		}
 		return ProvidersConfig{}, fmt.Errorf("parse providers.yaml: %w", err)
 	}
+	// routable and pure_inference_surface_providers are honoured only in
+	// providers.hidden.yaml: an entry here that carries a routable key is
+	// dropped (router_hidden.go).
+	baseDropped := dropMisplacedHiddenKeys(&pcfg, data, "providers.yaml")
 
 	// Deep-merge providers.local.yaml on top if present. The local file is
 	// gitignored and holds node-specific endpoints, API key env-var names, and
@@ -1040,15 +1040,11 @@ func loadProvidersConfig(cfg *Config) (ProvidersConfig, error) {
 	if localData, lerr := os.ReadFile(localPath); lerr == nil {
 		var local ProvidersConfig
 		if perr := yaml.Unmarshal(localData, &local); perr != nil {
-			if mentionsHiddenKeys(localData) {
-				// It may set routable: false on a base entry: that entry
-				// must not stay routable because the overlay is broken.
-				slog.Error("router: providers.local.yaml parse error in an overlay that declares hidden providers; applying the fail-safe", "err", perr)
-				failSafeOverlay(&pcfg, localData, perr)
-			} else {
-				slog.Warn("router: providers.local.yaml parse error, ignoring overlay", "err", perr)
-			}
+			slog.Warn("router: providers.local.yaml parse error, ignoring overlay", "err", perr)
 		} else {
+			// An overlay entry that carries a routable key is not merged,
+			// and neither is one for an entry dropped from providers.yaml.
+			dropMisplacedOverlayKeys(&pcfg, &local, localData, baseDropped)
 			pcfg = mergeProvidersConfig(pcfg, local)
 			slog.Info("router: providers.local.yaml merged",
 				"providers_added", len(local.Providers),
@@ -1060,7 +1056,7 @@ func loadProvidersConfig(cfg *Config) (ProvidersConfig, error) {
 	}
 
 	applyLocalModelConfig(cfg, &pcfg)
-	sanitizeHiddenProviders(cfg, &pcfg)
+	applyHiddenConfig(cfg, &pcfg, loadHiddenConfig(cfg))
 	return pcfg, nil
 }
 
@@ -1122,9 +1118,6 @@ func mergeProviderConfig(base, overlay ProviderConfig) ProviderConfig {
 	if overlay.Enabled != nil {
 		base.Enabled = overlay.Enabled
 	}
-	if overlay.Routable != nil {
-		base.Routable = overlay.Routable
-	}
 	if len(overlay.Headers) > 0 {
 		if base.Headers == nil {
 			base.Headers = make(map[string]string, len(overlay.Headers))
@@ -1170,14 +1163,6 @@ func mergeRoutingConfig(base, overlay RoutingConfig) RoutingConfig {
 			base.ProcessStateRouting[k] = v
 		}
 	}
-	if len(overlay.PureInferenceSurfaceProviders) > 0 {
-		if base.PureInferenceSurfaceProviders == nil {
-			base.PureInferenceSurfaceProviders = make(map[string]string, len(overlay.PureInferenceSurfaceProviders))
-		}
-		for k, v := range overlay.PureInferenceSurfaceProviders {
-			base.PureInferenceSurfaceProviders[k] = v
-		}
-	}
 	return base
 }
 
@@ -1186,8 +1171,10 @@ func applyLocalModelConfig(cfg *Config, pcfg *ProvidersConfig) {
 		return
 	}
 	for name, pc := range pcfg.Providers {
-		// A routable: false provider keeps its own model: local_model
-		// configures what general routing serves, which never includes it.
+		// A hidden provider keeps its own model: local_model configures
+		// what general routing serves, which never includes it. (Hidden
+		// entries are added after this runs; the check holds the rule for
+		// any other caller.)
 		if !pc.IsRoutable() {
 			continue
 		}
@@ -1235,7 +1222,7 @@ func makeProvider(name string, pc ProviderConfig, procMgr *ProcessManager) (Prov
 		// reconcile registry so the autonomic ticker can keep the declared
 		// model loaded at the declared context. The dispatch provider itself is
 		// unchanged — this is an orthogonal, OFF-BY-DEFAULT concern.
-		// A routable: false provider gets no reconciler: nothing may keep
+		// A hidden provider gets no reconciler: nothing may keep
 		// its model loaded or report it in kernel health.
 		if pc.IsRoutable() {
 			maybeRegisterModelStateReconciler(name, pc)
@@ -1350,9 +1337,13 @@ func maybeRegisterModelStateReconciler(name string, pc ProviderConfig) {
 // short timeout. Returns the first reachable (name, endpoint) pair, or
 // ("", "") when neither is up. Used by defaultProvidersConfig to avoid
 // registering a dead default on fresh installs that have no local LLM stack.
-func probeLocalBackend() (name, endpoint string) {
+func probeLocalBackend(skip func(endpoint string) bool) (name, endpoint string) {
 	client := &http.Client{Timeout: 1 * time.Second}
 	for _, c := range localBackendProbeCandidates {
+		if skip != nil && skip(c.endpoint) {
+			slog.Warn("router: local backend probe skipped an address providers.hidden.yaml may use", "name", c.name, "endpoint", c.endpoint)
+			continue
+		}
 		resp, err := client.Get(c.endpoint + c.path)
 		if err == nil {
 			resp.Body.Close()
@@ -1381,10 +1372,17 @@ var localBackendProbeCandidates = []struct {
 // state so the router can surface a clear "no local model configured" signal
 // instead of routing to a dead default.
 func defaultProvidersConfig(localModel string) ProvidersConfig {
+	return defaultProvidersConfigSkipping(localModel, nil)
+}
+
+// defaultProvidersConfigSkipping is defaultProvidersConfig with the probe
+// leaving out every candidate skip reports (a provider nobody configured is
+// never registered on an address providers.hidden.yaml may use).
+func defaultProvidersConfigSkipping(localModel string, skip func(endpoint string) bool) ProvidersConfig {
 	enabled := true
 	disabledFalse := false
 
-	backendName, backendEndpoint := probeLocalBackend()
+	backendName, backendEndpoint := probeLocalBackend(skip)
 
 	switch backendName {
 	case "lmstudio":
@@ -1457,8 +1455,9 @@ func defaultProvidersConfig(localModel string) ProvidersConfig {
 
 // ── Auto-discovery ───────────────────────────────────────────────────────────
 
-// claimedByHidden reports whether endpoint may be a server a routable: false
-// entry (kept, dropped or disabled) dials.
+// claimedByHidden reports whether endpoint may be a server an entry of
+// providers.hidden.yaml (kept, dropped or disabled), or an entry dropped for
+// carrying a routable key elsewhere, dials.
 func claimedByHidden(pcfg ProvidersConfig, endpoint string) bool {
 	for _, c := range pcfg.hiddenClaims {
 		if mayShareServer(endpoint, c) {
@@ -1504,7 +1503,7 @@ func autoDiscoverOpenAICompat(router *SimpleRouter, pcfg ProvidersConfig) {
 			continue
 		}
 		if claimedByHidden(pcfg, endpoint) {
-			slog.Warn("router: auto-discovery skipped an endpoint a provider with routable: false uses", "name", probe.name, "endpoint", endpoint)
+			slog.Warn("router: auto-discovery skipped an endpoint providers.hidden.yaml may use", "name", probe.name, "endpoint", endpoint)
 			continue
 		}
 

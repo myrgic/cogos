@@ -24,21 +24,22 @@ func writeProvidersFiles(t *testing.T, base, local string) string {
 	return root
 }
 
-const hiddenBase = `providers:
+const daemonBase = `# routable entries only; routable: false belongs in providers.hidden.yaml
+providers:
   main:
     type: mlx-supervised
     endpoint: http://127.0.0.1:18080
-    model: main-model
+    model: acme/routable-7b
     options:
       model_state: {manage: true, model: main-model, context_length: 4096}
-  shadow-local:
+  moved:
     type: mlx-supervised
     endpoint: http://127.0.0.1:18081
     model: example-model
     routable: false
     options:
       model_state: {manage: true, model: example-model, context_length: 4096}
-  shadow-overlay:
+  tuned:
     type: mlx-supervised
     endpoint: http://127.0.0.1:18082
     model: example-model
@@ -46,43 +47,82 @@ const hiddenBase = `providers:
       model_state: {manage: true, model: example-model, context_length: 4096}
 `
 
-// A provider with routable: false (in the base file or set by the overlay)
-// is neither kept loaded nor reported in kernel health by the daemon readers.
-func TestDaemonReadersSkipHiddenProviders(t *testing.T) {
-	root := writeProvidersFiles(t, hiddenBase, "providers:\n  shadow-overlay:\n    routable: false\n")
-	names := func(ms []modelStateEntry, mx []mlxEntry) map[string]bool {
-		out := map[string]bool{}
-		for _, e := range ms {
-			out["ms:"+e.name] = true
-		}
-		for _, e := range mx {
-			out["mlx:"+e.name] = true
-		}
-		return out
+func daemonNames(root string) map[string]string {
+	out := map[string]string{}
+	for _, e := range loadModelStateEntries(root) {
+		out["ms:"+e.name] = e.endpoint
 	}
-	got := names(loadModelStateEntries(root), loadMLXEntries(root))
-	for _, want := range []string{"ms:main", "mlx:main"} {
-		if !got[want] {
-			t.Errorf("missing %s: %v", want, got)
+	for _, e := range loadMLXEntries(root) {
+		out["mlx:"+e.name] = e.endpoint
+	}
+	return out
+}
+
+// The engine drops an entry that carries a routable key outside
+// providers.hidden.yaml (and, for one in providers.yaml, the overlay entry
+// of the same name); the daemon readers skip the same entries, so a dropped
+// entry is neither kept loaded nor reported in kernel health. An overlay
+// entry carrying the key leaves the base entry as it is.
+func TestDaemonReadersSkipRoutableKeyEntries(t *testing.T) {
+	root := writeProvidersFiles(t, daemonBase, `providers:
+  moved:
+    type: mlx-supervised
+    endpoint: http://127.0.0.1:18091
+    options:
+      model_state: {manage: true, model: example-model, context_length: 4096}
+  tuned:
+    endpoint: http://127.0.0.1:18092
+    routable: false
+`)
+	got := daemonNames(root)
+	for _, k := range []string{"ms:main", "mlx:main", "ms:tuned", "mlx:tuned"} {
+		if _, ok := got[k]; !ok {
+			t.Errorf("missing %s: %v", k, got)
 		}
 	}
-	for _, bad := range []string{"ms:shadow-local", "mlx:shadow-local", "ms:shadow-overlay", "mlx:shadow-overlay"} {
-		if got[bad] {
-			t.Errorf("hidden entry read: %s", bad)
+	if got["mlx:tuned"] != "http://127.0.0.1:18082" {
+		t.Errorf("tuned endpoint = %q; want the base entry (the overlay entry carries routable)", got["mlx:tuned"])
+	}
+	for _, k := range []string{"ms:moved", "mlx:moved"} {
+		if _, ok := got[k]; ok {
+			t.Errorf("dropped entry read: %s", k)
 		}
 	}
 }
 
-// A file that mentions routable and does not parse makes the readers report
-// nothing, since any entry might be hidden.
-func TestDaemonReadersBrokenRoutableFileReportsNothing(t *testing.T) {
-	root := writeProvidersFiles(t, hiddenBase, "providers:\n  main: {routable: false\n")
-	if ms, mx := loadModelStateEntries(root), loadMLXEntries(root); len(ms) != 0 || len(mx) != 0 {
-		t.Errorf("model-state %d, mlx %d entries; want none", len(ms), len(mx))
+// Comments and model names that contain "routable" change nothing, and a
+// broken overlay is skipped exactly as before, whatever it says.
+func TestDaemonReadersRoutableWordBehavesAsMain(t *testing.T) {
+	const plain = `providers:
+  main:
+    type: mlx-supervised
+    endpoint: http://127.0.0.1:18080
+    model: acme/routable-7b
+    options:
+      model_state: {manage: true, model: main-model, context_length: 4096}
+`
+	want := daemonNames(writeProvidersFiles(t, plain, ""))
+	if len(want) != 2 {
+		t.Fatalf("control: %v", want)
 	}
-	// Control: a broken overlay without the key is skipped as before.
-	root = writeProvidersFiles(t, hiddenBase, "providers:\n  main: {timeout: 5\n")
-	if ms := loadModelStateEntries(root); len(ms) != 2 {
-		t.Errorf("control: %d model-state entries; want 2", len(ms))
+	for name, local := range map[string]string{
+		"comment in base":           "",
+		"broken overlay, comment":   "# nothing here is non-routable\nproviders:\n  main: {timeout: 5\n",
+		"broken overlay, routable":  "providers:\n  main: {routable: false\n",
+		"broken overlay, type only": "providers:\n  main: [routable]\n",
+	} {
+		base := plain
+		if name == "comment in base" {
+			base = "# every entry here is routable\n" + plain
+		}
+		got := daemonNames(writeProvidersFiles(t, base, local))
+		if len(got) != len(want) {
+			t.Errorf("%s: %v; want %v", name, got, want)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("%s: %s = %q; want %q", name, k, got[k], v)
+			}
+		}
 	}
 }

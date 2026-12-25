@@ -307,7 +307,10 @@ type localHarnessCycleOutcome struct {
 }
 
 type LocalHarnessController struct {
-	cfg             *Config
+	cfg *Config
+	// legacyProbe keeps the harness legacy local-LLM probe (Path 3 and the
+	// autonomic cycle) off any server providers.hidden.yaml may use.
+	legacyProbe     legacyProbeGuard
 	nucleus         *Nucleus
 	process         *Process
 	toolRegistry    *KernelToolRegistry
@@ -751,12 +754,9 @@ func (c *LocalHarnessController) runCycle(parent context.Context, reason string,
 
 	outcome := localHarnessCycleOutcome{record: record}
 
-	// The legacy probe never dials a server a routable: false entry uses.
-	var target LocalLLMTarget
-	err := legacyLocalProbeRefusal(c.cfg)
-	if err == nil {
-		target, err = detectLocalLLMTarget(ctx, "")
-	}
+	// The legacy probe never dials a server providers.hidden.yaml may use:
+	// such a target gets the result of a target where nothing answers.
+	target, err := c.legacyProbe.detectLegacyTarget(ctx, c.cfg)
 	if err != nil {
 		outcome.record.Action = "error"
 		outcome.record.Reason = err.Error()
@@ -1180,7 +1180,7 @@ func (c *LocalHarnessController) resolveProviderByProcessState() (string, bool) 
 }
 
 // routableProviderConfig looks name up in the providers config for harness
-// dispatch. A provider with routable: false is reported as not configured,
+// dispatch. An entry of providers.hidden.yaml is reported as not configured,
 // exactly like an unknown name, so no dispatch path can construct it.
 func routableProviderConfig(pcfg ProvidersConfig, name string) (ProviderConfig, bool) {
 	pc, ok := pcfg.Providers[name]
@@ -1191,7 +1191,7 @@ func routableProviderConfig(pcfg ProvidersConfig, name string) (ProviderConfig, 
 }
 
 // routableProviderNames lists the configured providers harness dispatch may
-// name (for the "not configured" error), leaving out routable: false ones.
+// name (for the "not configured" error), leaving out hidden ones.
 func routableProviderNames(pcfg ProvidersConfig) []string {
 	known := make([]string, 0, len(pcfg.Providers))
 	for k, pc := range pcfg.Providers {
@@ -1628,12 +1628,17 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 			hpDropped := false
 			if !usedStateRoute && c.cfg != nil && c.cfg.HarnessProvider != "" {
 				if pcfg, perr := loadProvidersConfig(c.cfg); perr == nil {
-					if why, dropped := pcfg.droppedHidden[c.cfg.HarnessProvider]; dropped {
-						// harness_provider named a routable: false entry, which
-						// load dropped. Dispatch must not depend on it: fall
-						// through to Path 3 as if harness_provider were unset.
-						slog.Error("harness_provider names a dropped routable: false provider; using the legacy local path", "provider", c.cfg.HarnessProvider, "reason", why)
-						hpDropped = true
+					if why, dropped := pcfg.wasDropped(c.cfg.HarnessProvider); dropped {
+						if _, kept := pcfg.Providers[c.cfg.HarnessProvider]; !kept {
+							// harness_provider named an entry load dropped (a
+							// hidden one, or one carrying a routable key).
+							// Dispatch must not depend on it: fall through to
+							// Path 3 as if harness_provider were unset.
+							logHiddenOnce("hp\x00"+c.cfg.HarnessProvider+"\x00"+why, func() {
+								slog.Error("harness_provider names an entry load dropped; using the legacy local path", "provider", c.cfg.HarnessProvider, "reason", why)
+							})
+							hpDropped = true
+						}
 					}
 				}
 			}
@@ -1702,11 +1707,8 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 			}
 			if !usedStateRoute && !usedHarnessProvider {
 				// Path 3: legacy model-enum routing via local-LLM probe. It
-				// never dials a server a routable: false entry uses.
-				if rerr := legacyLocalProbeRefusal(c.cfg); rerr != nil {
-					return nil, rerr
-				}
-				target, terr := detectLocalLLMTarget(ctx, "")
+				// never dials a server providers.hidden.yaml may use.
+				target, terr := c.legacyProbe.detectLegacyTarget(ctx, c.cfg)
 				if terr != nil {
 					return nil, terr
 				}
