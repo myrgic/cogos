@@ -242,7 +242,7 @@ func loadModelStateEntries(root string) []modelStateEntry {
 		}
 		for _, e := range entries {
 			if dropped.skip(e.name) {
-				continue // the engine drops it: carries a routable key
+				continue // the engine drops it: a routable value other than true
 			}
 			if idx, ok := existing[e.name]; ok {
 				result[idx] = e

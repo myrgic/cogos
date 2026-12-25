@@ -307,10 +307,7 @@ type localHarnessCycleOutcome struct {
 }
 
 type LocalHarnessController struct {
-	cfg *Config
-	// legacyProbe keeps the harness legacy local-LLM probe (Path 3 and the
-	// autonomic cycle) off any server providers.hidden.yaml may use.
-	legacyProbe     legacyProbeGuard
+	cfg             *Config
 	nucleus         *Nucleus
 	process         *Process
 	toolRegistry    *KernelToolRegistry
@@ -754,9 +751,7 @@ func (c *LocalHarnessController) runCycle(parent context.Context, reason string,
 
 	outcome := localHarnessCycleOutcome{record: record}
 
-	// The legacy probe never dials a server providers.hidden.yaml may use:
-	// such a target gets the result of a target where nothing answers.
-	target, err := c.legacyProbe.detectLegacyTarget(ctx, c.cfg)
+	target, err := detectLocalLLMTarget(ctx, "")
 	if err != nil {
 		outcome.record.Action = "error"
 		outcome.record.Reason = err.Error()
@@ -1631,7 +1626,8 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 					if why, dropped := pcfg.wasDropped(c.cfg.HarnessProvider); dropped {
 						if _, kept := pcfg.Providers[c.cfg.HarnessProvider]; !kept {
 							// harness_provider named an entry load dropped (a
-							// hidden one, or one carrying a routable key).
+							// hidden one, or one saying routable: false
+							// outside providers.hidden.yaml).
 							// Dispatch must not depend on it: fall through to
 							// Path 3 as if harness_provider were unset.
 							logHiddenOnce("hp\x00"+c.cfg.HarnessProvider+"\x00"+why, func() {
@@ -1706,9 +1702,8 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 				recordPinResolutionTyped("dispatch:harness-provider", pc.Model, model, pinReason, note)
 			}
 			if !usedStateRoute && !usedHarnessProvider {
-				// Path 3: legacy model-enum routing via local-LLM probe. It
-				// never dials a server providers.hidden.yaml may use.
-				target, terr := c.legacyProbe.detectLegacyTarget(ctx, c.cfg)
+				// Path 3: legacy model-enum routing via local-LLM probe.
+				target, terr := detectLocalLLMTarget(ctx, "")
 				if terr != nil {
 					return nil, terr
 				}

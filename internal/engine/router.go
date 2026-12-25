@@ -62,8 +62,9 @@ type SimpleRouter struct {
 	// a surface listed in routing.pure_inference_surface_providers.
 	hidden map[string]Provider
 
-	// warnedGrants holds the grant ids noteNonPureMappedGrant has logged.
-	warnedGrants sync.Map
+	// warnedGrants holds the grant ids noteNonPureMappedGrant has logged
+	// (bounded, router_hidden.go).
+	warnedGrants warnedGrantSet
 
 	cfg RoutingConfig
 
@@ -920,17 +921,12 @@ func BuildRouter(cfg *Config, opts ...BuildRouterOption) (Router, error) {
 	pcfg, err := loadProvidersConfig(cfg)
 	if err != nil {
 		slog.Warn("router: providers.yaml not found, probing local backends", "err", err)
+		pcfg = defaultProvidersConfig(cfg.LocalModel)
 		// providers.hidden.yaml is read on its own, so its entries and
-		// mapping hold (and the probe skips what they claim) without a
-		// providers.yaml. With no hidden file this is main's fallback.
-		hc := loadHiddenConfig(cfg)
-		pcfg = defaultProvidersConfigSkipping(cfg.LocalModel, hc.skipsDiscovery)
-		applyHiddenConfig(cfg, &pcfg, hc)
+		// mapping hold without a providers.yaml. With no hidden file this
+		// is main's fallback, and it never changes what the probe does.
+		applyHiddenConfig(cfg, &pcfg, loadHiddenConfig(cfg))
 	}
-	// A broken providers.hidden.yaml leaves the hidden servers' addresses
-	// unknown, so no local auto-discovery runs: it only adds providers
-	// nobody configured. Everything configured still loads.
-	probeLocal := pcfg.hiddenBroken == ""
 
 	router := NewSimpleRouter(pcfg.Routing)
 
@@ -954,7 +950,7 @@ func BuildRouter(cfg *Config, opts ...BuildRouterOption) (Router, error) {
 
 	// Auto-discover OpenAI-compatible servers on well-known ports. Skippable so
 	// tests don't pick up whatever LLM server happens to be live on the host.
-	if !bro.noAutoDiscover && probeLocal {
+	if !bro.noAutoDiscover {
 		autoDiscoverOpenAICompat(router, pcfg)
 	}
 
@@ -1028,8 +1024,9 @@ func loadProvidersConfig(cfg *Config) (ProvidersConfig, error) {
 		return ProvidersConfig{}, fmt.Errorf("parse providers.yaml: %w", err)
 	}
 	// routable and pure_inference_surface_providers are honoured only in
-	// providers.hidden.yaml: an entry here that carries a routable key is
-	// dropped (router_hidden.go).
+	// providers.hidden.yaml: an entry here saying routable: true loads as
+	// it is, and one with any other routable value is dropped
+	// (router_hidden.go).
 	baseDropped := dropMisplacedHiddenKeys(&pcfg, data, "providers.yaml")
 
 	// Deep-merge providers.local.yaml on top if present. The local file is
@@ -1042,8 +1039,9 @@ func loadProvidersConfig(cfg *Config) (ProvidersConfig, error) {
 		if perr := yaml.Unmarshal(localData, &local); perr != nil {
 			slog.Warn("router: providers.local.yaml parse error, ignoring overlay", "err", perr)
 		} else {
-			// An overlay entry that carries a routable key is not merged,
-			// and neither is one for an entry dropped from providers.yaml.
+			// An overlay entry with a routable value other than true is not
+			// merged, and neither is one for an entry dropped from
+			// providers.yaml.
 			dropMisplacedOverlayKeys(&pcfg, &local, localData, baseDropped)
 			pcfg = mergeProvidersConfig(pcfg, local)
 			slog.Info("router: providers.local.yaml merged",
@@ -1337,13 +1335,9 @@ func maybeRegisterModelStateReconciler(name string, pc ProviderConfig) {
 // short timeout. Returns the first reachable (name, endpoint) pair, or
 // ("", "") when neither is up. Used by defaultProvidersConfig to avoid
 // registering a dead default on fresh installs that have no local LLM stack.
-func probeLocalBackend(skip func(endpoint string) bool) (name, endpoint string) {
+func probeLocalBackend() (name, endpoint string) {
 	client := &http.Client{Timeout: 1 * time.Second}
 	for _, c := range localBackendProbeCandidates {
-		if skip != nil && skip(c.endpoint) {
-			slog.Warn("router: local backend probe skipped an address providers.hidden.yaml may use", "name", c.name, "endpoint", c.endpoint)
-			continue
-		}
 		resp, err := client.Get(c.endpoint + c.path)
 		if err == nil {
 			resp.Body.Close()
@@ -1372,17 +1366,10 @@ var localBackendProbeCandidates = []struct {
 // state so the router can surface a clear "no local model configured" signal
 // instead of routing to a dead default.
 func defaultProvidersConfig(localModel string) ProvidersConfig {
-	return defaultProvidersConfigSkipping(localModel, nil)
-}
-
-// defaultProvidersConfigSkipping is defaultProvidersConfig with the probe
-// leaving out every candidate skip reports (a provider nobody configured is
-// never registered on an address providers.hidden.yaml may use).
-func defaultProvidersConfigSkipping(localModel string, skip func(endpoint string) bool) ProvidersConfig {
 	enabled := true
 	disabledFalse := false
 
-	backendName, backendEndpoint := probeLocalBackend(skip)
+	backendName, backendEndpoint := probeLocalBackend()
 
 	switch backendName {
 	case "lmstudio":
@@ -1455,18 +1442,6 @@ func defaultProvidersConfigSkipping(localModel string, skip func(endpoint string
 
 // ── Auto-discovery ───────────────────────────────────────────────────────────
 
-// claimedByHidden reports whether endpoint may be a server an entry of
-// providers.hidden.yaml (kept, dropped or disabled), or an entry dropped for
-// carrying a routable key elsewhere, dials.
-func claimedByHidden(pcfg ProvidersConfig, endpoint string) bool {
-	for _, c := range pcfg.hiddenClaims {
-		if mayShareServer(endpoint, c) {
-			return true
-		}
-	}
-	return false
-}
-
 // openaiCompatProbeEndpoint defines a well-known local endpoint to auto-discover.
 type openaiCompatProbeEndpoint struct {
 	name     string
@@ -1500,10 +1475,6 @@ func autoDiscoverOpenAICompat(router *SimpleRouter, pcfg ProvidersConfig) {
 	for _, probe := range openaiCompatWellKnownEndpoints {
 		endpoint := strings.TrimRight(probe.endpoint, "/")
 		if configuredEndpoints[endpoint] || configuredNames[probe.name] {
-			continue
-		}
-		if claimedByHidden(pcfg, endpoint) {
-			slog.Warn("router: auto-discovery skipped an endpoint providers.hidden.yaml may use", "name", probe.name, "endpoint", endpoint)
 			continue
 		}
 

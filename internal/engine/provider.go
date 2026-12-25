@@ -541,16 +541,16 @@ type ProvidersConfig struct {
 	ClaudeOAuth ClaudeOAuthAutoConfig     `yaml:"claude_oauth,omitempty" json:"claude_oauth,omitempty"`
 
 	// Set by loadProvidersConfig and applyHiddenConfig (router_hidden.go),
-	// never by YAML. hiddenClaims lists the endpoints that entries of
-	// providers.hidden.yaml dial (kept, dropped or disabled) and those of
-	// entries dropped for carrying a routable key elsewhere; auto-discovery
-	// registers no provider there. dropped lists every entry load dropped,
-	// with its file and why. hiddenBroken is the error of a
-	// providers.hidden.yaml that exists and does not load: no hidden
-	// provider and no mapping then, and no local auto-discovery.
-	hiddenClaims []string
-	dropped      []droppedEntry
-	hiddenBroken string
+	// never by YAML. dropped lists every entry load dropped, with its file
+	// and why. hiddenBroken is the error of a providers.hidden.yaml that
+	// exists and does not load: no hidden provider then. hiddenReserved
+	// lists the surfaces recovered from such a file, held at 503, and
+	// hiddenMappingLost is true when some or all of its mapping could not
+	// be read. None of these changes discovery or any probe.
+	dropped           []droppedEntry
+	hiddenBroken      string
+	hiddenReserved    []string
+	hiddenMappingLost bool
 }
 
 // ClaudeOAuthAutoConfig controls discovery-based auto-registration of the
@@ -594,8 +594,9 @@ type ProviderConfig struct {
 	// "<provider>/<model>" id, model id, GET /v1/models menu, local_model
 	// override or harness dispatch can reach it. The only way in is a surface
 	// in pure_inference_surface_providers. It is never read from
-	// providers.yaml or providers.local.yaml (an entry there that carries a
-	// routable key is dropped at load): it is set only for the entries of
+	// providers.yaml or providers.local.yaml (an entry there saying
+	// routable: true loads as it is; any other routable value drops the
+	// entry at load): it is set only for the entries of
 	// providers.hidden.yaml, and nil (routable) everywhere else
 	// (router_hidden.go).
 	Routable *bool `yaml:"-" json:"-"`

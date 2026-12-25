@@ -2,30 +2,36 @@
 // selects, reached only by an inference-only grant whose surface is mapped
 // to one in routing.pure_inference_surface_providers.
 //
-// The rules, in the order they are applied:
+// The hidden model is never critical for operations. Nothing in this file
+// switches a general path off: auto-discovery, the no-config probe, the
+// harness legacy probe and the autonomic cycle run exactly as they do
+// without the file. The rules, in the order they are applied:
 //
 //   - routable and pure_inference_surface_providers are read only from
 //     providers.hidden.yaml, next to providers.yaml. providers.yaml and
 //     providers.local.yaml load exactly as before this feature, parse
-//     failures included; the one difference is that an entry there that
-//     carries a routable key (found as a YAML key, never by matching text)
-//     is dropped with an error telling the operator to move it.
+//     failures included. An entry there that carries a routable key (found
+//     as a YAML key, never by matching text) is kept as it is when the value
+//     is the YAML boolean true (the key is ignored, with a warn log), and is
+//     dropped with an error log telling the operator to move it to
+//     providers.hidden.yaml for any other value.
 //   - Every entry of providers.hidden.yaml must say routable: false and
 //     declare an explicit loopback endpoint with a plainly written port. A
 //     hidden entry that general routing could reach (by name, by a routing
-//     reference, or because it may share a server some other path dials) is
-//     dropped on its own, with an error log; everything else loads.
+//     reference, or because it may share a server with an address something
+//     else dials) is dropped on its own, with an error log; everything else
+//     loads. A dropped entry changes nothing else.
 //   - A surface mapped to a dropped, unknown, disabled or routable target
 //     stays mapped with no target, so an inference-only request on it gets
 //     503 and is never served by anything else.
-//   - The endpoints every hidden entry would dial (kept, dropped or
-//     disabled) are claimed: auto-discovery registers no provider there, and
-//     the harness legacy probe treats a claimed target as a server that does
-//     not answer. Configured providers are never blocked by a claim.
-//   - A providers.hidden.yaml that does not load gives no hidden provider and
-//     no mapping. The hidden servers' addresses are then unknown, so local
-//     auto-discovery (which only adds providers nobody configured) is off;
-//     configured providers, the harness and the autonomic cycle keep working.
+//   - A providers.hidden.yaml that does not load gives no hidden provider,
+//     an error log and a doctor line. When the file still parses as YAML
+//     (a type error, an unknown key, more than one document), the surfaces
+//     its routing.pure_inference_surface_providers lists are recovered from
+//     the node tree and held at 503. When it does not (a syntax error, an
+//     unreadable file, a directory, a dangling symlink), the mapping is lost
+//     and those surfaces route as unmapped inference-only surfaces until
+//     the file is fixed.
 //
 // With no providers.hidden.yaml and no routable key anywhere, nothing in
 // this file changes the loaded config.
@@ -34,6 +40,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -121,23 +128,25 @@ func (pcfg ProvidersConfig) wasDropped(name string) (reason string, dropped bool
 // ── routable keys outside providers.hidden.yaml ─────────────────────────────
 
 // misplacedHiddenKeys reads data as YAML and returns the providers entries
-// that carry a routable key, and whether routing has a
-// pure_inference_surface_providers key. Only real mapping keys count:
-// comments, values and model names never do. Data that is not YAML gives
-// nothing (its loader already treats it as before).
-func misplacedHiddenKeys(data []byte) (names []string, surfaceMap bool) {
+// that carry a routable key, each with whether its value is the YAML boolean
+// true, and whether routing has a pure_inference_surface_providers key. Only
+// real mapping keys count: comments, values and model names never do. Data
+// that is not YAML gives nothing (its loader already treats it as before).
+func misplacedHiddenKeys(data []byte) (routable map[string]bool, surfaceMap bool) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, false
 	}
 	root := yamlMappingChild(&doc, "")
 	for _, kv := range yamlMappingPairs(yamlMappingChild(root, "providers")) {
-		if yamlMappingChild(kv[1], "routable") != nil {
-			names = append(names, kv[0].Value)
+		if v := yamlMappingChild(kv[1], "routable"); v != nil {
+			if routable == nil {
+				routable = map[string]bool{}
+			}
+			routable[kv[0].Value] = yamlPlainBool(v, true)
 		}
 	}
-	sort.Strings(names)
-	return names, yamlMappingChild(yamlMappingChild(root, "routing"), "pure_inference_surface_providers") != nil
+	return routable, yamlMappingChild(yamlMappingChild(root, "routing"), "pure_inference_surface_providers") != nil
 }
 
 // yamlDeref follows a document node to its root and an alias to its target.
@@ -186,21 +195,32 @@ func yamlMappingChild(n *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-const misplacedRoutableReason = "it carries a routable key, which only providers.hidden.yaml honours; move the entry there"
+const misplacedRoutableReason = "routable: false (or any value but true) is honoured only in providers.hidden.yaml; move the entry there"
 
-// dropMisplacedHiddenKeys drops each entry of the parsed providers.yaml
-// (data) that carries a routable key, claims the endpoints it would dial,
-// and returns the dropped names. A pure_inference_surface_providers key
-// there is ignored (it is never decoded) with an error log.
+// logIgnoredRoutableTrue logs, once, that routable: true in file is ignored:
+// every entry there is routable already, so the entry loads as on main.
+func logIgnoredRoutableTrue(file, name string) {
+	logHiddenOnce("routabletrue\x00"+file+"\x00"+name, func() {
+		slog.Warn("router: routable: true is ignored here (every entry of this file is routable); the entry loads as it is",
+			"file", file, "name", name)
+	})
+}
+
+// dropMisplacedHiddenKeys handles the routable keys of the parsed
+// providers.yaml (data): an entry whose routable value is the YAML boolean
+// true is kept as it is, and any other entry carrying the key is dropped.
+// It returns the dropped names. A pure_inference_surface_providers key there
+// is ignored (it is never decoded) with an error log.
 func dropMisplacedHiddenKeys(pcfg *ProvidersConfig, data []byte, file string) map[string]bool {
-	names, surfaceMap := misplacedHiddenKeys(data)
+	keys, surfaceMap := misplacedHiddenKeys(data)
 	logMisplacedSurfaceMap(file, surfaceMap)
 	out := map[string]bool{}
-	for _, n := range names {
-		if pc, ok := pcfg.Providers[n]; ok {
-			pcfg.hiddenClaims = append(pcfg.hiddenClaims, providerDialEndpoints(n, pc)...)
-			delete(pcfg.Providers, n)
+	for _, n := range sortedKeys(keys) {
+		if keys[n] {
+			logIgnoredRoutableTrue(file, n)
+			continue
 		}
+		delete(pcfg.Providers, n)
 		recordDrop(pcfg, file, n, misplacedRoutableReason)
 		out[n] = true
 	}
@@ -208,33 +228,27 @@ func dropMisplacedHiddenKeys(pcfg *ProvidersConfig, data []byte, file string) ma
 }
 
 // dropMisplacedOverlayKeys removes from the parsed providers.local.yaml
-// (local, from data) each entry that carries a routable key, and each entry
-// for a name dropped from providers.yaml (baseDropped), before it is merged.
-// The base entry an overlay entry would have changed stays as it is.
+// (local, from data) each entry whose routable value is not the YAML
+// boolean true, and each entry for a name dropped from providers.yaml
+// (baseDropped), before it is merged. The base entry an overlay entry would
+// have changed stays as it is. An overlay entry saying routable: true merges
+// as on main.
 func dropMisplacedOverlayKeys(pcfg, local *ProvidersConfig, data []byte, baseDropped map[string]bool) {
 	const file = "providers.local.yaml"
-	names, surfaceMap := misplacedHiddenKeys(data)
+	keys, surfaceMap := misplacedHiddenKeys(data)
 	logMisplacedSurfaceMap(file, surfaceMap)
-	for _, n := range names {
-		if oc, ok := local.Providers[n]; ok {
-			pc := oc
-			if base, ok := pcfg.Providers[n]; ok {
-				pc = mergeProviderConfig(base, oc)
-			}
-			pcfg.hiddenClaims = append(pcfg.hiddenClaims, providerDialEndpoints(n, pc)...)
-			delete(local.Providers, n)
+	for _, n := range sortedKeys(keys) {
+		if keys[n] {
+			logIgnoredRoutableTrue(file, n)
+			continue
 		}
+		delete(local.Providers, n)
 		recordDrop(pcfg, file, n, misplacedRoutableReason)
 	}
-	dropped := make([]string, 0, len(baseDropped))
-	for n := range baseDropped {
-		dropped = append(dropped, n)
-	}
-	sort.Strings(dropped)
-	for _, n := range dropped {
+	for _, n := range sortedKeys(baseDropped) {
 		if _, ok := local.Providers[n]; ok {
 			delete(local.Providers, n)
-			recordDrop(pcfg, file, n, "providers.yaml's entry of this name was dropped (it carries a routable key), so the overlay entry is not merged")
+			recordDrop(pcfg, file, n, "providers.yaml's entry of this name was dropped (routable: false belongs in providers.hidden.yaml), so the overlay entry is not merged")
 		}
 	}
 }
@@ -276,32 +290,55 @@ type hiddenConfig struct {
 	// rejected maps an entry whose routable value is not plainly false to why.
 	rejected map[string]string
 	mapping  map[string]string
-	// claims are the endpoints every entry would dial: kept, rejected or
-	// disabled.
-	claims []string
+	// For a file that does not load: reserved lists the surfaces of
+	// routing.pure_inference_surface_providers recovered from the YAML node
+	// tree (held at 503), and mappingLost is true when some or all of that
+	// mapping could not be read.
+	reserved    []string
+	mappingLost bool
 }
 
 // loadHiddenConfig reads providers.hidden.yaml next to providers.yaml. A
-// missing file gives the zero value: nothing hidden, nothing mapped.
+// missing file gives the zero value: nothing hidden, nothing mapped. A path
+// that exists (Lstat) but does not read, such as a directory or a dangling
+// symlink, is a file that does not load.
 func loadHiddenConfig(cfg *Config) hiddenConfig {
 	var hc hiddenConfig
 	if cfg == nil || cfg.CogDir == "" {
 		return hc
 	}
 	hc.path = filepath.Join(cfg.CogDir, "config", providersHiddenFileName)
-	data, err := os.ReadFile(hc.path)
-	if err != nil {
+	if _, err := os.Lstat(hc.path); err != nil {
 		if !os.IsNotExist(err) {
-			hc.present, hc.err = true, err
+			hc.present, hc.err, hc.mappingLost = true, err, true
 		}
 		return hc
 	}
 	hc.present = true
+	data, err := os.ReadFile(hc.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			err = fmt.Errorf("%s is a symlink to nothing: %w", hc.path, err)
+		}
+		hc.err, hc.mappingLost = err, true
+		return hc
+	}
 	var f hiddenFile
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
 		hc.err = err
+	} else if err == nil {
+		var extra yaml.Node
+		switch err := dec.Decode(&extra); {
+		case err == nil:
+			hc.err = errors.New("more than one YAML document; providers.hidden.yaml must hold exactly one")
+		case !errors.Is(err, io.EOF):
+			hc.err = err
+		}
+	}
+	if hc.err != nil {
+		hc.reserved, hc.mappingLost = recoverHiddenSurfaces(data)
 		return hc
 	}
 	hc.entries = map[string]ProviderConfig{}
@@ -313,8 +350,7 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 	for _, name := range hc.names {
 		e := f.Providers[name]
 		pc := e.ProviderConfig
-		hc.claims = append(hc.claims, providerDialEndpoints(name, pc)...)
-		if !yamlPlainFalse(&e.Routable) {
+		if !yamlPlainBool(&e.Routable, false) {
 			hc.rejected[name] = "an entry of providers.hidden.yaml must say routable: false (the YAML boolean)"
 			continue
 		}
@@ -326,21 +362,59 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 	return hc
 }
 
-// yamlPlainFalse reports whether n is the YAML boolean false: not a string,
+// recoverHiddenSurfaces reads the surfaces of
+// routing.pure_inference_surface_providers from every YAML document of data
+// that parses as a node tree. lost is true when a document does not parse,
+// or the key is there but is not a mapping, so some surfaces may be missing.
+func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
+	seen := map[string]bool{}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	for {
+		var doc yaml.Node
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			lost = true
+			break
+		}
+		m := yamlMappingChild(yamlMappingChild(yamlMappingChild(&doc, ""), "routing"), "pure_inference_surface_providers")
+		if m == nil {
+			continue
+		}
+		if m.Kind != yaml.MappingNode {
+			if !(m.Kind == yaml.ScalarNode && m.ShortTag() == "!!null") {
+				lost = true
+			}
+			continue
+		}
+		for _, kv := range yamlMappingPairs(m) {
+			s := strings.TrimSpace(kv[0].Value)
+			if s == "" || kv[0].Kind != yaml.ScalarNode {
+				if kv[0].Kind != yaml.ScalarNode {
+					lost = true
+				}
+				continue
+			}
+			if !seen[s] {
+				seen[s] = true
+				surfaces = append(surfaces, s)
+			}
+		}
+	}
+	sort.Strings(surfaces)
+	return surfaces, lost
+}
+
+// yamlPlainBool reports whether n is the YAML boolean want: not a string,
 // not null, not absent.
-func yamlPlainFalse(n *yaml.Node) bool {
+func yamlPlainBool(n *yaml.Node, want bool) bool {
 	if n == nil || n.Kind != yaml.ScalarNode || n.ShortTag() != "!!bool" {
 		return false
 	}
 	var b bool
-	return n.Decode(&b) == nil && !b
-}
-
-// skipsDiscovery reports whether auto-discovery must leave endpoint alone:
-// an entry of the file may dial it, or the file does not load and so any
-// local address may be a hidden server.
-func (hc hiddenConfig) skipsDiscovery(endpoint string) bool {
-	return hc.err != nil || claimsInclude(hc.claims, endpoint)
+	return n.Decode(&b) == nil && b == want
 }
 
 // applyHiddenConfig adds the entries and mapping of hc to pcfg and applies
@@ -351,13 +425,20 @@ func applyHiddenConfig(cfg *Config, pcfg *ProvidersConfig, hc hiddenConfig) {
 	}
 	if hc.err != nil {
 		pcfg.hiddenBroken = hc.err.Error()
+		pcfg.hiddenMappingLost = hc.mappingLost
+		pcfg.hiddenReserved = append([]string(nil), hc.reserved...)
+		if len(hc.reserved) > 0 {
+			pcfg.Routing.PureInferenceSurfaceProviders = make(map[string]string, len(hc.reserved))
+			for _, s := range hc.reserved {
+				pcfg.Routing.PureInferenceSurfaceProviders[s] = ""
+			}
+		}
 		logHiddenOnce("broken\x00"+hc.path+"\x00"+hc.err.Error(), func() {
-			slog.Error("router: providers.hidden.yaml does not load; no hidden provider and no mapping are active, and local auto-discovery is off until it is fixed",
-				"path", hc.path, "err", hc.err)
+			slog.Error("router: providers.hidden.yaml does not load; no hidden provider is active, and discovery and probing run as without the file",
+				"path", hc.path, "err", hc.err, "surfaces_held_at_503", hc.reserved, "mapping_lost", hc.mappingLost)
 		})
 		return
 	}
-	pcfg.hiddenClaims = append(pcfg.hiddenClaims, hc.claims...)
 	for _, name := range hc.names {
 		if why, bad := hc.rejected[name]; bad {
 			recordDrop(pcfg, providersHiddenFileName, name, why)
@@ -424,29 +505,170 @@ func providerTypeOf(name string, pc ProviderConfig) string {
 	return pc.Type
 }
 
+// probeAddr is an address something other than a hidden provider dials or
+// serves, and what does.
+type probeAddr struct {
+	endpoint, source string
+}
+
 // localProbeEndpoints lists every address something other than a
-// configured provider dials by default or from config.yaml: the
+// configured provider dials or serves by default or from config: the
 // openai-compat default and COGOS_LLM_ENDPOINT (also the harness legacy
 // probe target, detectLocalLLMTarget), auto-discovery
 // (openaiCompatWellKnownEndpoints), the no-config probe
 // (probeLocalBackend), the ollama default (also OllamaEmbed's default),
-// pi's default backend, ollama_embed_endpoint and mod3_url.
-func localProbeEndpoints(cfg *Config) []string {
-	eps := []string{openaiCompatDefaultEndpoint, resolveLocalLLMEndpoint(""), ollamaDefaultEndpoint, defaultPiBackendURL}
+// pi's default backend, ollama_embed_endpoint, mod3_url, the kernel's own
+// listen port, and the agent-side endpoints agentProbeEndpoints reads.
+func localProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
+	eps := []probeAddr{
+		{openaiCompatDefaultEndpoint, "the openai-compat default"},
+		{resolveLocalLLMEndpoint(""), "COGOS_LLM_ENDPOINT (or its default) and the harness legacy probe"},
+		{ollamaDefaultEndpoint, "the ollama default"},
+		{defaultPiBackendURL, "pi's default backend"},
+	}
 	for _, ep := range openaiCompatWellKnownEndpoints {
-		eps = append(eps, ep.endpoint)
+		eps = append(eps, probeAddr{ep.endpoint, "auto-discovery (" + ep.name + ")"})
 	}
 	for _, c := range localBackendProbeCandidates {
-		eps = append(eps, c.endpoint)
+		eps = append(eps, probeAddr{c.endpoint, "the no-config probe (" + c.name + ")"})
 	}
 	if cfg != nil {
-		for _, ep := range []string{cfg.OllamaEmbedEndpoint, cfg.Mod3URL} {
-			if strings.TrimSpace(ep) != "" {
+		for _, ep := range []probeAddr{{cfg.OllamaEmbedEndpoint, "ollama_embed_endpoint"}, {cfg.Mod3URL, "mod3_url"}} {
+			if strings.TrimSpace(ep.endpoint) != "" {
 				eps = append(eps, ep)
 			}
 		}
+		if cfg.Port > 0 && cfg.Port <= 65535 {
+			eps = append(eps, probeAddr{fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), "the kernel's own listener"})
+		}
+	}
+	return append(eps, agentProbeEndpoints(cfg, pcfg)...)
+}
+
+// agentConfigHome is the home directory agent-side config is read from
+// (Hermes profiles, stage.env files); a variable so a test can point it at a
+// temporary directory.
+var agentConfigHome = func() string {
+	h, _ := os.UserHomeDir()
+	return h
+}
+
+// agentProbeEndpoints lists the endpoints agent-side config dials, read
+// without side effects (plain file reads, no helper is run): Hermes profile
+// base_urls and stage.env values (the same files doctor's placement check
+// scans), cogdoc_review's ollama_endpoint in .cog/hooks/hook-config.yaml, and
+// the baseUrl pi's own registry (agent/models.json) gives the backend of each
+// routable pi provider. Values that are not http(s) endpoints are left out.
+func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
+	var eps []probeAddr
+	add := func(raw, source string) {
+		if ep := settingEndpoint(raw); ep != "" {
+			eps = append(eps, probeAddr{ep, source})
+		}
+	}
+	home := agentConfigHome()
+	for _, p := range loadHermesProfiles(home) {
+		add(p.ModelBaseURL, "model.base_url in "+p.label())
+		pn := make([]string, 0, len(p.Providers))
+		for n := range p.Providers {
+			pn = append(pn, n)
+		}
+		sort.Strings(pn)
+		for _, n := range pn {
+			add(p.Providers[n].BaseURL, "providers."+n+".base_url in "+p.label())
+		}
+	}
+	for _, f := range stageEnvFiles(home) {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		kv := parseDotenvMap(string(raw))
+		keys := make([]string, 0, len(kv))
+		for k := range kv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			add(kv[k], k+" in "+f)
+		}
+	}
+	if cfg != nil && cfg.WorkspaceRoot != "" {
+		if data, err := os.ReadFile(filepath.Join(cfg.WorkspaceRoot, ".cog", "hooks", "hook-config.yaml")); err == nil {
+			var hk struct {
+				CogdocReview struct {
+					OllamaEndpoint string `yaml:"ollama_endpoint"`
+				} `yaml:"cogdoc_review"`
+			}
+			if yaml.Unmarshal(data, &hk) == nil {
+				add(hk.CogdocReview.OllamaEndpoint, "cogdoc_review.ollama_endpoint in .cog/hooks/hook-config.yaml")
+			}
+		}
+	}
+	names := make([]string, 0, len(pcfg.Providers))
+	for n := range pcfg.Providers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		pc := pcfg.Providers[n]
+		if providerTypeOf(n, pc) != "pi" || !pc.IsRoutable() || !pc.IsEnabled() {
+			continue
+		}
+		backend := defaultLocalPiProvider
+		if v, ok := pc.Options["provider"].(string); ok {
+			backend = v
+		}
+		if u := piRegistryBaseURL(backend); u != "" {
+			add(u, fmt.Sprintf("pi's registry entry %q, the backend of provider %q", backend, n))
+		}
 	}
 	return eps
+}
+
+// piRegistryBaseURL returns the base URL pi's own registry
+// ($PI_HOME/agent/models.json) gives provider, or "" when the file, the
+// entry or the field is missing.
+func piRegistryBaseURL(provider string) string {
+	home, err := piHomeDir()
+	if err != nil {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(home, "agent", "models.json"))
+	if err != nil {
+		return ""
+	}
+	var reg struct {
+		Providers map[string]map[string]any `json:"providers"`
+	}
+	if json.Unmarshal(data, &reg) != nil {
+		return ""
+	}
+	for _, k := range []string{"baseUrl", "baseURL", "base_url"} {
+		if v, ok := reg.Providers[provider][k].(string); ok && strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// settingEndpoint is raw (a config or env value) as an http(s) endpoint to
+// compare, or "": a URL as written, or a bare host:port read as http.
+func settingEndpoint(raw string) string {
+	v := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
+	if v == "" {
+		return ""
+	}
+	if !strings.Contains(v, "://") {
+		if hostOfSetting(v) == "" || !strings.Contains(v, ":") {
+			return ""
+		}
+		v = "http://" + v
+	}
+	if _, ok := parseDialKey(v); !ok {
+		return ""
+	}
+	return v
 }
 
 // dialKey is a parsed endpoint for comparing which server two endpoints
@@ -527,16 +749,6 @@ func mayShareServer(a, b string) bool {
 	return (ka.local && kb.named) || (ka.named && kb.local)
 }
 
-// claimsInclude reports whether endpoint may share a server with a claim.
-func claimsInclude(claims []string, endpoint string) bool {
-	for _, c := range claims {
-		if mayShareServer(endpoint, c) {
-			return true
-		}
-	}
-	return false
-}
-
 // strictLoopback reports whether raw is an http(s) URL on localhost or a
 // loopback address: the only place a hidden provider may listen, since a
 // mapped surface serves only an on-device provider (pureInferenceOnDevice).
@@ -563,7 +775,7 @@ func dropHidden(pcfg *ProvidersConfig, name, reason string) {
 
 // hiddenRefusal returns why the hidden entry name cannot be kept, or ""
 // when it can.
-func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []string) string {
+func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []probeAddr) string {
 	pc := pcfg.Providers[name]
 	t := providerTypeOf(name, pc)
 	if !hiddenProviderTypes[t] {
@@ -618,8 +830,9 @@ func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []stri
 	}
 	ep := providerDialEndpoint(name, pc)
 	for _, probe := range probes {
-		if mayShareServer(ep, probe) {
-			return fmt.Sprintf("endpoint %s may be the server at %s, which a default, a probe or auto-discovery dials; give it its own port", ep, probe)
+		if mayShareServer(ep, probe.endpoint) {
+			return fmt.Sprintf("endpoint %s may be the server at %s, which %s dials%s; that server may be reached by general routing, so give the hidden model its own port",
+				ep, probe.endpoint, probe.source, namedHostNote(probe.endpoint))
 		}
 	}
 	others := make([]string, 0, len(pcfg.Providers))
@@ -634,9 +847,19 @@ func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []stri
 		}
 		for _, oep := range providerDialEndpoints(n, opc) {
 			if mayShareServer(ep, oep) {
-				return fmt.Sprintf("endpoint %s may be the server routable provider %q uses (%s); give it its own server", ep, n, oep)
+				return fmt.Sprintf("endpoint %s may be the server routable provider %q uses (%s%s); that server may be reached by general routing, so give the hidden model its own port",
+					ep, n, oep, namedHostNote(oep))
 			}
 		}
+	}
+	return ""
+}
+
+// namedHostNote explains a match on a host name: a named host, even one on
+// another machine, may resolve to this one, so it counts as this machine.
+func namedHostNote(endpoint string) string {
+	if k, ok := parseDialKey(endpoint); ok && k.named {
+		return fmt.Sprintf("; %s is a host name, which may resolve to this machine, so the same port there counts as the same server", k.host)
 	}
 	return ""
 }
@@ -654,7 +877,7 @@ func sanitizeHiddenProviders(cfg *Config, pcfg *ProvidersConfig) {
 		return
 	}
 	sort.Strings(hidden)
-	probes := localProbeEndpoints(cfg)
+	probes := localProbeEndpoints(cfg, *pcfg)
 	refusals := map[string]string{}
 	for _, name := range hidden {
 		// Decide on the full config before dropping anything, so one
@@ -759,60 +982,50 @@ func validateSurfaceMappings(pcfg *ProvidersConfig) {
 	pcfg.Routing.PureInferenceSurfaceProviders = out
 }
 
-// ── the harness legacy probe ────────────────────────────────────────────────
-
-// errHiddenClaimed is the probe error the harness legacy probe reports for
-// a target providers.hidden.yaml may use: it is not dialled, exactly as if
-// nothing answered there.
-var errHiddenClaimed = errors.New("not probed: providers.hidden.yaml may use this address")
-
-// hiddenClaimsFor returns the claimed endpoints for cfg: those of the
-// loaded config, or of providers.hidden.yaml alone when providers.yaml does
-// not load. A broken hidden file claims nothing here, so the legacy probe
-// works as before.
-func hiddenClaimsFor(cfg *Config) []string {
-	if cfg == nil {
-		return nil
-	}
-	if pcfg, err := loadProvidersConfig(cfg); err == nil {
-		return pcfg.hiddenClaims
-	}
-	if hc := loadHiddenConfig(cfg); hc.err == nil {
-		return hc.claims
-	}
-	return nil
-}
-
-// legacyProbeGuard holds, once per harness controller, the claims the
-// legacy local-LLM probe checks its target against, so the autonomic cycle
-// does not reload config every cycle.
-type legacyProbeGuard struct {
-	once   sync.Once
-	claims []string
-}
-
-// detectLegacyTarget is detectLocalLLMTarget(ctx, "") for the harness
-// legacy path (Path 3 and the autonomic cycle). A target that may be a
-// server providers.hidden.yaml uses is not dialled and gets the same
-// result as a target where no local LLM answers.
-func (g *legacyProbeGuard) detectLegacyTarget(ctx context.Context, cfg *Config) (LocalLLMTarget, error) {
-	g.once.Do(func() { g.claims = hiddenClaimsFor(cfg) })
-	target := resolveLocalLLMEndpoint("")
-	claimed := claimsInclude(g.claims, target)
-	if claimed {
-		logHiddenOnce("legacy\x00"+target, func() {
-			slog.Warn("harness: the legacy local-LLM probe target may be a server providers.hidden.yaml uses; treating it as unreachable", "target", target)
-		})
-	}
-	return detectLocalLLMTargetUnless(ctx, "", claimed)
-}
-
 // ── a non-inference-only grant on a mapped surface ──────────────────────────
 
-// noteNonPureMappedGrant logs at warn, once per grant id, a request whose
-// grant is on a mapped surface but is not inference-only (a write,
-// node-root or seat grant). It routes generally, as it would without the
-// mapping; the hidden provider is not used.
+// maxWarnedGrants bounds warnedGrantSet: past it the oldest grant id is
+// forgotten (and may be logged again).
+const maxWarnedGrants = 256
+
+// warnedGrantSet is the bounded set of grant ids noteNonPureMappedGrant has
+// logged, oldest first.
+type warnedGrantSet struct {
+	mu    sync.Mutex
+	seen  map[string]struct{}
+	order []string
+}
+
+// add records id and reports whether it was new.
+func (w *warnedGrantSet) add(id string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, dup := w.seen[id]; dup {
+		return false
+	}
+	if w.seen == nil {
+		w.seen = map[string]struct{}{}
+	}
+	if len(w.order) >= maxWarnedGrants {
+		delete(w.seen, w.order[0])
+		w.order = append(w.order[:0:0], w.order[1:]...)
+	}
+	w.seen[id] = struct{}{}
+	w.order = append(w.order, id)
+	return true
+}
+
+// ids lists the remembered grant ids, oldest first.
+func (w *warnedGrantSet) ids() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.order...)
+}
+
+// noteNonPureMappedGrant logs at warn, once per grant id (of the last
+// maxWarnedGrants), a request whose grant is on a mapped surface but is not
+// inference-only (a write, node-root or seat grant). It routes generally, as
+// it would without the mapping; the hidden provider is not used.
 func (r *SimpleRouter) noteNonPureMappedGrant(ctx context.Context) {
 	g, ok := grantFromContext(ctx)
 	if !ok || isPureInferenceContext(ctx) {
@@ -821,10 +1034,7 @@ func (r *SimpleRouter) noteNonPureMappedGrant(ctx context.Context) {
 	r.mu.RLock()
 	_, mapped := r.cfg.PureInferenceSurfaceProviders[g.Surface]
 	r.mu.RUnlock()
-	if !mapped {
-		return
-	}
-	if _, dup := r.warnedGrants.LoadOrStore(g.GrantID, struct{}{}); dup {
+	if !mapped || !r.warnedGrants.add(g.GrantID) {
 		return
 	}
 	slog.Warn("router: a grant on a surface mapped in providers.hidden.yaml is not inference-only, so it routes generally and never reaches the hidden provider",

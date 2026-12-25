@@ -45,6 +45,20 @@ providers:
     model: example-model
     options:
       model_state: {manage: true, model: example-model, context_length: 4096}
+  said-true:
+    type: mlx-supervised
+    endpoint: http://127.0.0.1:18083
+    model: example-model
+    routable: true
+    options:
+      model_state: {manage: true, model: example-model, context_length: 4096}
+  quoted:
+    type: mlx-supervised
+    endpoint: http://127.0.0.1:18084
+    model: example-model
+    routable: "true"
+    options:
+      model_state: {manage: true, model: example-model, context_length: 4096}
 `
 
 func daemonNames(root string) map[string]string {
@@ -58,11 +72,12 @@ func daemonNames(root string) map[string]string {
 	return out
 }
 
-// The engine drops an entry that carries a routable key outside
-// providers.hidden.yaml (and, for one in providers.yaml, the overlay entry
-// of the same name); the daemon readers skip the same entries, so a dropped
-// entry is neither kept loaded nor reported in kernel health. An overlay
-// entry carrying the key leaves the base entry as it is.
+// The engine drops an entry whose routable value is anything but the YAML
+// boolean true outside providers.hidden.yaml (and, for one in
+// providers.yaml, the overlay entry of the same name), and keeps one saying
+// routable: true as on main; the daemon readers skip exactly the dropped
+// entries, so a dropped entry is neither kept loaded nor reported in kernel
+// health. A dropped overlay entry leaves the base entry as it is.
 func TestDaemonReadersSkipRoutableKeyEntries(t *testing.T) {
 	root := writeProvidersFiles(t, daemonBase, `providers:
   moved:
@@ -73,9 +88,18 @@ func TestDaemonReadersSkipRoutableKeyEntries(t *testing.T) {
   tuned:
     endpoint: http://127.0.0.1:18092
     routable: false
+  main:
+    type: mlx-supervised
+    endpoint: http://127.0.0.1:18093
+    routable: true
+    options:
+      model_state: {manage: true, model: main-model, context_length: 4096}
 `)
 	got := daemonNames(root)
-	for _, k := range []string{"ms:main", "mlx:main", "ms:tuned", "mlx:tuned"} {
+	if got["mlx:main"] != "http://127.0.0.1:18093" {
+		t.Errorf("main endpoint = %q; want the overlay saying routable: true merged as on main", got["mlx:main"])
+	}
+	for _, k := range []string{"ms:main", "mlx:main", "ms:tuned", "mlx:tuned", "ms:said-true", "mlx:said-true"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("missing %s: %v", k, got)
 		}
@@ -83,7 +107,7 @@ func TestDaemonReadersSkipRoutableKeyEntries(t *testing.T) {
 	if got["mlx:tuned"] != "http://127.0.0.1:18082" {
 		t.Errorf("tuned endpoint = %q; want the base entry (the overlay entry carries routable)", got["mlx:tuned"])
 	}
-	for _, k := range []string{"ms:moved", "mlx:moved"} {
+	for _, k := range []string{"ms:moved", "mlx:moved", "ms:quoted", "mlx:quoted"} {
 		if _, ok := got[k]; ok {
 			t.Errorf("dropped entry read: %s", k)
 		}

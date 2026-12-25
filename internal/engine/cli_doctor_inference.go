@@ -1176,14 +1176,19 @@ func isAuthRejectedErr(err error) bool {
 }
 
 // doctorHiddenState reports what providers.hidden.yaml changed at load: a
-// file that does not load (no hidden provider, no mapping, no local
-// auto-discovery), each entry load dropped (labelled by the file it came
-// from), and each default local address auto-discovery or the harness
-// legacy probe leaves alone because a hidden entry may use it.
+// file that does not load (no hidden provider; discovery and probing run as
+// without it; the surfaces recovered from it answer 503, or the mapping is
+// lost), and each entry load dropped (labelled by the file it came from).
 func doctorHiddenState(g *DoctorGroup, pcfg ProvidersConfig) {
 	if pcfg.hiddenBroken != "" {
-		g.add(providersHiddenFileName, StatusWarn,
-			"does not load, so no hidden provider and no mapping are active and local auto-discovery is off: "+pcfg.hiddenBroken)
+		detail := "does not load, so no hidden provider is active; discovery and probing run as without the file: " + pcfg.hiddenBroken
+		if len(pcfg.hiddenReserved) > 0 {
+			detail += fmt.Sprintf(". Surfaces recovered from it answer 503 to inference-only requests: %s", strings.Join(pcfg.hiddenReserved, ", "))
+		}
+		if pcfg.hiddenMappingLost {
+			detail += ". Its routing.pure_inference_surface_providers could not be read (in full or in part), so a surface it maps and that is not listed here is served as an unmapped inference-only surface until the file is fixed"
+		}
+		g.add(providersHiddenFileName, StatusWarn, detail)
 	}
 	dropped := append([]droppedEntry(nil), pcfg.dropped...)
 	sort.Slice(dropped, func(i, j int) bool {
@@ -1198,17 +1203,5 @@ func doctorHiddenState(g *DoctorGroup, pcfg ProvidersConfig) {
 			detail = "dropped at load, its mapped surfaces answer 503: " + d.reason
 		}
 		g.add(d.file+" entry: "+d.name, StatusWarn, detail)
-	}
-	if target := resolveLocalLLMEndpoint(""); claimedByHidden(pcfg, target) {
-		g.add("harness legacy local probe", StatusWarn,
-			fmt.Sprintf("%s may be a server providers.hidden.yaml uses, so the legacy probe treats it as unreachable", target))
-	}
-	if pcfg.hiddenBroken == "" {
-		for _, ep := range openaiCompatWellKnownEndpoints {
-			if claimedByHidden(pcfg, ep.endpoint) {
-				g.add("auto-discovery: "+ep.name, StatusWarn,
-					fmt.Sprintf("skips %s, which providers.hidden.yaml may use", ep.endpoint))
-			}
-		}
 	}
 }

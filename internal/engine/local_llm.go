@@ -50,30 +50,17 @@ func resolveLocalLLMEndpoint(cfgEndpoint string) string {
 }
 
 func detectLocalLLMTarget(ctx context.Context, cfgEndpoint string) (LocalLLMTarget, error) {
-	return detectLocalLLMTargetUnless(ctx, cfgEndpoint, false)
-}
-
-// detectLocalLLMTargetUnless is detectLocalLLMTarget, except that with
-// claimed set the target is not dialled: both probes fail with
-// errHiddenClaimed, and the result is the one for a target where no local
-// LLM answers (router_hidden.go, legacyProbeGuard).
-func detectLocalLLMTargetUnless(ctx context.Context, cfgEndpoint string, claimed bool) (LocalLLMTarget, error) {
 	baseURL := resolveLocalLLMEndpoint(cfgEndpoint)
-	probeOpenAI, probeOllama := probeOpenAICompatModels, probeOllamaModels
-	if claimed {
-		refuse := func(context.Context, string) ([]string, error) { return nil, errHiddenClaimed }
-		probeOpenAI, probeOllama = refuse, refuse
-	}
 	// Probe OpenAI-compat first (LM Studio at :1234). Ollama probe is kept as
 	// a secondary fallback to preserve backward compat for nodes that still run
 	// Ollama, but Ollama is no longer the default backend on this node.
-	if models, err := probeOpenAI(ctx, baseURL); err == nil {
+	if models, err := probeOpenAICompatModels(ctx, baseURL); err == nil {
 		return LocalLLMTarget{
 			BaseURL: baseURL,
 			Backend: LocalLLMBackendOpenAICompat,
 			Models:  models,
 		}, nil
-	} else if models, err2 := probeOllama(ctx, baseURL); err2 == nil {
+	} else if models, err2 := probeOllamaModels(ctx, baseURL); err2 == nil {
 		return LocalLLMTarget{
 			BaseURL: baseURL,
 			Backend: LocalLLMBackendOllama,

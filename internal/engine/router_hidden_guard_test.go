@@ -1,13 +1,17 @@
 // router_hidden_guard_test.go — each guard that keeps an entry of
 // providers.hidden.yaml out of general routing, out of operations health
 // and off the boot path has a test here that fails when the guard is
-// removed; each reviewed bypass is reproduced and must fail closed; and a
-// config with no hidden entry, broken files included, behaves as before.
+// removed; each reviewed bypass is reproduced and must fail closed; a
+// config with no hidden entry, broken files included, behaves as before;
+// and nothing a hidden entry or a broken hidden file does switches a general
+// path (auto-discovery, the no-config probe, the harness legacy probe, the
+// autonomic cycle) off.
 package engine
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -105,9 +109,10 @@ func registeredNames(r Router) []string {
 const mappingYAML = "routing:\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n"
 
 // Attack A1 / blind A1 (round 1): a hidden entry with no endpoint resolves
-// to COGOS_LLM_ENDPOINT (or :1234). It is dropped, auto-discovery does not
-// register a provider there, and the harness legacy probe does not dial it.
-func TestHiddenProvider_EmptyEndpointServerNotDiscovered(t *testing.T) {
+// to COGOS_LLM_ENDPOINT (or :1234). It is dropped, and nothing else
+// changes: auto-discovery registers its provider there and the harness
+// legacy probe dials it, exactly as with no hidden file.
+func TestHiddenProvider_EmptyEndpointDroppedDiscoveryAsMain(t *testing.T) {
 	srv, hits := countingServer(t)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
 	saved := openaiCompatWellKnownEndpoints
@@ -122,35 +127,36 @@ func TestHiddenProvider_EmptyEndpointServerNotDiscovered(t *testing.T) {
 routing:
   default: main
 `
-	// Control: with no hidden entry the server is discovered, so the
-	// assertions below exercise a live discovery path.
 	ctl, err := BuildRouter(loadWorkspaceFiles(t, mainOnly, "", ""))
 	if err != nil {
 		t.Fatalf("control BuildRouter: %v", err)
 	}
-	if _, ok := ctl.(*SimpleRouter).ProviderForName("lmstudio"); !ok {
-		t.Fatal("control: lmstudio not discovered; the probe below would prove nothing")
-	}
+	want := registeredNames(ctl)
 
 	cfg := loadWorkspaceFiles(t, mainOnly, "", "providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", "")+mappingYAML)
-	before := hits.Load()
+	if pcfg, _ := loadProvidersConfig(cfg); pcfg.droppedReason(providersHiddenFileName, "shadow-local") == "" {
+		t.Fatal("the hidden entry with no endpoint was kept")
+	}
 	r, err := BuildRouter(cfg)
 	if err != nil {
 		t.Fatalf("BuildRouter: %v", err)
 	}
 	sr := r.(*SimpleRouter)
-	if _, ok := sr.ProviderForName("lmstudio"); ok {
-		t.Error("auto-discovery registered lmstudio on the server the hidden entry would dial")
+	if got := registeredNames(r); !reflect.DeepEqual(got, want) {
+		t.Errorf("registered %v; want %v (as with no hidden file)", got, want)
+	}
+	if _, ok := sr.ProviderForName("lmstudio"); !ok {
+		t.Error("auto-discovery did not register lmstudio; a dropped hidden entry switched it off")
 	}
 	if _, _, err := sr.Route(shadowGrantCtx(), &CompletionRequest{PureInference: true}); !errors.Is(err, ErrPureInferenceNoLocalProvider) {
 		t.Errorf("review-shadow: %v; want 503 (entry dropped)", err)
 	}
-	var g legacyProbeGuard
-	if _, err := g.detectLegacyTarget(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), errHiddenClaimed.Error()) {
-		t.Errorf("harness legacy probe = %v; want the claimed target left alone", err)
+	before := hits.Load()
+	if _, err := detectLocalLLMTarget(context.Background(), ""); err != nil {
+		t.Errorf("harness legacy probe = %v; want it to run as on main", err)
 	}
-	if n := hits.Load() - before; n != 0 {
-		t.Errorf("the server the hidden entry would dial got %d requests", n)
+	if hits.Load() == before {
+		t.Error("the harness legacy probe did not dial its target")
 	}
 }
 
@@ -191,7 +197,7 @@ routing:
 
 // Round 2, attack A1 / blind A1: a zero-padded port dials the same server
 // ("…:0P" is port P), so it never gets past the server comparison, in
-// either direction, and the claim it makes covers port P.
+// either direction. Dropping it switches nothing else off.
 func TestHiddenProvider_ZeroPaddedPortScenarios(t *testing.T) {
 	// Scenario 1: routable main on P, hidden entry on 0P.
 	mainSrv, mainHits := fakeModelServer(t, "main-model", false)
@@ -222,7 +228,7 @@ func TestHiddenProvider_ZeroPaddedPortScenarios(t *testing.T) {
 	}
 
 	// Scenario 2: COGOS_LLM_ENDPOINT and auto-discovery on P, hidden entry
-	// on 0P: dropped, nothing discovered there, legacy probe left alone.
+	// on 0P: dropped, and discovery and the legacy probe run as on main.
 	srv, hits := countingServer(t)
 	pointProbesAt(t, srv.URL)
 	cfg := loadWorkspaceFiles(t, "providers: {}\n", "", "providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", zeroPadded(srv.URL))+mappingYAML)
@@ -230,25 +236,24 @@ func TestHiddenProvider_ZeroPaddedPortScenarios(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scenario 2: BuildRouter: %v", err)
 	}
-	if _, ok := r.(*SimpleRouter).ProviderForName("lmstudio"); ok {
-		t.Error("scenario 2: lmstudio auto-discovered on the hidden server")
+	if _, ok := r.(*SimpleRouter).ProviderForName("lmstudio"); !ok {
+		t.Error("scenario 2: lmstudio not auto-discovered; the dropped entry switched discovery off")
 	}
 	if pcfg, _ := loadProvidersConfig(cfg); pcfg.droppedReason(providersHiddenFileName, "shadow-local") == "" {
 		t.Error("scenario 2: the hidden entry was kept")
 	}
-	var g legacyProbeGuard
-	if _, err := g.detectLegacyTarget(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), errHiddenClaimed.Error()) {
-		t.Errorf("scenario 2: legacy probe = %v; want the claimed target left alone", err)
+	if _, _, err := r.Route(shadowGrantCtx(), &CompletionRequest{PureInference: true}); !errors.Is(err, ErrPureInferenceNoLocalProvider) {
+		t.Errorf("scenario 2: review-shadow = %v; want 503", err)
 	}
-	if hits.Load() != 0 {
-		t.Errorf("scenario 2: the hidden server got %d requests", hits.Load())
+	before := hits.Load()
+	if _, err := detectLocalLLMTarget(context.Background(), ""); err != nil || hits.Load() == before {
+		t.Errorf("scenario 2: legacy probe = %v (%d requests); want it to run as on main", err, hits.Load()-before)
 	}
 }
 
 // Round 2, attack A2 / blind B1: a providers.yaml that does not parse is
-// handled exactly as main handles it (fall back to probing local backends,
-// legacy probe on), whether or not a comment or a model name contains
-// "routable".
+// handled exactly as main handles it (fall back to probing local backends),
+// whether or not a comment or a model name contains "routable".
 func TestHiddenProvider_BrokenProvidersYAMLBehavesAsMain(t *testing.T) {
 	srv, hits := countingServer(t)
 	pointProbesAt(t, srv.URL)
@@ -281,10 +286,6 @@ func TestHiddenProvider_BrokenProvidersYAMLBehavesAsMain(t *testing.T) {
 		}
 		if hits.Load() == before {
 			t.Errorf("%s: no local backend probed; main probes", name)
-		}
-		var g legacyProbeGuard
-		if _, err := g.detectLegacyTarget(context.Background(), cfg); err != nil {
-			t.Errorf("%s: legacy probe = %v; want it to run as on main", name, err)
 		}
 	}
 }
@@ -357,11 +358,13 @@ routing:
 	}
 }
 
-// An entry outside providers.hidden.yaml that carries a routable key (a
-// real YAML key, not a comment or a model name) is dropped with a pointer
-// to the hidden file; a pure_inference_surface_providers key there is
-// ignored. In the overlay only the overlay entry goes; the base entry it
-// would have changed stays as it is.
+// Brief rule 3: an entry outside providers.hidden.yaml whose routable key (a
+// real YAML key, not a comment or a model name) has any value but the YAML
+// boolean true is dropped with a pointer to the hidden file; routable: true
+// is ignored and the entry loads as on main; a
+// pure_inference_surface_providers key there is ignored. In the overlay only
+// the overlay entry goes; the base entry it would have changed stays as it
+// is. No drop switches a general path off.
 func TestHiddenProvider_RoutableKeyOutsideHiddenFileDropsEntry(t *testing.T) {
 	t.Parallel()
 	cfg := loadWorkspaceFiles(t, `# entries here are routable; routable: false belongs elsewhere
@@ -380,6 +383,11 @@ providers:
     endpoint: http://127.0.0.1:18082
     model: example-model
     routable: true
+  moved-quoted:
+    type: openai-compat
+    endpoint: http://127.0.0.1:18084
+    model: example-model
+    routable: "true"
   tuned:
     type: openai-compat
     endpoint: http://127.0.0.1:18083
@@ -389,7 +397,7 @@ routing:
   pure_inference_surface_providers:
     review-shadow: moved
 `, `providers:
-  main: {timeout: 30}
+  main: {timeout: 30, routable: true}
   moved: {timeout: 5}
   tuned: {timeout: 99, routable: false}
 `, "")
@@ -400,10 +408,13 @@ routing:
 	if pc := pcfg.Providers["main"]; pc.Timeout != 30 || pc.Model != "acme/routable-7b" || !pc.IsRoutable() {
 		t.Errorf("main = %+v; want kept with the overlay applied", pc)
 	}
-	for _, n := range []string{"moved", "moved-true"} {
-		if _, ok := pcfg.Providers[n]; ok || pcfg.droppedReason("providers.yaml", n) == "" {
-			t.Errorf("%s kept; want dropped from providers.yaml", n)
+	for _, n := range []string{"moved", "moved-quoted"} {
+		if _, ok := pcfg.Providers[n]; ok || !strings.Contains(pcfg.droppedReason("providers.yaml", n), providersHiddenFileName) {
+			t.Errorf("%s kept, or dropped without a pointer to %s; want dropped from providers.yaml", n, providersHiddenFileName)
 		}
+	}
+	if pc, ok := pcfg.Providers["moved-true"]; !ok || !pc.IsRoutable() || pcfg.droppedReason("providers.yaml", "moved-true") != "" {
+		t.Errorf("moved-true = %+v, %v; want kept and routable (routable: true is ignored, as on main)", pc, ok)
 	}
 	if pcfg.droppedReason("providers.local.yaml", "moved") == "" {
 		t.Error("the overlay entry for a dropped base entry was not reported")
@@ -416,11 +427,6 @@ routing:
 	}
 	if len(pcfg.Routing.PureInferenceSurfaceProviders) != 0 {
 		t.Errorf("mapping read from providers.yaml: %v", pcfg.Routing.PureInferenceSurfaceProviders)
-	}
-	for _, ep := range []string{"http://127.0.0.1:18081", "http://127.0.0.1:18083"} {
-		if !claimedByHidden(pcfg, ep) {
-			t.Errorf("%s not claimed", ep)
-		}
 	}
 	var g DoctorGroup
 	doctorProviderEndpoints(&g, cfg.WorkspaceRoot, DoctorOptions{SkipNetwork: true})
@@ -438,60 +444,120 @@ routing:
 	}
 }
 
-// Brief rule 2: a providers.hidden.yaml that does not load gives no hidden
-// provider and no mapping, and turns local auto-discovery off. Configured
-// providers, general routing and the harness legacy probe keep working,
-// and doctor says so.
-func TestHiddenProvider_BrokenHiddenFileKeepsRoutingAndHarness(t *testing.T) {
+// brokenHiddenVariants are providers.hidden.yaml states that do not load.
+// reserved is true when the file still parses as YAML, so its mapped
+// surfaces are recovered and held at 503; otherwise the mapping is lost.
+var brokenHiddenVariants = []struct {
+	name     string
+	body     string // file content; "" for the dir and symlink cases
+	kind     string // "file", "dir" or "symlink"
+	reserved bool
+}{
+	{"syntax error", "providers:\n  shadow-local: {type: openai-compat, routable: false\n" + mappingYAML, "file", false},
+	{"type error", "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    timeout: \"soon\"\n    routable: false\n" + mappingYAML, "file", true},
+	{"unknown key", "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    timout: 30\n    routable: false\n" + mappingYAML, "file", true},
+	{"second document", "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + mappingYAML + "---\nproviders: {}\n", "file", true},
+	{"directory", "", "dir", false},
+	{"dangling symlink", "", "symlink", false},
+}
+
+// writeBrokenHidden puts one brokenHiddenVariants state at root's
+// providers.hidden.yaml.
+func writeBrokenHidden(t *testing.T, root, kind, body string) {
+	t.Helper()
+	path := filepath.Join(root, ".cog", "config", providersHiddenFileName)
+	switch kind {
+	case "dir":
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	case "symlink":
+		if err := os.Symlink(filepath.Join(root, "no-such-file.yaml"), path); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		writeHiddenFile(t, root, body)
+	}
+}
+
+// Brief rule 2 (round 3 blind A2/B1, attack A1/B1/C1/C5/C6): a
+// providers.hidden.yaml that does not load gives no hidden provider, an
+// error log and a doctor line, and nothing else: auto-discovery, the
+// no-config probe, the harness legacy probe and general routing behave
+// exactly as with no hidden file. When the file still parses as YAML its
+// mapped surfaces are held at 503; otherwise the mapping is lost, and
+// doctor says so.
+func TestHiddenProvider_BrokenHiddenFileBehavesAsMain(t *testing.T) {
 	probe, probeHits := countingServer(t)
 	pointProbesAt(t, probe.URL)
 	mainSrv, mainHits := fakeModelServer(t, "main-model", false)
 	providers := "providers:\n  main:\n    type: openai-compat\n    endpoint: " + mainSrv.URL + "\n    model: main-model\nrouting:\n  default: main\n"
-	for name, hidden := range map[string]string{
-		"syntax error": "providers:\n  shadow-local: {type: openai-compat, routable: false\n",
-		"type error":   "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    timeout: \"soon\"\n    routable: false\n",
-		"unknown key":  "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    routabel: false\n" + mappingYAML,
-	} {
-		cfg := loadWorkspaceFiles(t, providers, "", hidden)
+	ctl, err := BuildRouter(loadWorkspaceFiles(t, providers, "", ""))
+	if err != nil {
+		t.Fatalf("control BuildRouter: %v", err)
+	}
+	want := registeredNames(ctl)
+	if !reflect.DeepEqual(want, []string{"lmstudio", "main"}) {
+		t.Fatalf("control registered %v; want lmstudio discovered beside main", want)
+	}
+	for _, v := range brokenHiddenVariants {
+		cfg := loadWorkspaceFiles(t, providers, "", "")
+		writeBrokenHidden(t, cfg.WorkspaceRoot, v.kind, v.body)
 		pcfg, err := loadProvidersConfig(cfg)
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatalf("%s: %v", v.name, err)
 		}
-		if pcfg.hiddenBroken == "" || len(pcfg.Routing.PureInferenceSurfaceProviders) != 0 {
-			t.Errorf("%s: broken=%q mapping=%v; want broken, no mapping", name, pcfg.hiddenBroken, pcfg.Routing.PureInferenceSurfaceProviders)
+		if pcfg.hiddenBroken == "" {
+			t.Errorf("%s: the file loaded; want it reported broken", v.name)
 		}
 		for n, pc := range pcfg.Providers {
 			if !pc.IsRoutable() {
-				t.Errorf("%s: hidden provider %q loaded from a broken file", name, n)
+				t.Errorf("%s: hidden provider %q loaded from a broken file", v.name, n)
 			}
+		}
+		wantMap := map[string]string(nil)
+		if v.reserved {
+			wantMap = map[string]string{"review-shadow": ""}
+		}
+		if got := pcfg.Routing.PureInferenceSurfaceProviders; !reflect.DeepEqual(got, wantMap) || pcfg.hiddenMappingLost == v.reserved {
+			t.Errorf("%s: mapping %v (lost %v); want %v (lost %v)", v.name, got, pcfg.hiddenMappingLost, wantMap, !v.reserved)
 		}
 		before := probeHits.Load()
 		r, err := BuildRouter(cfg)
 		if err != nil {
-			t.Fatalf("%s: BuildRouter: %v", name, err)
+			t.Fatalf("%s: BuildRouter: %v", v.name, err)
 		}
-		if _, ok := r.(*SimpleRouter).ProviderForName("lmstudio"); ok || probeHits.Load() != before {
-			t.Errorf("%s: local auto-discovery ran (%d requests)", name, probeHits.Load()-before)
+		if got := registeredNames(r); !reflect.DeepEqual(got, want) || probeHits.Load() == before {
+			t.Errorf("%s: registered %v (%d discovery requests); want %v, discovered as on main", v.name, got, probeHits.Load()-before, want)
 		}
 		p, _, err := r.Route(context.Background(), &CompletionRequest{})
 		if err != nil || p.Name() != "main" {
-			t.Fatalf("%s: general route = %v, %v; want main", name, p, err)
+			t.Fatalf("%s: general route = %v, %v; want main", v.name, p, err)
 		}
 		if _, err := p.Complete(context.Background(), &CompletionRequest{Messages: []ProviderMessage{{Role: "user", Content: "hi"}}}); err != nil {
-			t.Errorf("%s: main complete: %v", name, err)
+			t.Errorf("%s: main complete: %v", v.name, err)
 		}
-		var g legacyProbeGuard
-		if _, err := g.detectLegacyTarget(context.Background(), cfg); err != nil {
-			t.Errorf("%s: harness legacy probe = %v; want it working", name, err)
+		before = probeHits.Load()
+		if _, err := detectLocalLLMTarget(context.Background(), ""); err != nil || probeHits.Load() == before {
+			t.Errorf("%s: harness legacy probe = %v; want it to run as on main", v.name, err)
 		}
 		var dg DoctorGroup
 		doctorProviderEndpoints(&dg, cfg.WorkspaceRoot, DoctorOptions{SkipNetwork: true})
 		saw := false
 		for _, c := range dg.Checks {
-			saw = saw || (c.Name == providersHiddenFileName && strings.Contains(c.Detail, "does not load"))
+			if c.Name != providersHiddenFileName || c.Status != StatusWarn || !strings.Contains(c.Detail, "does not load") {
+				continue
+			}
+			saw = true
+			if v.reserved && !strings.Contains(c.Detail, "answer 503") {
+				t.Errorf("%s: doctor does not say the recovered surfaces answer 503: %s", v.name, c.Detail)
+			}
+			if !v.reserved && !strings.Contains(c.Detail, "could not be read") {
+				t.Errorf("%s: doctor does not say the mapping is lost: %s", v.name, c.Detail)
+			}
 		}
 		if !saw {
-			t.Errorf("%s: doctor does not report the broken hidden file", name)
+			t.Errorf("%s: doctor does not report the broken hidden file", v.name)
 		}
 	}
 	if mainHits.Load() == 0 {
@@ -499,24 +565,101 @@ func TestHiddenProvider_BrokenHiddenFileKeepsRoutingAndHarness(t *testing.T) {
 	}
 }
 
+// Round 3 blind A2 / attack A1 scenario 1: with no providers.yaml, a broken
+// providers.hidden.yaml leaves the no-config probe and auto-discovery as on
+// main, so the node keeps its local inference.
+func TestHiddenProvider_BrokenHiddenFileNoProvidersYAML(t *testing.T) {
+	probe, _ := countingServer(t)
+	pointProbesAt(t, probe.URL)
+	ctl, err := BuildRouter(loadWorkspaceFiles(t, "", "", ""))
+	if err != nil {
+		t.Fatalf("control BuildRouter: %v", err)
+	}
+	want := registeredNames(ctl)
+	if len(want) == 0 || want[0] != "lmstudio" {
+		t.Fatalf("control registered %v; want the probed lmstudio", want)
+	}
+	ctlP, _, ctlErr := ctl.Route(context.Background(), &CompletionRequest{})
+	for _, v := range brokenHiddenVariants {
+		cfg := loadWorkspaceFiles(t, "", "", "")
+		writeBrokenHidden(t, cfg.WorkspaceRoot, v.kind, v.body)
+		r, err := BuildRouter(cfg)
+		if err != nil {
+			t.Fatalf("%s: BuildRouter: %v", v.name, err)
+		}
+		if got := registeredNames(r); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: registered %v; want %v (as with no hidden file)", v.name, got, want)
+		}
+		p, _, err := r.Route(context.Background(), &CompletionRequest{})
+		if (err == nil) != (ctlErr == nil) || (err == nil && p.Name() != ctlP.Name()) {
+			t.Errorf("%s: general route = %v, %v; want %v, %v (as with no hidden file)", v.name, p, err, ctlP, ctlErr)
+		}
+	}
+}
+
+// Round 3 blind B1 / attack B1: a broken providers.hidden.yaml that still
+// parses as YAML keeps its mapped surface reserved, so an inference-only
+// request there gets 503 instead of the general local model. A syntax error
+// loses the mapping, and the surface routes as an unmapped one (documented).
+func TestHiddenProvider_BrokenHiddenFileHoldsSurfaceAt503(t *testing.T) {
+	mainSrv, _ := fakeModelServer(t, "main-model", false)
+	providers := "providers:\n  main:\n    type: openai-compat\n    endpoint: " + mainSrv.URL + "\n    model: main-model\nrouting:\n  default: main\n  default_local: main\n"
+	route := func(cfg *Config) (Provider, error) {
+		r, err := BuildRouter(cfg, WithoutAutoDiscovery())
+		if err != nil {
+			t.Fatalf("BuildRouter: %v", err)
+		}
+		p, _, err := r.Route(shadowGrantCtx(), &CompletionRequest{PureInference: true})
+		return p, err
+	}
+	// Control: with no hidden file the surface is unmapped and main serves it,
+	// so a 503 below is the hold, not a missing provider.
+	if p, err := route(loadWorkspaceFiles(t, providers, "", "")); err != nil || p.Name() != "main" {
+		t.Fatalf("control: %v, %v; want main", p, err)
+	}
+	for _, v := range brokenHiddenVariants {
+		cfg := loadWorkspaceFiles(t, providers, "", "")
+		writeBrokenHidden(t, cfg.WorkspaceRoot, v.kind, v.body)
+		p, err := route(cfg)
+		if v.reserved {
+			if !errors.Is(err, ErrPureInferenceNoLocalProvider) {
+				t.Errorf("%s: review-shadow = %v, %v; want 503 (surface held)", v.name, p, err)
+			}
+			continue
+		}
+		if err != nil || p.Name() != "main" {
+			t.Errorf("%s: review-shadow = %v, %v; want the unmapped route (mapping lost)", v.name, p, err)
+		}
+	}
+}
+
 // With no providers.yaml, providers.hidden.yaml still loads (its mapping
-// holds), and the no-config probe registers nothing on an address a hidden
-// entry claims.
+// holds), and the no-config probe runs exactly as main: a hidden entry on
+// the probe address is dropped, and the probed backend is registered there.
 func TestHiddenProvider_HiddenFileWithoutProvidersYAML(t *testing.T) {
 	probe, probeHits := countingServer(t)
 	pointProbesAt(t, probe.URL)
 	shadowSrv, shadowHits := fakeModelServer(t, "example-model", false)
+	ctl, err := BuildRouter(loadWorkspaceFiles(t, "", "", ""), WithoutAutoDiscovery())
+	if err != nil {
+		t.Fatalf("control BuildRouter: %v", err)
+	}
+	want := registeredNames(ctl)
 	cfg := loadWorkspaceFiles(t, "", "", "providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", shadowSrv.URL)+
 		hiddenEntryYAML("shadow-probe", "openai-compat", probe.URL)+mappingYAML)
+	before := probeHits.Load()
 	r, err := BuildRouter(cfg, WithoutAutoDiscovery())
 	if err != nil {
 		t.Fatalf("BuildRouter: %v", err)
 	}
-	if names := registeredNames(r); len(names) != 0 && !(len(names) == 1 && names[0] == "no-local-model") {
-		t.Errorf("registered %v; want nothing on the claimed probe address", names)
+	if names := registeredNames(r); !reflect.DeepEqual(names, want) || len(names) == 0 || names[0] != "lmstudio" {
+		t.Errorf("registered %v; want %v (the probed backend, as on main)", names, want)
 	}
-	if probeHits.Load() != 0 {
-		t.Errorf("the claimed probe address got %d requests", probeHits.Load())
+	if probeHits.Load() == before {
+		t.Error("the no-config probe did not run")
+	}
+	if _, ok := r.(*SimpleRouter).hidden["shadow-probe"]; ok {
+		t.Error("the hidden entry on the probe address was kept")
 	}
 	p, _, err := r.Route(shadowGrantCtx(), &CompletionRequest{PureInference: true})
 	if err != nil || p.Name() != "shadow-local" {
@@ -735,55 +878,38 @@ func TestHiddenProvider_IsOwnInterfaceIP(t *testing.T) {
 	}
 }
 
-// Blind round 2 B3: the autonomic cycle never probes a claimed legacy
-// target. It gets exactly the result of a target where nothing answers
-// (action "error", "local llm unavailable at …"), and the claim is read
-// once, not on every cycle.
-func TestHiddenProvider_AutonomicCycleClaimedTarget(t *testing.T) {
+// Round 3 blind A1 / attack A2: a hidden entry on the legacy target is
+// dropped, and the autonomic cycle probes that target exactly as with no
+// hidden file: same action, and the target is dialled.
+func TestHiddenProvider_AutonomicCycleAsMain(t *testing.T) {
 	srv, hits := countingServer(t)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
-	root := makeWorkspace(t)
-	cfg := makeConfig(t, root)
-	// The hidden entry sits on the legacy target, so load drops it and
-	// claims the address.
-	writeHiddenFile(t, root, "providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", srv.URL))
-	proc := NewProcess(cfg, makeNucleus("Cog", "tester"))
-	s := NewServer(cfg, makeNucleus("Cog", "tester"), proc)
-	ctrl, err := NewLocalHarnessController(cfg, makeNucleus("Cog", "tester"), proc, s.mcpServer)
-	if err != nil {
-		t.Fatalf("NewLocalHarnessController: %v", err)
-	}
-	cycle := func(c *LocalHarnessController) localHarnessCycleRecord {
+	cycle := func(withHidden bool) (localHarnessCycleRecord, int64) {
+		root := makeWorkspace(t)
+		cfg := makeConfig(t, root)
+		if withHidden {
+			writeHiddenFile(t, root, "providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", srv.URL))
+		}
+		proc := NewProcess(cfg, makeNucleus("Cog", "tester"))
+		s := NewServer(cfg, makeNucleus("Cog", "tester"), proc)
+		c, err := NewLocalHarnessController(cfg, makeNucleus("Cog", "tester"), proc, s.mcpServer)
+		if err != nil {
+			t.Fatalf("NewLocalHarnessController: %v", err)
+		}
+		before := hits.Load()
 		c.running.Store(true)
 		w := make(chan localHarnessCycleOutcome, 1)
 		c.runCycle(context.Background(), "test", 0, w)
-		return (<-w).record
+		return (<-w).record, hits.Load() - before
 	}
-	rec := cycle(ctrl)
-	if rec.Action != "error" || !strings.HasPrefix(rec.Reason, "local llm unavailable at ") || !strings.Contains(rec.Reason, errHiddenClaimed.Error()) {
-		t.Errorf("cycle = %q %q; want the unreachable-target result", rec.Action, rec.Reason)
+	ctl, ctlHits := cycle(false)
+	rec, n := cycle(true)
+	if rec.Action != ctl.Action || n == 0 || ctlHits == 0 {
+		t.Errorf("cycle with a dropped hidden entry on the target = %q %q (%d requests); want %q as with no hidden file (%d requests)",
+			rec.Action, rec.Reason, n, ctl.Action, ctlHits)
 	}
-	// The claim is cached: removing the file changes nothing for this
-	// controller.
-	if err := os.Remove(filepath.Join(root, ".cog", "config", providersHiddenFileName)); err != nil {
-		t.Fatal(err)
-	}
-	if rec := cycle(ctrl); rec.Action != "error" || !strings.Contains(rec.Reason, errHiddenClaimed.Error()) {
-		t.Errorf("second cycle = %q %q; want the cached claim", rec.Action, rec.Reason)
-	}
-	if hits.Load() != 0 {
-		t.Errorf("the claimed target got %d requests", hits.Load())
-	}
-
-	// Control: a target where nothing answers gives the same action and
-	// the same kind of reason.
-	t.Setenv(localLLMEndpointEnv, closedLoopbackURL(t))
-	ctl, err := NewLocalHarnessController(cfg, makeNucleus("Cog", "tester"), proc, s.mcpServer)
-	if err != nil {
-		t.Fatalf("NewLocalHarnessController: %v", err)
-	}
-	if rec := cycle(ctl); rec.Action != "error" || !strings.HasPrefix(rec.Reason, "local llm unavailable at ") {
-		t.Errorf("control cycle = %q %q", rec.Action, rec.Reason)
+	if strings.Contains(rec.Reason, "not probed") {
+		t.Errorf("cycle reason %q: the legacy target was left alone", rec.Reason)
 	}
 }
 
@@ -842,9 +968,11 @@ func TestHiddenProvider_NoModelStateReconciler(t *testing.T) {
 }
 
 // Attack B4 (round 1) and doctor labels: doctor lists a hidden provider
-// labelled hidden and never as a routing-health WARN or FAIL, lists a
-// dropped hidden entry under providers.hidden.yaml, and says when the
-// legacy probe and auto-discovery leave a claimed address alone.
+// labelled hidden and never as a routing-health WARN or FAIL, and lists a
+// dropped hidden entry under providers.hidden.yaml. An entry dropped for a
+// server something else dials says that server may be reached by general
+// routing and to give the hidden model its own port. Nothing reports a
+// general path left alone: none is.
 func TestHiddenProvider_DoctorLabelsHidden(t *testing.T) {
 	dead := closedLoopbackURL(t)
 	saved := openaiCompatWellKnownEndpoints
@@ -857,7 +985,7 @@ func TestHiddenProvider_DoctorLabelsHidden(t *testing.T) {
 		hiddenEntryYAML("shadow-probe", "openai-compat", "http://127.0.0.1:18089"))
 	var g DoctorGroup
 	doctorProviderEndpoints(&g, cfg.WorkspaceRoot, DoctorOptions{})
-	var sawHidden, sawDropped, sawLegacy, sawDiscovery bool
+	var sawHidden, sawDropped, sawProbe bool
 	for _, c := range g.Checks {
 		if strings.Contains(c.Name, "shadow-local") {
 			sawHidden = true
@@ -874,11 +1002,15 @@ func TestHiddenProvider_DoctorLabelsHidden(t *testing.T) {
 		if strings.HasPrefix(c.Name, "providers.yaml") && strings.Contains(c.Name, "shadow-bad") {
 			t.Errorf("hidden drop labelled as providers.yaml: %q", c.Name)
 		}
-		sawLegacy = sawLegacy || c.Name == "harness legacy local probe"
-		sawDiscovery = sawDiscovery || c.Name == "auto-discovery: lmstudio"
+		if c.Name == "providers.hidden.yaml entry: shadow-probe" && strings.Contains(c.Detail, "may be reached by general routing") && strings.Contains(c.Detail, "its own port") {
+			sawProbe = true
+		}
+		if c.Name == "harness legacy local probe" || strings.HasPrefix(c.Name, "auto-discovery:") {
+			t.Errorf("doctor reports a general path left alone: %q %s", c.Name, c.Detail)
+		}
 	}
-	if !sawHidden || !sawDropped || !sawLegacy || !sawDiscovery {
-		t.Errorf("hidden=%v dropped=%v legacy=%v discovery=%v; checks=%+v", sawHidden, sawDropped, sawLegacy, sawDiscovery, g.Checks)
+	if !sawHidden || !sawDropped || !sawProbe {
+		t.Errorf("hidden=%v dropped=%v probe=%v; checks=%+v", sawHidden, sawDropped, sawProbe, g.Checks)
 	}
 }
 
@@ -994,52 +1126,366 @@ func TestHiddenProvider_NonPureGrantOnMappedSurfaceWarnsOnce(t *testing.T) {
 			t.Errorf("pure route: %v", err)
 		}
 	}
-	var got []string
-	f.router.warnedGrants.Range(func(k, _ any) bool { got = append(got, k.(string)); return true })
+	got := f.router.warnedGrants.ids()
 	sort.Strings(got)
 	if want := []string{"g-root", "g-seat", "g-write"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("warned grants = %v; want %v", got, want)
 	}
 }
 
-// Harness dispatch Path 3 never probes a claimed legacy target: it fails
-// exactly as with no local LLM there, and the server gets no request.
-func TestHiddenProvider_HarnessPath3ClaimedTarget(t *testing.T) {
+// Round 3 blind A1: harness dispatch Path 3 probes its target exactly as
+// with no hidden file, even when a (dropped) hidden entry names it.
+func TestHiddenProvider_HarnessPath3AsMain(t *testing.T) {
 	srv, hits := countingServer(t)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
-	root := makeWorkspace(t)
-	cfg := makeConfig(t, root)
-	writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), "providers: {}\nrouting: {}\n")
-	writeHiddenFile(t, root, "providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", srv.URL))
-	proc := NewProcess(cfg, makeNucleus("Cog", "tester"))
-	s := NewServer(cfg, makeNucleus("Cog", "tester"), proc)
-	ctrl, err := NewLocalHarnessController(cfg, makeNucleus("Cog", "tester"), proc, s.mcpServer)
-	if err != nil {
-		t.Fatalf("NewLocalHarnessController: %v", err)
+	dispatch := func(withHidden bool) (error, int64) {
+		root := makeWorkspace(t)
+		cfg := makeConfig(t, root)
+		writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), "providers: {}\nrouting: {}\n")
+		if withHidden {
+			writeHiddenFile(t, root, "providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", srv.URL))
+		}
+		proc := NewProcess(cfg, makeNucleus("Cog", "tester"))
+		s := NewServer(cfg, makeNucleus("Cog", "tester"), proc)
+		ctrl, err := NewLocalHarnessController(cfg, makeNucleus("Cog", "tester"), proc, s.mcpServer)
+		if err != nil {
+			t.Fatalf("NewLocalHarnessController: %v", err)
+		}
+		before := hits.Load()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, dispErr := ctrl.DispatchToHarness(ctx, DispatchRequest{Task: "t", N: 1, TimeoutSeconds: 3})
+		return dispErr, hits.Load() - before
 	}
-	_, dispErr := ctrl.DispatchToHarness(context.Background(), DispatchRequest{Task: "t", N: 1, TimeoutSeconds: 10})
-	if dispErr == nil || !strings.HasPrefix(dispErr.Error(), "local llm unavailable at ") || !strings.Contains(dispErr.Error(), errHiddenClaimed.Error()) {
-		t.Errorf("dispatch err = %v; want the unreachable-target result", dispErr)
+	ctlErr, ctlHits := dispatch(false)
+	err, n := dispatch(true)
+	if n == 0 || ctlHits == 0 {
+		t.Errorf("Path 3 dialled its target %d times (control %d); want it probed as on main", n, ctlHits)
 	}
-	if hits.Load() != 0 {
-		t.Errorf("the claimed target got %d requests", hits.Load())
+	if (err == nil) != (ctlErr == nil) || (err != nil && strings.Contains(err.Error(), "not probed")) {
+		t.Errorf("dispatch err = %v; want as with no hidden file (%v)", err, ctlErr)
 	}
 }
 
-// An entry of providers.hidden.yaml refused for its routable value still
-// claims its endpoint: auto-discovery registers nothing there.
-func TestHiddenProvider_RejectedEntryStillClaims(t *testing.T) {
+// Round 3 attack A2 / blind A1: an entry of providers.hidden.yaml refused
+// for its routable value, or for an endpoint off loopback (a named remote
+// host on a probe port), switches nothing off: auto-discovery registers its
+// provider and the harness legacy probe dials its target, as with no hidden
+// file.
+func TestHiddenProvider_RejectedEntrySwitchesNothingOff(t *testing.T) {
 	srv, hits := countingServer(t)
 	saved := openaiCompatWellKnownEndpoints
 	openaiCompatWellKnownEndpoints = []openaiCompatProbeEndpoint{{name: "lmstudio", endpoint: srv.URL}}
 	t.Cleanup(func() { openaiCompatWellKnownEndpoints = saved })
-	entry := strings.Replace(hiddenEntryYAML("shadow-local", "openai-compat", srv.URL), "routable: false", `routable: "false"`, 1)
-	cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", "providers:\n"+entry)
-	r, err := BuildRouter(cfg)
+	t.Setenv(localLLMEndpointEnv, srv.URL)
+	port := srv.URL[strings.LastIndex(srv.URL, ":")+1:]
+	for name, entry := range map[string]string{
+		"routable not plainly false": strings.Replace(hiddenEntryYAML("shadow-local", "openai-compat", srv.URL), "routable: false", `routable: "false"`, 1),
+		"named remote host":          hiddenEntryYAML("shadow-local", "openai-compat", "http://gpu-box.example:"+port),
+	} {
+		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", "providers:\n"+entry)
+		if pcfg, _ := loadProvidersConfig(cfg); pcfg.droppedReason(providersHiddenFileName, "shadow-local") == "" {
+			t.Fatalf("%s: entry kept; the case is not exercised", name)
+		}
+		r, err := BuildRouter(cfg)
+		if err != nil {
+			t.Fatalf("%s: BuildRouter: %v", name, err)
+		}
+		if _, ok := r.(*SimpleRouter).ProviderForName("lmstudio"); !ok {
+			t.Errorf("%s: auto-discovery did not register lmstudio", name)
+		}
+		before := hits.Load()
+		if _, err := detectLocalLLMTarget(context.Background(), ""); err != nil || hits.Load() == before {
+			t.Errorf("%s: legacy probe = %v; want it to run as on main", name, err)
+		}
+	}
+}
+
+// Round 3 blind A1 scenario 1 / attack A2 scenario 1: a configured
+// routable provider owns the legacy target; a hidden entry on the same
+// server is dropped, the provider serves, and the legacy probe still dials.
+func TestHiddenProvider_HiddenOnConfiguredServerDropsOnlyHidden(t *testing.T) {
+	srv, hits := fakeModelServer(t, "main-model", false)
+	t.Setenv(localLLMEndpointEnv, srv.URL)
+	cfg := loadWorkspaceFiles(t, "providers:\n  lms:\n    type: openai-compat\n    endpoint: "+srv.URL+"\n    model: main-model\nrouting:\n  default: lms\n", "",
+		"providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", srv.URL)+mappingYAML)
+	pcfg, err := loadProvidersConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why := pcfg.droppedReason(providersHiddenFileName, "shadow-local"); !strings.Contains(why, "may be reached by general routing") || !strings.Contains(why, "own port") {
+		t.Errorf("drop reason %q; want it to say the server may be reached by general routing and to use its own port", why)
+	}
+	r, err := BuildRouter(cfg, WithoutAutoDiscovery())
 	if err != nil {
 		t.Fatalf("BuildRouter: %v", err)
 	}
-	if _, ok := r.(*SimpleRouter).ProviderForName("lmstudio"); ok || hits.Load() != 0 {
-		t.Errorf("auto-discovery registered lmstudio on a rejected entry's server (%d requests)", hits.Load())
+	p, _, err := r.Route(context.Background(), &CompletionRequest{})
+	if err != nil || p.Name() != "lms" {
+		t.Fatalf("general route = %v, %v; want lms", p, err)
+	}
+	if _, err := p.Complete(context.Background(), &CompletionRequest{Messages: []ProviderMessage{{Role: "user", Content: "hi"}}}); err != nil || hits.Load() != 1 {
+		t.Errorf("lms complete: %v (hits %d)", err, hits.Load())
+	}
+	if _, err := detectLocalLLMTarget(context.Background(), ""); err != nil {
+		t.Errorf("legacy probe = %v; want it to find the configured server", err)
+	}
+	if _, _, err := r.Route(shadowGrantCtx(), &CompletionRequest{PureInference: true}); !errors.Is(err, ErrPureInferenceNoLocalProvider) {
+		t.Errorf("review-shadow = %v; want 503", err)
+	}
+}
+
+// Round 3 blind A3 / attack A3: with no hidden file, routable: true in
+// providers.yaml is ignored and the entry serves exactly as on main.
+// routable: false drops the entry, and nothing else changes: discovery and
+// the legacy probe at its address run as with no routable key.
+func TestHiddenProvider_RoutableKeyNoHiddenFile(t *testing.T) {
+	srv, hits := fakeModelServer(t, "main-model", false)
+	t.Setenv(localLLMEndpointEnv, srv.URL)
+	saved := openaiCompatWellKnownEndpoints
+	openaiCompatWellKnownEndpoints = []openaiCompatProbeEndpoint{{name: "lmstudio", endpoint: srv.URL}}
+	t.Cleanup(func() { openaiCompatWellKnownEndpoints = saved })
+	entry := "providers:\n  main:\n    type: openai-compat\n    endpoint: " + srv.URL + "\n    model: main-model\n%s" + "routing:\n  default: main\n"
+	build := func(routable string) (*SimpleRouter, ProvidersConfig) {
+		cfg := loadWorkspaceFiles(t, strings.Replace(entry, "%s", routable, 1), "", "")
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Fatalf("%q: %v", routable, err)
+		}
+		r, err := BuildRouter(cfg)
+		if err != nil {
+			t.Fatalf("%q: BuildRouter: %v", routable, err)
+		}
+		return r.(*SimpleRouter), pcfg
+	}
+	ctl, _ := build("")
+	want := registeredNames(ctl)
+
+	r, pcfg := build("    routable: true\n")
+	if got := registeredNames(r); !reflect.DeepEqual(got, want) || len(pcfg.dropped) != 0 {
+		t.Errorf("routable: true: registered %v dropped %v; want %v and nothing dropped (as main)", got, pcfg.dropped, want)
+	}
+	p, _, err := r.Route(context.Background(), &CompletionRequest{})
+	if err != nil || p.Name() != "main" {
+		t.Fatalf("routable: true: route = %v, %v; want main", p, err)
+	}
+	if _, err := p.Complete(context.Background(), &CompletionRequest{Messages: []ProviderMessage{{Role: "user", Content: "hi"}}}); err != nil || hits.Load() != 1 {
+		t.Errorf("routable: true: main complete: %v (hits %d)", err, hits.Load())
+	}
+
+	for _, v := range []string{"    routable: false\n", "    routable: \"true\"\n", "    routable: ~\n"} {
+		r, pcfg := build(v)
+		if _, ok := pcfg.Providers["main"]; ok || !strings.Contains(pcfg.droppedReason("providers.yaml", "main"), providersHiddenFileName) {
+			t.Errorf("%q: main kept, or dropped without pointing at %s", v, providersHiddenFileName)
+		}
+		if _, ok := r.ProviderForName("lmstudio"); !ok {
+			t.Errorf("%q: auto-discovery did not register lmstudio at the dropped entry's address", v)
+		}
+		if _, err := detectLocalLLMTarget(context.Background(), ""); err != nil {
+			t.Errorf("%q: legacy probe = %v; want it to run as on main", v, err)
+		}
+	}
+}
+
+// Round 3 attack A2 scenario 2: an overlay entry saying routable: false is
+// dropped and the base entry serves; one saying routable: true merges as on
+// main. Neither touches the legacy probe.
+func TestHiddenProvider_OverlayRoutableKey(t *testing.T) {
+	srv, _ := fakeModelServer(t, "main-model", false)
+	t.Setenv(localLLMEndpointEnv, srv.URL)
+	base := "providers:\n  lmstudio-local:\n    type: openai-compat\n    endpoint: " + srv.URL + "\n    model: main-model\nrouting:\n  default: lmstudio-local\n"
+	for overlay, wantTimeout := range map[string]int{
+		"providers:\n  lmstudio-local: {routable: false}\n":              0,
+		"providers:\n  lmstudio-local: {timeout: 120, routable: true}\n": 120,
+	} {
+		cfg := loadWorkspaceFiles(t, base, overlay, "")
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pc, ok := pcfg.Providers["lmstudio-local"]; !ok || pc.Timeout != wantTimeout || !pc.IsRoutable() {
+			t.Errorf("%q: lmstudio-local = %+v, %v; want routable, timeout %d", overlay, pc, ok, wantTimeout)
+		}
+		if dropped := pcfg.droppedReason("providers.local.yaml", "lmstudio-local") != ""; dropped != (wantTimeout == 0) {
+			t.Errorf("%q: overlay dropped = %v", overlay, dropped)
+		}
+		r, err := BuildRouter(cfg, WithoutAutoDiscovery())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p, _, err := r.Route(context.Background(), &CompletionRequest{}); err != nil || p.Name() != "lmstudio-local" {
+			t.Errorf("%q: route = %v, %v", overlay, p, err)
+		}
+		if _, err := detectLocalLLMTarget(context.Background(), ""); err != nil {
+			t.Errorf("%q: legacy probe = %v", overlay, err)
+		}
+	}
+}
+
+// Round 3 blind B3: the mapped lookup reads the hidden availability
+// snapshot (hiddenAvail) in available(). A fresh snapshot that says down
+// wins over a provider that would answer, and one that says up wins over a
+// provider that would not.
+func TestHiddenProvider_AvailableReadsHiddenSnapshot(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name          string
+		snap, provide bool
+	}{
+		{"snapshot down, provider up", false, true},
+		{"snapshot up, provider down", true, false},
+	} {
+		p := NewStubProvider("shadow-local", "answer")
+		p.endpoint = "http://127.0.0.1:18081"
+		p.available = c.provide
+		r := NewSimpleRouter(RoutingConfig{PureInferenceSurfaceProviders: map[string]string{"review-shadow": "shadow-local"}})
+		r.RegisterHiddenProvider(p)
+		r.hiddenAvail.Store(&availSnapshot{"shadow-local": {ready: c.snap, lastSeen: time.Now()}})
+		_, _, err := r.Route(shadowGrantCtx(), &CompletionRequest{PureInference: true})
+		if c.snap && err != nil {
+			t.Errorf("%s: %v; want served (the snapshot says up)", c.name, err)
+		}
+		if !c.snap && !errors.Is(err, ErrPureInferenceNoLocalProvider) {
+			t.Errorf("%s: %v; want 503 (the snapshot says down)", c.name, err)
+		}
+	}
+}
+
+// Round 3 blind B3: a hidden entry named like a providers.yaml entry that
+// load dropped (routable: false there) is dropped too, by the name check,
+// though nothing else would refuse it.
+func TestHiddenProvider_NameOfDroppedEntryRefused(t *testing.T) {
+	t.Parallel()
+	const providers = "providers:\n  main:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18080\n    model: main-model\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18082\n    model: example-model\n%s" + "routing:\n  default: main\n"
+	hidden := "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + mappingYAML
+	// Control: providers.yaml without the misplaced entry keeps the hidden one.
+	ctl, err := loadProvidersConfig(loadWorkspaceFiles(t, "providers:\n  main:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18080\n    model: main-model\nrouting:\n  default: main\n", "", hidden))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc, ok := ctl.Providers["shadow-local"]; !ok || pc.IsRoutable() {
+		t.Fatal("control: the hidden entry was not kept; the case is not exercised")
+	}
+	pcfg, err := loadProvidersConfig(loadWorkspaceFiles(t, strings.Replace(providers, "%s", "    routable: false\n", 1), "", hidden))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pcfg.droppedReason("providers.yaml", "shadow-local") == "" {
+		t.Fatal("the providers.yaml entry was not dropped; the case is not exercised")
+	}
+	if _, ok := pcfg.Providers["shadow-local"]; ok || !strings.Contains(pcfg.droppedReason(providersHiddenFileName, "shadow-local"), "name is used") {
+		t.Errorf("hidden entry kept under a dropped entry's name (reason %q)", pcfg.droppedReason(providersHiddenFileName, "shadow-local"))
+	}
+}
+
+// Brief rule 4 (round 3 blind B2/C3, attack B2/C3): the kernel's own listen
+// port, Hermes profile base_urls, stage.env endpoints, cogdoc_review's
+// ollama_endpoint and pi's registry backend are compared. A hidden entry
+// that may share a server with one of them is dropped; on another port it
+// is kept (control).
+func TestHiddenProvider_AgentAndKernelEndpointsCompared(t *testing.T) {
+	writeFileMkdir := func(t *testing.T, path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, path, body)
+	}
+	home := t.TempDir()
+	saved := agentConfigHome
+	agentConfigHome = func() string { return home }
+	t.Cleanup(func() { agentConfigHome = saved })
+	t.Setenv("STAGE_STATE", filepath.Join(home, "stage-state"))
+	t.Setenv("PI_HOME", filepath.Join(home, "pi"))
+	const keptPort = "18190"
+	hidden := func(port string) string {
+		return "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:"+port) + mappingYAML
+	}
+	for _, c := range []struct {
+		name, port, source string
+		setup              func(t *testing.T, cfg *Config)
+	}{
+		{"kernel port", "18191", "kernel's own listener", func(t *testing.T, cfg *Config) { cfg.Port = 18191 }},
+		{"hermes provider base_url", "18192", "base_url in", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".hermes", "profiles", "lane", "config.yaml"), "providers:\n  local:\n    base_url: http://127.0.0.1:18192/v1\n")
+		}},
+		{"hermes model base_url", "18193", "model.base_url", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".hermes", "profiles", "lane2", "config.yaml"), "model:\n  default: example-model\n  base_url: http://localhost:18193/v1\n")
+		}},
+		{"stage.env", "18194", "stage.env", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, "stage-state", "stage.env"), "INFERENCE_URL=\"http://127.0.0.1:18194/v1\"\n")
+		}},
+		{"stage.env bare host:port", "18195", "stage.env", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, "stage-state", "stage.env"), "INFERENCE_ADDR=127.0.0.1:18195\n")
+		}},
+		{"cogdoc_review", "18196", "cogdoc_review.ollama_endpoint", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(cfg.WorkspaceRoot, ".cog", "hooks", "hook-config.yaml"), "cogdoc_review:\n  enabled: true\n  ollama_endpoint: http://127.0.0.1:18196\n")
+		}},
+		{"pi registry", "18197", "pi's registry", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, "pi", "agent", "models.json"), `{"providers":{"lmstudio":{"baseUrl":"http://127.0.0.1:18197/v1"}}}`)
+			writeFileMkdir(t, filepath.Join(cfg.WorkspaceRoot, ".cog", "config", "providers.yaml"), "providers:\n  pi-agent:\n    type: pi\n    options: {provider: lmstudio}\nrouting: {}\n")
+		}},
+	} {
+		for _, port := range []string{c.port, keptPort} {
+			for _, f := range []string{filepath.Join(home, ".hermes"), filepath.Join(home, "stage-state"), filepath.Join(home, "pi")} {
+				if err := os.RemoveAll(f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", hidden(port))
+			c.setup(t, cfg)
+			pcfg, err := loadProvidersConfig(cfg)
+			if err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+			why := pcfg.droppedReason(providersHiddenFileName, "shadow-local")
+			if port == keptPort {
+				if why != "" {
+					t.Errorf("%s control: dropped on another port: %s", c.name, why)
+				}
+				continue
+			}
+			if !strings.Contains(why, c.source) || !strings.Contains(why, "own port") {
+				t.Errorf("%s: drop reason %q; want it to name %q and ask for its own port", c.name, why, c.source)
+			}
+		}
+	}
+}
+
+// Round 3 blind C2: a routable provider on a named host (which may be
+// another machine) on the same port drops a loopback hidden entry, and the
+// reason says the host name counts as this machine.
+func TestHiddenProvider_NamedHostDropReason(t *testing.T) {
+	t.Parallel()
+	cfg := loadWorkspaceFiles(t, "providers:\n  remote:\n    type: openai-compat\n    endpoint: http://gpu-box.example:18198\n    model: main-model\nrouting:\n  default: remote\n", "",
+		"providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18198")+mappingYAML)
+	pcfg, err := loadProvidersConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why := pcfg.droppedReason(providersHiddenFileName, "shadow-local"); !strings.Contains(why, "gpu-box.example is a host name") {
+		t.Errorf("drop reason %q; want it to explain the named host", why)
+	}
+}
+
+// Round 3 blind C1: the set of warned grant ids is bounded; the oldest is
+// forgotten first.
+func TestHiddenProvider_WarnedGrantsBounded(t *testing.T) {
+	t.Parallel()
+	var w warnedGrantSet
+	for i := 0; i < maxWarnedGrants+10; i++ {
+		if !w.add(fmt.Sprintf("g%03d", i)) {
+			t.Fatalf("id %d reported as seen", i)
+		}
+	}
+	ids := w.ids()
+	if len(ids) != maxWarnedGrants || len(w.seen) != maxWarnedGrants {
+		t.Fatalf("set holds %d ids (%d in map); want %d", len(ids), len(w.seen), maxWarnedGrants)
+	}
+	if w.add(ids[len(ids)-1]) {
+		t.Error("the newest id was forgotten")
+	}
+	if !w.add("g000") {
+		t.Error("the oldest id was not forgotten")
 	}
 }
