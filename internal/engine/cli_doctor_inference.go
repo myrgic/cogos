@@ -141,14 +141,16 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 		// as the server alone (serverOnly). A kept hidden endpoint has no
 		// user info, query or fragment and no path but /v1 (load drops any
 		// other), so a non-2xx ping, which names the bare path, shows at
-		// most /v1/models. A providers.yaml entry's lines are unchanged.
+		// most /v1/models. Its lines are labelled with the file it came
+		// from. A providers.yaml entry's lines are unchanged.
 		g := outer
+		label := "providers.yaml endpoint: " + name
 		endpoint := pc.Endpoint
 		errText := func(err error) string { return err.Error() }
 		if !pc.IsRoutable() {
 			g = &DoctorGroup{}
 			hiddenChecks = append(hiddenChecks, g)
-			name += " (hidden, providers.hidden.yaml; not routing health)"
+			label = providersHiddenFileName + " endpoint: " + name + " (hidden; not routing health)"
 			endpoint = serverOnly(pc.Endpoint)
 			errText = func(err error) string { return serversOnlyInText(err.Error()) }
 		} else {
@@ -156,13 +158,13 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 		}
 
 		if opts.SkipNetwork {
-			g.add("providers.yaml endpoint: "+name, StatusUnknown, "skipped (--skip-network)")
+			g.add(label, StatusUnknown, "skipped (--skip-network)")
 			continue
 		}
 
 		prov, perr := makeProvider(name, pc, nil)
 		if perr != nil {
-			g.add("providers.yaml endpoint: "+name, StatusUnknown, fmt.Sprintf("cannot construct provider (type %q): %s", typ, errText(perr)))
+			g.add(label, StatusUnknown, fmt.Sprintf("cannot construct provider (type %q): %s", typ, errText(perr)))
 			continue
 		}
 
@@ -190,7 +192,7 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 			if isUnreachableErr(pingErr) || (isAuthRejectedErr(pingErr) && strings.Contains(authNote, "UNSET")) {
 				status = StatusWarn
 			}
-			g.add("providers.yaml endpoint: "+name, status, fmt.Sprintf("%s: %s%s", endpoint, errText(pingErr), authNote))
+			g.add(label, status, fmt.Sprintf("%s: %s%s", endpoint, errText(pingErr), authNote))
 			continue
 		}
 
@@ -199,7 +201,7 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 			ids, lerr := lister.ListModels(ctx)
 			cancel()
 			if lerr != nil {
-				g.add("providers.yaml endpoint: "+name, StatusWarn,
+				g.add(label, StatusWarn,
 					fmt.Sprintf("%s answered ping in %s but ListModels failed: %s%s", endpoint, latency.Round(time.Millisecond), errText(lerr), authNote))
 				continue
 			}
@@ -211,16 +213,16 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 				}
 			}
 			if !present {
-				g.add("providers.yaml endpoint: "+name, StatusWarn,
+				g.add(label, StatusWarn,
 					fmt.Sprintf("%s answered (%d models) but declared model %q is not among them%s", endpoint, len(ids), pc.Model, authNote))
 				continue
 			}
-			g.add("providers.yaml endpoint: "+name, StatusOK,
+			g.add(label, StatusOK,
 				fmt.Sprintf("%s answered in %s, %d model(s), declared model present%s", endpoint, latency.Round(time.Millisecond), len(ids), authNote))
 			continue
 		}
 		cancel()
-		g.add("providers.yaml endpoint: "+name, StatusOK,
+		g.add(label, StatusOK,
 			fmt.Sprintf("%s answered ping in %s%s", endpoint, latency.Round(time.Millisecond), authNote))
 	}
 	for _, hg := range hiddenChecks {
@@ -231,7 +233,10 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 			outer.Checks = append(outer.Checks, c)
 		}
 	}
-	if checked == 0 {
+	switch {
+	case checked == 0 && len(hiddenChecks) > 0:
+		g.add("providers.yaml endpoints", StatusOK, "no enabled HTTP-backed routable providers declared; the providers.hidden.yaml entries above are not counted")
+	case checked == 0:
 		g.add("providers.yaml endpoints", StatusOK, "no enabled HTTP-backed providers declared")
 	}
 }

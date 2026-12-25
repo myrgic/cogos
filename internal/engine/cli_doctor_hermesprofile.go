@@ -61,18 +61,12 @@ func (p hermesProfile) label() string { return "~/.hermes/profiles/" + p.Name + 
 
 // loadHermesProfiles parses every ~/.hermes/profiles/*/config.yaml under home.
 func loadHermesProfiles(home string) []hermesProfile {
-	return loadHermesProfilesWith(home, os.ReadFile)
-}
-
-// loadHermesProfilesWith is loadHermesProfiles reading each file with read;
-// a file read cannot read is skipped.
-func loadHermesProfilesWith(home string, read func(string) ([]byte, error)) []hermesProfile {
 	if home == "" {
 		return nil
 	}
 	var out []hermesProfile
 	for _, path := range globQuiet(filepath.Join(home, ".hermes", "profiles", "*", "config.yaml")) {
-		data, err := read(path)
+		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
 		}

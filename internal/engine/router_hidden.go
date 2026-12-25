@@ -1154,13 +1154,173 @@ const maxAgentConfigBytes = 1 << 20
 func readAgentConfig(path string) ([]byte, error) {
 	data, why, err := readRegularFileBounded(path, maxAgentConfigBytes)
 	if why != "" {
-		logHiddenOnce("agentconfig\x00"+path+"\x00"+why, func() {
-			slog.Warn("router: agent config skipped for the hidden-provider address comparison; its addresses are unknown",
-				"file", path, "reason", why)
-		})
+		warnAgentConfigSkipped(path, why)
 		return nil, fmt.Errorf("%s: %s", path, why)
 	}
 	return data, err
+}
+
+// warnAgentConfigSkipped logs, once per path and reason, that an agent-side
+// config file gives no address to the comparison.
+func warnAgentConfigSkipped(path, why string) {
+	logHiddenOnce("agentconfig\x00"+path+"\x00"+why, func() {
+		slog.Warn("router: agent config skipped for the hidden-provider address comparison; its addresses are unknown",
+			"file", path, "reason", why)
+	})
+}
+
+// maxAgentHermesProfiles, maxAgentYAMLMappingKeys and maxAgentYAMLNodes
+// bound the agent-side YAML the comparison reads (Hermes profiles,
+// hook-config.yaml). Such YAML is parsed into a node tree (linear) and
+// walked with a work budget (yamlMergedPairs), never decoded into Go types:
+// yaml.v3's typed decode checks every pair of a mapping's keys for
+// duplicates, so a profile of short keys under the size cap took tens of
+// seconds on every config load. A file with a mapping of more than
+// maxAgentYAMLMappingKeys keys or more than maxAgentYAMLNodes nodes is
+// skipped (no address, one warning), and at most maxAgentHermesProfiles
+// profiles are read. A real profile holds a few providers and well under a
+// thousand nodes.
+const (
+	maxAgentHermesProfiles  = 64
+	maxAgentYAMLMappingKeys = 512
+	maxAgentYAMLNodes       = 50000
+)
+
+// agentYAMLRoot reads the agent-side YAML file path (readAgentConfig) and
+// returns the root node of its first document, the one yaml.Unmarshal
+// reads, or nil. A file that does not parse, has a %TAG directive (whose
+// prefix yaml.v3 expands while it parses), or is larger than the bounds
+// above is skipped with a warning.
+func agentYAMLRoot(path string) *yaml.Node {
+	data, err := readAgentConfig(path)
+	if err != nil {
+		return nil
+	}
+	root, why := agentYAMLShape(data)
+	if why != "" {
+		warnAgentConfigSkipped(path, why)
+		return nil
+	}
+	return root
+}
+
+// agentYAMLShape parses data as agentYAMLRoot does and returns its root, or
+// why it is not read. The node count does not follow aliases: the walk that
+// reads the tree does, under its own budget.
+func agentYAMLShape(data []byte) (*yaml.Node, string) {
+	if line := hiddenTagDirectiveLine(data); line != 0 {
+		return nil, fmt.Sprintf("line %d: a %%TAG directive", line)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, "does not parse as YAML"
+	}
+	nodes := 0
+	stack := []*yaml.Node{&doc}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if nodes++; nodes > maxAgentYAMLNodes {
+			return nil, fmt.Sprintf("more than %d YAML nodes", maxAgentYAMLNodes)
+		}
+		if n.Kind == yaml.MappingNode && len(n.Content)/2 > maxAgentYAMLMappingKeys {
+			return nil, fmt.Sprintf("line %d: a mapping has %d keys (at most %d)", n.Line, len(n.Content)/2, maxAgentYAMLMappingKeys)
+		}
+		stack = append(stack, n.Content...)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return nil, ""
+	}
+	return doc.Content[0], ""
+}
+
+// agentYAMLScalars returns the text of every scalar value of key in
+// mapping n, merged mappings included (yamlMergedValues, spending b). A
+// null or a value that is not a scalar gives nothing.
+func agentYAMLScalars(n *yaml.Node, key string, b *yamlMergeBudget) []string {
+	vals, _ := yamlMergedValues(n, key, b)
+	var out []string
+	for _, v := range vals {
+		if v != nil && v.Kind == yaml.ScalarNode && v.ShortTag() != "!!null" {
+			out = append(out, v.Value)
+		}
+	}
+	return out
+}
+
+// agentYAMLBudgetOut warns when b ran out on path, so the addresses listed
+// from it may be incomplete.
+func agentYAMLBudgetOut(path string, b *yamlMergeBudget) {
+	if b.pairs <= 0 || b.nodes <= 0 {
+		warnAgentConfigSkipped(path, "partly read: more YAML than the comparison walks")
+	}
+}
+
+// hermesProfileAddr is one base_url a Hermes profile gives the comparison.
+type hermesProfileAddr struct{ raw, source string }
+
+// hermesProfileAddrs lists the base_urls of the Hermes profiles under home
+// (~/.hermes/profiles/*/config.yaml, at most maxAgentHermesProfiles of them,
+// in path order): each profile's model.base_url, then each
+// providers.<name>.base_url by name, with the source text doctor's
+// placement check uses. It reads the same fields doctor's loadHermesProfiles
+// decodes, as a node walk (agentYAMLRoot) rather than a typed decode, and
+// errs toward more addresses: every value of a key written twice or brought
+// in by a merge key is listed, and a field of the wrong type elsewhere in
+// the profile does not hide the rest.
+func hermesProfileAddrs(home string) []hermesProfileAddr {
+	if home == "" {
+		return nil
+	}
+	paths := globQuiet(filepath.Join(home, ".hermes", "profiles", "*", "config.yaml"))
+	if len(paths) > maxAgentHermesProfiles {
+		dir := filepath.Join(home, ".hermes", "profiles")
+		why := fmt.Sprintf("%d profiles; only the first %d are read", len(paths), maxAgentHermesProfiles)
+		warnAgentConfigSkipped(dir, why)
+		paths = paths[:maxAgentHermesProfiles]
+	}
+	var out []hermesProfileAddr
+	for _, path := range paths {
+		root := agentYAMLRoot(path)
+		if root == nil {
+			continue
+		}
+		label := hermesProfile{Name: filepath.Base(filepath.Dir(path))}.label()
+		b := newYAMLMergeBudget()
+		for _, m := range yamlMergedValuesOnly(root, "model", b) {
+			for _, u := range agentYAMLScalars(m, "base_url", b) {
+				if u = strings.TrimSpace(u); u != "null" && u != "None" {
+					out = append(out, hermesProfileAddr{u, "model.base_url in " + label})
+				}
+			}
+		}
+		type named struct{ name, raw string }
+		var prov []named
+		seen := map[named]bool{}
+		for _, pm := range yamlMergedValuesOnly(root, "providers", b) {
+			pairs, _ := yamlMergedPairs(pm, b)
+			for _, kv := range pairs {
+				for _, u := range agentYAMLScalars(kv[1], "base_url", b) {
+					if nu := (named{kv[0].Value, u}); !seen[nu] {
+						seen[nu] = true
+						prov = append(prov, nu)
+					}
+				}
+			}
+		}
+		sort.SliceStable(prov, func(i, j int) bool { return prov[i].name < prov[j].name })
+		for _, p := range prov {
+			out = append(out, hermesProfileAddr{p.raw, "providers." + p.name + ".base_url in " + label})
+		}
+		agentYAMLBudgetOut(path, b)
+	}
+	return out
+}
+
+// yamlMergedValuesOnly is yamlMergedValues without its ok.
+func yamlMergedValuesOnly(n *yaml.Node, key string, b *yamlMergeBudget) []*yaml.Node {
+	vals, _ := yamlMergedValues(n, key, b)
+	return vals
 }
 
 // readRegularFileBounded reads path only when it is a regular file (after
@@ -1225,16 +1385,8 @@ func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 	}
 	add := func(raw, source string) { addShown(raw, source, "") }
 	home := agentConfigHome()
-	for _, p := range loadHermesProfilesWith(home, readAgentConfig) {
-		add(p.ModelBaseURL, "model.base_url in "+p.label())
-		pn := make([]string, 0, len(p.Providers))
-		for n := range p.Providers {
-			pn = append(pn, n)
-		}
-		sort.Strings(pn)
-		for _, n := range pn {
-			add(p.Providers[n].BaseURL, "providers."+n+".base_url in "+p.label())
-		}
+	for _, a := range hermesProfileAddrs(home) {
+		add(a.raw, a.source)
 	}
 	for _, f := range stageEnvFiles(home) {
 		raw, err := readAgentConfig(f)
@@ -1252,15 +1404,15 @@ func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 		}
 	}
 	if cfg != nil && cfg.WorkspaceRoot != "" {
-		if data, err := readAgentConfig(filepath.Join(cfg.WorkspaceRoot, ".cog", "hooks", "hook-config.yaml")); err == nil {
-			var hk struct {
-				CogdocReview struct {
-					OllamaEndpoint string `yaml:"ollama_endpoint"`
-				} `yaml:"cogdoc_review"`
+		hookPath := filepath.Join(cfg.WorkspaceRoot, ".cog", "hooks", "hook-config.yaml")
+		if root := agentYAMLRoot(hookPath); root != nil {
+			b := newYAMLMergeBudget()
+			for _, cr := range yamlMergedValuesOnly(root, "cogdoc_review", b) {
+				for _, u := range agentYAMLScalars(cr, "ollama_endpoint", b) {
+					add(u, "cogdoc_review.ollama_endpoint in .cog/hooks/hook-config.yaml")
+				}
 			}
-			if yaml.Unmarshal(data, &hk) == nil {
-				add(hk.CogdocReview.OllamaEndpoint, "cogdoc_review.ollama_endpoint in .cog/hooks/hook-config.yaml")
-			}
+			agentYAMLBudgetOut(hookPath, b)
 		}
 	}
 	for _, u := range codexConfigBaseURLs() {

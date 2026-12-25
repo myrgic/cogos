@@ -2511,7 +2511,7 @@ func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 		}
 	}
 	for name := range dropped {
-		if detail, probed := lines["providers.yaml endpoint: "+name+" (hidden, providers.hidden.yaml; not routing health)"]; probed {
+		if detail, probed := lines[providersHiddenFileName+" endpoint: "+name+" (hidden; not routing health)"]; probed {
 			t.Errorf("%s: probed (%s); want a dropped entry never probed", name, detail)
 		}
 		if _, listed := lines[providersHiddenFileName+" entry: "+name]; !listed {
@@ -2531,7 +2531,7 @@ func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 		case "shadow-closed":
 			server = closed
 		}
-		detail, found := lines["providers.yaml endpoint: "+name+" (hidden, providers.hidden.yaml; not routing health)"]
+		detail, found := lines[providersHiddenFileName+" endpoint: "+name+" (hidden; not routing health)"]
 		if !found {
 			t.Errorf("%s: no doctor line; got %v", name, lines)
 			continue
