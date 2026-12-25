@@ -1,0 +1,483 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/myrgic/cogos/internal/kernelrestart"
+)
+
+const (
+	restartLive = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	restartNew  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+type fakeReviewer struct {
+	calls int
+	err   error
+}
+
+func (f *fakeReviewer) Verify(_ context.Context, live, target string) ([]kernelrestart.Merge, error) {
+	f.calls++
+	if live != "aaaaaaa" || target != restartNew {
+		return nil, fmt.Errorf("asked about %s...%s", live, target)
+	}
+	return []kernelrestart.Merge{{PR: 7, Commit: restartNew}}, f.err
+}
+
+type restartFixture struct {
+	t         *testing.T
+	m         *MCPServer
+	root      string
+	now       time.Time
+	review    fakeReviewer
+	launched  []string
+	launchErr error
+	locateErr error
+}
+
+func newRestartFixture(t *testing.T) *restartFixture {
+	t.Helper()
+	m, root := newToolSetTestServer(t)
+	f := &restartFixture{t: t, m: m, root: root, now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
+	m.cfg.KernelRestartClients = []string{stageOAuthDuetClient}
+	m.kernelRestart = &kernelRestartHost{
+		version: kernelrestart.VersionFor(restartLive),
+		locate: func(context.Context) (kernelrestart.Target, string, error) {
+			return kernelrestart.Target{Root: "/srv/kernel", Unit: "kernel.service", HealthURL: "http://127.0.0.1:1/health"}, "/srv/kernel/v/cogos", f.locateErr
+		},
+		review: &f.review,
+		launch: func(ctx context.Context, exe, workspace, id string) error {
+			if ctx.Err() != nil || exe != "/srv/kernel/v/cogos" || workspace != root {
+				t.Errorf("launch(%v, %q, %q)", ctx.Err(), exe, workspace)
+			}
+			f.launched = append(f.launched, id)
+			return f.launchErr
+		},
+		now: func() time.Time { return f.now },
+	}
+	return f
+}
+
+func (f *restartFixture) store() *kernelrestart.Store { return kernelrestart.NewStore(f.root) }
+
+// call runs restart_kernel as the listed seat.
+func (f *restartFixture) call(args string) map[string]any {
+	f.t.Helper()
+	return f.callAs(keyOwnerSeat(stageOAuthDuetClient), args)
+}
+
+func (f *restartFixture) callAs(ctx context.Context, args string) map[string]any {
+	f.t.Helper()
+	in, err := stageRestartKernelArgs(json.RawMessage(args))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return f.decode(f.m.stageRestartKernelText(ctx, in))
+}
+
+func (f *restartFixture) status(id string) map[string]any {
+	f.t.Helper()
+	return f.decode(f.m.stageRestartStatusText(keyOwnerSeat(stageOAuthDuetClient), id))
+}
+
+func (f *restartFixture) decode(s string) map[string]any {
+	f.t.Helper()
+	var v map[string]any
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		f.t.Fatalf("not JSON: %v\n%s", err, s)
+	}
+	return v
+}
+
+// untouched fails if anything was recorded or started.
+func (f *restartFixture) untouched() {
+	f.t.Helper()
+	if _, err := f.store().Read("", f.now); !errors.Is(err, kernelrestart.ErrNoRecord) || len(f.launched) != 0 {
+		f.t.Errorf("a refused call left a record (%v) or started an updater (%v)", err, f.launched)
+	}
+}
+
+func restartReal(commit string) string {
+	return fmt.Sprintf(`{"commit": %q, "dry_run": false}`, commit)
+}
+
+// Nobody but a listed seat of the owner may use either tool, dry run or not.
+// Every other caller is refused even when its own id is on the list.
+func TestRestartKernel_WhoMayCall(t *testing.T) {
+	bg := context.Background()
+	duet := stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthDuetClient, GrantID: "grant-duet"}
+	attr := stageOAuthAttribution(duet)
+	onDoor := func(a StageAttribution, p stageOAuthPrincipal) context.Context {
+		return withStageOAuthGrant(withStageAttribution(bg, a), p)
+	}
+	otherPrincipal, guest, legacy, who := attr, attr, attr, attr
+	otherPrincipal.Origin = map[string]any{"kind": "oauth-client", "client_id": stageOAuthDuetClient, "actor": "cog-duet", "principal": "someone"}
+	guest.Guest = "someone"
+	legacy.Legacy = true
+	who.Who = "someone"
+	unregistered := attr
+	unregistered.ClientID = "https://evil.example/client.json"
+	claude := stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthClaudeAIClient, GrantID: "g"}
+	for name, tc := range map[string]struct {
+		ctx  context.Context
+		want string
+	}{
+		"operator on the main listener": {bg, stageRestartNotOwner},
+		"share key":                     {seat("link-web"), stageRestartNotOwner},
+		"claude.ai":                     {onDoor(stageOAuthAttribution(claude), claude), stageRestartNotOwner},
+		"guest":                         {onDoor(guest, duet), stageRestartNotOwner},
+		"legacy":                        {onDoor(legacy, duet), stageRestartNotOwner},
+		"named who":                     {onDoor(who, duet), stageRestartNotOwner},
+		"another person's sign-in":      {onDoor(otherPrincipal, duet), stageRestartNotOwner},
+		"no door grant":                 {ownerSeat(stageOAuthDuetClient), stageRestartNotOwner},
+		"grant of another client":       {onDoor(attr, stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthDotClient, GrantID: "g"}), stageRestartNotOwner},
+		"unregistered client":           {onDoor(unregistered, stageOAuthPrincipal{Actor: oauthActor, ClientID: unregistered.ClientID, GrantID: "g"}), stageRestartNotOwner},
+		"owner seat, not listed":        {keyOwnerSeat(stageOAuthDotClient), stageRestartNotSeat},
+		"Stage page, not listed":        {keyOwnerSeat(stageOAuthStageWebClient), stageRestartNotSeat},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRestartFixture(t)
+			f.m.cfg.KernelRestartClients = append(f.m.cfg.KernelRestartClients, stageOAuthClaudeAIClient, unregistered.ClientID, "")
+			for _, args := range []string{`{}`, restartReal(""), restartReal(restartNew), restartReal("junk")} {
+				if got := f.callAs(tc.ctx, args)["error"]; got != tc.want {
+					t.Errorf("restart_kernel %s = %v, want %q", args, got, tc.want)
+				}
+			}
+			if got := f.decode(f.m.stageRestartStatusText(tc.ctx, ""))["error"]; got != tc.want {
+				t.Errorf("kernel_restart_status = %v, want %q", got, tc.want)
+			}
+			if f.review.calls != 0 {
+				t.Error("GitHub was asked for a refused caller")
+			}
+			f.untouched()
+		})
+	}
+}
+
+// With nothing configured even the owner's own seats are refused.
+func TestRestartKernel_OffByDefault(t *testing.T) {
+	f := newRestartFixture(t)
+	f.m.cfg.KernelRestartClients = nil
+	for id := range stageOAuthSeats {
+		if got := f.callAs(keyOwnerSeat(id), restartReal(""))["error"]; got != stageRestartNotSeat {
+			t.Errorf("%s: %v", id, got)
+		}
+	}
+	f.untouched()
+}
+
+// kernel_restart.clients keeps exact registered agent seats, each once.
+func TestRestartKernel_Config(t *testing.T) {
+	load := func(body string) []string {
+		t.Helper()
+		root := t.TempDir()
+		dir := filepath.Join(root, ".cog", "config")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "kernel.yaml"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(root, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.KernelRestartClients
+	}
+	for _, body := range []string{"approval:\n  wait: 10m\n", "kernel_restart: {}\n", "kernel_restart:\n  clients: []\n"} {
+		if got := load(body); len(got) != 0 {
+			t.Errorf("%q = %v, want none", body, got)
+		}
+	}
+	logs := captureSlog(t)
+	got := load(fmt.Sprintf("kernel_restart:\n  clients: [%q, %q, %q, %q, %q, %q, %q]\n", stageOAuthDuetClient, stageOAuthDuetClient,
+		stageOAuthStageWebClient, stageOAuthClaudeAIClient, stageOAuthDuetClient+"/", strings.ToUpper(stageOAuthDuetClient), "*"))
+	if !slices.Equal(got, []string{stageOAuthDuetClient}) {
+		t.Errorf("clients = %v, want Duet once", got)
+	}
+	if n := strings.Count(logs.String(), "kernel_restart: clients names"); n != 5 {
+		t.Errorf("%d ignored ids were logged, want 5: %s", n, logs)
+	}
+	if got := load(fmt.Sprintf("v3:\n  kernel_restart:\n    clients: [%q]\n", stageOAuthDuetClient)); !slices.Equal(got, []string{stageOAuthDuetClient}) {
+		t.Errorf("under v3: %v", got)
+	}
+}
+
+// A dry run, the default, checks the commit and leaves nothing behind.
+func TestRestartKernel_DryRun(t *testing.T) {
+	f := newRestartFixture(t)
+	got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew))
+	if got["dry_run"] != true || got["version"] != "dev-main-gbbbbbbb" || got["live_version"] != "dev-main-gaaaaaaa" || len(got["merges"].([]any)) != 1 {
+		t.Errorf("dry run = %v", got)
+	}
+	if got := f.call(`{}`); got["dry_run"] != true || got["version"] != "dev-main-gaaaaaaa" || f.review.calls != 1 {
+		t.Errorf("dry run of the same build = %v after %d reads", got, f.review.calls)
+	}
+	f.review.err = &kernelrestart.Refusal{Msg: "PR 7 has no approval"}
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 has no approval" || got["retryable"] != false {
+		t.Errorf("refused dry run = %v", got)
+	}
+	f.review.err = &kernelrestart.Refusal{Msg: "tests still run", Later: true}
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["retryable"] != true {
+		t.Errorf("refused for now = %v", got)
+	}
+	f.untouched()
+}
+
+func TestRestartKernel_RefusedCommits(t *testing.T) {
+	f := newRestartFixture(t)
+	for _, c := range []string{"main", "bbbbbbb", strings.ToUpper(restartNew), restartNew + "b", " " + restartNew, "--upload-pack=x", restartLive} {
+		if got := f.call(restartReal(c)); got["error"] == nil {
+			t.Errorf("%q was taken: %v", c, got)
+		}
+	}
+	for _, c := range []string{"f0889986d6893c1f93c9b2820a95b2448f0e1cd7", "2fe3f1eb0fd5068337e1e456a810346c2566bfef", "3d49c5c9f724484f3b51abfc79151a687ac5b5f0"} {
+		if got := f.call(restartReal(c)); !strings.Contains(fmt.Sprint(got["error"]), "never-deploy") {
+			t.Errorf("%s: %v", c, got)
+		}
+	}
+	f.locateErr = errors.New("this kernel cannot be restarted from here: test")
+	if got := f.call(restartReal(restartNew)); !strings.Contains(fmt.Sprint(got["error"]), "cannot be restarted from here") {
+		t.Errorf("elsewhere: %v", got)
+	}
+	f.untouched()
+}
+
+// The arguments are strict, so that a misspelled dry_run restarts nothing.
+func TestRestartKernel_Arguments(t *testing.T) {
+	for _, bad := range []string{`{"dryrun": false}`, `{"dry_run": "false"}`, `{"dry_run": null}`, `{"dry_run": 0}`, `{"commit": 7}`,
+		`{"commit": null}`, `{"ref": "main"}`, `{"force": true}`, `[]`} {
+		if in, err := stageRestartKernelArgs(json.RawMessage(bad)); err == nil {
+			t.Errorf("%s was taken: %+v", bad, in)
+		}
+	}
+	for _, ok := range []string{``, `null`, `{}`, `{"dry_run": true}`} {
+		if in, err := stageRestartKernelArgs(json.RawMessage(ok)); err != nil || !in.DryRun || in.Commit != "" {
+			t.Errorf("%q = %+v, %v", ok, in, err)
+		}
+	}
+	for _, bad := range []string{`{"id": "x"}`, `{"restart_id": 1}`} {
+		if _, err := stageRestartStatusArgs(json.RawMessage(bad)); err == nil {
+			t.Errorf("%s was taken", bad)
+		}
+	}
+}
+
+// A real call records who asked for what, in the ledger too, starts one
+// updater, and refuses a second one until the first is over.
+func TestRestartKernel_QueuesOnce(t *testing.T) {
+	f := newRestartFixture(t)
+	got := f.call(restartReal(restartNew))
+	id, _ := got["restart_id"].(string)
+	if !kernelrestart.ValidID(id) || got["state"] != "queued" || !slices.Equal(f.launched, []string{id}) {
+		t.Fatalf("restart_kernel = %v, launched %v", got, f.launched)
+	}
+	rec, err := f.store().Read(id, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Commit != restartNew || rec.Version != "dev-main-gbbbbbbb" || rec.PreviousVersion != "dev-main-gaaaaaaa" ||
+		rec.RequestedBy != stageOAuthDuetClient || rec.Target.Root != "/srv/kernel" || rec.Target.Unit != "kernel.service" {
+		t.Errorf("record = %+v", rec)
+	}
+	if n := f.ledger("kernel.restart.requested"); n != 1 {
+		t.Errorf("%d request entries in the ledger, want 1", n)
+	}
+	for _, args := range []string{restartReal(restartNew), restartReal(""), `{}`} {
+		if got := f.call(args); got["error"] != stageRestartRunning || got["retryable"] != true {
+			t.Errorf("second call %s = %v", args, got)
+		}
+	}
+	if len(f.launched) != 1 || f.ledger("kernel.restart.requested") != 1 {
+		t.Errorf("a refused second call left a trace: %v", f.launched)
+	}
+	// One that never came up does not block for good.
+	f.now = f.now.Add(time.Hour)
+	if got := f.call(restartReal("")); got["restart_id"] == nil {
+		t.Errorf("after a dead updater: %v", got)
+	}
+}
+
+// ledger counts the workspace's ledger lines that hold s.
+func (f *restartFixture) ledger(s string) (n int) {
+	f.t.Helper()
+	err := filepath.WalkDir(filepath.Join(f.root, ".cog", "ledger"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		n += bytes.Count(b, []byte(s))
+		return err
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
+// Without its ledger entry a request is not carried out.
+func TestRestartKernel_NoLedgerNoRestart(t *testing.T) {
+	f := newRestartFixture(t)
+	dir := filepath.Join(f.root, ".cog", "ledger")
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("in the way"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.call(restartReal(restartNew)); !strings.Contains(fmt.Sprint(got["error"]), "could not be recorded") {
+		t.Errorf("= %v", got)
+	}
+	f.untouched()
+}
+
+// An updater that cannot be started does not block the next call, and its
+// record says that nothing happened.
+func TestRestartKernel_LaunchFails(t *testing.T) {
+	f := newRestartFixture(t)
+	f.launchErr = errors.New("no systemd")
+	if got := f.call(restartReal(restartNew)); got["error"] == nil {
+		t.Fatalf("= %v", got)
+	}
+	if got := f.status(""); got["state"] != "failed" || got["finished"] != true || got["for_duet"] == "" {
+		t.Errorf("status = %v", got)
+	}
+	f.launchErr = nil
+	f.now = f.now.Add(time.Second)
+	if got := f.call(restartReal(restartNew)); got["restart_id"] == nil {
+		t.Errorf("next call = %v", got)
+	}
+}
+
+// A caller that hangs up does not stop the updater from being started (the
+// fixture's launch checks its context).
+func TestRestartKernel_CallerGone(t *testing.T) {
+	f := newRestartFixture(t)
+	ctx, cancel := context.WithCancel(keyOwnerSeat(stageOAuthDuetClient))
+	cancel()
+	if got := f.callAs(ctx, restartReal(restartNew)); got["restart_id"] == nil {
+		t.Errorf("= %v", got)
+	}
+}
+
+// The result outlives the kernel that took the request: another server on the
+// same workspace, as after the restart, reads it, by id or as the newest.
+func TestKernelRestartStatus_AfterReconnect(t *testing.T) {
+	f := newRestartFixture(t)
+	if got := f.status(""); got["error"] != "no such restart" {
+		t.Errorf("before any: %v", got)
+	}
+	id := f.call(restartReal(restartNew))["restart_id"].(string)
+	if got := f.status(id); got["state"] != "queued" || got["finished"] != false || got["finished_at"] != nil {
+		t.Errorf("while it waits: %v", got)
+	}
+	// What the updater does meanwhile, without the kernel.
+	if err := f.store().Drop(id, f.now, "The kernel runs dev-main-gbbbbbbb."); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := makeConfig(t, f.root)
+	cfg.KernelRestartClients = []string{stageOAuthDuetClient}
+	nucleus := makeNucleus("Cog", "tester")
+	after := &restartFixture{t: t, m: NewMCPServer(cfg, nucleus, NewProcess(cfg, nucleus)), root: f.root, now: f.now}
+	host := *f.m.kernelRestart
+	host.version = "dev-main-gbbbbbbb"
+	after.m.kernelRestart = &host
+	for _, q := range []string{"", id} {
+		got := after.status(q)
+		if got["restart_id"] != id || got["finished"] != true || got["for_duet"] != "The kernel runs dev-main-gbbbbbbb." ||
+			got["live_version"] != "dev-main-gbbbbbbb" || got["previous_version"] != "dev-main-gaaaaaaa" || got["commit"] != restartNew {
+			t.Errorf("after the restart, %q = %v", q, got)
+		}
+	}
+	for _, q := range []string{"nope", "../../etc/passwd", id + "/../x"} {
+		if got := after.status(q); got["error"] != "no such restart" {
+			t.Errorf("%q = %v", q, got)
+		}
+	}
+}
+
+// tools/list shows the restart as destructive with a dry run by default, and
+// the status tool as read-only.
+func TestRestartKernel_ToolsList(t *testing.T) {
+	m, _ := newToolSetTestServer(t)
+	srv := serveWithToolSets(t, m)
+	tools := map[string]*mcp.Tool{}
+	for _, tl := range listToolsAs(t, srv.URL, strp(string(MCPToolSetStage))) {
+		tools[tl.Name] = tl
+	}
+	r, s := tools["restart_kernel"], tools["kernel_restart_status"]
+	if r == nil || s == nil {
+		t.Fatal("not listed for the stage set")
+	}
+	if a := r.Annotations; a == nil || a.ReadOnlyHint || a.DestructiveHint == nil || !*a.DestructiveHint {
+		t.Errorf("restart_kernel annotations = %+v", r.Annotations)
+	}
+	if a := s.Annotations; a == nil || !a.ReadOnlyHint {
+		t.Errorf("kernel_restart_status annotations = %+v", s.Annotations)
+	}
+	b, _ := json.Marshal(asJSONValue(t, r).(map[string]any)["inputSchema"])
+	if !strings.Contains(string(b), `"dry_run":{"default":true`) {
+		t.Errorf("inputSchema = %s", b)
+	}
+}
+
+func TestKernelInstallRoot(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"v1", "v2"} {
+		if err := os.Mkdir(filepath.Join(root, v), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe := filepath.Join(root, "v1", "cogos")
+	if _, ok := kernelInstallRoot(exe, "v1"); ok {
+		t.Error("taken without a current link")
+	}
+	if err := os.Symlink("v1", filepath.Join(root, "current")); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	if got, ok := kernelInstallRoot(exe, "v1"); !ok || got != root {
+		t.Errorf("= %q, %v", got, ok)
+	}
+	for _, tc := range [][2]string{{exe, "v2"}, {filepath.Join(root, "v2", "cogos"), "v2"}, {filepath.Join(root, "v1", "cog"), "v1"}} {
+		if _, ok := kernelInstallRoot(tc[0], tc[1]); ok {
+			t.Errorf("%v was taken", tc)
+		}
+	}
+}
+
+// The updater takes one id and nothing else, and only a queued one.
+func TestKernelRestartCmd_Refuses(t *testing.T) {
+	root := makeWorkspace(t)
+	id, err := kernelrestart.NewID(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string][]string{
+		"nothing": nil, "no id": {"run"}, "a path": {"run", "--id", "../x"}, "more": {"run", "--id", id, "--force"},
+		"unknown id": {"run", "--id", id}, "a commit": {"run", "--commit", restartNew},
+	} {
+		var out, errOut bytes.Buffer
+		if code := runKernelRestartCmd(args, root, &out, &errOut); code == 0 || errOut.Len() == 0 {
+			t.Errorf("%s: exit %d, %q", name, code, errOut.String())
+		}
+	}
+	if code := runKernelRestartCmd([]string{"run", "--id", id}, "", new(bytes.Buffer), new(bytes.Buffer)); code == 0 {
+		t.Error("ran without a workspace")
+	}
+}

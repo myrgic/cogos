@@ -1,0 +1,318 @@
+package kernelrestart
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/myrgic/cogos/pkg/filelock"
+)
+
+// State is where a run is. The states after StateChecking are terminal.
+type State string
+
+const (
+	StateQueued     State = "queued"
+	StateVerifying  State = "verifying"
+	StateBuilding   State = "building"
+	StateWaiting    State = "waiting"
+	StateRestarting State = "restarting"
+	StateChecking   State = "checking"
+
+	StateLive           State = "live"            // the wanted build runs and is healthy
+	StateRefused        State = "refused"         // not proven reviewed; nothing changed
+	StateBuildFailed    State = "build_failed"    // nothing changed
+	StateBusy           State = "busy"            // agents kept working; nothing changed
+	StateRolledBack     State = "rolled_back"     // unhealthy; the old build runs again
+	StateRollbackFailed State = "rollback_failed" // neither build came up healthy
+	StateFailed         State = "failed"          // something else went wrong
+	StateInterrupted    State = "interrupted"     // the updater died; read, never written
+)
+
+// Terminal reports whether a run in s is over.
+func (s State) Terminal() bool {
+	switch s {
+	case StateQueued, StateVerifying, StateBuilding, StateWaiting, StateRestarting, StateChecking:
+		return false
+	}
+	return true
+}
+
+// Step is one line of a run's history.
+type Step struct {
+	At    time.Time `json:"at"`
+	State State     `json:"state"`
+	Note  string    `json:"note"`
+}
+
+// Merge is one reviewed merge a run puts live.
+type Merge struct {
+	PR     int    `json:"pr"`
+	Commit string `json:"commit"`
+}
+
+// Record is one run: what was asked, and what came of it.
+type Record struct {
+	ID              string     `json:"id"`
+	State           State      `json:"state"`
+	Commit          string     `json:"commit,omitempty"` // full sha; empty restarts the live build
+	Version         string     `json:"version"`          // the version the kernel must report when healthy
+	PreviousVersion string     `json:"previous_version"` // live when it was asked, and the rollback
+	RequestedBy     string     `json:"requested_by"`
+	RequestedAt     time.Time  `json:"requested_at"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	Merges          []Merge    `json:"merges,omitempty"`
+	Steps           []Step     `json:"steps,omitempty"`
+	ForDuet         string     `json:"for_duet,omitempty"` // the result in one sentence, once it is over
+
+	Target Target `json:"target"`
+}
+
+// Target is the installation a run works on, as the kernel found itself.
+type Target struct {
+	Root      string `json:"root"`       // holds one directory per build, and the "current" link
+	Unit      string `json:"unit"`       // the systemd user unit
+	HealthURL string `json:"health_url"` // loopback
+}
+
+var (
+	idRe     = regexp.MustCompile(`^[0-9]{8}t[0-9]{6}-[0-9a-f]{8}$`)
+	commitRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	// A deployed version ends in the commit it was built from: dev-main-g5b23e01.
+	versionCommitRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._-]*-g([0-9a-f]{7,40})$`)
+)
+
+// ValidID reports whether id has the shape NewID gives.
+func ValidID(id string) bool { return idRe.MatchString(id) }
+
+// ValidCommit reports whether c is a full lowercase commit id.
+func ValidCommit(c string) bool { return commitRe.MatchString(c) }
+
+// VersionFor is the version, and the directory name, of a build of commit.
+func VersionFor(commit string) string { return "dev-main-g" + commit[:7] }
+
+// CommitOfVersion is the (short) commit a deployed version was built from.
+func CommitOfVersion(version string) (string, bool) {
+	m := versionCommitRe.FindStringSubmatch(version)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// NewID names a run by its time, so that ids sort in order.
+func NewID(now time.Time) (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return now.UTC().Format("20060102t150405") + "-" + hex.EncodeToString(b[:]), nil
+}
+
+const (
+	lockName = "updater.lock"
+	// queuedGrace is how long a queued run may wait for its updater to take
+	// the lock before it counts as dead.
+	queuedGrace = 60 * time.Second
+	lockWait    = 500 * time.Millisecond
+	// startWait is the updater's: a status call holds the lock for a moment.
+	startWait = 2 * time.Second
+	maxSteps  = 200
+)
+
+// ErrRunning is returned by Queue while another run is active.
+var ErrRunning = errors.New("a restart is already running")
+
+// ErrNoRecord is returned when there is no such run.
+var ErrNoRecord = errors.New("no such restart")
+
+// Store keeps the run records of one workspace.
+type Store struct{ dir string }
+
+// NewStore is the store of a workspace. It creates nothing.
+func NewStore(workspace string) *Store {
+	return &Store{dir: filepath.Join(workspace, ".cog", "run", "kernel-restart")}
+}
+
+func (s *Store) path(id string) string { return filepath.Join(s.dir, "runs", id+".json") }
+
+func (s *Store) lock(wait time.Duration) (*filelock.FileLock, error) {
+	if err := os.MkdirAll(filepath.Join(s.dir, "runs"), 0o700); err != nil {
+		return nil, err
+	}
+	return filelock.Acquire(filepath.Join(s.dir, lockName), wait)
+}
+
+// Queue writes a new queued record, or returns ErrRunning and the active run.
+// before runs under the lock, ahead of the write: an error from it queues
+// nothing.
+func (s *Store) Queue(r Record, now time.Time, before func() error) (*Record, error) {
+	l, err := s.lock(lockWait)
+	if errors.Is(err, filelock.ErrLockTimeout) {
+		last, _ := s.newest()
+		return last, ErrRunning
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer l.Release()
+	last, err := s.newest()
+	if err != nil {
+		return nil, err
+	}
+	// The lock is free, so the last run is over, or its updater died, or its
+	// updater has not started yet. Only the last of these blocks.
+	if last != nil && last.State == StateQueued && now.Sub(last.RequestedAt) < queuedGrace {
+		return last, ErrRunning
+	}
+	if before != nil {
+		if err := before(); err != nil {
+			return nil, err
+		}
+	}
+	r.State = StateQueued
+	r.RequestedAt = now.UTC()
+	if err := s.write(&r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// Active is the run that is under way, if one is.
+func (s *Store) Active(now time.Time) (*Record, error) {
+	r, err := s.Read("", now)
+	if errors.Is(err, ErrNoRecord) {
+		return nil, nil
+	}
+	if err != nil || r.State.Terminal() {
+		return nil, err
+	}
+	return r, nil
+}
+
+// Read is the record of one run, or of the newest when id is empty. A run whose
+// updater is gone without a result reads as StateInterrupted.
+func (s *Store) Read(id string, now time.Time) (*Record, error) {
+	var r *Record
+	var err error
+	if id == "" {
+		if r, err = s.newest(); err == nil && r == nil {
+			err = ErrNoRecord
+		}
+	} else {
+		r, err = s.load(id)
+	}
+	if err != nil || r.State.Terminal() {
+		return r, err
+	}
+	if r.State == StateQueued && now.Sub(r.RequestedAt) < queuedGrace {
+		return r, nil
+	}
+	l, err := s.lock(0)
+	if errors.Is(err, filelock.ErrLockTimeout) {
+		return r, nil // its updater is at work
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer l.Release()
+	// It may have ended between the read above and the lock.
+	if r, err = s.load(r.ID); err != nil || r.State.Terminal() {
+		return r, err
+	}
+	was := r.State
+	r.State = StateInterrupted
+	r.ForDuet = fmt.Sprintf("The restart was interrupted while it was %s and has no result. Check which version is running before trying again.", was)
+	return r, nil
+}
+
+// Drop ends a queued run whose updater could not be started. While an updater
+// holds the lock it leaves the run alone: that one did start.
+func (s *Store) Drop(id string, now time.Time, sentence string) error {
+	l, err := s.lock(lockWait)
+	if err != nil {
+		return err
+	}
+	defer l.Release()
+	r, err := s.load(id)
+	if err != nil || r.State != StateQueued {
+		return err
+	}
+	at := now.UTC()
+	r.State, r.FinishedAt, r.ForDuet = StateFailed, &at, sentence
+	return s.write(r)
+}
+
+func (s *Store) load(id string) (*Record, error) {
+	if !ValidID(id) {
+		return nil, ErrNoRecord
+	}
+	b, err := os.ReadFile(s.path(id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNoRecord
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r Record
+	if err := json.Unmarshal(b, &r); err != nil {
+		return nil, fmt.Errorf("restart record %s is damaged: %w", id, err)
+	}
+	if r.ID != id {
+		return nil, fmt.Errorf("restart record %s names another run", id)
+	}
+	return &r, nil
+}
+
+func (s *Store) newest() (*Record, error) {
+	ents, err := os.ReadDir(filepath.Join(s.dir, "runs"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, e := range ents {
+		if id, ok := strings.CutSuffix(e.Name(), ".json"); ok && ValidID(id) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	sort.Strings(ids)
+	return s.load(ids[len(ids)-1])
+}
+
+func (s *Store) write(r *Record) error {
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(s.dir, "runs")
+	f, err := os.CreateTemp(dir, ".run-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // a no-op once renamed
+	_, err = f.Write(append(b, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), s.path(r.ID))
+}

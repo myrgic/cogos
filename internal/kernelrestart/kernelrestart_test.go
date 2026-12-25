@@ -1,0 +1,561 @@
+package kernelrestart
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/myrgic/cogos/pkg/filelock"
+)
+
+const (
+	oldCommit = "aaaaaaa000000000000000000000000000000001"
+	newCommit = "bbbbbbb000000000000000000000000000000002"
+	oldV      = "dev-main-gaaaaaaa"
+	newV      = "dev-main-gbbbbbbb"
+	workspace = "/ws"
+)
+
+// machine is a stand-in for the host: a unit whose kernel answers /health as
+// whatever build the "current" link named when it was last started.
+type machine struct {
+	t         *testing.T
+	root      string
+	now       time.Time
+	running   string // version that answers
+	inv       int
+	startedAt time.Time
+	boot      time.Duration
+	turns     func() *int
+
+	sick        map[string]string // version -> how it is broken
+	restartErr  error
+	restarts    []string
+	buildErr    error
+	built       []string
+	onRestart   func()
+	unitErr     error
+	afterHealth func()
+}
+
+func num(n int) *int { return &n }
+
+func newMachine(t *testing.T) *machine {
+	t.Helper()
+	m := &machine{t: t, root: t.TempDir(), now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC),
+		running: oldV, inv: 1, boot: 104 * time.Second, sick: map[string]string{}, turns: func() *int { return num(0) }}
+	m.startedAt = m.now.Add(-time.Hour)
+	m.install(oldV, "old kernel")
+	if err := os.Symlink(filepath.Join(m.root, oldV), filepath.Join(m.root, "current")); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	return m
+}
+
+func (m *machine) install(version, body string) {
+	m.t.Helper()
+	d := filepath.Join(m.root, version)
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		m.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "cogos"), []byte(body), 0o755); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+func (m *machine) current() string {
+	m.t.Helper()
+	p, err := os.Readlink(filepath.Join(m.root, "current"))
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	return filepath.Base(p)
+}
+
+func (m *machine) Health(context.Context) (Health, error) {
+	if m.afterHealth != nil {
+		defer m.afterHealth()
+	}
+	if m.now.Sub(m.startedAt) < m.boot || m.sick[m.running] == "silent" || m.sick[m.running] == "crashes" {
+		return Health{}, errors.New("connection refused")
+	}
+	h := Health{Status: "ok", Version: m.running, Workspace: workspace, TurnsRunning: m.turns()}
+	switch m.sick[m.running] {
+	case "status":
+		h.Status = "nucleus_missing"
+	case "version":
+		h.Version = "dev-main-gccccccc"
+	case "workspace":
+		h.Workspace = "/other"
+	case "index":
+		h.IndexBroken = true
+	}
+	return h, nil
+}
+
+func (m *machine) Unit(context.Context) (UnitInfo, error) {
+	if m.unitErr != nil {
+		return UnitInfo{}, m.unitErr
+	}
+	u := UnitInfo{InvocationID: strings.Repeat("i", m.inv), ActiveState: "active"}
+	if m.sick[m.running] == "crashes" {
+		u.ActiveState = "failed"
+	}
+	if m.sick[m.running] == "loops" {
+		m.inv++ // systemd starts it again and again
+	}
+	return u, nil
+}
+
+func (m *machine) Restart(context.Context) error {
+	if m.onRestart != nil {
+		m.onRestart()
+	}
+	if m.restartErr != nil {
+		return m.restartErr
+	}
+	m.running = m.current()
+	m.restarts = append(m.restarts, m.running)
+	m.inv++
+	m.startedAt = m.now
+	return nil
+}
+
+func (m *machine) Build(_ context.Context, commit, version, dir string) error {
+	if m.buildErr != nil {
+		return m.buildErr
+	}
+	m.built = append(m.built, commit+" "+version)
+	return os.WriteFile(filepath.Join(dir, "cogos"), []byte("built from "+commit), 0o755)
+}
+
+type reviewer struct {
+	err  error
+	live string
+}
+
+func (r *reviewer) Verify(_ context.Context, live, target string) ([]Merge, error) {
+	r.live = live
+	if r.err != nil {
+		return nil, r.err
+	}
+	return []Merge{{PR: 7, Commit: target}}, nil
+}
+
+type rig struct {
+	*machine
+	store  *Store
+	review *reviewer
+	up     *Updater
+	events []Record
+	evErr  map[State]error
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	g := &rig{machine: newMachine(t), store: NewStore(t.TempDir()), review: &reviewer{}, evErr: map[State]error{}}
+	g.up = &Updater{Store: g.store, Review: g.review, System: g.machine, Timing: DefaultTiming,
+		Now:   func() time.Time { return g.now },
+		Sleep: func(_ context.Context, d time.Duration) { g.now = g.now.Add(d) },
+		Event: func(r Record) error { g.events = append(g.events, r); return g.evErr[r.State] },
+	}
+	return g
+}
+
+func (g *rig) queue(commit string) string {
+	g.t.Helper()
+	id, err := NewID(g.now)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	r := Record{ID: id, Commit: commit, Version: oldV, PreviousVersion: oldV, RequestedBy: "seat",
+		Target: Target{Root: g.root, Unit: "cogos-kernel.service", HealthURL: "http://127.0.0.1:1/health"}}
+	if commit != "" {
+		r.Version = VersionFor(commit)
+	}
+	if _, err := g.store.Queue(r, g.now, nil); err != nil {
+		g.t.Fatal(err)
+	}
+	return id
+}
+
+func (g *rig) run(commit string) *Record {
+	g.t.Helper()
+	id := g.queue(commit)
+	if _, err := g.up.Run(context.Background(), id); err != nil {
+		g.t.Fatal(err)
+	}
+	// What a caller that reconnects reads, not what Run returned.
+	r, err := g.store.Read(id, g.now)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	if !r.State.Terminal() || r.ForDuet == "" || r.FinishedAt == nil {
+		g.t.Fatalf("the run left no result: %+v", r)
+	}
+	if last := g.events[len(g.events)-1]; last.State != r.State {
+		g.t.Errorf("the last event is %s, the result %s", last.State, r.State)
+	}
+	return r
+}
+
+func (g *rig) untouched(r *Record, want State) {
+	g.t.Helper()
+	if r.State != want {
+		g.t.Fatalf("state = %s (%s), want %s", r.State, r.ForDuet, want)
+	}
+	if g.current() != oldV || g.running != oldV || len(g.restarts) != 0 {
+		g.t.Errorf("something changed: link %s, running %s, restarts %v", g.current(), g.running, g.restarts)
+	}
+}
+
+func TestRun_PutsAReviewedBuildLive(t *testing.T) {
+	g := newRig(t)
+	r := g.run(newCommit)
+	if r.State != StateLive || g.current() != newV || g.running != newV || len(g.restarts) != 1 {
+		t.Fatalf("%s %q: link %s, running %s, restarts %v", r.State, r.ForDuet, g.current(), g.running, g.restarts)
+	}
+	if g.review.live != "aaaaaaa" {
+		t.Errorf("reviewed against %q, want the live build's commit", g.review.live)
+	}
+	if len(r.Merges) != 1 || r.Merges[0].PR != 7 {
+		t.Errorf("merges = %v", r.Merges)
+	}
+	if b, _ := os.ReadFile(filepath.Join(g.root, oldV, "cogos")); string(b) != "old kernel" {
+		t.Error("the previous build was not kept")
+	}
+	ents, _ := os.ReadDir(g.root)
+	if len(ents) != 3 { // both builds and the link
+		t.Errorf("left behind: %v", ents)
+	}
+	if len(g.events) != 2 || g.events[0].State != StateRestarting {
+		t.Errorf("events = %v", g.events)
+	}
+}
+
+// The kernel has taken 104 seconds to answer on a good day. A slow good build
+// must not be rolled back, which has happened with a 60 second window.
+func TestRun_WaitsForASlowStart(t *testing.T) {
+	g := newRig(t)
+	g.boot = 4 * time.Minute
+	if r := g.run(newCommit); r.State != StateLive {
+		t.Fatalf("%s: %s", r.State, r.ForDuet)
+	}
+}
+
+func TestRun_RollsBackAnUnhealthyBuild(t *testing.T) {
+	for how, why := range map[string]string{
+		"silent": "does not answer", "crashes": "stopped right after starting", "loops": "keeps restarting",
+		"status": "nucleus_missing", "version": "gccccccc", "workspace": "another workspace", "index": "search index",
+	} {
+		t.Run(how, func(t *testing.T) {
+			g := newRig(t)
+			g.sick[newV] = how
+			r := g.run(newCommit)
+			if r.State != StateRolledBack || !strings.Contains(r.ForDuet, why) {
+				t.Fatalf("%s: %s", r.State, r.ForDuet)
+			}
+			if g.current() != oldV || g.running != oldV {
+				t.Errorf("link %s, running %s; want the old build", g.current(), g.running)
+			}
+			if got := strings.Join(g.restarts, " "); got != newV+" "+oldV {
+				t.Errorf("restarts = %s", got)
+			}
+		})
+	}
+}
+
+func TestRun_SaysWhenTheRollbackFailsToo(t *testing.T) {
+	g := newRig(t)
+	g.sick[newV] = "silent"
+	g.onRestart = func() {
+		if g.current() == oldV {
+			g.sick[oldV] = "silent"
+		}
+	}
+	r := g.run(newCommit)
+	if r.State != StateRollbackFailed || !strings.Contains(r.ForDuet, "needs a person") || g.current() != oldV {
+		t.Fatalf("%s: %s (link %s)", r.State, r.ForDuet, g.current())
+	}
+}
+
+// The updater itself failing after the swap must not leave the new build
+// linked without anybody having seen it healthy.
+func TestRun_RollsBackWhenTheUpdaterPanics(t *testing.T) {
+	g := newRig(t)
+	first := true
+	g.onRestart = func() {
+		if first {
+			first = false
+			panic("boom")
+		}
+	}
+	if r := g.run(newCommit); r.State != StateRolledBack || g.current() != oldV {
+		t.Fatalf("%s: %s (link %s)", r.State, r.ForDuet, g.current())
+	}
+}
+
+func TestRun_RefusesWhatWasNotReviewed(t *testing.T) {
+	g := newRig(t)
+	g.review.err = refuse("PR 9 has no approval from the review gate on its last commit")
+	r := g.run(newCommit)
+	g.untouched(r, StateRefused)
+	if len(g.built) != 0 {
+		t.Errorf("it was built: %v", g.built)
+	}
+	if !strings.Contains(r.ForDuet, "PR 9") {
+		t.Errorf("the reason is missing: %s", r.ForDuet)
+	}
+}
+
+func TestRun_AFailedBuildChangesNothing(t *testing.T) {
+	g := newRig(t)
+	g.buildErr = errors.New("the compiler stopped")
+	g.untouched(g.run(newCommit), StateBuildFailed)
+	if ents, _ := os.ReadDir(g.root); len(ents) != 2 {
+		t.Errorf("left behind: %v", ents)
+	}
+}
+
+func TestRun_NeverUsesABuildThatWasThereAlready(t *testing.T) {
+	g := newRig(t)
+	g.install(newV, "planted")
+	if r := g.run(newCommit); r.State != StateLive {
+		t.Fatalf("%s: %s", r.State, r.ForDuet)
+	}
+	if b, _ := os.ReadFile(filepath.Join(g.root, newV, "cogos")); string(b) != "built from "+newCommit {
+		t.Errorf("live build is %q", b)
+	}
+	if got, _ := filepath.Glob(filepath.Join(g.root, newV+".replaced-*")); len(got) != 1 {
+		t.Errorf("the build that was there is gone: %v", got)
+	}
+}
+
+func TestRun_WaitsForAgents(t *testing.T) {
+	t.Run("busy to the end", func(t *testing.T) {
+		g := newRig(t)
+		g.turns = func() *int { return num(1) }
+		g.untouched(g.run(newCommit), StateBusy)
+	})
+	t.Run("a kernel that does not say is not idle", func(t *testing.T) {
+		g := newRig(t)
+		g.turns = func() *int { return nil }
+		g.untouched(g.run(newCommit), StateBusy)
+	})
+	t.Run("busy, then idle", func(t *testing.T) {
+		g := newRig(t)
+		quiet := g.now.Add(5 * time.Minute)
+		g.turns = func() *int {
+			if g.now.Before(quiet) {
+				return num(2)
+			}
+			return num(0)
+		}
+		g.onRestart = func() {
+			if g.now.Before(quiet) {
+				t.Error("restarted while an agent worked")
+			}
+		}
+		if r := g.run(newCommit); r.State != StateLive {
+			t.Fatalf("%s: %s", r.State, r.ForDuet)
+		}
+	})
+}
+
+// Somebody deploying by hand while this waits must not be undone.
+func TestRun_StopsWhenTheLiveBuildChangedMeanwhile(t *testing.T) {
+	g := newRig(t)
+	other := "dev-main-gddddddd"
+	g.install(other, "by hand")
+	g.turns = func() *int {
+		_ = os.Remove(filepath.Join(g.root, "current"))
+		_ = os.Symlink(filepath.Join(g.root, other), filepath.Join(g.root, "current"))
+		return num(0)
+	}
+	r := g.run(newCommit)
+	if r.State != StateFailed || g.current() != other || len(g.restarts) != 0 {
+		t.Fatalf("%s: %s (link %s, restarts %v)", r.State, r.ForDuet, g.current(), g.restarts)
+	}
+}
+
+func TestRun_SystemdRefusesTheRestart(t *testing.T) {
+	g := newRig(t)
+	g.restartErr = errors.New("no")
+	g.untouched(g.run(newCommit), StateFailed)
+}
+
+func TestRun_NothingHappensWithoutALedgerEntry(t *testing.T) {
+	g := newRig(t)
+	g.evErr[StateRestarting] = errors.New("disk full")
+	g.untouched(g.run(newCommit), StateFailed)
+}
+
+func TestRun_SameBuild(t *testing.T) {
+	t.Run("healthy", func(t *testing.T) {
+		g := newRig(t)
+		r := g.run("")
+		if r.State != StateLive || len(g.restarts) != 1 || len(g.built) != 0 || g.current() != oldV {
+			t.Fatalf("%s: %s, restarts %v, built %v", r.State, r.ForDuet, g.restarts, g.built)
+		}
+	})
+	t.Run("healthy on the second try", func(t *testing.T) {
+		g := newRig(t)
+		g.onRestart = func() {
+			g.sick[oldV] = map[int]string{0: "silent"}[len(g.restarts)]
+		}
+		if r := g.run(""); r.State != StateLive || len(g.restarts) != 2 {
+			t.Fatalf("%s: %s, restarts %v", r.State, r.ForDuet, g.restarts)
+		}
+	})
+	t.Run("never healthy", func(t *testing.T) {
+		g := newRig(t)
+		g.onRestart = func() { g.sick[oldV] = "silent" }
+		if r := g.run(""); r.State != StateFailed || len(g.restarts) != 2 || !strings.Contains(r.ForDuet, "needs a person") {
+			t.Fatalf("%s: %s, restarts %v", r.State, r.ForDuet, g.restarts)
+		}
+	})
+}
+
+func TestQueue_OneAtATime(t *testing.T) {
+	g := newRig(t)
+	first := g.queue(newCommit)
+	again := func(want string) {
+		t.Helper()
+		id, _ := NewID(g.now.Add(time.Second))
+		r, err := g.store.Queue(Record{ID: id}, g.now, func() error { t.Error("a refused request got past the check"); return nil })
+		if !errors.Is(err, ErrRunning) || r == nil || r.ID != first {
+			t.Fatalf("%s: a second restart was taken: %v, %v", want, r, err)
+		}
+	}
+	again("queued, its updater not up yet")
+
+	// While the updater is at work, at every stage that waits.
+	seen := 0
+	g.afterHealth = func() {
+		if seen++; seen == 1 || seen == 4 || seen == 9 { // checking, waiting, coming up
+			again("running")
+			if r, err := g.store.Read("", g.now); err != nil || r.State.Terminal() {
+				t.Errorf("a running restart reads as %v, %v", r, err)
+			}
+			if seen > 1 {
+				return
+			}
+			if _, err := g.up.Run(context.Background(), first); err == nil {
+				t.Error("a second updater ran the same restart")
+			}
+		}
+	}
+	if _, err := g.up.Run(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	g.afterHealth = nil
+	if seen < 9 {
+		t.Fatalf("only %d looks at a running restart", seen)
+	}
+	if len(g.restarts) != 1 {
+		t.Errorf("restarts = %v", g.restarts)
+	}
+	if _, err := g.up.Run(context.Background(), first); err == nil {
+		t.Error("a finished restart ran again")
+	}
+	g.now = g.now.Add(time.Second)
+	id, _ := NewID(g.now)
+	if _, err := g.store.Queue(Record{ID: id}, g.now, nil); err != nil {
+		t.Errorf("a finished restart blocks the next: %v", err)
+	}
+}
+
+func TestQueue_ARefusedCheckQueuesNothing(t *testing.T) {
+	g := newRig(t)
+	id, _ := NewID(g.now)
+	no := errors.New("no")
+	if _, err := g.store.Queue(Record{ID: id}, g.now, func() error { return no }); !errors.Is(err, no) {
+		t.Fatal(err)
+	}
+	if _, err := g.store.Read("", g.now); !errors.Is(err, ErrNoRecord) {
+		t.Fatalf("something was queued: %v", err)
+	}
+}
+
+// An updater that died leaves a result that says so, and blocks nothing.
+func TestRead_Interrupted(t *testing.T) {
+	g := newRig(t)
+	id := g.queue(newCommit)
+	if r, _ := g.store.Read(id, g.now); r.State != StateQueued {
+		t.Fatalf("state = %s", r.State)
+	}
+	g.now = g.now.Add(2 * time.Minute)
+	r, err := g.store.Read(id, g.now)
+	if err != nil || r.State != StateInterrupted || !strings.Contains(r.ForDuet, "queued") {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	if a, err := g.store.Active(g.now); a != nil || err != nil {
+		t.Errorf("active = %v, %v", a, err)
+	}
+	// It must not come alive much later either.
+	if r, err := g.up.Run(context.Background(), id); err != nil || r.State != StateFailed || len(g.restarts) != 0 {
+		t.Errorf("a stale request ran: %+v, %v", r, err)
+	}
+}
+
+func TestDrop(t *testing.T) {
+	g := newRig(t)
+	id := g.queue(newCommit)
+	if err := g.store.Drop(id, g.now, "it could not be started"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := g.store.Read(id, g.now); err != nil || r.State != StateFailed || r.ForDuet != "it could not be started" {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	if a, _ := g.store.Active(g.now); a != nil {
+		t.Error("a dropped run still blocks")
+	}
+	// One that ended is left as it is.
+	g.now = g.now.Add(time.Second)
+	r := g.run(newCommit)
+	if err := g.store.Drop(r.ID, g.now, "no"); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := g.store.Read(r.ID, g.now); again.State != StateLive {
+		t.Errorf("a finished run was changed: %+v", again)
+	}
+}
+
+func TestStore_IDsAreNotPaths(t *testing.T) {
+	s := NewStore(t.TempDir())
+	for _, id := range []string{"../../etc/passwd", "20261225t120000-0000000g", "x", "20261225t120000-00000000/.."} {
+		if _, err := s.Read(id, time.Now()); !errors.Is(err, ErrNoRecord) {
+			t.Errorf("%q: %v", id, err)
+		}
+	}
+}
+
+func TestLockIsHeldForTheWholeRun(t *testing.T) {
+	g := newRig(t)
+	held := 0
+	g.onRestart = func() {
+		if _, err := filelock.Acquire(filepath.Join(g.store.dir, lockName), 0); errors.Is(err, filelock.ErrLockTimeout) {
+			held++
+		}
+	}
+	g.sick[newV] = "silent"
+	g.run(newCommit)
+	if held != 2 {
+		t.Errorf("the lock was held at %d of 2 restarts", held)
+	}
+}
+
+func TestCommitOfVersion(t *testing.T) {
+	for v, want := range map[string]string{
+		"dev-main-g5b23e01": "5b23e01", "v0.16.35-22-g5d844fb": "5d844fb",
+		"v0.17.0": "", "dev-main-g5b23e01-dirty": "", "dev": "", "": "", "../x-g5b23e01": "", "dev main-g5b23e01": "",
+	} {
+		if got, ok := CommitOfVersion(v); got != want || ok != (want != "") {
+			t.Errorf("%q = %q, %v", v, got, ok)
+		}
+	}
+}

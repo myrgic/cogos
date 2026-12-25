@@ -203,6 +203,8 @@ func TestKeyDoor_RoomKeyCannotStartRuns(t *testing.T) {
 		{"stop_work", map[string]any{"binding_id": "CW-1A2B", "run_id": "rl-1"}},
 		{"create_room", map[string]any{"title": "mine"}},
 		{"revoke_keys", map[string]any{"dry_run": true}},
+		{"restart_kernel", map[string]any{}},
+		{"kernel_restart_status", map[string]any{}},
 		{"review_sign_ins", map[string]any{}},
 		{"irc_sync", map[string]any{"channel": "#myrgic"}},
 		{"irc_send", map[string]any{"channel": "#myrgic", "text": "hi"}},

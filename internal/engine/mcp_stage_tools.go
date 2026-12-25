@@ -86,6 +86,8 @@ var stageToolNames = []string{
 	"irc_topic",
 	"irc_away",
 	"revoke_keys",
+	"restart_kernel",
+	"kernel_restart_status",
 	"append_log",
 	"read_log",
 }
@@ -157,6 +159,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStageSignInTools()
 	m.registerStageIRCTools()
 	m.registerStageKeysTools()
+	m.registerStageRestartTools()
 	m.registerStageLogTools()
 }
 
