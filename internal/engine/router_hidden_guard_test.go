@@ -130,6 +130,11 @@ func isolateAgentConfig(t *testing.T) string {
 		t.Setenv(k, filepath.Join(home, sub))
 	}
 	t.Setenv(localLLMEndpointEnv, "")
+	// The scan's process cache is keyed by every file it reads, so another
+	// test's HOME never matches; it is emptied anyway, so each test starts
+	// from a fresh scan.
+	agentScanCache.reset()
+	t.Cleanup(agentScanCache.reset)
 	return home
 }
 

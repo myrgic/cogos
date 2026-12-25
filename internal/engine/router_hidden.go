@@ -49,21 +49,27 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -1144,6 +1150,18 @@ var agentConfigHome = func() string {
 // comparison (readAgentConfig).
 const maxAgentConfigBytes = 1 << 20
 
+// maxAgentConfigTotalBytes caps the bytes one agent-config scan reads over
+// every file together (agentScan), maxAgentConfigValueBytes the length of a
+// value it parses as an endpoint (agentEndpointsOf), and
+// maxAgentStageEnvFiles how many stage.env files it reads (planAgentScan).
+// Real agent config is a few kilobytes in all, and no endpoint is
+// kilobytes long.
+const (
+	maxAgentConfigTotalBytes = 4 << 20
+	maxAgentConfigValueBytes = 4 << 10
+	maxAgentStageEnvFiles    = 64
+)
+
 // readAgentConfig reads an agent-side config file for the address
 // comparison. Only a regular file (after symlinks) of at most
 // maxAgentConfigBytes is read; it is opened without blocking where the
@@ -1186,16 +1204,12 @@ const (
 	maxAgentYAMLNodes       = 50000
 )
 
-// agentYAMLRoot reads the agent-side YAML file path (readAgentConfig) and
-// returns the root node of its first document, the one yaml.Unmarshal
-// reads, or nil. A file that does not parse, has a %TAG directive (whose
-// prefix yaml.v3 expands while it parses), or is larger than the bounds
-// above is skipped with a warning.
-func agentYAMLRoot(path string) *yaml.Node {
-	data, err := readAgentConfig(path)
-	if err != nil {
-		return nil
-	}
+// agentYAMLParse checks the agent-side YAML data read from path
+// (agentYAMLShape) and returns the root node of its first document, the
+// one yaml.Unmarshal reads, or nil. A file that does not parse, has a %TAG
+// directive (whose prefix yaml.v3 expands while it parses), or is larger
+// than the bounds above is skipped with a warning.
+func agentYAMLParse(path string, data []byte) *yaml.Node {
 	root, why := agentYAMLShape(data)
 	if why != "" {
 		warnAgentConfigSkipped(path, why)
@@ -1204,7 +1218,7 @@ func agentYAMLRoot(path string) *yaml.Node {
 	return root
 }
 
-// agentYAMLShape parses data as agentYAMLRoot does and returns its root, or
+// agentYAMLShape parses data as agentYAMLParse does and returns its root, or
 // why it is not read. The node count does not follow aliases: the walk that
 // reads the tree does, under its own budget.
 func agentYAMLShape(data []byte) (*yaml.Node, string) {
@@ -1234,15 +1248,16 @@ func agentYAMLShape(data []byte) (*yaml.Node, string) {
 	return doc.Content[0], ""
 }
 
-// agentYAMLScalars returns the text of every scalar value of key in
-// mapping n, merged mappings included (yamlMergedValues, spending b). A
-// null or a value that is not a scalar gives nothing.
-func agentYAMLScalars(n *yaml.Node, key string, b *yamlMergeBudget) []string {
+// agentYAMLScalarNodes returns every scalar value node of key in mapping n,
+// merged mappings included (yamlMergedValues, spending b), past aliases. A
+// null or a value that is not a scalar gives nothing. An alias or a merge
+// can return one node many times; callers list each node once per file.
+func agentYAMLScalarNodes(n *yaml.Node, key string, b *yamlMergeBudget) []*yaml.Node {
 	vals, _ := yamlMergedValues(n, key, b)
-	var out []string
+	var out []*yaml.Node
 	for _, v := range vals {
 		if v != nil && v.Kind == yaml.ScalarNode && v.ShortTag() != "!!null" {
-			out = append(out, v.Value)
+			out = append(out, v)
 		}
 	}
 	return out
@@ -1259,16 +1274,10 @@ func agentYAMLBudgetOut(path string, b *yamlMergeBudget) {
 // hermesProfileAddr is one base_url a Hermes profile gives the comparison.
 type hermesProfileAddr struct{ raw, source string }
 
-// hermesProfileAddrs lists the base_urls of the Hermes profiles under home
-// (~/.hermes/profiles/*/config.yaml, at most maxAgentHermesProfiles of them,
-// in path order): each profile's model.base_url, then each
-// providers.<name>.base_url by name, with the source text doctor's
-// placement check uses. It reads the same fields doctor's loadHermesProfiles
-// decodes, as a node walk (agentYAMLRoot) rather than a typed decode, and
-// errs toward more addresses: every value of a key written twice or brought
-// in by a merge key is listed, and a field of the wrong type elsewhere in
-// the profile does not hide the rest.
-func hermesProfileAddrs(home string) []hermesProfileAddr {
+// hermesProfilePaths lists the Hermes profiles under home
+// (~/.hermes/profiles/*/config.yaml) in path order, at most
+// maxAgentHermesProfiles of them; a warning says how many more there are.
+func hermesProfilePaths(home string) []string {
 	if home == "" {
 		return nil
 	}
@@ -1279,41 +1288,99 @@ func hermesProfileAddrs(home string) []hermesProfileAddr {
 		warnAgentConfigSkipped(dir, why)
 		paths = paths[:maxAgentHermesProfiles]
 	}
+	return paths
+}
+
+// hermesProfileAddrs lists the base_urls of the Hermes profiles under home
+// (hermesProfilePaths), read under one scan budget (agentScan), as
+// hermesProfileFileAddrs lists each.
+func hermesProfileAddrs(home string) []hermesProfileAddr {
+	s := newAgentScan()
 	var out []hermesProfileAddr
-	for _, path := range paths {
-		root := agentYAMLRoot(path)
-		if root == nil {
-			continue
+	for _, path := range hermesProfilePaths(home) {
+		if data, ok := s.read(path); ok {
+			out = append(out, hermesProfileFileAddrs(path, data)...)
 		}
-		label := hermesProfile{Name: filepath.Base(filepath.Dir(path))}.label()
-		b := newYAMLMergeBudget()
-		for _, m := range yamlMergedValuesOnly(root, "model", b) {
-			for _, u := range agentYAMLScalars(m, "base_url", b) {
-				if u = strings.TrimSpace(u); u != "null" && u != "None" {
-					out = append(out, hermesProfileAddr{u, "model.base_url in " + label})
-				}
-			}
-		}
-		type named struct{ name, raw string }
-		var prov []named
-		seen := map[named]bool{}
-		for _, pm := range yamlMergedValuesOnly(root, "providers", b) {
-			pairs, _ := yamlMergedPairs(pm, b)
-			for _, kv := range pairs {
-				for _, u := range agentYAMLScalars(kv[1], "base_url", b) {
-					if nu := (named{kv[0].Value, u}); !seen[nu] {
-						seen[nu] = true
-						prov = append(prov, nu)
-					}
-				}
-			}
-		}
-		sort.SliceStable(prov, func(i, j int) bool { return prov[i].name < prov[j].name })
-		for _, p := range prov {
-			out = append(out, hermesProfileAddr{p.raw, "providers." + p.name + ".base_url in " + label})
-		}
-		agentYAMLBudgetOut(path, b)
 	}
+	s.finish()
+	return out
+}
+
+// hermesProfileFileAddrs lists the base_urls of the Hermes profile at path,
+// whose contents are data: its model.base_url, then each
+// providers.<name>.base_url by name, with the source text doctor's
+// placement check uses. It reads the same fields doctor's
+// loadHermesProfiles decodes, as a node walk (agentYAMLParse) rather than a
+// typed decode, and errs toward more addresses: every value of a key
+// written twice or brought in by a merge key is listed, and a field of the
+// wrong type elsewhere in the profile does not hide the rest. Each value
+// node is listed once, the first time it is met in that order, however many
+// aliases or merges refer to it: a scalar referenced ten thousand times is
+// one value, not ten thousand.
+func hermesProfileFileAddrs(path string, data []byte) []hermesProfileAddr {
+	root := agentYAMLParse(path, data)
+	if root == nil {
+		return nil
+	}
+	label := hermesProfile{Name: filepath.Base(filepath.Dir(path))}.label()
+	b := newYAMLMergeBudget()
+	seen := map[*yaml.Node]bool{}
+	var out []hermesProfileAddr
+	for _, m := range yamlMergedValuesOnly(root, "model", b) {
+		for _, v := range agentYAMLScalarNodes(m, "base_url", b) {
+			if seen[v] {
+				continue
+			}
+			seen[v] = true
+			if u := strings.TrimSpace(v.Value); u != "null" && u != "None" {
+				out = append(out, hermesProfileAddr{u, "model.base_url in " + label})
+			}
+		}
+	}
+	type named struct {
+		name string
+		v    *yaml.Node
+	}
+	var prov []named
+	for _, pm := range yamlMergedValuesOnly(root, "providers", b) {
+		pairs, _ := yamlMergedPairs(pm, b)
+		for _, kv := range pairs {
+			for _, v := range agentYAMLScalarNodes(kv[1], "base_url", b) {
+				prov = append(prov, named{kv[0].Value, v})
+			}
+		}
+	}
+	sort.SliceStable(prov, func(i, j int) bool { return prov[i].name < prov[j].name })
+	for _, p := range prov {
+		if !seen[p.v] {
+			seen[p.v] = true
+			out = append(out, hermesProfileAddr{p.v.Value, "providers." + p.name + ".base_url in " + label})
+		}
+	}
+	agentYAMLBudgetOut(path, b)
+	return out
+}
+
+// hookConfigEndpoints lists cogdoc_review's ollama_endpoint values in
+// .cog/hooks/hook-config.yaml (path, whose contents are data), each value
+// node once (as hermesProfileFileAddrs lists them).
+func hookConfigEndpoints(path string, data []byte) []string {
+	root := agentYAMLParse(path, data)
+	if root == nil {
+		return nil
+	}
+	b := newYAMLMergeBudget()
+	seen := map[*yaml.Node]bool{}
+	var out []string
+	for _, cr := range yamlMergedValuesOnly(root, "cogdoc_review", b) {
+		for _, v := range agentYAMLScalarNodes(cr, "ollama_endpoint", b) {
+			if !seen[v] {
+				seen[v] = true
+				out = append(out, v.Value)
+			}
+		}
+	}
+	agentYAMLBudgetOut(path, b)
 	return out
 }
 
@@ -1361,69 +1428,95 @@ func readRegularFileBounded(path string, max int64) (data []byte, skip string, e
 
 // agentProbeEndpoints lists the endpoints agent-side config dials, read
 // without side effects (bounded reads of regular files, readAgentConfig; no
-// helper is run): Hermes profile base_urls and stage.env values (the same
-// files doctor's placement check scans), cogdoc_review's ollama_endpoint in
-// .cog/hooks/hook-config.yaml, every address in the Codex CLI's config.toml
-// (codexConfigBaseURLs), the
-// env.ANTHROPIC_BASE_URL of Claude Code's settings files
-// (claudeSettingsBaseURLs), and the baseUrl pi's own registry
-// (agent/models.json) gives the backend of each routable pi provider.
-// Values that are not http(s) endpoints are left out.
+// helper is run): pi's own registry (agent/models.json) for the backend of
+// each routable pi provider, env.ANTHROPIC_BASE_URL in Claude Code's
+// settings files, every address in the Codex CLI's config.toml,
+// cogdoc_review's ollama_endpoint in .cog/hooks/hook-config.yaml, stage.env
+// values and Hermes profile base_urls (the same files doctor's placement
+// check scans). Values that are not http(s) endpoints are left out.
+//
+// The work is bounded however the files are built: the files are those
+// planAgentScan lists, read in its order under one total byte budget
+// (agentScan); each YAML value node is listed once per file, however many
+// aliases or merges refer to it; a value longer than
+// maxAgentConfigValueBytes is dropped before it is parsed as an endpoint,
+// and a value met again is not parsed again (agentEndpointsOf). The result is held per process (agentScanCache),
+// keyed by the identity of every file the scan would read and by its other
+// inputs, so a config load that finds those unchanged reads no file.
 func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
-	var eps []probeAddr
-	// A value with no scheme is a bare host:port, whose host may be any
-	// word of the file (a stage.env value, say), so it is shown as bareShown
-	// shows a bare host:port of the Codex text. A URL is shown as its server
-	// (probeAddr.display).
-	addShown := func(raw, source, shown string) {
-		if ep := settingEndpoint(raw); ep != "" {
-			if shown == "" && !strings.Contains(raw, "://") {
-				shown = bareShown(strings.TrimPrefix(ep, "http://"))
-			}
-			eps = append(eps, probeAddr{endpoint: ep, source: source, shown: shown})
-		}
+	plan := planAgentScan(cfg, pcfg)
+	key, cacheable := plan.key(time.Now())
+	if eps, ok := agentScanCache.get(key); ok {
+		return eps
 	}
-	add := func(raw, source string) { addShown(raw, source, "") }
-	home := agentConfigHome()
-	for _, a := range hermesProfileAddrs(home) {
-		add(a.raw, a.source)
+	eps := plan.scan()
+	if cacheable {
+		agentScanCache.put(key, eps)
 	}
-	for _, f := range stageEnvFiles(home) {
-		raw, err := readAgentConfig(f)
-		if err != nil {
-			continue
-		}
-		kv := parseDotenvMap(string(raw))
-		keys := make([]string, 0, len(kv))
-		for k := range kv {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			add(kv[k], k+" in "+f)
-		}
-	}
-	if cfg != nil && cfg.WorkspaceRoot != "" {
-		hookPath := filepath.Join(cfg.WorkspaceRoot, ".cog", "hooks", "hook-config.yaml")
-		if root := agentYAMLRoot(hookPath); root != nil {
-			b := newYAMLMergeBudget()
-			for _, cr := range yamlMergedValuesOnly(root, "cogdoc_review", b) {
-				for _, u := range agentYAMLScalars(cr, "ollama_endpoint", b) {
-					add(u, "cogdoc_review.ollama_endpoint in .cog/hooks/hook-config.yaml")
-				}
-			}
-			agentYAMLBudgetOut(hookPath, b)
-		}
-	}
-	for _, u := range codexConfigBaseURLs() {
-		addShown(u.value, u.source, u.shown)
-	}
-	ws := ""
+	return eps
+}
+
+// agentFileKind is how the scan reads an agent-side config file.
+type agentFileKind int
+
+const (
+	agentPiRegistry agentFileKind = iota
+	agentClaudeSettings
+	agentCodexConfig
+	agentHookConfig
+	agentStageEnv
+	agentHermesProfile
+)
+
+// agentFile is one file the scan reads.
+type agentFile struct {
+	path string
+	kind agentFileKind
+}
+
+// agentPiBackend is a routable, enabled pi provider and the pi registry
+// entry it dials.
+type agentPiBackend struct{ provider, backend string }
+
+// agentScanPlan is what one agent-config scan reads: its files, in order,
+// and the inputs other than those files that its result depends on.
+type agentScanPlan struct {
+	ws, stageState string
+	files          []agentFile
+	pi             []agentPiBackend
+}
+
+// planAgentScan lists the files the scan reads, in the order it reads them,
+// which is the order the total budget (agentScan) reaches them. Single
+// files that one agent CLI reads come first, smallest and most direct
+// first, and the two directory fan-outs, whose file count anyone who can
+// write ~/.hermes chooses, come last, so they can never use up the budget
+// before a fixed file is read:
+//
+//  1. pi's registry, $PI_HOME/agent/models.json, only when a routable,
+//     enabled pi provider is configured (the baseUrl its CLI dials);
+//  2. Claude Code's settings files: settings.json in its config directory,
+//     then the workspace's .claude/settings.json and
+//     .claude/settings.local.json;
+//  3. the Codex CLI's $CODEX_HOME/config.toml;
+//  4. the workspace's .cog/hooks/hook-config.yaml;
+//  5. $STAGE_STATE/stage.env;
+//  6. the Hermes profiles, ~/.hermes/profiles/*/config.yaml, in path
+//     order, at most maxAgentHermesProfiles (hermesProfilePaths);
+//  7. the Hermes lanes' stage.env files,
+//     ~/.hermes/profiles/*/lanes/runs/stage/stage.env, in path order.
+//
+// At most maxAgentStageEnvFiles stage.env files are read in all (5 and 7,
+// $STAGE_STATE's first); a warning says how many more there are.
+func planAgentScan(cfg *Config, pcfg ProvidersConfig) agentScanPlan {
+	var p agentScanPlan
 	if cfg != nil {
-		ws = cfg.WorkspaceRoot
+		p.ws = cfg.WorkspaceRoot
 	}
-	for _, u := range claudeSettingsBaseURLs(ws) {
-		add(u.value, u.source)
+	add := func(kind agentFileKind, paths ...string) {
+		for _, path := range paths {
+			p.files = append(p.files, agentFile{path, kind})
+		}
 	}
 	names := make([]string, 0, len(pcfg.Providers))
 	for n := range pcfg.Providers {
@@ -1439,11 +1532,238 @@ func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 		if v, ok := pc.Options["provider"].(string); ok {
 			backend = v
 		}
-		if u := piRegistryBaseURL(backend); u != "" {
-			add(u, fmt.Sprintf("pi's registry entry %q, the backend of provider %q", backend, n))
+		p.pi = append(p.pi, agentPiBackend{n, backend})
+	}
+	if len(p.pi) > 0 {
+		if home, err := piHomeDir(); err == nil {
+			add(agentPiRegistry, filepath.Join(home, "agent", "models.json"))
 		}
 	}
+	add(agentClaudeSettings, claudeSettingsFiles(p.ws)...)
+	if dir := codexHomeDir(); dir != "" {
+		add(agentCodexConfig, filepath.Join(dir, "config.toml"))
+	}
+	if p.ws != "" {
+		add(agentHookConfig, filepath.Join(p.ws, ".cog", "hooks", "hook-config.yaml"))
+	}
+	home := agentConfigHome()
+	envs := stageEnvFiles(home)
+	if len(envs) > maxAgentStageEnvFiles {
+		why := fmt.Sprintf("%d stage.env files; only the first %d are read", len(envs), maxAgentStageEnvFiles)
+		warnAgentConfigSkipped(filepath.Join(home, ".hermes", "profiles"), why)
+		envs = envs[:maxAgentStageEnvFiles]
+	}
+	if st := os.Getenv("STAGE_STATE"); st != "" {
+		p.stageState = filepath.Join(st, "stage.env")
+	}
+	var lanes []string
+	for _, f := range envs {
+		if f == p.stageState {
+			add(agentStageEnv, f)
+		} else {
+			lanes = append(lanes, f)
+		}
+	}
+	add(agentHermesProfile, hermesProfilePaths(home)...)
+	add(agentStageEnv, lanes...)
+	return p
+}
+
+// agentScanRacyWindow: a file modified less than this long before a scan
+// may change again within the same timestamp on a file system whose
+// timestamps are coarse, unseen by its size and mtime, so a scan that saw
+// one is not cached.
+const agentScanRacyWindow = 2 * time.Second
+
+// key identifies the scan's result: the sorted list of every planned file's
+// kind, path and identity (os.Stat, following symlinks as the read does:
+// mode, size, mtime and, where the platform has them, device and inode
+// numbers; or that it is absent), with the workspace root, $STAGE_STATE
+// and the pi providers' backends. Any change to a file's contents that
+// moves its mtime or size, a file replaced or re-linked, or a file
+// appearing or vanishing (a new profile changes the listing itself) changes
+// the key. cacheable is false when a file was modified within
+// agentScanRacyWindow of now (or in the future), or could not be stat'ed
+// for any reason but its absence. The key is taken before the files are
+// read, so a file that changes during the scan gives a key that no later
+// scan matches: a result is never kept under a newer file's identity.
+func (p agentScanPlan) key(now time.Time) (key string, cacheable bool) {
+	cacheable = true
+	lines := []string{"ws\x00" + p.ws, "stage_state\x00" + p.stageState}
+	for _, b := range p.pi {
+		lines = append(lines, "pi\x00"+b.provider+"\x00"+b.backend)
+	}
+	for _, f := range p.files {
+		sig := "absent"
+		fi, err := os.Stat(f.path)
+		switch {
+		case err == nil:
+			mt := fi.ModTime()
+			sig = fmt.Sprintf("%v %d %d %s", fi.Mode(), fi.Size(), mt.UnixNano(), agentFileID(fi))
+			if mt.After(now.Add(-agentScanRacyWindow)) {
+				cacheable = false
+			}
+		case !errors.Is(err, fs.ErrNotExist):
+			sig, cacheable = "unknown", false
+		}
+		lines = append(lines, fmt.Sprintf("file\x00%d\x00%s\x00%s", f.kind, f.path, sig))
+	}
+	sort.Strings(lines)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:]), cacheable
+}
+
+// scan reads the planned files in order under one budget (agentScan) and
+// lists the endpoints they give (agentEndpointsOf).
+func (p agentScanPlan) scan() []probeAddr {
+	s := newAgentScan()
+	var vals []configValue
+	for _, f := range p.files {
+		data, ok := s.read(f.path)
+		if !ok {
+			continue
+		}
+		switch f.kind {
+		case agentPiRegistry:
+			vals = append(vals, piRegistryBaseURLs(data, p.pi)...)
+		case agentClaudeSettings:
+			if v, ok := claudeSettingsBaseURL(data); ok {
+				vals = append(vals, configValue{value: v, source: "env.ANTHROPIC_BASE_URL in " + f.path})
+			}
+		case agentCodexConfig:
+			vals = append(vals, codexConfigAddrs(f.path, data)...)
+		case agentHookConfig:
+			for _, u := range hookConfigEndpoints(f.path, data) {
+				vals = append(vals, configValue{value: u, source: "cogdoc_review.ollama_endpoint in .cog/hooks/hook-config.yaml"})
+			}
+		case agentStageEnv:
+			vals = append(vals, stageEnvValues(f.path, data)...)
+		case agentHermesProfile:
+			for _, a := range hermesProfileFileAddrs(f.path, data) {
+				vals = append(vals, configValue{value: a.raw, source: a.source})
+			}
+		}
+	}
+	s.finish()
+	return agentEndpointsOf(vals)
+}
+
+// agentEndpointsOf turns the values the scan read into the endpoints to
+// compare (settingEndpoint), in order. A value longer than
+// maxAgentConfigValueBytes is dropped before it is parsed (no endpoint is
+// that long, and the parse of a bare value, hostOfSetting, costs time in
+// its length), and a value met before is not parsed or listed again: the
+// first source that gives it is the one a drop reason names.
+// A value with no scheme is a bare host:port, whose host may be any word of
+// the file (a stage.env value, say), so it is shown as bareShown shows a
+// bare host:port of the Codex text. A URL is shown as its server
+// (probeAddr.display).
+func agentEndpointsOf(vals []configValue) []probeAddr {
+	var eps []probeAddr
+	seenValue := map[string]bool{}
+	for _, v := range vals {
+		if len(v.value) > maxAgentConfigValueBytes || seenValue[v.value] {
+			continue
+		}
+		seenValue[v.value] = true
+		ep := settingEndpoint(v.value)
+		if ep == "" {
+			continue
+		}
+		shown := v.shown
+		if shown == "" && !strings.Contains(v.value, "://") {
+			shown = bareShown(strings.TrimPrefix(ep, "http://"))
+		}
+		eps = append(eps, probeAddr{endpoint: ep, source: v.source, shown: shown})
+	}
 	return eps
+}
+
+// agentScan is the read budget of one agent-config scan: at most
+// maxAgentConfigTotalBytes, summed over every file it reads. The first
+// file that would take more than is left, and every file after it, is
+// skipped, with one warning (finish), as an unreadable file is: it gives no
+// address. A file over the per-file cap (maxAgentConfigBytes) is skipped by
+// readAgentConfig, with its own warning, and spends nothing.
+type agentScan struct {
+	left    int64
+	stopped string // the first file the budget did not reach
+	unread  int    // files skipped for the budget, that one included
+}
+
+func newAgentScan() *agentScan { return &agentScan{left: maxAgentConfigTotalBytes} }
+
+// agentConfigReads counts the files the scan has tried to read (missing
+// ones included); only tests read it.
+var agentConfigReads atomic.Int64
+
+// read returns path's contents and spends their size, or false when the
+// file is missing, unreadable or skipped, or the budget is spent.
+func (s *agentScan) read(path string) ([]byte, bool) {
+	if s.stopped != "" {
+		s.unread++
+		return nil, false
+	}
+	agentConfigReads.Add(1)
+	data, err := readAgentConfig(path)
+	if err != nil {
+		return nil, false
+	}
+	// The read is checked, not a stat before it, so a file that grows
+	// between the two cannot spend more than is left. A file that does not
+	// fit is read (at most maxAgentConfigBytes) and dropped unparsed.
+	if int64(len(data)) > s.left {
+		s.stopped, s.unread = path, 1
+		return nil, false
+	}
+	s.left -= int64(len(data))
+	return data, true
+}
+
+// finish warns, once, when the budget stopped the scan.
+func (s *agentScan) finish() {
+	if s.stopped == "" {
+		return
+	}
+	warnAgentConfigSkipped(s.stopped, fmt.Sprintf("the scan reads at most %d bytes of agent config in all; this file and the %d after it are not read",
+		maxAgentConfigTotalBytes, s.unread-1))
+}
+
+// agentScanMemo holds the latest agent-config scan result and its key
+// (agentScanPlan.key) for the process. Every config load with a hidden
+// file runs the scan, and a harness dispatch loads the config two to four
+// times; with the files unchanged, every load after the first only stats
+// them. Doctor loads through the same path and shares it: a hit is the
+// result a read of the same files would give. get and put copy the slice,
+// so no caller can change what is held.
+type agentScanMemo struct {
+	mu  sync.Mutex
+	key string
+	eps []probeAddr
+}
+
+var agentScanCache agentScanMemo
+
+func (m *agentScanMemo) get(key string) ([]probeAddr, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.key == "" || m.key != key {
+		return nil, false
+	}
+	return slices.Clone(m.eps), true
+}
+
+func (m *agentScanMemo) put(key string, eps []probeAddr) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.key, m.eps = key, slices.Clone(eps)
+}
+
+// reset empties the cache (tests).
+func (m *agentScanMemo) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.key, m.eps = "", nil
 }
 
 // configValue is one value read from an agent's config file, and where.
@@ -1552,24 +1872,14 @@ func bareShown(m string) string {
 	return "a bare host name with port " + port
 }
 
-// codexConfigBaseURLs lists the addresses in $CODEX_HOME/config.toml
-// (~/.codex/config.toml with no CODEX_HOME; codexHomeDir), which a routable
-// codex provider's CLI dials for its [model_providers.*] entries. It does
-// not parse TOML: it takes every http(s) URL and bare host:port anywhere in
-// the file, before and after decoding escapes (addressesInText), so a
-// base_url in any TOML form is compared; an address that is not a base_url
-// can only drop more hidden entries. A missing, unreadable or skipped file
-// (readAgentConfig) gives none.
-func codexConfigBaseURLs() []configValue {
-	dir := codexHomeDir()
-	if dir == "" {
-		return nil
-	}
-	path := filepath.Join(dir, "config.toml")
-	data, err := readAgentConfig(path)
-	if err != nil {
-		return nil
-	}
+// codexConfigAddrs lists the addresses in the Codex CLI's config.toml (at
+// path, whose contents are data), which a routable codex provider's CLI
+// dials for its [model_providers.*] entries. It does not parse TOML: it
+// takes every http(s) URL and bare host:port anywhere in the file, before
+// and after decoding escapes (addressesInText), so a base_url in any TOML
+// form is compared; an address that is not a base_url can only drop more
+// hidden entries.
+func codexConfigAddrs(path string, data []byte) []configValue {
 	var out []configValue
 	for _, v := range addressesInText(string(data) + "\n" + tomlUnescape(string(data))) {
 		out = append(out, configValue{value: v.value, source: "an address in " + path, shown: v.shown})
@@ -1577,62 +1887,69 @@ func codexConfigBaseURLs() []configValue {
 	return out
 }
 
-// claudeSettingsBaseURLs reads env.ANTHROPIC_BASE_URL from Claude Code's
-// settings files: settings.json in its config directory (claudeConfigDir)
-// and, under workspaceRoot, .claude/settings.json and
-// .claude/settings.local.json. A routable claude-code provider's CLI dials
-// that URL. Missing, unparseable or skipped files (readAgentConfig) give
-// none.
-func claudeSettingsBaseURLs(workspaceRoot string) []configValue {
+// claudeSettingsFiles lists Claude Code's settings files: settings.json in
+// its config directory (claudeConfigDir) and, under workspaceRoot,
+// .claude/settings.json and .claude/settings.local.json.
+func claudeSettingsFiles(workspaceRoot string) []string {
 	files := []string{filepath.Join(claudeConfigDir(), "settings.json")}
 	if workspaceRoot != "" {
 		files = append(files,
 			filepath.Join(workspaceRoot, ".claude", "settings.json"),
 			filepath.Join(workspaceRoot, ".claude", "settings.local.json"))
 	}
+	return dedupeStrings(files)
+}
+
+// claudeSettingsBaseURL reads env.ANTHROPIC_BASE_URL from the contents of a
+// Claude Code settings file; a routable claude-code provider's CLI dials
+// that URL. Unparseable data gives none.
+func claudeSettingsBaseURL(data []byte) (string, bool) {
+	var st struct {
+		Env map[string]any `json:"env"`
+	}
+	if json.Unmarshal(data, &st) != nil {
+		return "", false
+	}
+	v, ok := st.Env["ANTHROPIC_BASE_URL"].(string)
+	return v, ok
+}
+
+// piRegistryBaseURLs returns, for each pi backend, the base URL pi's own
+// registry (the contents of $PI_HOME/agent/models.json) gives it, skipping
+// a backend whose entry or field is missing.
+func piRegistryBaseURLs(data []byte, backends []agentPiBackend) []configValue {
+	var reg struct {
+		Providers map[string]map[string]any `json:"providers"`
+	}
+	if json.Unmarshal(data, &reg) != nil {
+		return nil
+	}
 	var out []configValue
-	for _, f := range dedupeStrings(files) {
-		data, err := readAgentConfig(f)
-		if err != nil {
-			continue
-		}
-		var st struct {
-			Env map[string]any `json:"env"`
-		}
-		if json.Unmarshal(data, &st) != nil {
-			continue
-		}
-		if v, ok := st.Env["ANTHROPIC_BASE_URL"].(string); ok {
-			out = append(out, configValue{value: v, source: "env.ANTHROPIC_BASE_URL in " + f})
+	for _, b := range backends {
+		for _, k := range []string{"baseUrl", "baseURL", "base_url"} {
+			if v, ok := reg.Providers[b.backend][k].(string); ok && strings.TrimSpace(v) != "" {
+				out = append(out, configValue{value: v, source: fmt.Sprintf("pi's registry entry %q, the backend of provider %q", b.backend, b.provider)})
+				break
+			}
 		}
 	}
 	return out
 }
 
-// piRegistryBaseURL returns the base URL pi's own registry
-// ($PI_HOME/agent/models.json) gives provider, or "" when the file, the
-// entry or the field is missing.
-func piRegistryBaseURL(provider string) string {
-	home, err := piHomeDir()
-	if err != nil {
-		return ""
+// stageEnvValues lists every value of the stage.env file at path (whose
+// contents are data), by key.
+func stageEnvValues(path string, data []byte) []configValue {
+	kv := parseDotenvMap(string(data))
+	keys := make([]string, 0, len(kv))
+	for k := range kv {
+		keys = append(keys, k)
 	}
-	data, err := readAgentConfig(filepath.Join(home, "agent", "models.json"))
-	if err != nil {
-		return ""
+	sort.Strings(keys)
+	out := make([]configValue, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, configValue{value: kv[k], source: k + " in " + path})
 	}
-	var reg struct {
-		Providers map[string]map[string]any `json:"providers"`
-	}
-	if json.Unmarshal(data, &reg) != nil {
-		return ""
-	}
-	for _, k := range []string{"baseUrl", "baseURL", "base_url"} {
-		if v, ok := reg.Providers[provider][k].(string); ok && strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
+	return out
 }
 
 // settingEndpoint is raw (a config or env value) as an http(s) endpoint to

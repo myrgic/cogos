@@ -167,7 +167,24 @@ func TestHiddenProvider_HermesProfileAddrsMatchDoctor(t *testing.T) {
 		}
 		return out
 	}
-	got, exp := keep(hermesProfileAddrs(home)), keep(want)
+	// The walk lists each value node once per profile, so an alias of a
+	// base_url another provider of the same profile already gave (d-merge's
+	// aliased and merged) is listed once, under the first name; the typed
+	// decode cannot tell the two apart and lists both.
+	distinct := func(in []string) []string {
+		seen := map[string]bool{}
+		var out []string
+		for _, s := range in {
+			ep, src, _ := strings.Cut(s, " <- ")
+			_, label, _ := strings.Cut(src, " in ")
+			if k := ep + "\x00" + label; !seen[k] {
+				seen[k] = true
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	got, exp := keep(hermesProfileAddrs(home)), distinct(keep(want))
 	if strings.Join(got, "\n") != strings.Join(exp, "\n") {
 		t.Errorf("node walk:\n%s\ndoctor decode:\n%s", strings.Join(got, "\n"), strings.Join(exp, "\n"))
 	}
