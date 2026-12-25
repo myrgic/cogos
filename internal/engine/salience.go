@@ -265,8 +265,9 @@ func rankFilesBySalience(repoPath, scope string, limit, daysWindow int, cfg *Sal
 // in scope — one patch computation per commit total, not one per file.
 //
 // seen may be nil. Otherwise it supplies the changed paths of commits it knows,
-// so only the others are diffed. Churn is not remembered: when enabled it still
-// costs one patch per commit on every walk.
+// so only the others are diffed, and repo must come from openRepoForWalk so that
+// failed reads are noticed. Churn is not remembered: when enabled it still costs
+// one patch per commit on every walk.
 func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWindow int, seen *changedPathsCache) (map[string]*fileAccum, error) {
 	cutoff := time.Now().AddDate(0, 0, -daysWindow)
 	stats := make(map[string]*fileAccum)
@@ -295,7 +296,9 @@ func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWin
 		changed, ok := known[c.Hash]
 		if !ok {
 			diffs++
+			failed := failedReads(repo)
 			changed, ok = commitChangedFiles(c)
+			ok = ok && failedReads(repo) == failed
 		}
 		if ok {
 			visited[c.Hash] = changed
@@ -347,8 +350,9 @@ func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWin
 // (relative to its first parent, or all files for root commits).
 // Uses tree diffing which is cheaper than c.Stats() (no line counting).
 //
-// ok is false when an object could not be read. The paths are then a best
-// effort for this walk and must not be remembered.
+// ok is false when the commit's tree or its parent could not be read. The paths
+// are then a best effort for this walk and must not be remembered. An unreadable
+// subdirectory shows only in failedReads.
 func commitChangedFiles(c *object.Commit) (paths []string, ok bool) {
 	commitTree, err := c.Tree()
 	if err != nil {

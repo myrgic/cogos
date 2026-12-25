@@ -170,22 +170,44 @@ func TestHistoryWalk_ForgetsUnreachableCommits(t *testing.T) {
 
 // A diff computed with an object missing is wrong, and may be right next time.
 func TestHistoryWalk_DoesNotRememberIncompleteDiffs(t *testing.T) {
-	root := historyRepo(t, 3)
-	head := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD"))
-	parent := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD~1"))
-	rootCommit := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD~2"))
-	deleteObject(t, root, gitCLI(t, root, "rev-parse", "HEAD~1^{tree}"))
+	for _, missing := range []string{"HEAD~1^{tree}", "HEAD~1:.cog", "HEAD~1:.cog/mem"} {
+		t.Run(missing, func(t *testing.T) {
+			root := historyRepo(t, 3)
+			head := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD"))
+			parent := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD~1"))
+			rootCommit := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD~2"))
+			deleteObject(t, root, gitCLI(t, root, "rev-parse", missing))
 
-	seen := &changedPathsCache{}
-	walkHistory(t, root, seen)
-	if _, ok := seen.paths[rootCommit]; !ok {
-		t.Error("root commit was not remembered")
+			seen := &changedPathsCache{}
+			walkHistory(t, root, seen)
+			if _, ok := seen.paths[rootCommit]; !ok {
+				t.Error("root commit was not remembered")
+			}
+			if _, ok := seen.paths[parent]; ok {
+				t.Error("remembered a commit whose own tree is unreadable")
+			}
+			if _, ok := seen.paths[head]; ok {
+				t.Error("remembered a commit whose parent tree is unreadable")
+			}
+		})
 	}
-	if _, ok := seen.paths[parent]; ok {
-		t.Error("remembered a commit whose own tree is unreadable")
+}
+
+// Shows why walkStorage exists. If this fails, go-git reports the error itself
+// and walkStorage can go.
+func TestCommitChangedFiles_MissesUnreadableSubdirectory(t *testing.T) {
+	root := historyRepo(t, 2)
+	deleteObject(t, root, gitCLI(t, root, "rev-parse", "HEAD:.cog"))
+	repo, err := git.PlainOpen(root)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := seen.paths[head]; ok {
-		t.Error("remembered a commit whose parent tree is unreadable")
+	c, err := repo.CommitObject(plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paths, ok := commitChangedFiles(c); !ok {
+		t.Fatalf("commitChangedFiles = %v, false; want the failure to go unreported", paths)
 	}
 }
 

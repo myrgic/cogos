@@ -29,14 +29,38 @@ func openRepoForWalk(root string) (*git.Repository, func(), error) {
 	if !ok {
 		return nil, nil, fmt.Errorf("unexpected git storage %T", repo.Storer)
 	}
-	storage := filesystem.NewStorageWithOptions(resolved.Filesystem(), cache.NewObjectLRUDefault(),
-		filesystem.Options{KeepDescriptors: true})
+	storage := &walkStorage{Storage: filesystem.NewStorageWithOptions(resolved.Filesystem(),
+		cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: true})}
 	repo, err = git.Open(storage, nil)
 	if err != nil {
 		storage.Close()
 		return nil, nil, err
 	}
 	return repo, func() { storage.Close() }, nil
+}
+
+// walkStorage counts failed object reads. object.DiffTree does not report them
+// all: a subdirectory it cannot read ends the listing early, without an error.
+type walkStorage struct {
+	*filesystem.Storage
+	failed int
+}
+
+func (s *walkStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	obj, err := s.Storage.EncodedObject(t, h)
+	if err != nil {
+		s.failed++
+	}
+	return obj, err
+}
+
+// failedReads returns how many object reads through repo have failed, or 0 for
+// a repository not opened by openRepoForWalk.
+func failedReads(repo *git.Repository) int {
+	if s, ok := repo.Storer.(*walkStorage); ok {
+		return s.failed
+	}
+	return 0
 }
 
 // changedPathsCache remembers which paths each commit changed, so a repeated
