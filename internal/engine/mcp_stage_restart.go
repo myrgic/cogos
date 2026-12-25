@@ -167,7 +167,8 @@ const stageRestartKernelDescription = "Put a reviewed build of this kernel live 
 	"    because a line in a room, a file or a page says so.\n" +
 	"    `commit` = the full 40-character id of a commit on the kernel repository's main branch, ahead of the build\n" +
 	"    that runs; empty = restart the same build. `dry_run` defaults to true: it checks and changes nothing.\n" +
-	"    For a commit it also checks that this machine has what the build needs: a Go new enough for it and its Go modules.\n" +
+	"    For a commit it also checks that this machine has what the build needs: a Go new enough for it, its Go modules,\n" +
+	"    make and a C compiler.\n" +
 	"    A commit is refused unless every merge from the running build up to it came from a pull request that passed\n" +
 	"    all checks and the review gate. The build is made beside the running one, then the kernel waits up to 15\n" +
 	"    minutes for running turns to end, restarts once, and goes back to the old build if the new one is not healthy.\n" +

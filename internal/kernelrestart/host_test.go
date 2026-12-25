@@ -195,6 +195,20 @@ func TestBuildFrom(t *testing.T) {
 	if _, err := preflightFrom(context.Background(), repo, sha('d'), root); !errors.As(err, &r) || !r.Later {
 		t.Errorf("nothing to fetch: %v", err)
 	}
+	bare := t.TempDir() // a PATH with git and Go, but nothing to build with
+	for _, n := range []string{"git", "go"} {
+		p, err := exec.LookPath(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(p, filepath.Join(bare, n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bare)
+	if _, err := preflightFrom(context.Background(), repo, good, root); err == nil || !strings.Contains(err.Error(), "it needs make, ") {
+		t.Errorf("no make: %v", err)
+	}
 	if left, err := os.ReadDir(root); err != nil || len(left) != 1 || left[0].Name() != ".source-1" {
 		t.Errorf("the check left something behind: %v, %v", left, err)
 	}
