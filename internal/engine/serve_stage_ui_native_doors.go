@@ -126,7 +126,7 @@ func newStageNativeDoors(c StageUIConfig, tally *stageUITally) *stageNativeDoors
 		}
 		d.actor = ""
 	}
-	d.challenge = newConnectorAuth(StageUIConnectorAuthEnforce, d.actor, true, links, c.oauth, c.oauthResource)
+	d.challenge = newConnectorAuth(StageUIConnectorAuthEnforce, d.actor, true, true, links, c.oauth, c.oauthResource)
 	if stageNativeDoorsTestHook != nil {
 		stageNativeDoorsTestHook(d)
 	}

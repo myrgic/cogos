@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -123,10 +124,29 @@ func TestIRCClientAcceptsReplayedJoinOnly(t *testing.T) {
 	if _, err := c.Sync(context.Background(), SyncRequest{Target: "#myrgic"}); err != nil {
 		t.Fatalf("replayed join: %v", err)
 	}
-	refused := func(*bufio.Reader, net.Conn) error { return nil }
+	// The fake goes on to answer CHATHISTORY, so only the JOIN check can
+	// refuse: a client that took any tagged JOIN would read history here.
+	var asked atomic.Bool
+	refused := func(r *bufio.Reader, w net.Conn) error {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return nil // the client hung up after the JOIN: refused there
+		}
+		if line == "CHATHISTORY LATEST #myrgic * 32\r\n" {
+			asked.Store(true)
+			return replyIRC(w, ":irc BATCH +h chathistory #myrgic", ":irc BATCH -h")
+		}
+		return nil
+	}
 	c = fakeIRCJoin(t, "Rook", "@account=Other :Rook!~u@h JOIN #myrgic", refused)
-	if _, err := c.Sync(context.Background(), SyncRequest{Target: "#myrgic"}); err == nil {
+	// The client waits for its own JOIN, which never comes: bound the wait.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := c.Sync(ctx, SyncRequest{Target: "#myrgic"}); err == nil {
 		t.Fatal("a join tagged with another account was accepted")
+	}
+	if asked.Load() {
+		t.Fatal("the client read history after a join tagged with another account")
 	}
 }
 

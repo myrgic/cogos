@@ -11,7 +11,8 @@
 //
 // They sit on the main listener only and need an admin grant
 // (classifyRequestScope), the credential-issuing authority: stage:keys is not
-// enough. The key is in the answer once and is never logged or stored.
+// enough. With the grant gate disabled they refuse every call. The key is in
+// the answer once and is never logged or stored.
 package engine
 
 import (
@@ -38,7 +39,15 @@ func (s *Server) registerStageIRCKeyRoutes(mux *http.ServeMux) {
 
 // stageIRCKeyWriter is the store, or nil after answering: it is open only when
 // the kernel owns the key store. While Python does, the mint route is the way.
+// With the write-route grant gate disabled no grant is checked, so the admin
+// grant these routes rest on is not there: they refuse outright, as the Stage
+// import routes do (loopback is not authentication).
 func (s *Server) stageIRCKeyWriter(w http.ResponseWriter) *ShareLinkStore {
+	if s.GrantAuthDisabled() {
+		writeJSONError(w, http.StatusForbidden, "grant_gate_disabled",
+			"the IRC key routes need the grant gate: this kernel runs with write_route_grant_auth_disabled, and loopback is not authentication; nothing was written")
+		return nil
+	}
 	st := s.shareLinkStoreOr503(w)
 	if st == nil {
 		return nil

@@ -3,6 +3,8 @@ package ircrelay
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -124,5 +126,72 @@ func TestNoWireSendWhenClaimFails(t *testing.T) {
 	s.claimErr = errors.New("journal unavailable")
 	if _, err := r.Send(context.Background(), actor, r.Channel, req, "hello"); !errors.Is(err, s.claimErr) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// IRC names are case-insensitive, so one request ID to #lab, #LAB and #Lab
+// (or to a nick in any case) is one attempt: it is sent once, and the
+// replays answer the first attempt's receipt.
+func TestOneSendAcrossTargetCase(t *testing.T) {
+	for _, targets := range [][]string{{"#lab", "#LAB", "#Lab"}, {"Rook", "rook", "ROOK"}} {
+		dir := filepath.Join(t.TempDir(), "journal")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		j := LocalJournal{Dir: dir}
+		var sends atomic.Int32
+		var sentTo []string
+		for _, target := range targets {
+			r := Relay{Channel: target, Journal: j,
+				MaySend: func(_ context.Context, a Identity, _ string) bool { return a == actor },
+				Transport: wire(func(_ context.Context, e Entry) (string, error) {
+					sends.Add(1)
+					sentTo = append(sentTo, e.Channel)
+					return "irc-42", nil
+				})}
+			got, err := r.Send(context.Background(), actor, target, req, "hello")
+			if err != nil || got.State != Observed || got.IRCMessageID != "irc-42" {
+				t.Fatalf("%s: %+v %v", target, got, err)
+			}
+		}
+		if n := sends.Load(); n != 1 {
+			t.Fatalf("%v: %d sends (to %v), want 1", targets, n, sentTo)
+		}
+	}
+}
+
+// An attempt journaled before targets were folded (under the target as given)
+// is still found by a retry to that same target: its receipt comes back and
+// nothing is sent again.
+func TestRetryFindsAttemptJournaledBeforeFolding(t *testing.T) {
+	for _, target := range []string{"#LAB", "Rook"} {
+		dir := filepath.Join(t.TempDir(), "journal")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		j := LocalJournal{Dir: dir}
+		claim := Entry{Channel: target, Principal: actor.Principal, Seat: actor.Seat, RequestID: req, Text: "hello", State: Pending}
+		receipt := claim
+		receipt.State, receipt.IRCMessageID = Observed, "irc-old"
+		if err := j.create(j.legacyPath(claim, "claim"), claim); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.create(j.legacyPath(claim, "receipt"), receipt); err != nil {
+			t.Fatal(err)
+		}
+		var sends atomic.Int32
+		r := Relay{Channel: target, Journal: j,
+			MaySend: func(_ context.Context, a Identity, _ string) bool { return a == actor },
+			Transport: wire(func(_ context.Context, e Entry) (string, error) {
+				sends.Add(1)
+				return "irc-new", nil
+			})}
+		got, err := r.Send(context.Background(), actor, target, req, "hello")
+		if err != nil || got.State != Observed || got.IRCMessageID != "irc-old" {
+			t.Fatalf("%s: %+v %v, want the old receipt", target, got, err)
+		}
+		if n := sends.Load(); n != 0 {
+			t.Fatalf("%s: %d sends, want 0", target, n)
+		}
 	}
 }
