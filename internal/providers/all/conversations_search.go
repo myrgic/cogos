@@ -6,6 +6,7 @@
 package all
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -20,14 +21,14 @@ type conversationsSearcher struct {
 }
 
 // SearchTranscripts implements engine.ConversationSearcher.
-func (s *conversationsSearcher) SearchTranscripts(query string, limit int) ([]engine.TranscriptHit, error) {
-	hits, err := s.p.SearchTurns(query, limit)
+func (s *conversationsSearcher) SearchTranscripts(ctx context.Context, query string, limit int) (engine.TranscriptSearch, error) {
+	found, err := s.p.SearchTurns(ctx, query, limit)
 	if err != nil {
-		return nil, err
+		return engine.TranscriptSearch{}, err
 	}
-	out := make([]engine.TranscriptHit, 0, len(hits))
-	for _, h := range hits {
-		out = append(out, engine.TranscriptHit{
+	out := engine.TranscriptSearch{Partial: found.Partial, Since: found.Since, Unread: found.Unread}
+	for _, h := range found.Hits {
+		out.Hits = append(out.Hits, engine.TranscriptHit{
 			URI:          transcriptURI(h.Source, bareSessionID(h.Source, h.SessionID), h.UUID),
 			SessionID:    h.SessionID,
 			TurnIndex:    h.TurnIndex,

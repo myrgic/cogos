@@ -125,7 +125,7 @@ func (m *MCPServer) registerStageTools() {
 		Description: "Search this node's memory: CogDocs, and conversation turns. Ask in plain words, or put \"a phrase\" in quotes, or join terms with OR. " +
 			"Best match first; `match` is all when a document has every meaningful word and partial when it has only some. " +
 			"Open a result with read_cogdoc when `readable` is true. Returns JSON:\n" +
-			"    {query, count, results: [{path, score, title, uri, kind, match, readable, excerpt?}, ...]} capped at `limit` (default 5, at most 50).",
+			"    {query, count, results: [{path, score, title, uri, kind, match, readable, excerpt?}, ...], note?} capped at `limit` (default 5, at most 50). `note` says when conversation turns were not all searched.",
 		Annotations: &mcp.ToolAnnotations{Title: "Search node memory", ReadOnlyHint: true, DestructiveHint: stageBool(false)},
 		// FastMCP's schema for memory_search(query: str, limit: int = 5).
 		InputSchema: &jsonschema.Schema{
@@ -319,7 +319,7 @@ const stageMemorySearchWindow = 20
 const stageExcerptRunes = 400
 
 func (m *MCPServer) toolStageMemorySearch(ctx context.Context, _ *mcp.CallToolRequest, in stageMemorySearchIn) (*mcp.CallToolResult, any, error) {
-	return stageTextResult(stageMemorySearchText(m.cfg.WorkspaceRoot, in, stageCallerIsOwner(ctx)))
+	return stageTextResult(stageMemorySearchText(ctx, m.cfg.WorkspaceRoot, in, stageCallerIsOwner(ctx)))
 }
 
 // stageMemorySearchText is the tool's result text: the fused
@@ -331,7 +331,7 @@ func (m *MCPServer) toolStageMemorySearch(ctx context.Context, _ *mcp.CallToolRe
 // An excerpt is document text, so a hit has one only when this caller could
 // open the document with read_cogdoc (stageLocateCogdoc is asked, the rule is
 // not repeated here). Transcripts are the owner's.
-func stageMemorySearchText(workspaceRoot string, in stageMemorySearchIn, owner bool) string {
+func stageMemorySearchText(ctx context.Context, workspaceRoot string, in stageMemorySearchIn, owner bool) string {
 	if strings.TrimFunc(in.Query, pyIsSpace) == "" {
 		return "error: query required"
 	}
@@ -352,7 +352,7 @@ func stageMemorySearchText(workspaceRoot string, in stageMemorySearchIn, owner b
 		return pyJSON(pyObj{{"query", in.Query}, {"count", 0}, {"results", []any{}},
 			{"error", fmt.Sprintf("memory search failed: %v", err)}})
 	}
-	fused := fuseMemorySearch(in.Query, out, window, true)
+	fused := fuseMemorySearch(ctx, in.Query, out, window, true)
 	hits, _ := fused["results"].([]map[string]any)
 
 	results := make([]pyObj, 0, limit)
@@ -380,7 +380,36 @@ func stageMemorySearchText(workspaceRoot string, in stageMemorySearchIn, owner b
 		}
 		results = append(results, r)
 	}
-	return pyJSON(pyObj{{"query", in.Query}, {"count", len(results)}, {"results", results}})
+	res := pyObj{{"query", in.Query}, {"count", len(results)}, {"results", results}}
+	if note := stageTranscriptNote(fused); note != "" {
+		res = append(res, pyObj{{"note", note}}...)
+	}
+	return pyJSON(res)
+}
+
+// stageTranscriptNote says when conversation turns were not all searched, so
+// that a turn missing from the results is not taken for one that was never
+// said. "" when they were.
+func stageTranscriptNote(fused map[string]any) string {
+	sources, _ := fused["sources"].(map[string]any)
+	unread, _ := sources["transcripts_unread"].(int)
+	cut, _ := sources["transcripts_cut"].(bool)
+	var said []string
+	switch since := stageHitString(sources, "transcripts_since"); {
+	case stageHitString(sources, "transcripts") == "unavailable":
+		said = append(said, "Conversation turns could not be searched.")
+	case since != "":
+		said = append(said, "Ran out of time: conversation turns from about "+since+" and before were not all searched.")
+	case cut:
+		said = append(said, "Ran out of time: not every conversation was searched.")
+	}
+	if unread > 0 {
+		said = append(said, fmt.Sprintf("Conversations whose recorded turns could not be read: %d.", unread))
+	}
+	if len(said) == 0 {
+		return ""
+	}
+	return strings.Join(append(said, "CogDocs were searched."), " ")
 }
 
 // stageTranscriptHit is one conversation turn as a memory_search result. It is

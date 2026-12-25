@@ -3,6 +3,7 @@
 package all
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -26,7 +27,7 @@ func TestTranscriptURI_Forms(t *testing.T) {
 // the engine can report transcripts: unavailable.
 func TestConversationsSearcher_PropagatesUninitialised(t *testing.T) {
 	s := &conversationsSearcher{p: conversations.NewProvider()}
-	_, err := s.SearchTranscripts("anything", 10)
+	_, err := s.SearchTranscripts(context.Background(), "anything", 10)
 	if err == nil {
 		t.Fatal("want error from uninitialised provider, got nil")
 	}
