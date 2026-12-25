@@ -88,7 +88,7 @@ func TestKeyDoor_NodeReadsAreOwnerOnly(t *testing.T) {
 func TestKeyDoor_ToolsListOffersOnlyCallableTools(t *testing.T) {
 	f := newKeyScopeFixture(t)
 	want := stageKeyListedNames()
-	for _, name := range []string{"delegate_task", "stop_work", "create_room", "revoke_keys", "review_sign_ins", "irc_sync", "irc_send", "memory_search", "research_search", "read_cogdoc"} {
+	for _, name := range []string{"delegate_task", "stop_work", "create_room", "revoke_keys", "restart_kernel", "kernel_restart_status", "review_sign_ins", "irc_sync", "irc_send", "memory_search", "research_search", "read_cogdoc"} {
 		if slices.Contains(want, name) {
 			t.Fatalf("%s would be offered to a share key", name)
 		}

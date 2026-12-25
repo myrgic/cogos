@@ -1982,6 +1982,116 @@
       "raw": "stateDir"
     },
     {
+      "file": "internal/kernelrestart/host.go",
+      "primitive": "os.MkdirTemp",
+      "func": "buildFrom",
+      "pattern": "dirname({dir})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Dir(dir)"
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "primitive": "io.Copy",
+      "func": "copyExecutable",
+      "pattern": "{dir}/cogos",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "out"
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "primitive": "os.OpenFile",
+      "func": "copyExecutable",
+      "pattern": "{dir}/cogos",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "to"
+    },
+    {
+      "file": "internal/kernelrestart/record.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*Store).lock",
+      "pattern": "{root}/.restarts/runs",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(s.dir, \"runs\")"
+    },
+    {
+      "file": "internal/kernelrestart/record.go",
+      "primitive": "os.CreateTemp",
+      "func": "(*Store).write",
+      "pattern": "{root}/.restarts/runs",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/kernelrestart/record.go",
+      "primitive": "os.Rename",
+      "func": "(*Store).write",
+      "pattern": "\u003ccall:s.path\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:kernelrestart",
+      "raw": "s.path(r.ID)"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.MkdirTemp",
+      "func": "(*run).build",
+      "pattern": "{r.rec.Target.Root}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "r.rec.Target.Root"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.Rename",
+      "func": "(*run).build",
+      "pattern": "\u003ccall:r.dir\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dest"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.Rename",
+      "func": "(*run).build",
+      "pattern": "\u003ccall:r.dir\u003e.replaced-{r.rec.ID}",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dest + \".replaced-\" + r.rec.ID"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.Rename",
+      "func": "(*run).point",
+      "pattern": "{r.rec.Target.Root}/current",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(root, \"current\")"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.Symlink",
+      "func": "(*run).point",
+      "pattern": "{r.rec.Target.Root}/.current-{r.rec.ID}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "tmp"
+    },
+    {
       "file": "internal/linkfeed/linkfeed.go",
       "primitive": "os.WriteFile",
       "func": "enrichLink",
@@ -3083,22 +3193,22 @@
     }
   ],
   "summary": {
-    "total": 308,
+    "total": 319,
     "cog": 130,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 115,
-    "dynamic": 49,
+    "unanchored": 123,
+    "dynamic": 52,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 15,
-      "io.Copy": 7,
+      "io.Copy": 8,
       "os.Create": 6,
-      "os.CreateTemp": 14,
-      "os.MkdirAll": 95,
-      "os.MkdirTemp": 4,
-      "os.OpenFile": 39,
-      "os.Rename": 46,
-      "os.Symlink": 1,
+      "os.CreateTemp": 15,
+      "os.MkdirAll": 96,
+      "os.MkdirTemp": 6,
+      "os.OpenFile": 40,
+      "os.Rename": 50,
+      "os.Symlink": 2,
       "os.WriteFile": 72,
       "sql.Open(sqlite3)": 9
     }
@@ -3711,6 +3821,22 @@
       "raw": "exec.CommandContext(ctx, \"git\", args...)",
       "dir": "{repoRoot}",
       "dir_known": true
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "func": "func literal",
+      "subsystem": "internal:kernelrestart",
+      "raw": "exec.CommandContext(ctx, name, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "func": "userCommand",
+      "subsystem": "internal:kernelrestart",
+      "raw": "exec.CommandContext(ctx, name, args...)",
+      "dir": "",
+      "dir_known": false
     },
     {
       "file": "internal/linkfeed/linkfeed.go",

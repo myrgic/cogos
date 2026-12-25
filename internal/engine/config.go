@@ -389,6 +389,11 @@ type Config struct {
 	// id (mcp_stage_approval_card.go). Default empty: none. It never lets a
 	// seat answer one.
 	ApprovalProjectionClients []string
+
+	// KernelRestartClients (kernel_restart.clients) is the owner's agent seats
+	// that may put a reviewed build live and restart this kernel, by exact
+	// OAuth client id (mcp_stage_restart.go). Empty, the default: none.
+	KernelRestartClients []string
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.
@@ -492,6 +497,9 @@ type kernelConfigSection struct {
 
 	// Approval is the optional `approval:` block (serve_approval_native.go).
 	Approval *approvalConfigSection `yaml:"approval"`
+
+	// KernelRestart is the optional `kernel_restart:` block (mcp_stage_restart.go).
+	KernelRestart *kernelRestartConfigSection `yaml:"kernel_restart"`
 }
 
 // routingConfig holds the optional `routing:` section of kernel.yaml.
@@ -694,6 +702,7 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	applyUISection(cfg, s.UI)
 	applyOAuthSection(cfg, s.OAuth)
 	applyApprovalSection(cfg, s.Approval)
+	applyKernelRestartSection(cfg, s.KernelRestart)
 	if s.MaxToolOutputBytes != 0 {
 		cfg.MaxToolOutputBytes = s.MaxToolOutputBytes
 	}

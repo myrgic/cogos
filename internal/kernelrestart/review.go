@@ -1,0 +1,381 @@
+package kernelrestart
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	repoSlug = "myrgic/cogos"
+	// RepoURL is the only place a build's source comes from.
+	RepoURL = "https://github.com/" + repoSlug + ".git"
+
+	reviewBotLogin = "github-actions[bot]"
+	actionsAppID   = 15368 // GitHub Actions, the app that runs the checks
+
+	// maxMerges bounds one deploy. Unauthenticated reads are capped at 60 an
+	// hour, a dry run and a real run both check, and each merge costs three.
+	maxMerges = 8
+
+	// maxFiles is where GitHub starts to cut a commit's list of files.
+	maxFiles = 300
+)
+
+// gatePaths is what decides a review: the review gate and CI. On a pull request
+// GitHub runs the pull request's own copy of a workflow, so one that edits
+// these could write its own approval and checks. The gate never approves such a
+// pull request (GATE_PATHS in .github/workflows/pr-review.yml, keep the two the
+// same), which makes an approval on one a sign of just that.
+var gatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$)`)
+
+// blockedCommits must never be a deploy's target. They stay in main's history,
+// so this is about building them, not about descending from them.
+var blockedCommits = map[string]bool{
+	"f0889986d6893c1f93c9b2820a95b2448f0e1cd7": true,
+	"2fe3f1eb0fd5068337e1e456a810346c2566bfef": true,
+	"3d49c5c9f724484f3b51abfc79151a687ac5b5f0": true,
+}
+
+// Blocked reports whether commit is on the never-deploy list.
+func Blocked(commit string) bool { return blockedCommits[commit] }
+
+var (
+	mainChecks = []string{"lint", "build", "test", "e2e"}
+	prChecks   = []string{"lint", "build", "test", "e2e", gateCheck}
+)
+
+const gateCheck = "cog-review"
+
+// Refusal is why a commit may not go live. Its text is for the caller.
+type Refusal struct {
+	Msg string
+	// Later says that the same request may pass once checks have finished or
+	// GitHub answers again.
+	Later bool
+}
+
+func (r *Refusal) Error() string { return r.Msg }
+
+func refuse(format string, a ...any) error { return &Refusal{Msg: fmt.Sprintf(format, a...)} }
+
+// GitHub reads the public record of the kernel's repository. It holds no
+// credential, so it can only read.
+type GitHub struct {
+	BaseURL string // default https://api.github.com
+	Client  *http.Client
+}
+
+type ghCommit struct {
+	SHA    string `json:"sha"`
+	Commit struct {
+		Verification struct {
+			Verified bool `json:"verified"`
+		} `json:"verification"`
+	} `json:"commit"`
+	Committer struct {
+		Login string `json:"login"`
+	} `json:"committer"`
+	Parents []struct {
+		SHA string `json:"sha"`
+	} `json:"parents"`
+}
+
+type ghFiles struct {
+	SHA   string `json:"sha"`
+	Files []struct {
+		Filename         string `json:"filename"`
+		PreviousFilename string `json:"previous_filename"`
+	} `json:"files"`
+}
+
+type ghCompare struct {
+	Status       string     `json:"status"`
+	BaseCommit   ghCommit   `json:"base_commit"`
+	TotalCommits int        `json:"total_commits"`
+	Commits      []ghCommit `json:"commits"`
+}
+
+type ghPull struct {
+	Number         int        `json:"number"`
+	MergedAt       *time.Time `json:"merged_at"`
+	MergeCommitSHA string     `json:"merge_commit_sha"`
+	Head           struct {
+		SHA string `json:"sha"`
+	} `json:"head"`
+	Base struct {
+		Ref  string `json:"ref"`
+		Repo struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
+	} `json:"base"`
+}
+
+type ghChecks struct {
+	TotalCount int `json:"total_count"`
+	CheckRuns  []struct {
+		ID         int64  `json:"id"`
+		Name       string `json:"name"`
+		HeadSHA    string `json:"head_sha"`
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		App        struct {
+			ID int64 `json:"id"`
+		} `json:"app"`
+	} `json:"check_runs"`
+}
+
+type ghReview struct {
+	User struct {
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	} `json:"user"`
+	State    string `json:"state"`
+	CommitID string `json:"commit_id"`
+}
+
+// Verify decides whether target may replace the build of live (a commit id,
+// possibly short). It needs all of:
+//
+//   - target is on main, ahead of live, and not blocked
+//   - main's tests passed on target itself
+//   - every merge from live to target was made by GitHub from a pull request
+//     into main whose last commit passed every required check, and whose
+//     newest verdict from the review gate, on that same commit, is an approval
+//   - no such merge changed the review gate or CI
+//
+// Anything it cannot read is a refusal.
+//
+// It is as good as the record. GitHub gives every workflow in the repository
+// the same identity, so whoever may push a workflow file to any branch can
+// write the gate's approval and checks onto a commit. Only the repository's
+// settings can close that; branch protection rests on the same record.
+func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, error) {
+	if !ValidCommit(target) {
+		return nil, refuse("the commit must be the full 40-character id")
+	}
+	if Blocked(target) {
+		return nil, refuse("commit %s is on the never-deploy list", target[:7])
+	}
+	var onMain ghCompare
+	if err := g.get(ctx, "/compare/"+target+"...refs/heads/main?per_page=1", &onMain); err != nil {
+		return nil, err
+	}
+	if onMain.BaseCommit.SHA != target || (onMain.Status != "ahead" && onMain.Status != "identical") {
+		return nil, refuse("commit %s is not on main", target[:7])
+	}
+	// Without a page asked for, GitHub lists up to 250 commits here, not 30.
+	var cmp ghCompare
+	if err := g.get(ctx, "/compare/"+live+"..."+target, &cmp); err != nil {
+		return nil, err
+	}
+	base := cmp.BaseCommit.SHA
+	if !ValidCommit(base) || !strings.HasPrefix(base, live) {
+		return nil, refuse("GitHub does not know the live build's commit %s", live)
+	}
+	if cmp.Status != "ahead" {
+		return nil, refuse("commit %s is not ahead of the live build %s; this only goes forward", target[:7], live)
+	}
+	if cmp.TotalCommits > len(cmp.Commits) {
+		return nil, refuse("too many commits since the live build to check in one go; pick an earlier commit first")
+	}
+	bySHA := make(map[string]ghCommit, len(cmp.Commits))
+	for _, c := range cmp.Commits {
+		bySHA[c.SHA] = c
+	}
+	var line []ghCommit // target and its first parents down to live, newest first
+	for sha := target; sha != base; {
+		c, ok := bySHA[sha]
+		if !ok || len(c.Parents) == 0 {
+			return nil, refuse("the live build %s is not on the line of merges that leads to this commit", live)
+		}
+		delete(bySHA, sha) // each commit once, so a malformed answer cannot loop
+		if line = append(line, c); len(line) > maxMerges {
+			return nil, refuse("more than %d merges since the live build; pick an earlier commit first", maxMerges)
+		}
+		sha = c.Parents[0].SHA
+	}
+	if err := g.checksPassed(ctx, target, mainChecks, "main at "+target[:7]); err != nil {
+		return nil, err
+	}
+	var recent []ghPull
+	if err := g.get(ctx, "/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100", &recent); err != nil {
+		return nil, err
+	}
+	merges := make([]Merge, 0, len(line))
+	for i := len(line) - 1; i >= 0; i-- {
+		pr, err := g.reviewedMerge(ctx, line[i], recent)
+		if err != nil {
+			return nil, err
+		}
+		merges = append(merges, Merge{PR: pr, Commit: line[i].SHA})
+	}
+	return merges, nil
+}
+
+// reviewedMerge returns the pull request c merged, once it is proven reviewed.
+func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull) (int, error) {
+	short := c.SHA[:7]
+	// GitHub signs the merges it makes itself. A merge made elsewhere and
+	// pushed could hold changes that no pull request showed.
+	if !c.Commit.Verification.Verified || c.Committer.Login != "web-flow" {
+		return 0, refuse("commit %s on main was not merged by GitHub from a pull request", short)
+	}
+	pr := mergedPull(recent, c.SHA)
+	if pr == nil {
+		var of []ghPull
+		if err := g.get(ctx, "/commits/"+c.SHA+"/pulls", &of); err != nil {
+			return 0, err
+		}
+		if pr = mergedPull(of, c.SHA); pr == nil {
+			return 0, refuse("commit %s on main has no merged pull request", short)
+		}
+	}
+	head := pr.Head.SHA
+	if !ValidCommit(head) || len(c.Parents) > 2 || (len(c.Parents) == 2 && c.Parents[1].SHA != head) {
+		return 0, refuse("PR %d was not merged at its last commit", pr.Number)
+	}
+	if err := g.checksPassed(ctx, head, prChecks, fmt.Sprintf("PR %d", pr.Number)); err != nil {
+		return 0, err
+	}
+	verdict := ""
+	for page := 1; ; page++ {
+		var rs []ghReview
+		if err := g.get(ctx, fmt.Sprintf("/pulls/%d/reviews?per_page=100&page=%d", pr.Number, page), &rs); err != nil {
+			return 0, err
+		}
+		for _, r := range rs { // oldest first
+			if r.User.Login == reviewBotLogin && r.User.Type == "Bot" && r.CommitID == head && r.State != "COMMENTED" {
+				verdict = r.State
+			}
+		}
+		if len(rs) < 100 {
+			break
+		}
+		if page == 5 {
+			return 0, refuse("PR %d has too many reviews to read", pr.Number)
+		}
+	}
+	if verdict != "APPROVED" {
+		return 0, refuse("PR %d has no approval from the review gate on its last commit", pr.Number)
+	}
+	return pr.Number, g.leavesTheGateAlone(ctx, c.SHA, pr.Number)
+}
+
+// leavesTheGateAlone looks at what merge changed on main, not at what the pull
+// request says it changed.
+func (g *GitHub) leavesTheGateAlone(ctx context.Context, merge string, pr int) error {
+	var got ghFiles
+	if err := g.get(ctx, "/commits/"+merge, &got); err != nil {
+		return err
+	}
+	if got.SHA != merge || got.Files == nil || len(got.Files) >= maxFiles {
+		return refuse("PR %d changes too many files to check", pr)
+	}
+	for _, f := range got.Files {
+		if gatePaths.MatchString(f.Filename) || gatePaths.MatchString(f.PreviousFilename) {
+			return refuse("PR %d changes the review gate or CI itself, so its review does not count here; it has to go live by hand", pr)
+		}
+	}
+	return nil
+}
+
+func mergedPull(ps []ghPull, sha string) *ghPull {
+	for i, p := range ps {
+		if p.MergeCommitSHA == sha && p.MergedAt != nil && p.Base.Ref == "main" && p.Base.Repo.FullName == repoSlug {
+			return &ps[i]
+		}
+	}
+	return nil
+}
+
+// checksPassed wants each named check on sha to have passed. CI runs twice on a
+// commit, for the push and for the pull request, and both count. The review
+// gate runs again whenever the pull request is touched, also while it is a
+// draft, so of its runs only the newest counts.
+func (g *GitHub) checksPassed(ctx context.Context, sha string, names []string, what string) error {
+	var got ghChecks
+	if err := g.get(ctx, "/commits/"+sha+"/check-runs?filter=latest&per_page=100", &got); err != nil {
+		return err
+	}
+	if got.TotalCount > len(got.CheckRuns) {
+		return refuse("%s has too many check results to read", what)
+	}
+	for _, name := range names {
+		var newest int64
+		finished, passed := true, true
+		for _, r := range got.CheckRuns { // the newest of each suite
+			if r.Name != name || r.App.ID != actionsAppID || r.HeadSHA != sha {
+				continue
+			}
+			if name == gateCheck {
+				if r.ID < newest {
+					continue
+				}
+				finished, passed = true, true
+			}
+			newest = max(newest, r.ID)
+			finished = finished && r.Status == "completed"
+			passed = passed && (r.Status != "completed" || r.Conclusion == "success")
+		}
+		switch {
+		case newest == 0:
+			return refuse("%s never ran the %s check", what, name)
+		case !passed:
+			return refuse("%s did not pass the %s check", what, name)
+		case !finished:
+			return &Refusal{Msg: fmt.Sprintf("the %s check on %s has not finished", name, what), Later: true}
+		}
+	}
+	return nil
+}
+
+func (g *GitHub) get(ctx context.Context, path string, out any) error {
+	base := g.BaseURL
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/repos/"+repoSlug+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "cogos-kernel")
+	client := http.Client{Timeout: 30 * time.Second}
+	if g.Client != nil {
+		client = *g.Client
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return &Refusal{Msg: "GitHub could not be reached, so the review could not be checked", Later: true}
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusTooManyRequests:
+		return &Refusal{Msg: "GitHub's hourly limit is used up, so the review could not be checked", Later: true}
+	case resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusUnprocessableEntity:
+		return refuse("GitHub does not know this commit")
+	default:
+		return &Refusal{Msg: fmt.Sprintf("GitHub answered %d, so the review could not be checked", resp.StatusCode), Later: true}
+	}
+	const maxBody = 32 << 20
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err == nil && len(b) > maxBody {
+		err = errors.New("answer too large")
+	}
+	if err == nil {
+		err = json.Unmarshal(b, out)
+	}
+	if err != nil {
+		return &Refusal{Msg: "GitHub's answer could not be read, so the review could not be checked", Later: true}
+	}
+	return nil
+}

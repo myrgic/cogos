@@ -191,7 +191,11 @@ var stageToolPolicies = map[string]stageToolPolicy{
 	"append_log":       {stageToolOwnerOnly, stageKeyClosed, "writes a log on the node's ledger, not in a room"},
 	"read_log":         {stageToolOwnerOnly, stageKeyClosed, "reads a log on the node's ledger, not a room"},
 	"revoke_keys":      {stageToolOwnerOnly, stageKeyClosed, "revokes share keys"},
-	stageAppTool:       {stageToolRead, stageKeyOpen, "shows the configured page (stage-app set only, never the key door's)"},
+	"restart_kernel":   {stageToolOwnerOnly, stageKeyClosed, "puts a reviewed kernel build live, for a listed seat"},
+
+	"kernel_restart_status": {stageToolOwnerOnly, stageKeyClosed, "reads what came of a kernel restart, for a listed seat"},
+
+	stageAppTool: {stageToolRead, stageKeyOpen, "shows the configured page (stage-app set only, never the key door's)"},
 }
 
 // stageKeyToolRefusal is the refusal a share-key caller gets for tool, or ""
