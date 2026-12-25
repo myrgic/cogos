@@ -106,7 +106,11 @@ func logHiddenOnce(key string, log func()) {
 }
 
 // recordDrop notes that load dropped the entry name of file.
+// reason is cut to maxHiddenErrorBytes (boundedHiddenText) before it is
+// stored, logged or used as the log-once key, so a long value a reason
+// quotes (a type, a host) costs one short line however often it is met.
 func recordDrop(pcfg *ProvidersConfig, file, name, reason string) {
+	reason = boundedHiddenText(reason)
 	pcfg.dropped = append(pcfg.dropped, droppedEntry{file: file, name: name, reason: reason})
 	logHiddenOnce("drop\x00"+file+"\x00"+name+"\x00"+reason, func() {
 		slog.Error("router: dropped a provider entry at load; the rest of the config loads",
@@ -401,36 +405,50 @@ const maxHiddenErrorBytes = 1 << 10
 const hiddenErrorTruncated = " … (truncated)"
 
 // boundedHiddenError is err with its text cut to at most
-// maxHiddenErrorBytes (at a rune boundary, hiddenErrorTruncated included),
-// so a decode error that repeats a key, or lists one error per entry, stays
-// one short report however the file is written. Its text is built once,
-// here.
+// maxHiddenErrorBytes (boundedHiddenText), so a decode error that repeats a
+// key, or lists one error per entry, stays one short report however the
+// file is written. Its text is built once, here.
 func boundedHiddenError(err error) error {
 	msg := err.Error()
 	if len(msg) <= maxHiddenErrorBytes {
 		return err
 	}
+	return errors.New(boundedHiddenText(msg))
+}
+
+// boundedHiddenText is msg cut to at most maxHiddenErrorBytes, at a rune
+// boundary and ending with hiddenErrorTruncated when cut: the most of an
+// error or a drop reason this file stores, logs or uses as a log-once key.
+func boundedHiddenText(msg string) string {
+	if len(msg) <= maxHiddenErrorBytes {
+		return msg
+	}
 	cut := maxHiddenErrorBytes - len(hiddenErrorTruncated)
 	for cut > 0 && !utf8.RuneStart(msg[cut]) {
 		cut--
 	}
-	return errors.New(msg[:cut] + hiddenErrorTruncated)
+	return msg[:cut] + hiddenErrorTruncated
 }
 
-// maxHiddenMappingKeys, maxHiddenKeyBytes and maxHiddenFileNodes bound the
-// shape of a providers.hidden.yaml the strict decode reads
-// (hiddenFileShapeError): no mapping has more than maxHiddenMappingKeys
-// keys, no scalar key (an alias key counted as the scalar it names) is
-// longer than maxHiddenKeyBytes, and the node tree, with each alias counted
-// as the size of what it names, has at most maxHiddenFileNodes nodes. A
-// hidden file is a handful of entries with short names and one surface map,
-// far inside all three. The key cap keeps the strict decode's error text
-// linear: yaml.v3 writes an unknown key in full into one error each time an
-// alias of its mapping is decoded.
+// maxHiddenMappingKeys, maxHiddenKeyBytes, maxHiddenFileNodes and
+// maxHiddenFileTextBytes bound the shape of a providers.hidden.yaml the
+// strict decode reads (hiddenFileShapeError): no mapping has more than
+// maxHiddenMappingKeys keys, no scalar key (an alias key counted as the
+// scalar it names) is longer than maxHiddenKeyBytes, the node tree, with
+// each alias counted as the size of what it names, has at most
+// maxHiddenFileNodes nodes, and its text (every key, value and explicit
+// tag, each alias counted as the text of what it names) is at most
+// maxHiddenFileTextBytes. A hidden file is a handful of entries with short
+// names and one surface map, far inside all four. The key cap and the text
+// budget keep the strict decode's error text, and the drop reasons, linear:
+// yaml.v3 writes an unknown key or a node's tag in full into one error each
+// time an alias of it is decoded, and a drop reason quotes an entry's type
+// or host once for each name an alias gives the entry.
 const (
-	maxHiddenMappingKeys = 512
-	maxHiddenKeyBytes    = 1 << 10
-	maxHiddenFileNodes   = 10000
+	maxHiddenMappingKeys   = 512
+	maxHiddenKeyBytes      = 1 << 10
+	maxHiddenFileNodes     = 10000
+	maxHiddenFileTextBytes = maxHiddenFileBytes
 )
 
 // hiddenFileShapeError reads data as YAML node trees (linear, no duplicate
@@ -438,43 +456,55 @@ const (
 // a document that does not parse, a mapping with more than
 // maxHiddenMappingKeys keys, a scalar key longer than maxHiddenKeyBytes, a
 // mapping with a key written twice (the same kind and text, as yaml.v3
-// compares them), an alias that contains itself, or more than
-// maxHiddenFileNodes nodes with aliases expanded. Each of these is a file
+// compares them), an alias that contains itself, more than
+// maxHiddenFileNodes nodes with aliases expanded, or more than
+// maxHiddenFileTextBytes of keys, values and explicit tags with aliases
+// expanded (an implicit tag is yaml.v3's short name of a core type, a few
+// bytes a node, and the node cap bounds those). A file of at most
+// maxHiddenFileBytes with no alias and no %TAG directive is inside the text
+// budget: no node's text is longer than the source it is read from, but
+// for a few double-quoted escapes. Each of these is a file
 // that does not load. The strict decode refuses a duplicate key too (with
 // one error for every pair of copies) everywhere but inside a routable
 // value, which it decodes into a yaml.Node without that check; there this
 // check is stricter, and refuses the whole file rather than one entry.
 func hiddenFileShapeError(data []byte) error {
 	type state struct {
-		size int
-		busy bool
+		size, text int
+		busy       bool
 	}
 	sizes := map[*yaml.Node]*state{}
 	var shapeErr error
-	// size returns the nodes n stands for, aliases expanded, capped just
-	// past maxHiddenFileNodes. Each node is examined once (memoized).
-	var size func(n *yaml.Node) int
-	size = func(n *yaml.Node) int {
+	// size returns the nodes n stands for and the bytes of their text
+	// (keys, values and explicit tags), aliases expanded, each capped just
+	// past its limit (maxHiddenFileNodes, maxHiddenFileTextBytes). Each node
+	// is examined once (memoized).
+	var size func(n *yaml.Node) (int, int)
+	size = func(n *yaml.Node) (int, int) {
 		if n == nil || shapeErr != nil {
-			return 0
+			return 0, 0
 		}
 		if st, ok := sizes[n]; ok {
 			if st.busy {
 				shapeErr = fmt.Errorf("line %d: an alias contains itself", n.Line)
-				return 0
+				return 0, 0
 			}
-			return st.size
+			return st.size, st.text
 		}
 		st := &state{busy: true}
 		sizes[n] = st
-		total := 1
+		total, text := 1, 0
 		if n.Kind == yaml.AliasNode {
-			total = size(n.Alias)
+			total, text = size(n.Alias)
 		} else {
+			text = len(n.Value)
+			if n.Style&yaml.TaggedStyle != 0 {
+				text += len(n.Tag)
+			}
 			if n.Kind == yaml.MappingNode {
 				if keys := len(n.Content) / 2; keys > maxHiddenMappingKeys {
 					shapeErr = fmt.Errorf("line %d: a mapping has %d keys (at most %d)", n.Line, keys, maxHiddenMappingKeys)
-					return 0
+					return 0, 0
 				}
 				type key struct {
 					kind  yaml.Kind
@@ -485,17 +515,20 @@ func hiddenFileShapeError(data []byte) error {
 					k := n.Content[i]
 					if kd := yamlDeref(k); kd != nil && kd.Kind == yaml.ScalarNode && len(kd.Value) > maxHiddenKeyBytes {
 						shapeErr = fmt.Errorf("line %d: a mapping key is %d bytes long (at most %d)", k.Line, len(kd.Value), maxHiddenKeyBytes)
-						return 0
+						return 0, 0
 					}
 					if line, dup := first[key{k.Kind, k.Value}]; dup {
 						shapeErr = fmt.Errorf("line %d: mapping key %q already defined at line %d", k.Line, k.Value, line)
-						return 0
+						return 0, 0
 					}
 					first[key{k.Kind, k.Value}] = k.Line
 				}
 			}
 			for _, c := range n.Content {
-				if total += size(c); total > maxHiddenFileNodes {
+				cn, ct := size(c)
+				total += cn
+				text += ct
+				if total > maxHiddenFileNodes || text > maxHiddenFileTextBytes {
 					break
 				}
 			}
@@ -503,11 +536,14 @@ func hiddenFileShapeError(data []byte) error {
 		if total > maxHiddenFileNodes {
 			total = maxHiddenFileNodes + 1
 		}
-		st.size, st.busy = total, false
-		return total
+		if text > maxHiddenFileTextBytes {
+			text = maxHiddenFileTextBytes + 1
+		}
+		st.size, st.text, st.busy = total, text, false
+		return total, text
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
-	nodes := 0
+	nodes, text := 0, 0
 	for {
 		var doc yaml.Node
 		err := dec.Decode(&doc)
@@ -517,12 +553,17 @@ func hiddenFileShapeError(data []byte) error {
 		if err != nil {
 			return err
 		}
-		nodes += size(&doc)
+		dn, dt := size(&doc)
+		nodes += dn
+		text += dt
 		if shapeErr != nil {
 			return shapeErr
 		}
 		if nodes > maxHiddenFileNodes {
 			return fmt.Errorf("more than %d YAML nodes (aliases expanded); providers.hidden.yaml holds a few entries and one surface map", maxHiddenFileNodes)
+		}
+		if text > maxHiddenFileTextBytes {
+			return fmt.Errorf("more than %d bytes of keys, values and tags (aliases expanded); providers.hidden.yaml holds a few entries and one surface map", maxHiddenFileTextBytes)
 		}
 	}
 }
@@ -889,6 +930,18 @@ func serverOnly(raw string) string {
 		return "(an address that does not parse as a URL with a host)"
 	}
 	return strings.ToLower(u.Scheme) + "://" + u.Host
+}
+
+// urlInTextRe matches a URL written in a line of text, up to the first
+// space or quote: the form net/http's errors quote the URL they dialed in.
+var urlInTextRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>` + "`" + `]+`)
+
+// serversOnlyInText is text with every URL in it shown as its server
+// (serverOnly). A probe error repeats the URL it dialed, and net/http
+// masks only a password in it, so the error a hidden entry's probe gives
+// is printed this way.
+func serversOnlyInText(text string) string {
+	return urlInTextRe.ReplaceAllStringFunc(text, serverOnly)
 }
 
 // localProbeEndpoints lists every address something other than a
@@ -1338,7 +1391,13 @@ func settingEndpoint(raw string) string {
 		return ""
 	}
 	if !strings.Contains(v, "://") {
-		if hostOfSetting(v) == "" || !strings.Contains(v, ":") {
+		// A bare value names its port after the host: after the closing
+		// bracket of an IPv6 address ([::1]:8080).
+		hostEnd := 0
+		if strings.HasPrefix(v, "[") {
+			hostEnd = strings.Index(v, "]") + 1
+		}
+		if hostOfSetting(v) == "" || !strings.Contains(v[hostEnd:], ":") {
 			return ""
 		}
 		v = "http://" + v

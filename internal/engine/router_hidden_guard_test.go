@@ -1874,6 +1874,38 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 	if len(longKey) >= maxHiddenFileBytes {
 		t.Fatalf("long aliased key case is %d bytes, past maxHiddenFileBytes", len(longKey))
 	}
+	// aliasedEntry is one entry, anchored and aliased by 511 more provider
+	// names, whose fields are fields (written after its type, endpoint,
+	// model and routable lines, any of which fields may replace).
+	aliasedEntry := func(fields map[string]string, extra string) string {
+		base := map[string]string{"type": "openai-compat", "endpoint": "http://127.0.0.1:18081", "model": "example-model", "routable": "false"}
+		for k, v := range fields {
+			base[k] = v
+		}
+		var b strings.Builder
+		b.WriteString("providers:\n  p0: &e\n")
+		for _, k := range []string{"type", "endpoint", "model", "routable"} {
+			fmt.Fprintf(&b, "    %s: %s\n", k, base[k])
+		}
+		b.WriteString(extra)
+		for i := 1; i <= 511; i++ {
+			fmt.Fprintf(&b, "  p%d: *e\n", i)
+		}
+		return b.String() + mappingYAML
+	}
+	// A 240 KB tag on timeout, which three more fields alias: yaml.v3's
+	// strict decode writes the tag in full into one error for each of the
+	// 2 048 fields it cannot decode.
+	longTag := aliasedEntry(nil, "    timeout: &t !<"+strings.Repeat("k", 240000)+"> x\n    max_tokens: *t\n    context_window: *t\n    enabled: *t\n")
+	// A 240 KB type, or a 240 KB endpoint host, which each of the 512 drop
+	// reasons would quote.
+	longType := aliasedEntry(map[string]string{"type": strings.Repeat("t", 240000)}, "")
+	longHost := aliasedEntry(map[string]string{"endpoint": "http://" + strings.Repeat("h", 240000) + ".example:1"}, "")
+	for name, body := range map[string]string{"long tag": longTag, "long type": longType, "long host": longHost} {
+		if len(body) >= maxHiddenFileBytes {
+			t.Fatalf("%s case is %d bytes, past maxHiddenFileBytes", name, len(body))
+		}
+	}
 	for _, c := range []struct {
 		name, body, why string
 	}{
@@ -1885,9 +1917,19 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 		// A 240 KB unknown key aliased by 511 provider names is refused by
 		// the key cap before the strict decode would build a 120 MB error.
 		{"a 240 KB unknown key aliased 511 times", longKey, "bytes long (at most"},
-		// Under the key cap, the strict decode's error (one per alias, about
-		// 290 KB in all) is cut to one short report, marked as cut.
-		{"a 500-byte unknown key aliased 511 times", aliasedUnknownKey(500, 511), "not found in type"},
+		// Under the key cap and the text budget, the strict decode's error
+		// (one per alias, about 180 KB in all) is cut to one short report,
+		// marked as cut.
+		{"a 300-byte unknown key aliased 511 times", aliasedUnknownKey(300, 511), "not found in type"},
+		// The text budget counts each alias as the keys, values and tags of
+		// what it names, so none of these reaches the strict decode or the
+		// drop reasons.
+		{"a 240 KB tag on 4 fields aliased 511 times", longTag, "bytes of keys, values and tags"},
+		{"a 240 KB type aliased 511 times", longType, "bytes of keys, values and tags"},
+		{"a 240 KB endpoint host aliased 511 times", longHost, "bytes of keys, values and tags"},
+		// A 1 KiB key aliased 511 times is under the key cap, and past the
+		// text budget.
+		{"a 1 KiB unknown key aliased 511 times", aliasedUnknownKey(maxHiddenKeyBytes, 511), "bytes of keys, values and tags"},
 	} {
 		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", c.body)
 		limit := linearLimit(t, c.body)
@@ -1908,10 +1950,20 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 				t.Errorf("%s: a log line is %d bytes; want one short report", c.name, len(line))
 			}
 		}
+		if n := len(logs.String()); n > 64<<10 {
+			t.Errorf("%s: load logged %d bytes; want a short report", c.name, n)
+		}
+		reasons := 0
+		for _, d := range pcfg.dropped {
+			reasons += len(d.reason)
+		}
+		if reasons > 16<<10 {
+			t.Errorf("%s: %d drops with %d bytes of reasons; want a short report", c.name, len(pcfg.dropped), reasons)
+		}
 		if len(c.body) > 200000 && strings.Contains(pcfg.hiddenBroken, "kkkkkkkk") {
 			t.Errorf("%s: the report holds the long key", c.name)
 		}
-		if strings.Contains(c.name, "500-byte") && !strings.HasSuffix(pcfg.hiddenBroken, hiddenErrorTruncated) {
+		if strings.Contains(c.name, "300-byte") && !strings.HasSuffix(pcfg.hiddenBroken, hiddenErrorTruncated) {
 			t.Errorf("%s: report %q; want it cut and marked %q", c.name, pcfg.hiddenBroken, hiddenErrorTruncated)
 		}
 		if err != nil {
@@ -1932,7 +1984,8 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 			t.Errorf("%s: review-shadow not held: %v", c.name, pcfg.Routing.PureInferenceSurfaceProviders)
 		}
 	}
-	for _, body := range []string{surfaces(maxHiddenMappingKeys - 50), options("{a: &x [0, 0], b: [*x, *x]}")} {
+	// A 200 KB value written once is inside the text budget.
+	for _, body := range []string{surfaces(maxHiddenMappingKeys - 50), options("{a: &x [0, 0], b: [*x, *x]}"), options("{note: " + strings.Repeat("n", 200000) + "}")} {
 		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", body)
 		pcfg, err := loadProvidersConfig(cfg)
 		if err != nil || pcfg.hiddenBroken != "" {
@@ -2114,6 +2167,203 @@ func TestHiddenProvider_AgentConfigURLsShowOnlyTheServer(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A drop reason is cut to maxHiddenErrorBytes, marked as cut, before it is
+// stored, logged or used as the log-once key: a hidden entry whose type or
+// endpoint host is 200 KB long (inside the text budget, so the file loads)
+// is dropped with one short reason, one short log line and a short doctor
+// line.
+func TestHiddenProvider_DropReasonBounded(t *testing.T) {
+	isolateAgentConfig(t)
+	long := strings.Repeat("t", 200000)
+	for _, c := range []struct {
+		name, typ, endpoint, why string // why is how the reason starts
+	}{
+		{"a 200 KB type", long, "http://127.0.0.1:18081", `type "ttt`},
+		{"a 200 KB endpoint host", "openai-compat", "http://" + long + ".example:1", "endpoint http://ttt"},
+	} {
+		hiddenLogged.Range(func(k, _ any) bool { hiddenLogged.Delete(k); return true })
+		logs := captureSlog(t)
+		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "",
+			"providers:\n"+hiddenEntryYAML("shadow-local", c.typ, c.endpoint)+mappingYAML)
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if pcfg.hiddenBroken != "" {
+			t.Fatalf("%s: broken %q; want the file to load and the entry dropped", c.name, pcfg.hiddenBroken)
+		}
+		why := pcfg.droppedReason(providersHiddenFileName, "shadow-local")
+		if !strings.HasPrefix(why, c.why) {
+			t.Errorf("%s: drop reason %.200q; want the entry dropped (%q…)", c.name, why, c.why)
+		}
+		if len(why) > maxHiddenErrorBytes || !strings.HasSuffix(why, hiddenErrorTruncated) {
+			t.Errorf("%s: drop reason is %d bytes; want at most %d, marked %q", c.name, len(why), maxHiddenErrorBytes, hiddenErrorTruncated)
+		}
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if len(line) > 4<<10 {
+				t.Errorf("%s: a log line is %d bytes; want one short line", c.name, len(line))
+			}
+		}
+		hiddenLogged.Range(func(k, _ any) bool {
+			if n := len(k.(string)); n > 4<<10 {
+				t.Errorf("%s: a log-once key is %d bytes; want a short one", c.name, n)
+			}
+			return true
+		})
+		var dg DoctorGroup
+		doctorProviderEndpoints(&dg, cfg.WorkspaceRoot, DoctorOptions{SkipNetwork: true})
+		for _, ch := range dg.Checks {
+			if len(ch.Detail) > 4<<10 {
+				t.Errorf("%s: doctor line %q is %d bytes; want a short one", c.name, ch.Name, len(ch.Detail))
+			}
+		}
+	}
+}
+
+// A value in stage.env with no scheme is a bare host:port, whose host may
+// be any word of the file, so a drop reason shows it without its host
+// (bareShown) unless that is an IP address or localhost. A bare IPv6
+// address in brackets is compared too, and shown as the address.
+func TestHiddenProvider_StageEnvBareValues(t *testing.T) {
+	home := isolateAgentConfig(t)
+	const port = "18081"
+	for _, c := range []struct {
+		name, value, shown, hidden string
+	}{
+		{"schemeless host name", "svc.example:" + port, "a bare host name with port " + port, "svc.example"},
+		{"bracketed IPv6", "[::1]:" + port, "the bare address [::1]:" + port, ""},
+		{"bracketed IPv6, another port", "[::1]:18082", "", ""},
+		{"bracketed IPv6 with no port", "[::1]", "", ""},
+	} {
+		if err := os.RemoveAll(filepath.Join(home, "stage-state")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(home, "stage-state"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(home, "stage-state", "stage.env"), "RELAY="+c.value+"\n")
+		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "",
+			"providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:"+port)+mappingYAML)
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		why := pcfg.droppedReason(providersHiddenFileName, "shadow-local")
+		if c.shown == "" {
+			if why != "" {
+				t.Errorf("%s: dropped (%s); want the entry kept", c.name, why)
+			}
+			continue
+		}
+		if !strings.Contains(why, c.shown) || !strings.Contains(why, "RELAY in ") {
+			t.Errorf("%s: drop reason %q; want RELAY to drop the entry, shown as %q", c.name, why, c.shown)
+		}
+		if c.hidden != "" && strings.Contains(why, c.hidden) {
+			t.Errorf("%s: drop reason %q shows the host %q", c.name, why, c.hidden)
+		}
+	}
+	for v, want := range map[string]string{
+		"[::1]:18081":        "::1",
+		"[2001:db8::1]":      "2001:db8::1",
+		"[::1]:18081/v1":     "::1",
+		"[::ffff:127.0.0.1]": "::ffff:127.0.0.1",
+		"[127.0.0.1]:18081":  "",
+		"[nothex]:18081":     "",
+		"[::1]:port":         "",
+		"[::1] :18081":       "",
+		"::1":                "",
+		"svc.example:18081":  "svc.example",
+	} {
+		if got := hostOfSetting(v); got != want {
+			t.Errorf("hostOfSetting(%q) = %q; want %q", v, got, want)
+		}
+	}
+	for v, want := range map[string]string{"[::1]:18081": "http://[::1]:18081", "[::1]": "", "127.0.0.1": ""} {
+		if got := settingEndpoint(v); got != want {
+			t.Errorf("settingEndpoint(%q) = %q; want %q", v, got, want)
+		}
+	}
+}
+
+// doctor's network probe of a hidden entry shows its endpoint as the server
+// alone, and so the errors the probe gives, which repeat the URL it dialed
+// (net/http masks only its password): fake user info and a ?token= on each
+// kept hidden entry never reach doctor, on any of its probe lines. A
+// providers.yaml entry's line is as on main: its endpoint as written.
+func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
+	isolateAgentConfig(t)
+	ok, _ := countingServer(t)
+	var flakyHits atomic.Int64
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if flakyHits.Add(1) > 1 {
+			http.Error(w, "unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"example-model"}]}`))
+	}))
+	t.Cleanup(flaky.Close)
+	withCreds := func(base, user string) string {
+		return strings.Replace(base, "http://", "http://"+user+":"+user+"pass@", 1) + "/v1?token=" + user + "tok"
+	}
+	entry := func(name, ep, model string) string {
+		return "  " + name + ":\n    type: openai-compat\n    endpoint: " + ep + "\n    model: " + model + "\n    routable: false\n"
+	}
+	closed := closedLoopbackURL(t)
+	mainEP := withCreds(closedLoopbackURL(t), "mainuser")
+	cfg := loadWorkspaceFiles(t,
+		"providers:\n  main:\n    type: openai-compat\n    endpoint: "+mainEP+"\n    model: main-model\nrouting: {}\n", "",
+		"providers:\n"+
+			entry("shadow-local", withCreds(ok.URL, "fakeuser"), "example-model")+
+			entry("shadow-missing", withCreds(ok.URL, "fakeuser"), "other-model")+
+			entry("shadow-list", withCreds(flaky.URL, "fakeuser"), "example-model")+
+			entry("shadow-closed", withCreds(closed, "fakeuser"), "example-model")+
+			mappingYAML)
+	pcfg, err := loadProvidersConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pcfg.dropped) != 0 || pcfg.hiddenBroken != "" {
+		t.Fatalf("dropped %v, broken %q; want every hidden entry kept", pcfg.dropped, pcfg.hiddenBroken)
+	}
+	var dg DoctorGroup
+	doctorProviderEndpoints(&dg, cfg.WorkspaceRoot, DoctorOptions{})
+	lines := map[string]string{}
+	for _, ch := range dg.Checks {
+		lines[ch.Name] = ch.Detail
+	}
+	for name, want := range map[string]string{
+		"shadow-local":   "declared model present",
+		"shadow-missing": "is not among them",
+		"shadow-list":    "ListModels failed",
+		"shadow-closed":  "ping",
+	} {
+		server := ok.URL
+		switch name {
+		case "shadow-list":
+			server = flaky.URL
+		case "shadow-closed":
+			server = closed
+		}
+		detail, found := lines["providers.yaml endpoint: "+name+" (hidden, providers.hidden.yaml; not routing health)"]
+		if !found {
+			t.Errorf("%s: no doctor line; got %v", name, lines)
+			continue
+		}
+		if !strings.Contains(detail, want) || !strings.HasPrefix(detail, server+":") && !strings.HasPrefix(detail, server+" ") {
+			t.Errorf("%s: doctor line %q; want it to start with the server %s and say %q", name, detail, server, want)
+		}
+		for _, secret := range []string{"fakeuser", "fakepass", "faketok"} {
+			if strings.Contains(strings.ToLower(detail), secret) {
+				t.Errorf("%s: doctor line holds the fake secret %q: %s", name, secret, detail)
+			}
+		}
+	}
+	if detail := lines["providers.yaml endpoint: main"]; !strings.HasPrefix(detail, mainEP+": ") {
+		t.Errorf("main: doctor line %q; want it as on main, starting with the endpoint as written", detail)
 	}
 }
 

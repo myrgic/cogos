@@ -145,8 +145,13 @@ func loadNodeAddrIndex(root string) *nodeAddrIndex {
 
 var hostPortValueRE = regexp.MustCompile(`^(?:[a-zA-Z][a-zA-Z0-9+.-]*://)?([A-Za-z0-9._-]+)(?::[0-9]+)?(?:/.*)?$`)
 
+// bracketedHostPortValueRE is a bare [IPv6]:port value (the port and a
+// path optional), as a URL writes an IPv6 host.
+var bracketedHostPortValueRE = regexp.MustCompile(`^\[([0-9A-Fa-f:.]+)\](?::[0-9]+)?(?:/.*)?$`)
+
 // hostOfSetting extracts a host from a URL or host[:port] value, "" if the
-// value does not look like one.
+// value does not look like one. A bare IPv6 address is read only in
+// brackets ([::1]:8080), and its host is returned without them.
 func hostOfSetting(v string) string {
 	v = strings.TrimSpace(strings.Trim(v, `"'`))
 	if v == "" || strings.ContainsAny(v, " \t") {
@@ -155,6 +160,12 @@ func hostOfSetting(v string) string {
 	if strings.Contains(v, "://") {
 		if h, _ := splitHostPort(v); h != "" {
 			return h
+		}
+		return ""
+	}
+	if m := bracketedHostPortValueRE.FindStringSubmatch(v); m != nil {
+		if net.ParseIP(m[1]) != nil && strings.Contains(m[1], ":") {
+			return m[1]
 		}
 		return ""
 	}
