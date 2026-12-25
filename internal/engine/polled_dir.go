@@ -60,7 +60,7 @@ type polledFile struct {
 	dir bool
 }
 
-func fingerprint(info os.FileInfo) polledFile {
+func newPolledFile(info os.FileInfo) polledFile {
 	return polledFile{mtime: info.ModTime(), size: info.Size(), ino: fileIno(info), dir: info.IsDir()}
 }
 
@@ -165,7 +165,7 @@ func (d *polledDir) relist(info os.FileInfo, now time.Time) []polledEntry {
 			}
 			continue
 		}
-		cur := polledEntry{e.Name(), fingerprint(fi)}
+		cur := polledEntry{e.Name(), newPolledFile(fi)}
 		if !seen || cur.changedFrom(old[0].polledFile) {
 			changed = append(changed, cur)
 		}
@@ -211,7 +211,7 @@ func (d *polledDir) recheck(now time.Time) []polledEntry {
 		if err != nil {
 			continue // a removal moves the directory mtime; the next scan re-lists
 		}
-		if cur := fingerprint(fi); cur.changedFrom(e.polledFile) {
+		if cur := newPolledFile(fi); cur.changedFrom(e.polledFile) {
 			e.polledFile = cur
 			d.note(cur)
 			changed = append(changed, *e)
