@@ -49,27 +49,22 @@ package engine
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -1151,31 +1146,53 @@ var agentConfigHome = func() string {
 const maxAgentConfigBytes = 1 << 20
 
 // maxAgentConfigTotalBytes caps the bytes one agent-config scan reads over
-// every file together (agentScan), maxAgentConfigValueBytes the length of a
-// value it parses as an endpoint (agentEndpointsOf), and
-// maxAgentStageEnvFiles how many stage.env files it reads (planAgentScan).
-// Real agent config is a few kilobytes in all, and no endpoint is
-// kilobytes long.
+// every file together (agentScan), maxAgentAuthorityBytes the length of the
+// server part of a value it parses as an endpoint (agentSettingAuthority),
+// and maxAgentStageEnvFiles how many stage.env files it reads
+// (planAgentScan). Real agent config is a few kilobytes in all, and no
+// server part is a kilobyte long.
 const (
 	maxAgentConfigTotalBytes = 4 << 20
-	maxAgentConfigValueBytes = 4 << 10
+	maxAgentAuthorityBytes   = 1 << 10
 	maxAgentStageEnvFiles    = 64
 )
 
 // readAgentConfig reads an agent-side config file for the address
-// comparison. Only a regular file (after symlinks) of at most
-// maxAgentConfigBytes is read; it is opened without blocking where the
-// platform allows (contentOpenFlags) and read through a limit, so a FIFO, a
-// device, a directory or an oversized file is skipped (with a warning, once
-// per path) instead of hanging or exhausting memory. A skipped file is an
-// unknown, read as giving no address, like a missing one.
+// comparison: readAgentConfigUpTo with the whole per-file cap.
 func readAgentConfig(path string) ([]byte, error) {
-	data, why, err := readRegularFileBounded(path, maxAgentConfigBytes)
-	if why != "" {
-		warnAgentConfigSkipped(path, why)
-		return nil, fmt.Errorf("%s: %s", path, why)
-	}
+	data, _, err := readAgentConfigUpTo(path, maxAgentConfigBytes)
 	return data, err
+}
+
+// readAgentConfigUpTo reads an agent-side config file for the address
+// comparison, taking at most limit bytes (at most maxAgentConfigBytes).
+// Only a regular file (after symlinks) of at most limit bytes is read; it is
+// opened without blocking where the platform allows (contentOpenFlags) and
+// read through an io.LimitReader of limit+1 bytes, so a FIFO, a device, a
+// directory or a file over limit (by its size, or by what the read finds
+// when it grew after the stat) is skipped (with a warning, once per path
+// and reason) instead of hanging or exhausting memory. A file over limit
+// but not over maxAgentConfigBytes is skipped as not fitting the scan's
+// budget (agentScan). A skipped file is an unknown, read as giving no
+// address, like a missing one. read is the number of bytes taken from the
+// file, kept or not: never more than limit+1.
+func readAgentConfigUpTo(path string, limit int64) (data []byte, read int64, err error) {
+	r, err := readRegularFileLimit(path, limit)
+	var why string
+	switch {
+	case err != nil:
+		return nil, r.read, err
+	case r.notRegular:
+		why = "not a regular file"
+	case r.statSize > maxAgentConfigBytes || (r.over && limit >= maxAgentConfigBytes):
+		why = fmt.Sprintf("larger than %d bytes", maxAgentConfigBytes)
+	case r.over:
+		why = fmt.Sprintf("the scan reads at most %d bytes of agent config in all, and this file does not fit in what is left; it is not read", maxAgentConfigTotalBytes)
+	default:
+		return r.data, r.read, nil
+	}
+	warnAgentConfigSkipped(path, why)
+	return nil, r.read, fmt.Errorf("%s: %s", path, why)
 }
 
 // warnAgentConfigSkipped logs, once per path and reason, that an agent-side
@@ -1302,7 +1319,6 @@ func hermesProfileAddrs(home string) []hermesProfileAddr {
 			out = append(out, hermesProfileFileAddrs(path, data)...)
 		}
 	}
-	s.finish()
 	return out
 }
 
@@ -1397,33 +1413,76 @@ func yamlMergedValuesOnly(n *yaml.Node, key string, b *yamlMergeBudget) []*yaml.
 // or an oversized file returns at once. skip says why such a file was not
 // read; err is any other error (a missing file, say).
 func readRegularFileBounded(path string, max int64) (data []byte, skip string, err error) {
-	tooBig := fmt.Sprintf("larger than %d bytes", max)
+	r, err := readRegularFileLimit(path, max)
+	switch {
+	case err != nil:
+		return nil, "", err
+	case r.notRegular:
+		return nil, "not a regular file", nil
+	case r.over:
+		return nil, fmt.Sprintf("larger than %d bytes", max), nil
+	}
+	return r.data, "", nil
+}
+
+// limitedRead is what readRegularFileLimit found.
+type limitedRead struct {
+	data       []byte // the contents, when the file is regular and within the limit
+	read       int64  // bytes taken from the file, at most the limit + 1
+	statSize   int64  // the size os.Stat gave
+	over       bool   // larger than the limit, by its size or by the read
+	notRegular bool
+}
+
+// readOpenedHook, when set (tests), runs on each path readRegularFileLimit
+// has opened and checked, just before it reads.
+var readOpenedHook func(path string)
+
+// readRegularFileLimit reads path only when it is a regular file (after
+// symlinks) of at most limit bytes (limit < 0 reads as 0): its size is
+// checked first, so a file over the limit is not opened; it is opened
+// without blocking where the platform allows (contentOpenFlags), the open
+// descriptor is checked again (fstat), and it is read through an
+// io.LimitReader of limit+1 bytes, so a file that grew past the limit
+// after the stat is refused having cost at most limit+1 bytes. err is any
+// error other than those (a missing file, say).
+func readRegularFileLimit(path string, limit int64) (r limitedRead, err error) {
+	limit = max(limit, 0)
 	fi, err := os.Stat(path)
 	if err != nil {
-		return nil, "", err
+		return r, err
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, "not a regular file", nil
+		r.notRegular = true
+		return r, nil
 	}
-	if fi.Size() > max {
-		return nil, tooBig, nil
+	if r.statSize = fi.Size(); r.statSize > limit {
+		r.over = true
+		return r, nil
 	}
 	f, err := os.OpenFile(path, contentOpenFlags, 0)
 	if err != nil {
-		return nil, "", err
+		return r, err
 	}
 	defer func() { _ = f.Close() }()
 	if fi, err = f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		return nil, "not a regular file", nil
+		r.notRegular = true
+		return r, nil
 	}
-	data, err = io.ReadAll(io.LimitReader(f, max+1))
+	if readOpenedHook != nil {
+		readOpenedHook(path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	r.read = int64(len(data))
 	if err != nil {
-		return nil, "", err
+		return r, err
 	}
-	if int64(len(data)) > max {
-		return nil, tooBig, nil
+	if r.read > limit {
+		r.over = true
+		return r, nil
 	}
-	return data, "", nil
+	r.data = data
+	return r, nil
 }
 
 // agentProbeEndpoints lists the endpoints agent-side config dials, read
@@ -1438,22 +1497,13 @@ func readRegularFileBounded(path string, max int64) (data []byte, skip string, e
 // The work is bounded however the files are built: the files are those
 // planAgentScan lists, read in its order under one total byte budget
 // (agentScan); each YAML value node is listed once per file, however many
-// aliases or merges refer to it; a value longer than
-// maxAgentConfigValueBytes is dropped before it is parsed as an endpoint,
-// and a value met again is not parsed again (agentEndpointsOf). The result is held per process (agentScanCache),
-// keyed by the identity of every file the scan would read and by its other
-// inputs, so a config load that finds those unchanged reads no file.
+// aliases or merges refer to it; each value is reduced to its server part
+// in one pass before it is parsed (agentSettingAuthority), a server part
+// longer than maxAgentAuthorityBytes giving no address, and a value met
+// again is not parsed again (agentEndpointsOf). Every call reads the files
+// afresh: nothing is kept between config loads.
 func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
-	plan := planAgentScan(cfg, pcfg)
-	key, cacheable := plan.key(time.Now())
-	if eps, ok := agentScanCache.get(key); ok {
-		return eps
-	}
-	eps := plan.scan()
-	if cacheable {
-		agentScanCache.put(key, eps)
-	}
-	return eps
+	return planAgentScan(cfg, pcfg).scan()
 }
 
 // agentFileKind is how the scan reads an agent-side config file.
@@ -1569,50 +1619,6 @@ func planAgentScan(cfg *Config, pcfg ProvidersConfig) agentScanPlan {
 	return p
 }
 
-// agentScanRacyWindow: a file modified less than this long before a scan
-// may change again within the same timestamp on a file system whose
-// timestamps are coarse, unseen by its size and mtime, so a scan that saw
-// one is not cached.
-const agentScanRacyWindow = 2 * time.Second
-
-// key identifies the scan's result: the sorted list of every planned file's
-// kind, path and identity (os.Stat, following symlinks as the read does:
-// mode, size, mtime and, where the platform has them, device and inode
-// numbers; or that it is absent), with the workspace root, $STAGE_STATE
-// and the pi providers' backends. Any change to a file's contents that
-// moves its mtime or size, a file replaced or re-linked, or a file
-// appearing or vanishing (a new profile changes the listing itself) changes
-// the key. cacheable is false when a file was modified within
-// agentScanRacyWindow of now (or in the future), or could not be stat'ed
-// for any reason but its absence. The key is taken before the files are
-// read, so a file that changes during the scan gives a key that no later
-// scan matches: a result is never kept under a newer file's identity.
-func (p agentScanPlan) key(now time.Time) (key string, cacheable bool) {
-	cacheable = true
-	lines := []string{"ws\x00" + p.ws, "stage_state\x00" + p.stageState}
-	for _, b := range p.pi {
-		lines = append(lines, "pi\x00"+b.provider+"\x00"+b.backend)
-	}
-	for _, f := range p.files {
-		sig := "absent"
-		fi, err := os.Stat(f.path)
-		switch {
-		case err == nil:
-			mt := fi.ModTime()
-			sig = fmt.Sprintf("%v %d %d %s", fi.Mode(), fi.Size(), mt.UnixNano(), agentFileID(fi))
-			if mt.After(now.Add(-agentScanRacyWindow)) {
-				cacheable = false
-			}
-		case !errors.Is(err, fs.ErrNotExist):
-			sig, cacheable = "unknown", false
-		}
-		lines = append(lines, fmt.Sprintf("file\x00%d\x00%s\x00%s", f.kind, f.path, sig))
-	}
-	sort.Strings(lines)
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return hex.EncodeToString(sum[:]), cacheable
-}
-
 // scan reads the planned files in order under one budget (agentScan) and
 // lists the endpoints they give (agentEndpointsOf).
 func (p agentScanPlan) scan() []probeAddr {
@@ -1623,6 +1629,7 @@ func (p agentScanPlan) scan() []probeAddr {
 		if !ok {
 			continue
 		}
+		start := len(vals)
 		switch f.kind {
 		case agentPiRegistry:
 			vals = append(vals, piRegistryBaseURLs(data, p.pi)...)
@@ -1643,17 +1650,21 @@ func (p agentScanPlan) scan() []probeAddr {
 				vals = append(vals, configValue{value: a.raw, source: a.source})
 			}
 		}
+		for i := start; i < len(vals); i++ {
+			vals[i].file = f.path
+		}
 	}
-	s.finish()
 	return agentEndpointsOf(vals)
 }
 
 // agentEndpointsOf turns the values the scan read into the endpoints to
-// compare (settingEndpoint), in order. A value longer than
-// maxAgentConfigValueBytes is dropped before it is parsed (no endpoint is
-// that long, and the parse of a bare value, hostOfSetting, costs time in
-// its length), and a value met before is not parsed or listed again: the
-// first source that gives it is the one a drop reason names.
+// compare (settingEndpoint), in order. Each value is first reduced, in one
+// pass, to what settingEndpoint reads of it (agentSettingAuthority), so a
+// long path, query or padding costs one scan of the value and never hides
+// its server; a server part longer than maxAgentAuthorityBytes gives no
+// address, with one warning naming the file (never the value). A reduced
+// value met before is not parsed or listed again: the first source that
+// gives it is the one a drop reason names.
 // A value with no scheme is a bare host:port, whose host may be any word of
 // the file (a stage.env value, say), so it is shown as bareShown shows a
 // bare host:port of the Codex text. A URL is shown as its server
@@ -1662,16 +1673,21 @@ func agentEndpointsOf(vals []configValue) []probeAddr {
 	var eps []probeAddr
 	seenValue := map[string]bool{}
 	for _, v := range vals {
-		if len(v.value) > maxAgentConfigValueBytes || seenValue[v.value] {
+		reduced, over := agentSettingAuthority(v.value)
+		if over {
+			warnAgentAuthorityTooLong(v.file)
 			continue
 		}
-		seenValue[v.value] = true
-		ep := settingEndpoint(v.value)
+		if reduced == "" || seenValue[reduced] {
+			continue
+		}
+		seenValue[reduced] = true
+		ep := settingEndpoint(reduced)
 		if ep == "" {
 			continue
 		}
 		shown := v.shown
-		if shown == "" && !strings.Contains(v.value, "://") {
+		if shown == "" && !strings.Contains(reduced, "://") {
 			shown = bareShown(strings.TrimPrefix(ep, "http://"))
 		}
 		eps = append(eps, probeAddr{endpoint: ep, source: v.source, shown: shown})
@@ -1679,97 +1695,135 @@ func agentEndpointsOf(vals []configValue) []probeAddr {
 	return eps
 }
 
+// agentSettingAuthority reduces raw (a config value) in one linear pass to
+// what settingEndpoint reads of it, so the path, query, fragment and
+// padding of a value cost one scan and are never parsed:
+//
+//   - it is trimmed as settingEndpoint trims it (space, then quotes, then
+//     space);
+//   - a value with "://" in it keeps its scheme and the authority after it,
+//     up to the first /, ? or # (where url.Parse ends the authority): a
+//     scheme other than http or https gives "" (settingEndpoint reads no
+//     address from it);
+//   - a bare IPv6 value ([addr]:port) is cut at the first /, ? or #, where
+//     bracketedSettingHost cuts it;
+//   - any other bare value is cut at its first /, the one place a bare
+//     host[:port] may be followed by more (hostOfSetting). What is cut off
+//     still counts where hostOfSetting and settingEndpoint read it: a
+//     space, tab or line break in it gives "" (bare words are not
+//     endpoints), and a colon in it, which both accept as the value's
+//     colon, is kept as the path "/:"; any other path is kept as "/".
+//
+// Past the server part nothing is parsed, so a path, query or fragment
+// that url.Parse refuses (a bad escape, a control byte) no longer hides
+// the server: the reduction errs toward more addresses, never fewer.
+//
+// over is true, with "", when the authority (or, for a bare value, the
+// part before the cut) is longer than maxAgentAuthorityBytes and could name
+// a server (it has a colon, or the value a scheme): no server part is that
+// long, and parsing one, hostOfSetting's regex in particular, costs time in
+// its length.
+func agentSettingAuthority(raw string) (reduced string, over bool) {
+	v := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
+	if i := strings.Index(v, "://"); i >= 0 {
+		scheme := v[:i]
+		if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+			return "", false
+		}
+		auth := v[i+3:]
+		if j := strings.IndexAny(auth, "/?#"); j >= 0 {
+			auth = auth[:j]
+		}
+		if len(auth) > maxAgentAuthorityBytes {
+			return "", true
+		}
+		return scheme + "://" + auth, false
+	}
+	if strings.HasPrefix(v, "[") {
+		auth := v
+		if j := strings.IndexAny(v, "/?#"); j >= 0 {
+			auth = v[:j]
+		}
+		if len(auth) > maxAgentAuthorityBytes {
+			return "", strings.IndexByte(auth, ':') >= 0
+		}
+		return auth, false
+	}
+	auth, rest := v, ""
+	if j := strings.IndexByte(v, '/'); j >= 0 {
+		auth, rest = v[:j], v[j:]
+	}
+	if strings.ContainsAny(rest, " \t\n") {
+		return "", false
+	}
+	switch {
+	case rest == "":
+	case strings.IndexByte(rest, ':') >= 0:
+		rest = "/:"
+	default:
+		rest = "/"
+	}
+	if len(auth) > maxAgentAuthorityBytes {
+		if strings.IndexByte(auth, ':') < 0 && rest != "/:" {
+			return "", false
+		}
+		return "", true
+	}
+	return auth + rest, false
+}
+
+// warnAgentAuthorityTooLong logs, once per file, that a value in the
+// agent-side config file at path has a server part too long to compare.
+// The value is never logged.
+func warnAgentAuthorityTooLong(path string) {
+	why := fmt.Sprintf("a value's server part is longer than %d bytes; that value gives no address", maxAgentAuthorityBytes)
+	logHiddenOnce("agentauthority\x00"+path, func() {
+		slog.Warn("router: agent config value not compared for the hidden-provider address comparison; its address is unknown",
+			"file", path, "reason", why)
+	})
+}
+
 // agentScan is the read budget of one agent-config scan: at most
-// maxAgentConfigTotalBytes, summed over every file it reads. The first
-// file that would take more than is left, and every file after it, is
-// skipped, with one warning (finish), as an unreadable file is: it gives no
-// address. A file over the per-file cap (maxAgentConfigBytes) is skipped by
-// readAgentConfig, with its own warning, and spends nothing.
+// maxAgentConfigTotalBytes, summed over every file it reads. Each file is
+// read through a limit of what is left (readAgentConfigUpTo): a file that
+// does not fit is skipped, with one warning naming it, as an unreadable
+// file is (it gives no address), and the scan goes on to the next. A file
+// is charged what was read from it, kept or not, so a file that grows past
+// the limit between its stat and its read costs at most the limit plus one
+// byte. A file over the per-file cap (maxAgentConfigBytes) is skipped with
+// its own warning.
 type agentScan struct {
-	left    int64
-	stopped string // the first file the budget did not reach
-	unread  int    // files skipped for the budget, that one included
+	left int64
 }
 
 func newAgentScan() *agentScan { return &agentScan{left: maxAgentConfigTotalBytes} }
 
 // agentConfigReads counts the files the scan has tried to read (missing
-// ones included); only tests read it.
-var agentConfigReads atomic.Int64
+// ones included), and agentConfigBytesRead the bytes it took from them;
+// only tests read them.
+var (
+	agentConfigReads     atomic.Int64
+	agentConfigBytesRead atomic.Int64
+)
 
-// read returns path's contents and spends their size, or false when the
-// file is missing, unreadable or skipped, or the budget is spent.
+// read returns path's contents and spends what was read, or false when the
+// file is missing, unreadable, skipped or does not fit in what is left.
 func (s *agentScan) read(path string) ([]byte, bool) {
-	if s.stopped != "" {
-		s.unread++
-		return nil, false
-	}
 	agentConfigReads.Add(1)
-	data, err := readAgentConfig(path)
+	data, n, err := readAgentConfigUpTo(path, min(int64(maxAgentConfigBytes), s.left))
+	agentConfigBytesRead.Add(n)
+	s.left = max(s.left-n, 0)
 	if err != nil {
 		return nil, false
 	}
-	// The read is checked, not a stat before it, so a file that grows
-	// between the two cannot spend more than is left. A file that does not
-	// fit is read (at most maxAgentConfigBytes) and dropped unparsed.
-	if int64(len(data)) > s.left {
-		s.stopped, s.unread = path, 1
-		return nil, false
-	}
-	s.left -= int64(len(data))
 	return data, true
 }
 
-// finish warns, once, when the budget stopped the scan.
-func (s *agentScan) finish() {
-	if s.stopped == "" {
-		return
-	}
-	warnAgentConfigSkipped(s.stopped, fmt.Sprintf("the scan reads at most %d bytes of agent config in all; this file and the %d after it are not read",
-		maxAgentConfigTotalBytes, s.unread-1))
-}
-
-// agentScanMemo holds the latest agent-config scan result and its key
-// (agentScanPlan.key) for the process. Every config load with a hidden
-// file runs the scan, and a harness dispatch loads the config two to four
-// times; with the files unchanged, every load after the first only stats
-// them. Doctor loads through the same path and shares it: a hit is the
-// result a read of the same files would give. get and put copy the slice,
-// so no caller can change what is held.
-type agentScanMemo struct {
-	mu  sync.Mutex
-	key string
-	eps []probeAddr
-}
-
-var agentScanCache agentScanMemo
-
-func (m *agentScanMemo) get(key string) ([]probeAddr, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.key == "" || m.key != key {
-		return nil, false
-	}
-	return slices.Clone(m.eps), true
-}
-
-func (m *agentScanMemo) put(key string, eps []probeAddr) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.key, m.eps = key, slices.Clone(eps)
-}
-
-// reset empties the cache (tests).
-func (m *agentScanMemo) reset() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.key, m.eps = "", nil
-}
-
 // configValue is one value read from an agent's config file, and where.
-// shown, when set, is what a drop reason prints in place of value.
+// shown, when set, is what a drop reason prints in place of value; file is
+// the path of the file it was read from (set by the scan).
 type configValue struct {
-	value, source, shown string
+	value, source, shown, file string
 }
 
 // codexURLRe and codexHostPortRe find every http(s) URL and every bare
@@ -2173,11 +2227,35 @@ func dropHidden(pcfg *ProvidersConfig, name, reason string) {
 	recordDrop(pcfg, providersHiddenFileName, name, reason)
 }
 
+// probesByPort holds the probes that parsed (probeAddr.keyOK), by port, each
+// port's in their original order. Two endpoints may share a server only
+// on the same port (keysMayShareServer), so a hidden entry is compared
+// with its own port's probes alone, and the first match, the one its drop
+// reason names, is the one a walk of every probe in order would find.
+type probesByPort map[int][]probeAddr
+
+// indexProbesByPort is probes, parsed already (probeAddr.key), as a
+// probesByPort.
+func indexProbesByPort(probes []probeAddr) probesByPort {
+	idx := probesByPort{}
+	for _, p := range probes {
+		if p.keyOK {
+			idx[p.key.port] = append(idx[p.key.port], p)
+		}
+	}
+	return idx
+}
+
+// hiddenProbeCompares counts the probe comparisons hiddenRefusal makes;
+// only tests read it.
+var hiddenProbeCompares atomic.Int64
+
 // hiddenRefusal returns why the hidden entry name cannot be kept, or ""
 // when it can.
-// probes are parsed already (probeAddr.key); own answers which addresses
-// are this machine's for the other endpoints it parses.
-func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []probeAddr, own func(net.IP) bool) string {
+// probes are parsed already and indexed by port (indexProbesByPort); own
+// answers which addresses are this machine's for the other endpoints it
+// parses.
+func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes probesByPort, own func(net.IP) bool) string {
 	pc := pcfg.Providers[name]
 	t := providerTypeOf(name, pc)
 	if !hiddenProviderTypes[t] {
@@ -2235,8 +2313,13 @@ func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []prob
 	}
 	ep := providerDialEndpoint(name, pc)
 	ek, eok := parseDialKeyWith(ep, own)
-	for _, probe := range probes {
-		if eok && probe.keyOK && keysMayShareServer(ek, probe.key) {
+	var same []probeAddr
+	if eok {
+		same = probes[ek.port]
+	}
+	for _, probe := range same {
+		hiddenProbeCompares.Add(1)
+		if keysMayShareServer(ek, probe.key) {
 			return fmt.Sprintf("endpoint %s may be the server at %s, which %s dials%s; that server may be reached by general routing, so give the hidden model its own port",
 				serverOnly(ep), probe.display(), probe.source, namedHostNote(probe.key, probe.shown != ""))
 		}
@@ -2293,11 +2376,12 @@ func sanitizeHiddenProviders(cfg *Config, pcfg *ProvidersConfig) {
 	for i := range probes {
 		probes[i].key, probes[i].keyOK = parseDialKeyWith(probes[i].endpoint, own)
 	}
+	byPort := indexProbesByPort(probes)
 	refusals := map[string]string{}
 	for _, name := range hidden {
 		// Decide on the full config before dropping anything, so one
 		// entry's removal cannot change another's verdict.
-		if why := hiddenRefusal(cfg, *pcfg, name, probes, own); why != "" {
+		if why := hiddenRefusal(cfg, *pcfg, name, byPort, own); why != "" {
 			refusals[name] = why
 		}
 	}
