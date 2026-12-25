@@ -409,13 +409,18 @@ func TestStageReadCogdocReadsOnToTheEnd(t *testing.T) {
 			t.Errorf("section %q: the %d parts are not the text", tc.section, calls)
 		}
 	}
-	for offset, want := range map[int]int{-5: 0, 1 << 40: len([]rune(doc))} {
+	total := len([]rune(doc))
+	for offset, want := range map[int]int{-5: 0, total: total} {
 		if p := read(map[string]any{"offset": offset}); p.Offset != want {
 			t.Errorf("offset %d read from %d, want %d", offset, p.Offset, want)
 		}
 	}
-	if p := read(map[string]any{"offset": 1 << 40}); p.Content != "" || p.Truncated {
-		t.Errorf("past the end: %+v", p)
+	// The document was cut shorter between two parts.
+	for _, offset := range []int{total + 1, 1 << 40} {
+		got := probeResultText(callStageTool(t, srv.URL, "read_cogdoc", map[string]any{"path": "long.md", "offset": offset}))
+		if !strings.Contains(got, "offset is past the end") || strings.Contains(got, `"content"`) {
+			t.Errorf("offset %d of %d: %.200s", offset, total, got)
+		}
 	}
 }
 
@@ -435,6 +440,12 @@ func TestStageReadCogdocNamesTheSections(t *testing.T) {
 	for _, s := range out.Sections {
 		if got := probeResultText(callStageTool(t, srv.URL, "read_cogdoc", map[string]any{"path": "doc.md", "section": s})); strings.Contains(got, `"error"`) {
 			t.Errorf("section %q was offered and does not open: %s", s, got)
+		}
+	}
+	for n, want := range map[int]bool{stageCogdocHeadingsMax: false, stageCogdocHeadingsMax + 1: true} {
+		got, more := stageCogdocHeadings(strings.Repeat("# h\n", n))
+		if len(got) != stageCogdocHeadingsMax || more != want {
+			t.Errorf("%d headings: %d listed, more %v", n, len(got), more)
 		}
 	}
 }

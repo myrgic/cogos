@@ -26,7 +26,7 @@ func (m *MCPServer) registerStageCogdocTools() {
 		Name: "read_cogdoc", Title: "Read cogdoc",
 		Description: "Read one Markdown CogDoc from this node's workspace. Pass the path or URI from memory_search, or a path under .cog/mem, optionally with #heading or section. " +
 			"Returns at most max_chars characters of content (default 8000, at most 40000), total_chars and truncated. " +
-			"When truncated is true, call again with offset=next_offset for the rest. A section that is not there is answered with the document's sections. Raw PDFs are not readable.",
+			"When truncated is true, call again with offset=next_offset for the rest; if total_chars has changed, the document was edited in between, so start again. A section that is not there is answered with the document's sections. Raw PDFs are not readable.",
 		Annotations:  &mcp.ToolAnnotations{Title: "Read cogdoc", ReadOnlyHint: true, DestructiveHint: stageBool(false)},
 		OutputSchema: stageTextOutputSchema("read_cogdoc"),
 	}, withToolObserver(m, "read_cogdoc", m.toolStageReadCogdoc))
@@ -258,7 +258,8 @@ func stageReadCogdocText(workspace string, in stageReadCogdocIn, owner bool) str
 	if section != "" {
 		text, found := stageCogdocSection(content, section)
 		if !found {
-			return pyJSON(pyObj{{"path", displayPath}, {"error", "no section " + section}, {"sections", stageCogdocHeadings(content)}})
+			sections, more := stageCogdocHeadings(content)
+			return pyJSON(pyObj{{"path", displayPath}, {"error", "no section " + section}, {"sections", sections}, {"sections_truncated", more}})
 		}
 		content = text
 	}
@@ -268,7 +269,13 @@ func stageReadCogdocText(workspace string, in stageReadCogdocIn, owner bool) str
 	}
 	runes := []rune(content)
 	total := len(runes)
-	start := max(0, min(in.Offset, total))
+	if in.Offset > total {
+		// Empty content would read as the end of a document that was cut
+		// shorter since the last part.
+		return pyJSON(pyObj{{"path", displayPath}, {"error", "offset is past the end: the text may have been edited since the last part, so start again without offset"},
+			{"section", section}, {"total_chars", total}})
+	}
+	start := max(0, in.Offset)
 	end := min(total, start+capChars)
 	var next any
 	if end < total {
@@ -315,15 +322,19 @@ func stageCogdocNormal(s string) string {
 // stageCogdocHeadingsMax bounds the headings a missing section is answered with.
 const stageCogdocHeadingsMax = 100
 
-// stageCogdocHeadings is the headings a section can be asked for by, in order.
-func stageCogdocHeadings(content string) []any {
-	out := []any{}
+// stageCogdocHeadings is the headings a section can be asked for by, in order,
+// and whether there are more than it lists.
+func stageCogdocHeadings(content string) (out []any, more bool) {
+	out = []any{}
 	for _, line := range strings.Split(content, "\n") {
-		if h := stageCogdocHeading.FindStringSubmatch(line); h != nil && len(out) < stageCogdocHeadingsMax {
+		if h := stageCogdocHeading.FindStringSubmatch(line); h != nil {
+			if len(out) == stageCogdocHeadingsMax {
+				return out, true
+			}
 			out = append(out, clipRunes(strings.TrimSpace(h[2]), 200))
 		}
 	}
-	return out
+	return out, false
 }
 
 func stageCogdocSection(content, section string) (string, bool) {
