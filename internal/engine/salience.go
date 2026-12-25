@@ -232,13 +232,8 @@ func rankFilesBySalience(repoPath, scope string, limit, daysWindow int, cfg *Sal
 		return nil, nil
 	}
 
-	repo, closeRepo, err := openRepoForWalk(repoPath)
-	if err != nil {
-		return nil, fmt.Errorf("open repo: %w", err)
-	}
-	defer closeRepo()
-
-	stats, err := batchCollectStats(repo, relToAbs, daysWindow, seen)
+	open := func() (*git.Repository, func(), error) { return openRepoForWalk(repoPath) }
+	stats, err := collectStats(open, relToAbs, daysWindow, seen)
 	if err != nil {
 		return nil, fmt.Errorf("batch stats: %w", err)
 	}

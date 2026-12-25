@@ -194,8 +194,9 @@ func TestHistoryWalk_DoesNotRememberIncompleteDiffs(t *testing.T) {
 }
 
 // git gc can replace a pack during a walk. The open pack still serves commits
-// and small trees, but go-git reopens it by path for a tree over 16 KiB.
-func TestHistoryWalk_PackReplacedDuringWalk(t *testing.T) {
+// and small trees, but go-git reopens it by path for a tree over 16 KiB, and
+// object.DiffTree hides the failure.
+func TestCollectStats_PackReplacedDuringWalk(t *testing.T) {
 	root := t.TempDir()
 	gitCLI(t, root, "init", "-q", "-b", "main")
 	mem := filepath.Join(root, ".cog", "mem")
@@ -207,40 +208,66 @@ func TestHistoryWalk_PackReplacedDuringWalk(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for i := range 4 {
-		commitDoc(t, root, "note-0300.cog.md", fmt.Sprint("version ", i))
+	for i := range 6 {
+		commitDoc(t, root, fmt.Sprintf("d%d.cog.md", i%3), fmt.Sprint("version ", i))
 	}
 	gitCLI(t, root, "repack", "-adq")
 	intact := &changedPathsCache{}
-	walkHistory(t, root, intact)
-	if len(intact.paths) != 4 {
-		t.Fatalf("intact walk remembered %d commits, want 4", len(intact.paths))
-	}
+	want := walkHistory(t, root, intact)
 
-	repo, closeRepo, err := openRepoForWalk(root)
+	opened := 0
+	open := func() (*git.Repository, func(), error) {
+		repo, closeRepo, err := openRepoForWalk(root)
+		if opened++; err != nil || opened > 1 {
+			return repo, closeRepo, err
+		}
+		if _, err := repo.CommitObject(plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD"))); err != nil {
+			t.Fatal(err) // opens the pack
+		}
+		// One more object gives the new pack another name.
+		gitCLI(t, root, "tag", "-a", "-m", "extra", "extra")
+		gitCLI(t, root, "repack", "-adq")
+		return repo, closeRepo, nil
+	}
+	seen := &changedPathsCache{}
+	got, err := collectStats(open, docScope(root), historyWindow, seen)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeRepo()
-	if _, err := repo.CommitObject(plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD"))); err != nil {
-		t.Fatal(err) // opens the pack
+	if opened != 2 {
+		t.Fatalf("opened the repository %d times, want 2: the first walk noticed no failed read", opened)
 	}
-	packs, err := filepath.Glob(filepath.Join(root, ".git", "objects", "pack", "*.pack"))
-	if err != nil || len(packs) != 1 {
-		t.Fatalf("packs = %v, %v; want one", packs, err)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("stats = %+v, want %+v", got, want)
 	}
-	if err := os.Remove(packs[0]); err != nil {
-		t.Fatal(err)
+	if !reflect.DeepEqual(seen.paths, intact.paths) {
+		t.Errorf("remembered paths differ from those of an undisturbed walk")
 	}
+}
 
-	seen := &changedPathsCache{}
-	if _, err := batchCollectStats(repo, docScope(root), historyWindow, seen); err != nil {
-		t.Fatal(err)
-	}
-	for h, paths := range seen.paths {
-		if !slices.Equal(paths, intact.paths[h]) {
-			t.Errorf("remembered %d changed paths for %s, want %d", len(paths), h, len(intact.paths[h]))
-		}
+// A delta that misses a change would leave the file's score stale for good.
+func TestDeltaUpdate_FailsOnUnreadableObjects(t *testing.T) {
+	for _, missing := range []string{"HEAD:.cog/mem", "HEAD~3:.cog/mem"} {
+		t.Run(missing, func(t *testing.T) {
+			root := historyRepo(t, 5)
+			f := NewAttentionalField(makeConfig(t, root))
+			head := gitCLI(t, root, "rev-parse", "HEAD")
+			parent := gitCLI(t, root, "rev-parse", "HEAD~1")
+			deleteObject(t, root, gitCLI(t, root, "rev-parse", missing))
+			if n, err := f.deltaUpdate(parent, head); err == nil {
+				t.Fatalf("deltaUpdate = %d, nil; want an error", n)
+			}
+			if f.lastHEAD != "" {
+				t.Fatalf("lastHEAD advanced to %q", f.lastHEAD)
+			}
+			// The full scan still scores what it can.
+			if err := f.Update(); err != nil {
+				t.Fatal(err)
+			}
+			if f.lastHEAD != head || len(f.base) != 3 {
+				t.Fatalf("after a full scan lastHEAD = %q with %d scores, want %q with 3", f.lastHEAD, len(f.base), head)
+			}
+		})
 	}
 }
 

@@ -4,6 +4,7 @@ package engine
 import (
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 
 	"github.com/go-git/go-git/v5"
@@ -41,6 +42,26 @@ func openRepoForWalk(root string) (*git.Repository, func(), error) {
 	return repo, func() { storage.Close() }, nil
 }
 
+// collectStats runs batchCollectStats on a repository from open, normally
+// openRepoForWalk. git gc can replace packs during a walk, so when object reads
+// fail it walks once more on a repository opened afresh. Objects missing for
+// good fail again, and the stats are then a best effort.
+func collectStats(open func() (*git.Repository, func(), error), relToAbs map[string]string, daysWindow int, seen *changedPathsCache) (map[string]*fileAccum, error) {
+	for attempt := 1; ; attempt++ {
+		repo, closeRepo, err := open()
+		if err != nil {
+			return nil, fmt.Errorf("open repo: %w", err)
+		}
+		stats, err := batchCollectStats(repo, relToAbs, daysWindow, seen)
+		failed := failedReads(repo)
+		closeRepo()
+		if failed == 0 || attempt == 2 {
+			return stats, err
+		}
+		slog.Warn("salience: object reads failed, walking history again", "failed", failed, "err", err)
+	}
+}
+
 // walkStorage counts failed object reads. object.DiffTree does not report them
 // all: a subdirectory it cannot read ends the listing early, without an error.
 // Trees are read whole here, because go-git may otherwise return one whose
@@ -52,7 +73,7 @@ type walkStorage struct {
 
 func (s *walkStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
 	obj, err := s.Storage.EncodedObject(t, h)
-	if err == nil && t == plumbing.TreeObject {
+	if _, inMemory := obj.(*plumbing.MemoryObject); err == nil && t == plumbing.TreeObject && !inMemory {
 		obj, err = readWhole(obj)
 	}
 	if err != nil {

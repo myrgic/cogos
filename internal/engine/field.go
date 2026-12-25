@@ -166,7 +166,8 @@ func (f *AttentionalField) Update() error {
 
 // deltaUpdate rescores only files changed between oldHEAD and newHEAD.
 // Opens the repo exactly once and reuses the handle for both diffing and scoring.
-// Returns the number of files updated.
+// Returns the number of files updated. It fails if any object could not be read,
+// leaving Update to run a full scan on a repository opened afresh.
 //
 // #563: this used to call computeFileSalienceWithRepo once per changed file,
 // each call running its own independent commit-graph walk — O(changed_files
@@ -222,6 +223,9 @@ func (f *AttentionalField) deltaUpdate(oldHEAD, newHEAD string) (int, error) {
 		stats, err := batchCollectStats(repo, relToAbs, f.cfg.SalienceDaysWindow, f.changedPaths)
 		if err != nil {
 			return 0, fmt.Errorf("delta batch stats: %w", err)
+		}
+		if n := failedReads(repo); n > 0 {
+			return 0, fmt.Errorf("delta batch stats: %d object reads failed", n)
 		}
 		scores := batchComputeScores(stats, relToAbs, f.salCfg)
 
@@ -288,6 +292,9 @@ func filesChangedBetweenWithRepo(repo *git.Repository, oldHash, newHash string) 
 	changes, err := object.DiffTree(oldTree, newTree)
 	if err != nil {
 		return nil, err
+	}
+	if n := failedReads(repo); n > 0 {
+		return nil, fmt.Errorf("diff %s..%s: %d object reads failed", oldHash, newHash, n)
 	}
 
 	seen := make(map[string]bool)
