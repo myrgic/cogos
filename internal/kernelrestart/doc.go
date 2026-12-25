@@ -9,7 +9,8 @@
 // systemd user unit, because everything in the kernel's own unit stops with it.
 // The updater then does the work. It takes the commit id from the request,
 // checks everything about it again, and refuses a request whose version,
-// installation, unit or health address does not fit:
+// installation or commit does not fit, or whose unit or health address is
+// malformed:
 //
 //	verifying   the commit is on main, ahead of the live build, and every merge
 //	            between them was reviewed and tested (see GitHub.Verify, also
@@ -17,7 +18,8 @@
 //	building    a fresh checkout of exactly that commit, beside the live build,
 //	            with no downloads of Go modules
 //	waiting     until no agent turn runs, for a bounded time
-//	restarting  the "current" link moves in one rename, then one restart
+//	restarting  the "current" link moves in one rename, then one restart (a
+//	            restart of the same build is tried a second time if need be)
 //	checking    the new build answers healthy, as itself, several times
 //
 // and ends in exactly one terminal state. Nothing on the machine changes for
@@ -31,6 +33,7 @@
 // someone who could replace the kernel itself can change it.
 //
 // What this does not do: it does not survive the machine going down between the
-// swap and the check, and it is no boundary against someone who already has a
+// swap and the check, it takes whatever answers on the kernel's port for the
+// kernel, as every other local client does, and it is no boundary against someone who already has a
 // shell as the kernel's own user, who can do all of this by hand.
 package kernelrestart

@@ -38,6 +38,7 @@ type machine struct {
 	buildErr    error
 	built       []string
 	onRestart   func()
+	onBuild     func()
 	restartLate error // the order fails, but the kernel went down for it
 	deaf        bool  // the order is taken, but nothing restarts
 	unitErr     error
@@ -107,6 +108,9 @@ func (m *machine) Unit(context.Context) (UnitInfo, error) {
 	if m.sick[m.running] == "crashes" {
 		u.ActiveState = "failed"
 	}
+	if m.sick[m.running] == "activating" {
+		u.ActiveState = "activating"
+	}
 	if m.sick[m.running] == "loops" {
 		m.inv++ // systemd starts it again and again
 	}
@@ -135,6 +139,9 @@ func (m *machine) Build(_ context.Context, commit, version, dir string) error {
 		return m.buildErr
 	}
 	m.built = append(m.built, commit+" "+version)
+	if m.onBuild != nil {
+		m.onBuild()
+	}
 	return os.WriteFile(filepath.Join(dir, "cogos"), []byte("built from "+commit), 0o755)
 }
 
@@ -252,7 +259,7 @@ func TestRun_WaitsForASlowStart(t *testing.T) {
 
 func TestRun_RollsBackAnUnhealthyBuild(t *testing.T) {
 	for how, why := range map[string]string{
-		"silent": "does not answer", "crashes": "stopped right after starting", "loops": "keeps restarting",
+		"silent": "does not answer", "crashes": "stopped right after starting", "loops": "keeps restarting", "activating": "systemd says that it is activating",
 		"status": "nucleus_missing", "version": "gccccccc", "workspace": "another workspace", "index": "search index",
 	} {
 		t.Run(how, func(t *testing.T) {
@@ -738,6 +745,40 @@ func TestRead_InterruptedWhileAnotherRuns(t *testing.T) {
 	}
 	if r, err := g.up.Run(context.Background(), next); err != nil || r.State != StateLive || seen == 0 {
 		t.Fatalf("%+v, %v, looked %d times", r, err, seen)
+	}
+}
+
+// Someone puts the same commit live by hand while the run builds it. The live
+// build's directory stays as it is.
+func TestRun_DeployedByHandMeanwhile(t *testing.T) {
+	g := newRig(t)
+	g.onBuild = func() {
+		g.install(newV, "by hand")
+		link := filepath.Join(g.root, "current")
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(g.root, newV), link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := g.run(newCommit); r.State != StateBuildFailed || len(g.restarts) != 0 {
+		t.Errorf("%s: %s", r.State, r.ForDuet)
+	}
+	if b, _ := os.ReadFile(filepath.Join(g.root, newV, "cogos")); string(b) != "by hand" {
+		t.Errorf("the live build is now %q", b)
+	}
+}
+
+func TestWithin(t *testing.T) {
+	no := errors.New("no")
+	if err := Within(time.Minute, func() error { return no }); err != no {
+		t.Errorf("= %v", err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	if err := Within(time.Millisecond, func() error { <-stop; return nil }); err == nil {
+		t.Error("a call that hangs was taken for done")
 	}
 }
 

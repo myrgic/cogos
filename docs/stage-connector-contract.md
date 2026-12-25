@@ -431,7 +431,7 @@ The kernel reads the list at start and logs any id that it ignores. Every other 
 1. **Check.** The commit is on main and ahead of the running build, and every merge between the two is a pull request that passed the required checks and has the review gate's approval of its last commit. A pull request that changes the review gate or CI itself is refused, since its review does not count there. At most 8 merges at a time. GitHub's public record is read afresh, and what cannot be read counts as not reviewed. A few commits are never taken.
 2. **Build.** From exactly that commit, beside the running build, with the Go modules the machine already has.
 3. **Wait** up to 15 minutes for running turns to end. If they do not, nothing is restarted.
-4. **Restart** once, and watch the health check for up to 6 minutes. A build that does not come up healthy is swapped back for the one before it.
+4. **Restart** once, and watch the health check for up to 6 minutes. A build that does not come up healthy is swapped back for the one before it. The build that runs, restarted without a `commit`, gets a second try instead.
 
 One restart runs at a time, and two are at least 10 minutes apart; a call before that is refused. A commit that was rolled back is not taken again; a later one is. The restart drops your connection for a few minutes. Reconnect and call `kernel_restart_status`: with no `restart_id` it reads the newest run. `finished` says whether it is over, `for_duet` gives the result in one sentence, `steps` what happened when, and `live_version` the build that answers you. Do not call `restart_kernel` again before you have read it.
 

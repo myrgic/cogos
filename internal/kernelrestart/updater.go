@@ -244,6 +244,9 @@ func (r *run) build(ctx context.Context) error {
 	if fi, err := os.Lstat(filepath.Join(staging, "cogos")); err != nil || !fi.Mode().IsRegular() {
 		return errors.New("the build left no kernel")
 	}
+	if live, err := filepath.EvalSymlinks(r.dir("current")); err != nil || live == dest {
+		return errors.New("the link to the live build moved during the build")
+	}
 	if _, err := os.Lstat(dest); err == nil {
 		r.dropReplaced(dest)
 		if err := os.Rename(dest, dest+".replaced-"+r.rec.ID); err != nil {
@@ -285,8 +288,8 @@ func (r *run) waitIdle(ctx context.Context) bool {
 func (r *run) restart(ctx context.Context) (*Record, error) {
 	same := r.rec.Version == r.rec.PreviousVersion
 	was, err := r.System.Unit(ctx)
-	if err != nil || was.InvocationID == "" {
-		return r.finish(StateFailed, "Nothing was changed: systemd does not answer for the kernel.")
+	if err != nil || was.InvocationID == "" || was.ActiveState != "active" {
+		return r.finish(StateFailed, "Nothing was changed: systemd does not say that the kernel is up.")
 	}
 	if !same {
 		r.swapped = true
@@ -373,6 +376,8 @@ func (r *run) awaitHealthy(ctx context.Context, version, old string) string {
 			why = "it does not answer"
 		case unit.InvocationID == "" || unit.InvocationID == old:
 			why = "it did not restart"
+		case unit.ActiveState != "active":
+			why = "systemd says that it is " + clip(unit.ActiveState, 40)
 		case h.Version != version:
 			why = "the version that answers is " + clip(h.Version, 40)
 		case h.Status != "ok":
@@ -434,6 +439,19 @@ func (r *run) finish(s State, sentence string) (*Record, error) {
 		err = r.step(s, "this result is not in the ledger")
 	}
 	return r.rec, err
+}
+
+// Within runs f and gives up on it after d. Whoever can write to the workspace
+// can make a write to the ledger hang, and a run must not hang with it.
+func Within(d time.Duration, f func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(d):
+		return errors.New("it took too long")
+	}
 }
 
 func firstOf(ss ...string) string {

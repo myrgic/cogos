@@ -83,7 +83,7 @@ type Target struct {
 }
 
 var (
-	unitRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9@._:-]*\.service$`)
+	unitRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9@._:\\-]*\.service$`)
 	healthRE = regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]{1,5}/health$`)
 )
 

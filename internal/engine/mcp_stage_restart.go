@@ -431,14 +431,15 @@ func kernelRestartMerges(ms []kernelrestart.Merge) []pyObj {
 // kernel the request, the updater the rest.
 func appendKernelRestartEvent(workspace, eventType string, r kernelrestart.Record) error {
 	session := "kernel-restart-" + r.ID
-	return AppendEvent(workspace, session, &EventEnvelope{
+	event := &EventEnvelope{
 		HashedPayload: EventPayload{
 			Type: eventType, Timestamp: nowISO(), SessionID: session,
 			Data: map[string]any{"restart_id": r.ID, "state": string(r.State), "commit": r.Commit, "version": r.Version,
 				"previous_version": r.PreviousVersion, "requested_by": r.RequestedBy, "result": r.ForDuet},
 		},
 		Metadata: EventMetadata{Source: "kernel-restart"},
-	})
+	}
+	return kernelrestart.Within(30*time.Second, func() error { return AppendEvent(workspace, session, event) })
 }
 
 // runKernelRestartCmd is `cogos kernel-restart run --id ID`: the updater, which
