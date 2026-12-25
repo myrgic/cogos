@@ -3,8 +3,10 @@
 package engine
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -117,5 +119,81 @@ func TestHiddenProvider_AgentConfigFIFOsDoNotBlockLoad(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("loadProvidersConfig still blocked on a FIFO after 5s")
+	}
+}
+
+// providers.hidden.yaml itself is read only when it is a regular file: a
+// FIFO nothing writes to, or a symlink to a device, returns promptly as a
+// broken file (no hidden provider, the mapping lost), and boot and general
+// routing are exactly as with no hidden file.
+func TestHiddenProvider_HiddenFileNotRegularDoesNotBlock(t *testing.T) {
+	isolateAgentConfig(t)
+	mainSrv, _ := fakeModelServer(t, "main-model", false)
+	providers := "providers:\n  main:\n    type: openai-compat\n    endpoint: " + mainSrv.URL + "\n    model: main-model\nrouting:\n  default: main\n"
+	ctl, err := BuildRouter(loadWorkspaceFiles(t, providers, "", ""), WithoutAutoDiscovery())
+	if err != nil {
+		t.Fatalf("control BuildRouter: %v", err)
+	}
+	want := registeredNames(ctl)
+	dev := "/dev/zero"
+	if _, err := os.Stat(dev); err != nil {
+		dev = os.DevNull
+	}
+	for _, c := range []struct {
+		name string
+		make func(path string) error
+	}{
+		{"fifo", func(path string) error { return syscall.Mkfifo(path, 0o600) }},
+		{"symlink to a device", func(path string) error { return os.Symlink(dev, path) }},
+	} {
+		cfg := loadWorkspaceFiles(t, providers, "", "")
+		if err := c.make(filepath.Join(cfg.WorkspaceRoot, ".cog", "config", providersHiddenFileName)); err != nil {
+			t.Skipf("%s: %v", c.name, err)
+		}
+		type res struct {
+			pcfg  ProvidersConfig
+			names []string
+			route string
+			err   error
+		}
+		done := make(chan res, 1)
+		go func() {
+			var r res
+			if r.pcfg, r.err = loadProvidersConfig(cfg); r.err != nil {
+				done <- r
+				return
+			}
+			rt, err := BuildRouter(cfg, WithoutAutoDiscovery())
+			if err != nil {
+				r.err = err
+				done <- r
+				return
+			}
+			r.names = registeredNames(rt)
+			p, _, err := rt.Route(context.Background(), &CompletionRequest{})
+			if r.err = err; err == nil {
+				r.route = p.Name()
+			}
+			done <- r
+		}()
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("%s: %v", c.name, r.err)
+			}
+			if !strings.Contains(r.pcfg.hiddenBroken, "not a regular file") || !r.pcfg.hiddenMappingLost {
+				t.Errorf("%s: broken %q (lost %v); want it refused as not a regular file", c.name, r.pcfg.hiddenBroken, r.pcfg.hiddenMappingLost)
+			}
+			for n, pc := range r.pcfg.Providers {
+				if !pc.IsRoutable() {
+					t.Errorf("%s: hidden provider %q loaded", c.name, n)
+				}
+			}
+			if !reflect.DeepEqual(r.names, want) || r.route != "main" {
+				t.Errorf("%s: registered %v, route %q; want %v and main, as with no hidden file", c.name, r.names, r.route, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: load still blocked after 5s", c.name)
+		}
 	}
 }

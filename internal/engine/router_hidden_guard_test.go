@@ -495,6 +495,10 @@ var brokenHiddenVariants = []struct {
 	{"surface map not a mapping", brokenTypo + "routing:\n  pure_inference_surface_providers: [review-shadow]\n", "file", false, true, nil},
 	{"self-merging surface map", selfMergeYAML, "file", true, true, nil},
 	{"merge fan-out", fanOutMergeYAML(10, 6), "file", true, false, nil},
+	{"aliased list merged many times", aliasedListMergesYAML(10000, 60000), "file", true, true, nil},
+	{"nested merges of an aliased list", nestedListMergesYAML(9000, 75000), "file", true, true, nil},
+	{"repeated keys", repeatedKeysYAML(5000), "file", true, false, []string{"x"}},
+	{"oversized", "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + mappingYAML + strings.Repeat("# padding\n", maxHiddenFileBytes/10+1), "file", false, true, nil},
 	{"directory", "", "dir", false, true, nil},
 	{"dangling symlink", "", "symlink", false, true, nil},
 }
@@ -528,11 +532,39 @@ func fanOutMergeYAML(levels, width int) string {
 	return b.String()
 }
 
+// aliasedListMergesYAML is a broken hidden file (brokenTypo, and an unknown
+// top-level key) whose surface map merges an anchored list of length
+// scalars k times (<<: *S, written k times): a walk that spent nothing on a
+// merged value that is not a mapping would cost k*length.
+func aliasedListMergesYAML(k, length int) string {
+	return "s: &S [" + strings.Repeat("0,", length-1) + "0]\n" + brokenTypo +
+		"routing:\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n" + strings.Repeat("    <<: *S\n", k)
+}
+
+// nestedListMergesYAML is a broken hidden file whose surface map merges a
+// list of n mappings, each merging the same anchored list of length
+// scalars (<<: [{<<: *S}, ...]): a walk that spent nothing on a merged list
+// item that is not a mapping would cost n*length.
+func nestedListMergesYAML(n, length int) string {
+	return "s: &S [" + strings.Repeat("0,", length-1) + "0]\n" + brokenTypo +
+		"routing:\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n    <<: [" +
+		strings.TrimSuffix(strings.Repeat("{<<: *S}, ", n), ", ") + "]\n"
+}
+
+// repeatedKeysYAML is a hidden file, valid but for the key x written n
+// times in its surface map (yaml.v3's duplicate check is pairwise: n*n/2
+// comparisons and an error string for each pair).
+func repeatedKeysYAML(n int) string {
+	return "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + mappingYAML + strings.Repeat("    x: y\n", n)
+}
+
 // Merge-key recovery is bounded in total work: a self-merging map is a
 // cycle (lost, its surface held), a fan-out of repeated merges is walked
-// once per mapping (read in full), and past maxYAMLMergePairs pairs or
-// maxYAMLMergeNodes visited mappings the rest is lost. Each case returns
-// well within a second, and the self-merge and fan-out cases load through
+// once per mapping (read in full), a long anchored list merged many times
+// (directly or from many merged mappings) is charged per item, so it costs
+// one budget and not merges*length, and past maxYAMLMergePairs pairs or
+// maxYAMLMergeNodes merge targets the rest is lost. Each case returns well
+// within a second, and the cases of the first table load through
 // loadProvidersConfig as a broken file whose surface is held.
 func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 	isolateAgentConfig(t)
@@ -551,7 +583,12 @@ func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 	}{
 		{"self-merge", selfMergeYAML, true},
 		{"fan-out 10 levels x 6", fanOutMergeYAML(10, 6), false},
+		{"k merges of an aliased list", aliasedListMergesYAML(10000, 60000), true},
+		{"nested merges of an aliased list", nestedListMergesYAML(9000, 75000), true},
 	} {
+		if len(c.body) >= maxHiddenFileBytes {
+			t.Fatalf("%s: %d bytes, past maxHiddenFileBytes; the case must reach the recovery", c.name, len(c.body))
+		}
 		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", "")
 		writeHiddenFile(t, cfg.WorkspaceRoot, c.body)
 		var pcfg ProvidersConfig
@@ -591,6 +628,14 @@ func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 		{"merged mappings past the cap", nodesYAML(maxYAMLMergeNodes + 100), true},
 		{"self-merge", selfMergeYAML, true},
 		{"fan-out 10 levels x 6", fanOutMergeYAML(10, 6), false},
+		{"k merges of an aliased list", aliasedListMergesYAML(30000, 30000), true},
+		{"nested merges of an aliased list", nestedListMergesYAML(9000, 100000), true},
+		// Each routing key walks the aliased mapping again (one walk per
+		// value): its empty merges are charged, and a walk the pair budget
+		// stops at its first pair costs one step, not the mapping's size.
+		{"many walks of empty merges", mappingYAML + "x: &X {<<: []" + strings.Repeat(", <<: []", 30000) + "}\n" + strings.Repeat("routing: *X\n", 9000), true},
+		{"many walks of scalar merges", mappingYAML + "x: &X {<<: 0" + strings.Repeat(", <<: 0", 30000) + "}\n" + strings.Repeat("routing: *X\n", 9000), true},
+		{"many walks past the pair budget", mappingYAML + "x: &X {k: 0" + strings.Repeat(", k: 0", 50000) + "}\n" + strings.Repeat("routing: *X\n", 5000), true},
 	} {
 		var surfaces []string
 		var lost bool
@@ -1722,5 +1767,190 @@ func TestHiddenProvider_UnresolvedMappedSurface503ForAnyModel(t *testing.T) {
 		if f.mainHits.Load() != 0 || f.shadowHits.Load() != 0 {
 			t.Errorf("%s: main hits %d, shadow hits %d; want none", c.name, f.mainHits.Load(), f.shadowHits.Load())
 		}
+	}
+}
+
+// providers.hidden.yaml is refused, before the strict decode, when its node
+// tree is not of modest shape (hiddenFileShapeError): a mapping with more
+// than maxHiddenMappingKeys keys, a key written twice, or more than
+// maxHiddenFileNodes nodes with aliases expanded. yaml.v3's duplicate check
+// is pairwise (and runs again for each alias), so each of these would
+// otherwise cost time, memory and an error message quadratic in the file.
+// Each case loads promptly as a broken file with a short report, and the
+// same entry in a file of modest shape loads.
+func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
+	isolateAgentConfig(t)
+	entry := "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081")
+	surfaces := func(n int) string {
+		lines := make([]string, n)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("    s%d: shadow-local\n", i)
+		}
+		return entry + mappingYAML + strings.Join(lines, "")
+	}
+	options := func(body string) string {
+		return "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    model: example-model\n    routable: false\n    options: " + body + "\n" + mappingYAML
+	}
+	refs := make([]string, 100)
+	for i := range refs {
+		refs[i] = "*x"
+	}
+	big := repeatedKeysYAML(5000)
+	if len(big) < 45000 || len(big) >= maxHiddenFileBytes {
+		t.Fatalf("repeated keys case is %d bytes; want about 45 KB, under the size cap", len(big))
+	}
+	for _, c := range []struct {
+		name, body, why string
+	}{
+		{"45 KB of one key repeated", big, ""},
+		{"a key written twice", repeatedKeysYAML(300), "already defined"},
+		{"more keys than a mapping may have", surfaces(maxHiddenMappingKeys + 50), "keys (at most"},
+		{"too many nodes", options("{big: [" + strings.Repeat("0,", maxHiddenFileNodes) + "0]}"), "YAML nodes"},
+		{"too many nodes through aliases", options("{a: &x [" + strings.Repeat("0,", 199) + "0], b: [" + strings.Join(refs, ", ") + "]}"), "YAML nodes"},
+	} {
+		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", c.body)
+		start := time.Now()
+		pcfg, err := loadProvidersConfig(cfg)
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("%s: load took %v; want well under a second", c.name, d)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if pcfg.hiddenBroken == "" || !strings.Contains(pcfg.hiddenBroken, c.why) {
+			t.Errorf("%s: broken = %q; want the file refused (%q)", c.name, pcfg.hiddenBroken, c.why)
+		}
+		if len(pcfg.hiddenBroken) > 1024 {
+			t.Errorf("%s: the report is %d bytes; want one short reason", c.name, len(pcfg.hiddenBroken))
+		}
+		for n, pc := range pcfg.Providers {
+			if !pc.IsRoutable() {
+				t.Errorf("%s: hidden provider %q loaded from a refused file", c.name, n)
+			}
+		}
+		if _, held := pcfg.Routing.PureInferenceSurfaceProviders["review-shadow"]; !held {
+			t.Errorf("%s: review-shadow not held: %v", c.name, pcfg.Routing.PureInferenceSurfaceProviders)
+		}
+	}
+	for _, body := range []string{surfaces(maxHiddenMappingKeys - 50), options("{a: &x [0, 0], b: [*x, *x]}")} {
+		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", body)
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil || pcfg.hiddenBroken != "" {
+			t.Fatalf("control: %v, broken %q; want a file of modest shape to load", err, pcfg.hiddenBroken)
+		}
+		if pc, ok := pcfg.Providers["shadow-local"]; !ok || pc.IsRoutable() {
+			t.Errorf("control: shadow-local = %+v, %v; want the hidden entry loaded", pc, ok)
+		}
+	}
+}
+
+// Every address the Codex config's text holds is compared, but only the
+// server of a URL is read (never its user info, query or path), and a bare
+// host:port, which may be any word of the file, is printed without its host
+// unless that is an IP address or localhost. Each case has the hidden entry
+// on the port the secret-shaped text carries; the fake secret never reaches
+// a log line, the drop reason or doctor, and a bare host:port outside a URL
+// still drops the entry.
+func TestHiddenProvider_CodexTextAddressesShowNoSecrets(t *testing.T) {
+	home := isolateAgentConfig(t)
+	const port = "18081"
+	for _, c := range []struct {
+		name, toml, secret string
+		dropped            bool
+		shown              string
+	}{
+		{"user info", "[model_providers.gw]\nbase_url = \"https://fakeuser:" + port + "@gw.example/v1\"\n", "fakeuser", false, ""},
+		{"query value", "[model_providers.gw]\nbase_url = \"https://gw.example/v1?via=fakebackend.example:" + port + "\"\n", "fakebackend", false, ""},
+		{"header value", "[model_providers.gw]\nbase_url = \"https://gw.example/v1\"\nhttp_headers = { \"X-Team\" = \"faketeamtoken:" + port + "\" }\n", "faketeamtoken", true, "a bare host name with port " + port},
+		{"bare address", "[model_providers.gw]\nbase_url = \"https://gw.example/v1\"\n# relay at 127.0.0.1:" + port + "\n", "", true, "the bare address 127.0.0.1:" + port},
+		{"bare localhost", "relay = \"LOCALHOST:" + port + "\"\n", "", true, "the bare address localhost:" + port},
+	} {
+		if err := os.RemoveAll(filepath.Join(home, ".codex")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), c.toml)
+		logs := captureSlog(t)
+		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "",
+			"providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:"+port)+mappingYAML)
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		why := pcfg.droppedReason(providersHiddenFileName, "shadow-local")
+		if c.dropped != (why != "") {
+			t.Errorf("%s: drop reason %q; want dropped = %v", c.name, why, c.dropped)
+		}
+		if c.dropped && (!strings.Contains(why, c.shown) || !strings.Contains(why, "own port")) {
+			t.Errorf("%s: drop reason %q; want it to show %q", c.name, why, c.shown)
+		}
+		r, err := BuildRouter(cfg, WithoutAutoDiscovery())
+		if err != nil {
+			t.Fatalf("%s: BuildRouter: %v", c.name, err)
+		}
+		_, _, _ = r.Route(shadowGrantCtx(), &CompletionRequest{PureInference: true})
+		var dg DoctorGroup
+		doctorProviderEndpoints(&dg, cfg.WorkspaceRoot, DoctorOptions{SkipNetwork: true})
+		var doctor strings.Builder
+		for _, ch := range dg.Checks {
+			doctor.WriteString(ch.Name + ": " + ch.Detail + "\n")
+		}
+		if c.dropped && !strings.Contains(doctor.String(), c.shown) {
+			t.Errorf("%s: doctor does not report the drop: %s", c.name, doctor.String())
+		}
+		if c.secret == "" {
+			continue
+		}
+		for place, text := range map[string]string{"the drop reason": why, "the log": logs.String(), "doctor": doctor.String()} {
+			if strings.Contains(strings.ToLower(text), c.secret) {
+				t.Errorf("%s: %s holds the fake secret %q: %s", c.name, place, c.secret, text)
+			}
+		}
+	}
+	got := addressesInText("https://fakeuser:18081@gw.example/v1?via=fakebackend.example:18082 then 10.0.0.9:18083")
+	want := []textAddr{{"https://gw.example", ""}, {"10.0.0.9:18083", "the bare address 10.0.0.9:18083"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("addressesInText = %v; want %v (no user info or query read as an address)", got, want)
+	}
+}
+
+// One sanitize pass reads the interface list at most once, however many
+// addresses it compares: each probe address is parsed once, and the list is
+// cached for the pass.
+func TestHiddenProvider_InterfaceListReadOncePerPass(t *testing.T) {
+	home := isolateAgentConfig(t)
+	var calls atomic.Int64
+	saved := interfaceAddrs
+	interfaceAddrs = func() ([]net.Addr, error) {
+		calls.Add(1)
+		return nil, nil
+	}
+	t.Cleanup(func() { interfaceAddrs = saved })
+	var b strings.Builder
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&b, "# http://10.9.%d.%d:9/\n", i/250, i%250+1)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), b.String())
+	cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", "providers:\n"+
+		hiddenEntryYAML("shadow-a", "openai-compat", "http://127.0.0.1:18401")+
+		hiddenEntryYAML("shadow-b", "openai-compat", "http://127.0.0.1:18402")+
+		"routing:\n  pure_inference_surface_providers:\n    review-shadow: shadow-a\n")
+	pcfg := ProvidersConfig{Providers: map[string]ProviderConfig{}}
+	hc := loadHiddenConfig(cfg)
+	if hc.err != nil {
+		t.Fatal(hc.err)
+	}
+	calls.Store(0)
+	applyHiddenConfig(cfg, &pcfg, hc)
+	if n := calls.Load(); n > 1 {
+		t.Errorf("the interface list was read %d times in one pass; want at most once", n)
+	}
+	if len(pcfg.dropped) != 0 {
+		t.Errorf("dropped %v; want both hidden entries kept (no address on their ports)", pcfg.dropped)
 	}
 }
