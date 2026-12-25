@@ -293,7 +293,7 @@ A stamp is never rewritten: when a callsign is renamed or dropped, older lines k
 
 ### stage_sync
 
-`stage_sync(binding_id, cursor, limit, kinds)` returns `{cursor, summary, inbox, board_changed, work, front_busy, front_turn_age_s, more, older, kinds}`, and `board` when it changed since this binding last got it or when no cursor was given. `limit` is 20, at most 50. `kinds: "final"` leaves out progress lines and says how many under `filtered`.
+`stage_sync(binding_id, cursor, limit, kinds)` returns `{cursor, summary, inbox, board_changed, work, front_busy, front_turn_age_s, more, older, kinds}`, and `board` when it changed since this binding last got it or when no cursor was given. `limit` is 20, at most 50. `kinds: "final"` leaves out progress lines and says how many under `filtered`. A `sys` line that begins `⚠ approval:` says how a permission request of Cog's turn ended when it did not run: no answer in time, declined, or cancelled. Take only the line that says declined as a no.
 
 With the cursor of your last call you get the lines that are new or edited since, oldest first. When there are more than `limit`, `more` is true and the cursor stands at the last line shown, not at the end. Call again at once with it, until `more` is false:
 
