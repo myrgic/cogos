@@ -20,18 +20,22 @@
 //     hidden entry that general routing could reach (by name, by a routing
 //     reference, or because it may share a server with an address something
 //     else dials) is dropped on its own, with an error log; everything else
-//     loads. A dropped entry changes nothing else.
+//     loads. A dropped entry changes nothing else: a routing reference to it
+//     (routing.default_local, process_state_routing, ...) is left as it is,
+//     and resolves to nothing, exactly as a reference to an entry in no file.
 //   - A surface mapped to a dropped, unknown, disabled or routable target
 //     stays mapped with no target, so an inference-only request on it gets
-//     503 and is never served by anything else.
+//     503, whatever model it names, and is never served by anything else.
 //   - A providers.hidden.yaml that does not load gives no hidden provider,
 //     an error log and a doctor line. When the file still parses as YAML
-//     (a type error, an unknown key, more than one document), the surfaces
-//     its routing.pure_inference_surface_providers lists are recovered from
-//     the node tree and held at 503. When it does not (a syntax error, an
-//     unreadable file, a directory, a dangling symlink), the mapping is lost
-//     and those surfaces route as unmapped inference-only surfaces until
-//     the file is fixed.
+//     (a type error, an unknown key, a duplicate key, more than one
+//     document), the surfaces its routing.pure_inference_surface_providers
+//     lists are recovered from the node tree (every occurrence of each key,
+//     merge keys followed) and held at 503. When it does not (a syntax
+//     error, an unreadable file, a directory, a dangling symlink), or the
+//     recovery meets anything it cannot read without guessing, the mapping
+//     is lost (in full or in part): a surface not recovered routes as an
+//     unmapped inference-only surface until the file is fixed.
 //
 // With no providers.hidden.yaml and no routable key anywhere, nothing in
 // this file changes the loaded config.
@@ -49,6 +53,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -364,8 +369,15 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 
 // recoverHiddenSurfaces reads the surfaces of
 // routing.pure_inference_surface_providers from every YAML document of data
-// that parses as a node tree. lost is true when a document does not parse,
-// or the key is there but is not a mapping, so some surfaces may be missing.
+// that parses as a node tree. It reads every occurrence of routing and of
+// pure_inference_surface_providers (a key written twice is a decode error,
+// but each copy may name surfaces) and follows merge keys (<<) into the
+// mappings they merge. lost is true when anything it meets cannot be read
+// without guessing: a document that does not parse, a routing or
+// pure_inference_surface_providers value that is not a mapping, a merge key
+// whose value is not a mapping or a list of mappings, merges nested past
+// maxYAMLMergeDepth, or a surface key that is not a plain scalar. The
+// surfaces it did read are held either way.
 func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 	seen := map[string]bool{}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -379,32 +391,119 @@ func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 			lost = true
 			break
 		}
-		m := yamlMappingChild(yamlMappingChild(yamlMappingChild(&doc, ""), "routing"), "pure_inference_surface_providers")
-		if m == nil {
+		root := yamlMappingChild(&doc, "")
+		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
-		if m.Kind != yaml.MappingNode {
-			if !(m.Kind == yaml.ScalarNode && m.ShortTag() == "!!null") {
-				lost = true
-			}
-			continue
-		}
-		for _, kv := range yamlMappingPairs(m) {
-			s := strings.TrimSpace(kv[0].Value)
-			if s == "" || kv[0].Kind != yaml.ScalarNode {
-				if kv[0].Kind != yaml.ScalarNode {
-					lost = true
-				}
+		routings, ok := yamlMergedValues(root, "routing")
+		lost = lost || !ok
+		for _, rt := range routings {
+			if yamlIsNull(rt) {
 				continue
 			}
-			if !seen[s] {
-				seen[s] = true
-				surfaces = append(surfaces, s)
+			if rt.Kind != yaml.MappingNode {
+				lost = true
+				continue
+			}
+			maps, ok := yamlMergedValues(rt, "pure_inference_surface_providers")
+			lost = lost || !ok
+			for _, m := range maps {
+				if yamlIsNull(m) {
+					continue
+				}
+				if m.Kind != yaml.MappingNode {
+					lost = true
+					continue
+				}
+				pairs, ok := yamlMergedPairs(m)
+				lost = lost || !ok
+				for _, kv := range pairs {
+					if kv[0].Kind != yaml.ScalarNode {
+						lost = true
+						continue
+					}
+					s := strings.TrimSpace(kv[0].Value)
+					if s == "" || seen[s] {
+						continue
+					}
+					seen[s] = true
+					surfaces = append(surfaces, s)
+				}
 			}
 		}
 	}
 	sort.Strings(surfaces)
 	return surfaces, lost
+}
+
+// maxYAMLMergeDepth bounds how deep yamlMergedPairs follows merge keys, so
+// an alias cycle ends (as unreadable) instead of looping.
+const maxYAMLMergeDepth = 16
+
+// yamlMergedPairs lists every key/value pair of mapping n, duplicates
+// included, with the pairs of each mapping a merge key (<<) brings in
+// appended in place of the merge key. Key aliases are followed. ok is false
+// when a merge key's value is not a mapping or a list of mappings, or when
+// merges nest past maxYAMLMergeDepth.
+func yamlMergedPairs(n *yaml.Node) (pairs [][2]*yaml.Node, ok bool) {
+	ok = true
+	var walk func(m *yaml.Node, depth int)
+	walk = func(m *yaml.Node, depth int) {
+		if depth > maxYAMLMergeDepth {
+			ok = false
+			return
+		}
+		for _, kv := range yamlMappingPairs(m) {
+			k := yamlDeref(kv[0])
+			if k == nil {
+				ok = false
+				continue
+			}
+			if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!merge" {
+				pairs = append(pairs, [2]*yaml.Node{k, kv[1]})
+				continue
+			}
+			v := kv[1]
+			switch {
+			case v != nil && v.Kind == yaml.MappingNode:
+				walk(v, depth+1)
+			case v != nil && v.Kind == yaml.SequenceNode:
+				for _, item := range v.Content {
+					if item = yamlDeref(item); item == nil || item.Kind != yaml.MappingNode {
+						ok = false
+						continue
+					}
+					walk(item, depth+1)
+				}
+			default:
+				ok = false
+			}
+		}
+	}
+	walk(yamlDeref(n), 0)
+	return pairs, ok
+}
+
+// yamlMergedValues returns the value of every occurrence of key in mapping
+// n, merged mappings included (yamlMergedPairs). A key with no value gives
+// a null node.
+func yamlMergedValues(n *yaml.Node, key string) (vals []*yaml.Node, ok bool) {
+	pairs, ok := yamlMergedPairs(n)
+	for _, kv := range pairs {
+		if kv[0].Kind == yaml.ScalarNode && kv[0].Value == key {
+			v := kv[1]
+			if v == nil {
+				v = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null"}
+			}
+			vals = append(vals, v)
+		}
+	}
+	return vals, ok
+}
+
+// yamlIsNull reports whether n is a YAML null.
+func yamlIsNull(n *yaml.Node) bool {
+	return n == nil || (n.Kind == yaml.ScalarNode && n.ShortTag() == "!!null")
 }
 
 // yamlPlainBool reports whether n is the YAML boolean want: not a string,
@@ -518,7 +617,9 @@ type probeAddr struct {
 // (openaiCompatWellKnownEndpoints), the no-config probe
 // (probeLocalBackend), the ollama default (also OllamaEmbed's default),
 // pi's default backend, ollama_embed_endpoint, mod3_url, the kernel's own
-// listen port, and the agent-side endpoints agentProbeEndpoints reads.
+// listen port, the Stage UI listeners and their Python Stage upstream
+// (stageUIProbeEndpoints), and the agent-side endpoints agentProbeEndpoints
+// reads.
 func localProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 	eps := []probeAddr{
 		{openaiCompatDefaultEndpoint, "the openai-compat default"},
@@ -541,8 +642,60 @@ func localProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 		if cfg.Port > 0 && cfg.Port <= 65535 {
 			eps = append(eps, probeAddr{fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), "the kernel's own listener"})
 		}
+		eps = append(eps, stageUIProbeEndpoints(cfg)...)
 	}
 	return append(eps, agentProbeEndpoints(cfg, pcfg)...)
+}
+
+// stageUIProbeEndpoints lists the Stage UI listener addresses (stage_ui.addr
+// and each stage_ui_listeners entry's addr) and the Python Stage upstream
+// each of them proxies to (stage_ui.upstream; empty is
+// DefaultStageUIUpstream, which is listed even with no listener configured,
+// since the Python Stage runs on its own). An upstream of none is skipped.
+func stageUIProbeEndpoints(cfg *Config) []probeAddr {
+	var eps []probeAddr
+	add := func(label string, sc StageUIConfig) {
+		if ep := listenAddrEndpoint(sc.Addr); ep != "" {
+			eps = append(eps, probeAddr{ep, label + " listener"})
+		}
+		if isStageUIUpstreamNone(sc.Upstream) {
+			return
+		}
+		if target, _, err := resolveStageUIUpstream(sc.Upstream); err == nil && target != nil {
+			if ep := settingEndpoint(target.String()); ep != "" {
+				eps = append(eps, probeAddr{ep, label + " upstream (the Python Stage)"})
+			}
+		}
+	}
+	add("stage_ui", cfg.StageUI)
+	for _, l := range cfg.StageUIListeners {
+		if l.DecodeErr != nil {
+			continue
+		}
+		add("stage_ui_listeners."+l.Name, l.StageUI)
+	}
+	return eps
+}
+
+// listenAddrEndpoint is a listen address (host:port, :port, [v6]:port) as an
+// http endpoint to compare: an empty host listens on every interface, so it
+// is written 0.0.0.0. It is "" when addr has no port.
+func listenAddrEndpoint(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if strings.Contains(addr, "://") {
+		return settingEndpoint(addr)
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return ""
+	}
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	return settingEndpoint("http://" + net.JoinHostPort(host, port))
 }
 
 // agentConfigHome is the home directory agent-side config is read from
@@ -556,9 +709,12 @@ var agentConfigHome = func() string {
 // agentProbeEndpoints lists the endpoints agent-side config dials, read
 // without side effects (plain file reads, no helper is run): Hermes profile
 // base_urls and stage.env values (the same files doctor's placement check
-// scans), cogdoc_review's ollama_endpoint in .cog/hooks/hook-config.yaml, and
-// the baseUrl pi's own registry (agent/models.json) gives the backend of each
-// routable pi provider. Values that are not http(s) endpoints are left out.
+// scans), cogdoc_review's ollama_endpoint in .cog/hooks/hook-config.yaml,
+// every base_url in the Codex CLI's config.toml (codexConfigBaseURLs), the
+// env.ANTHROPIC_BASE_URL of Claude Code's settings files
+// (claudeSettingsBaseURLs), and the baseUrl pi's own registry
+// (agent/models.json) gives the backend of each routable pi provider.
+// Values that are not http(s) endpoints are left out.
 func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 	var eps []probeAddr
 	add := func(raw, source string) {
@@ -605,6 +761,16 @@ func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 			}
 		}
 	}
+	for _, u := range codexConfigBaseURLs() {
+		add(u.value, u.source)
+	}
+	ws := ""
+	if cfg != nil {
+		ws = cfg.WorkspaceRoot
+	}
+	for _, u := range claudeSettingsBaseURLs(ws) {
+		add(u.value, u.source)
+	}
 	names := make([]string, 0, len(pcfg.Providers))
 	for n := range pcfg.Providers {
 		names = append(names, n)
@@ -624,6 +790,74 @@ func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 		}
 	}
 	return eps
+}
+
+// configValue is one value read from an agent's config file, and where.
+type configValue struct {
+	value, source string
+}
+
+// codexBaseURLRe matches a base_url key and its quoted value anywhere in a
+// TOML file: a [model_providers.<name>] table line, a dotted key
+// (model_providers.<name>.base_url = ...) or an inline table
+// ({ base_url = "..." }). No TOML dependency: reading every base_url, not
+// only those under model_providers, can only compare more addresses.
+var codexBaseURLRe = regexp.MustCompile(`(?m)(?:^|[\s{,.])base_url\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)')`)
+
+// codexConfigBaseURLs reads every base_url in $CODEX_HOME/config.toml
+// (~/.codex/config.toml with no CODEX_HOME; codexHomeDir), which a routable
+// codex provider's CLI dials for its [model_providers.*] entries. A missing
+// or unreadable file gives none.
+func codexConfigBaseURLs() []configValue {
+	dir := codexHomeDir()
+	if dir == "" {
+		return nil
+	}
+	path := filepath.Join(dir, "config.toml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []configValue
+	for _, m := range codexBaseURLRe.FindAllStringSubmatch(string(data), -1) {
+		v := m[1]
+		if v == "" {
+			v = m[2]
+		}
+		out = append(out, configValue{v, "base_url in " + path})
+	}
+	return out
+}
+
+// claudeSettingsBaseURLs reads env.ANTHROPIC_BASE_URL from Claude Code's
+// settings files: settings.json in its config directory (claudeConfigDir)
+// and, under workspaceRoot, .claude/settings.json and
+// .claude/settings.local.json. A routable claude-code provider's CLI dials
+// that URL. Missing or unparseable files give none.
+func claudeSettingsBaseURLs(workspaceRoot string) []configValue {
+	files := []string{filepath.Join(claudeConfigDir(), "settings.json")}
+	if workspaceRoot != "" {
+		files = append(files,
+			filepath.Join(workspaceRoot, ".claude", "settings.json"),
+			filepath.Join(workspaceRoot, ".claude", "settings.local.json"))
+	}
+	var out []configValue
+	for _, f := range dedupeStrings(files) {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var st struct {
+			Env map[string]any `json:"env"`
+		}
+		if json.Unmarshal(data, &st) != nil {
+			continue
+		}
+		if v, ok := st.Env["ANTHROPIC_BASE_URL"].(string); ok {
+			out = append(out, configValue{v, "env.ANTHROPIC_BASE_URL in " + f})
+		}
+	}
+	return out
 }
 
 // piRegistryBaseURL returns the base URL pi's own registry
@@ -864,8 +1098,8 @@ func namedHostNote(endpoint string) string {
 	return ""
 }
 
-// sanitizeHiddenProviders drops every hidden entry hiddenRefusal refuses,
-// scrubs routing references to hidden names, and checks the mapping.
+// sanitizeHiddenProviders drops every hidden entry hiddenRefusal refuses
+// and checks the mapping. It leaves routing references alone.
 func sanitizeHiddenProviders(cfg *Config, pcfg *ProvidersConfig) {
 	var hidden []string
 	for name, pc := range pcfg.Providers {
@@ -891,39 +1125,12 @@ func sanitizeHiddenProviders(cfg *Config, pcfg *ProvidersConfig) {
 			dropHidden(pcfg, name, why)
 		}
 	}
-	scrubHiddenReferences(pcfg, hidden)
+	// A routing reference to a dropped entry stays as it is: the name is
+	// no longer in the config, so general routing treats it exactly as a
+	// reference to an entry that is in no file (main's behaviour; for
+	// routing.default_local that is 503 on an unmapped inference-only
+	// surface). A kept hidden entry is never referenced (hiddenRefusal).
 	validateSurfaceMappings(pcfg)
-}
-
-// scrubHiddenReferences removes routing references to the names in hidden
-// (all hidden entries, kept or dropped), so routing never names a provider
-// it does not hold. A reference already caused the entry's drop.
-func scrubHiddenReferences(pcfg *ProvidersConfig, hidden []string) {
-	is := map[string]bool{}
-	for _, n := range hidden {
-		is[n] = true
-	}
-	rc := &pcfg.Routing
-	if is[rc.Default] {
-		rc.Default = ""
-	}
-	if is[rc.DefaultLocal] {
-		rc.DefaultLocal = ""
-	}
-	if len(rc.FallbackChain) > 0 {
-		kept := rc.FallbackChain[:0:0]
-		for _, n := range rc.FallbackChain {
-			if !is[n] {
-				kept = append(kept, n)
-			}
-		}
-		rc.FallbackChain = kept
-	}
-	for st, n := range rc.ProcessStateRouting {
-		if is[n] {
-			delete(rc.ProcessStateRouting, st)
-		}
-	}
 }
 
 // validateSurfaceMappings trims each surface key and target. It refuses,

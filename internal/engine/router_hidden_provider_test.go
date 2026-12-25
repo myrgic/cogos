@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -117,7 +118,7 @@ routing:
 // fallback tail with the chain down, the local aliases, its name, a
 // provider/model id or its model id.
 func TestHiddenProvider_NeverSelectedByGeneralRouting(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	f := buildHiddenFixture(t, true, "shadow-local", "")
 	r := f.router
 	ctx := context.Background()
@@ -175,7 +176,7 @@ func TestHiddenProvider_NeverSelectedByGeneralRouting(t *testing.T) {
 // Write and node-root callers naming the hidden provider get the unknown
 // model answer, and /v1/models does not list it for them.
 func TestHiddenProvider_WriteGrantCannotNameIt(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	f := buildHiddenFixture(t, true, "shadow-local", "")
 	srv := newGrantAuthTestServer(t)
 	srv.SetRouter(f.router)
@@ -213,7 +214,7 @@ func TestHiddenProvider_WriteGrantCannotNameIt(t *testing.T) {
 // surface is served exactly as before (the one routable on-device provider:
 // the step-3 count does not include the hidden one).
 func TestHiddenProvider_MappedSurfaceReachesItOthersUnchanged(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	f := buildHiddenFixture(t, true, "shadow-local", "")
 	srv := newGrantAuthTestServer(t)
 	srv.SetRouter(f.router)
@@ -276,7 +277,7 @@ func TestHiddenProvider_MappedSurfaceReachesItOthersUnchanged(t *testing.T) {
 // A mapped surface whose provider is missing or off-device gets 503, and no
 // other provider is tried.
 func TestHiddenProvider_MappedSurfaceNoFallback(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	cases := map[string]hiddenFixture{
 		"missing":    buildHiddenFixture(t, true, "absent-provider", ""),
 		"off-device": buildHiddenFixture(t, true, "shadow-local", "http://192.0.2.1:9"),
@@ -307,10 +308,11 @@ func TestHiddenProvider_MappedSurfaceNoFallback(t *testing.T) {
 // endpoint, off loopback, with a port not written plainly, without a plain
 // routable: false, or on a server a default, a probe, config.yaml or a
 // routable provider dials). Only that entry goes: the routable provider
-// still loads and serves, routing no longer names the dropped entry, and
-// the mapped surface answers 503.
+// still loads and serves, routing is left as providers.yaml writes it (a
+// reference to the dropped entry names nothing), and the mapped surface
+// answers 503.
 func TestHiddenProvider_ConfigDropsUnsafeEntryOnly(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	const base = `providers:
   main:
 %MAINBODY%routing:
@@ -388,7 +390,6 @@ func TestHiddenProvider_ConfigDropsUnsafeEntryOnly(t *testing.T) {
 		default:
 			entry = strings.Replace(entry, "routable: false", "routable: "+c.routable, 1)
 		}
-		writeHiddenFile(t, root, "providers:\n"+entry+"routing:\n  pure_inference_surface_providers:\n    review-shadow: "+hiddenName+"\n")
 		if c.kernel != "" {
 			writeTestFile(t, filepath.Join(root, ".cog", "config", "kernel.yaml"), c.kernel)
 		}
@@ -396,6 +397,12 @@ func TestHiddenProvider_ConfigDropsUnsafeEntryOnly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: LoadConfig: %v", c.name, err)
 		}
+		// Control: the same providers.yaml with no hidden file.
+		ctl, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Fatalf("%s: control loadProvidersConfig: %v", c.name, err)
+		}
+		writeHiddenFile(t, root, "providers:\n"+entry+"routing:\n  pure_inference_surface_providers:\n    review-shadow: "+hiddenName+"\n")
 		pcfg, err := loadProvidersConfig(cfg)
 		if err != nil {
 			t.Errorf("%s: loadProvidersConfig err = %v; want the rest of the config loaded", c.name, err)
@@ -409,14 +416,12 @@ func TestHiddenProvider_ConfigDropsUnsafeEntryOnly(t *testing.T) {
 		if pc, ok := pcfg.Providers["main"]; !ok || !pc.IsRoutable() {
 			t.Errorf("%s: main was dropped or hidden too", c.name)
 		}
+		// A routing reference to the dropped entry is left as written, so it
+		// resolves to nothing, as a reference to an entry in no file does.
 		rc := pcfg.Routing
-		if hiddenName != "main" && (rc.Default == hiddenName || rc.DefaultLocal == hiddenName || rc.ProcessStateRouting["receptive"] == hiddenName) {
-			t.Errorf("%s: routing still names the dropped entry: %+v", c.name, rc)
-		}
-		for _, n := range rc.FallbackChain {
-			if n == hiddenName && hiddenName != "main" {
-				t.Errorf("%s: fallback_chain still names the dropped entry", c.name)
-			}
+		if rc.Default != ctl.Routing.Default || rc.DefaultLocal != ctl.Routing.DefaultLocal ||
+			!reflect.DeepEqual(rc.FallbackChain, ctl.Routing.FallbackChain) || !reflect.DeepEqual(rc.ProcessStateRouting, ctl.Routing.ProcessStateRouting) {
+			t.Errorf("%s: routing %+v; want it as providers.yaml writes it, %+v", c.name, rc, ctl.Routing)
 		}
 		if target, mapped := rc.PureInferenceSurfaceProviders["review-shadow"]; !mapped || target != "" {
 			t.Errorf("%s: review-shadow mapping = %q, %v; want kept with no target (503)", c.name, target, mapped)
@@ -444,7 +449,7 @@ func TestHiddenProvider_ConfigDropsUnsafeEntryOnly(t *testing.T) {
 // and a target that is empty, unknown, disabled or routable is cleared so
 // the surface answers 503 and never reaches anything else.
 func TestHiddenProvider_MappingTargetsCheckedAtLoad(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	root := makeWorkspace(t)
 	writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), `providers:
   main:
@@ -527,7 +532,7 @@ routing:
 // local_model configures what general routing serves; it does not overwrite
 // the hidden provider's model.
 func TestHiddenProvider_LocalModelLeavesItsModel(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	root := makeWorkspace(t)
 	writeTestFile(t, filepath.Join(root, ".cog", "config", "kernel.yaml"), "local_model: other-model\n")
 	writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), `providers:
@@ -558,6 +563,7 @@ routing:
 // Harness dispatch naming the hidden provider is told it is not configured,
 // and the hidden server is never called.
 func TestHiddenProvider_HarnessExplicitProviderRefused(t *testing.T) {
+	isolateAgentConfig(t)
 	root := makeWorkspace(t)
 	cfg := makeConfig(t, root)
 	shadowSrv, shadowHits := fakeModelServer(t, "example-model", false)
@@ -591,5 +597,82 @@ routing:
 	}
 	if shadowHits.Load() != 0 {
 		t.Fatal("hidden provider was called by harness dispatch")
+	}
+}
+
+// A routing reference to a dropped hidden entry stays as written and names
+// nothing, exactly as a reference to an entry in no file. With
+// routing.default_local naming it, an unmapped inference-only surface gets
+// what it gets with no hidden file (503: default_local names nothing usable,
+// so the one on-device provider is not picked), and so does the mapped one.
+// With process_state_routing naming it, a request in that state takes the
+// provider it takes with no hidden file (the fallback chain, not
+// routing.default).
+func TestHiddenProvider_DroppedEntryReferencesAsMain(t *testing.T) {
+	isolateAgentConfig(t)
+	mainSrv, mainHits := fakeModelServer(t, "main-model", false)
+	shadowSrv, shadowHits := fakeModelServer(t, "example-model", false)
+	hidden := "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", shadowSrv.URL) + mappingYAML
+	build := func(providers, hiddenYAML string) *SimpleRouter {
+		t.Helper()
+		cfg := loadWorkspaceFiles(t, providers, "", hiddenYAML)
+		if hiddenYAML != "" {
+			pcfg, err := loadProvidersConfig(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pcfg.droppedReason(providersHiddenFileName, "shadow-local") == "" {
+				t.Fatal("the hidden entry was kept; the case is not exercised")
+			}
+		}
+		r, err := BuildRouter(cfg, WithoutAutoDiscovery())
+		if err != nil {
+			t.Fatalf("BuildRouter: %v", err)
+		}
+		return r.(*SimpleRouter)
+	}
+
+	// default_local.
+	oneLocal := "providers:\n  main:\n    type: openai-compat\n    endpoint: " + mainSrv.URL + "\n    model: main-model\n" +
+		"routing:\n  default: main\n  default_local: shadow-local\n"
+	ctl, got := build(oneLocal, ""), build(oneLocal, hidden)
+	other := &IdentityGrant{Surface: "other-surface", Scope: []string{ScopeInference}}
+	_, _, ctlErr := ctl.Route(contextWithGrant(context.Background(), other), &CompletionRequest{PureInference: true})
+	if !errors.Is(ctlErr, ErrPureInferenceNoLocalProvider) {
+		t.Fatalf("control: unmapped surface err = %v; want ErrPureInferenceNoLocalProvider (main's fail-closed default_local)", ctlErr)
+	}
+	for _, g := range []*IdentityGrant{other, {Surface: "review-shadow", Scope: []string{ScopeInference}}} {
+		p, _, err := got.Route(contextWithGrant(context.Background(), g), &CompletionRequest{PureInference: true})
+		if !errors.Is(err, ErrPureInferenceNoLocalProvider) {
+			t.Errorf("%s: Route = %v, %v; want ErrPureInferenceNoLocalProvider, as with no hidden file", g.Surface, p, err)
+		}
+	}
+	for name, r := range map[string]*SimpleRouter{"control": ctl, "hidden file": got} {
+		srv := newGrantAuthTestServer(t)
+		srv.SetRouter(r)
+		tok := mintScopedTestGrant(t, srv, "other-surface", ScopeInference)
+		w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", tok, `{"model":"","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s: unmapped surface status %d; want 503; body=%s", name, w.Code, w.Body.String())
+		}
+	}
+	if mainHits.Load() != 0 || shadowHits.Load() != 0 {
+		t.Errorf("main hits %d, shadow hits %d; want none", mainHits.Load(), shadowHits.Load())
+	}
+
+	// process_state_routing.
+	betaSrv, _ := fakeModelServer(t, "beta-model", false)
+	twoRoutable := "providers:\n  main:\n    type: openai-compat\n    endpoint: " + mainSrv.URL + "\n    model: main-model\n" +
+		"  beta:\n    type: openai-compat\n    endpoint: " + betaSrv.URL + "\n    model: beta-model\n" +
+		"routing:\n  default: beta\n  fallback_chain: [main]\n  process_state_routing:\n    receptive: shadow-local\n"
+	req := func() *CompletionRequest {
+		return &CompletionRequest{Metadata: RequestMetadata{ProcessState: "receptive"}}
+	}
+	ctlP, _, err := build(twoRoutable, "").Route(context.Background(), req())
+	if err != nil || ctlP.Name() != "main" {
+		t.Fatalf("control: receptive route = %v, %v; want main (the missing name skips routing.default)", ctlP, err)
+	}
+	if p, _, err := build(twoRoutable, hidden).Route(context.Background(), req()); err != nil || p.Name() != ctlP.Name() {
+		t.Errorf("receptive route = %v, %v; want %s, as with no hidden file", p, err, ctlP.Name())
 	}
 }

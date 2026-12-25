@@ -60,6 +60,30 @@ func zeroPadded(rawURL string) string {
 	return rawURL[:i+1] + "0" + rawURL[i+1:]
 }
 
+// isolateAgentConfig points every place the hidden-entry checks read
+// agent-side config from at empty temporary directories (HOME, and with it
+// ~/.hermes, ~/.codex, ~/.claude and ~/.pi; CODEX_HOME, CLAUDE_CONFIG_DIR,
+// HERMES_HOME, STAGE_STATE, PI_HOME), and unsets COGOS_LLM_ENDPOINT, so a
+// developer's own config cannot change which entries a test keeps or drops.
+// It returns the temporary home. Tests that call it do not run in parallel.
+func isolateAgentConfig(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for k, sub := range map[string]string{
+		"CODEX_HOME":        ".codex",
+		"CLAUDE_CONFIG_DIR": ".claude",
+		"HERMES_HOME":       ".hermes",
+		"STAGE_STATE":       "stage-state",
+		"PI_HOME":           ".pi",
+	} {
+		t.Setenv(k, filepath.Join(home, sub))
+	}
+	t.Setenv(localLLMEndpointEnv, "")
+	return home
+}
+
 // loadWorkspaceFiles writes the providers files given (empty = absent) and
 // loads the workspace config.
 func loadWorkspaceFiles(t *testing.T, providersYAML, localYAML, hiddenYAML string) *Config {
@@ -108,11 +132,12 @@ func registeredNames(r Router) []string {
 
 const mappingYAML = "routing:\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n"
 
-// Attack A1 / blind A1 (round 1): a hidden entry with no endpoint resolves
-// to COGOS_LLM_ENDPOINT (or :1234). It is dropped, and nothing else
-// changes: auto-discovery registers its provider there and the harness
-// legacy probe dials it, exactly as with no hidden file.
+// A hidden entry with no endpoint resolves to COGOS_LLM_ENDPOINT (or :1234).
+// It is dropped, and nothing else changes: auto-discovery registers its
+// provider there and the harness legacy probe dials it, exactly as with no
+// hidden file.
 func TestHiddenProvider_EmptyEndpointDroppedDiscoveryAsMain(t *testing.T) {
+	isolateAgentConfig(t)
 	srv, hits := countingServer(t)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
 	saved := openaiCompatWellKnownEndpoints
@@ -160,10 +185,10 @@ routing:
 	}
 }
 
-// Attack A4 (round 1): COGOS_LLM_ENDPOINT pointing at the hidden server
-// drops only the hidden entry; the router still builds and general
-// routing works.
+// COGOS_LLM_ENDPOINT pointing at the hidden server drops only the hidden
+// entry; the router still builds and general routing works.
 func TestHiddenProvider_EnvEndpointDropsOnlyHidden(t *testing.T) {
+	isolateAgentConfig(t)
 	mainSrv, mainHits := fakeModelServer(t, "main-model", false)
 	shadowSrv, shadowHits := fakeModelServer(t, "example-model", false)
 	t.Setenv(localLLMEndpointEnv, shadowSrv.URL)
@@ -195,10 +220,11 @@ routing:
 	}
 }
 
-// Round 2, attack A1 / blind A1: a zero-padded port dials the same server
-// ("…:0P" is port P), so it never gets past the server comparison, in
-// either direction. Dropping it switches nothing else off.
+// A zero-padded port dials the same server ("…:0P" is port P), so it never
+// gets past the server comparison, in either direction. Dropping it switches
+// nothing else off.
 func TestHiddenProvider_ZeroPaddedPortScenarios(t *testing.T) {
+	isolateAgentConfig(t)
 	// Scenario 1: routable main on P, hidden entry on 0P.
 	mainSrv, mainHits := fakeModelServer(t, "main-model", false)
 	main := "providers:\n  main:\n    type: openai-compat\n    endpoint: %s\n    model: main-model\nrouting:\n  default: main\n"
@@ -251,10 +277,11 @@ func TestHiddenProvider_ZeroPaddedPortScenarios(t *testing.T) {
 	}
 }
 
-// Round 2, attack A2 / blind B1: a providers.yaml that does not parse is
-// handled exactly as main handles it (fall back to probing local backends),
-// whether or not a comment or a model name contains "routable".
+// A providers.yaml that does not parse is handled exactly as main handles it
+// (fall back to probing local backends), whether or not a comment or a model
+// name contains "routable".
 func TestHiddenProvider_BrokenProvidersYAMLBehavesAsMain(t *testing.T) {
+	isolateAgentConfig(t)
 	srv, hits := countingServer(t)
 	pointProbesAt(t, srv.URL)
 	variants := map[string]string{
@@ -290,12 +317,11 @@ func TestHiddenProvider_BrokenProvidersYAMLBehavesAsMain(t *testing.T) {
 	}
 }
 
-// Round 2, attack A2 S2 / A3 / B1 and blind B1: providers.local.yaml loads
-// exactly as main loads it. A broken overlay is ignored whatever its
-// comments say, and an overlay that parses never loses an entry without a
-// routable key.
+// providers.local.yaml loads exactly as main loads it. A broken overlay is
+// ignored whatever its comments say, and an overlay that parses never loses
+// an entry without a routable key.
 func TestHiddenProvider_OverlayBehavesAsMain(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	const base = `providers:
   main:
     type: openai-compat
@@ -339,9 +365,9 @@ routing:
 		}
 	}
 
-	// Attack round 2 A3: the overlay parses (routable is not a field of
-	// providers.local.yaml, so routable: "false" is no type error). Only
-	// the entry carrying the key is left out; main's tuning applies.
+	// The overlay parses (routable is not a field of providers.local.yaml, so
+	// routable: "false" is no type error). Only the entry carrying the key is
+	// left out; main's tuning applies.
 	cfg := loadWorkspaceFiles(t, base, "providers:\n  main: {timeout: 120}\n  shadow-local: {type: openai-compat, endpoint: http://127.0.0.1:18081, routable: \"false\"}\n", "")
 	got, err := loadProvidersConfig(cfg)
 	if err != nil {
@@ -358,15 +384,14 @@ routing:
 	}
 }
 
-// Brief rule 3: an entry outside providers.hidden.yaml whose routable key (a
-// real YAML key, not a comment or a model name) has any value but the YAML
-// boolean true is dropped with a pointer to the hidden file; routable: true
-// is ignored and the entry loads as on main; a
-// pure_inference_surface_providers key there is ignored. In the overlay only
-// the overlay entry goes; the base entry it would have changed stays as it
-// is. No drop switches a general path off.
+// An entry outside providers.hidden.yaml whose routable key (a real YAML key,
+// not a comment or a model name) has any value but the YAML boolean true is
+// dropped with a pointer to the hidden file; routable: true is ignored and
+// the entry loads as on main; a pure_inference_surface_providers key there is
+// ignored. In the overlay only the overlay entry goes; the base entry it
+// would have changed stays as it is. No drop switches a general path off.
 func TestHiddenProvider_RoutableKeyOutsideHiddenFileDropsEntry(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	cfg := loadWorkspaceFiles(t, `# entries here are routable; routable: false belongs elsewhere
 providers:
   main:
@@ -445,21 +470,36 @@ routing:
 }
 
 // brokenHiddenVariants are providers.hidden.yaml states that do not load.
-// reserved is true when the file still parses as YAML, so its mapped
-// surfaces are recovered and held at 503; otherwise the mapping is lost.
+// reserved is true when the file still parses as YAML and review-shadow is
+// recovered from it and held at 503 (also lists any other surface
+// recovered); lost is true when the mapping could not be read in full.
 var brokenHiddenVariants = []struct {
 	name     string
 	body     string // file content; "" for the dir and symlink cases
 	kind     string // "file", "dir" or "symlink"
 	reserved bool
+	lost     bool
+	also     []string
 }{
-	{"syntax error", "providers:\n  shadow-local: {type: openai-compat, routable: false\n" + mappingYAML, "file", false},
-	{"type error", "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    timeout: \"soon\"\n    routable: false\n" + mappingYAML, "file", true},
-	{"unknown key", "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    timout: 30\n    routable: false\n" + mappingYAML, "file", true},
-	{"second document", "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + mappingYAML + "---\nproviders: {}\n", "file", true},
-	{"directory", "", "dir", false},
-	{"dangling symlink", "", "symlink", false},
+	{"syntax error", "providers:\n  shadow-local: {type: openai-compat, routable: false\n" + mappingYAML, "file", false, true, nil},
+	{"type error", "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    timeout: \"soon\"\n    routable: false\n" + mappingYAML, "file", true, false, nil},
+	{"unknown key", brokenTypo + mappingYAML, "file", true, false, nil},
+	{"second document", "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + mappingYAML + "---\nproviders: {}\n", "file", true, false, nil},
+	{"merge key in the surface map", brokenTypo + "routing:\n  pure_inference_surface_providers:\n    <<: {review-shadow: shadow-local}\n", "file", true, false, nil},
+	{"merge key into routing", brokenTypo + "routing:\n  <<: {pure_inference_surface_providers: {review-shadow: shadow-local}}\n", "file", true, false, nil},
+	{"merge of an anchored list", "x-maps: &m {review-shadow: shadow-local}\n" + brokenTypo + "routing:\n  pure_inference_surface_providers:\n    <<: [*m]\n", "file", true, false, nil},
+	{"merge key at the root", "x-base: &b {routing: {pure_inference_surface_providers: {review-shadow: shadow-local}}}\n<<: *b\n" + brokenTypo, "file", true, false, nil},
+	{"duplicate routing key", brokenTypo + "routing:\n  pure_inference_surface_providers:\n    other-surface: shadow-local\nrouting:\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n", "file", true, false, []string{"other-surface"}},
+	{"duplicate surface map key", "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + "routing:\n  pure_inference_surface_providers:\n    a: shadow-local\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n", "file", true, false, []string{"a"}},
+	{"merge of a scalar", brokenTypo + "routing:\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n    <<: 5\n", "file", true, true, nil},
+	{"surface map not a mapping", brokenTypo + "routing:\n  pure_inference_surface_providers: [review-shadow]\n", "file", false, true, nil},
+	{"directory", "", "dir", false, true, nil},
+	{"dangling symlink", "", "symlink", false, true, nil},
 }
+
+// brokenTypo is a hidden entry with an unknown key, so the file fails the
+// strict decode and only the node-tree recovery reads its mapping.
+const brokenTypo = "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    timout: 30\n    routable: false\n"
 
 // writeBrokenHidden puts one brokenHiddenVariants state at root's
 // providers.hidden.yaml.
@@ -480,14 +520,14 @@ func writeBrokenHidden(t *testing.T, root, kind, body string) {
 	}
 }
 
-// Brief rule 2 (round 3 blind A2/B1, attack A1/B1/C1/C5/C6): a
-// providers.hidden.yaml that does not load gives no hidden provider, an
+// A providers.hidden.yaml that does not load gives no hidden provider, an
 // error log and a doctor line, and nothing else: auto-discovery, the
 // no-config probe, the harness legacy probe and general routing behave
 // exactly as with no hidden file. When the file still parses as YAML its
-// mapped surfaces are held at 503; otherwise the mapping is lost, and
-// doctor says so.
+// mapped surfaces are held at 503; otherwise the mapping is lost, and doctor
+// says so.
 func TestHiddenProvider_BrokenHiddenFileBehavesAsMain(t *testing.T) {
+	isolateAgentConfig(t)
 	probe, probeHits := countingServer(t)
 	pointProbesAt(t, probe.URL)
 	mainSrv, mainHits := fakeModelServer(t, "main-model", false)
@@ -518,9 +558,12 @@ func TestHiddenProvider_BrokenHiddenFileBehavesAsMain(t *testing.T) {
 		wantMap := map[string]string(nil)
 		if v.reserved {
 			wantMap = map[string]string{"review-shadow": ""}
+			for _, s := range v.also {
+				wantMap[s] = ""
+			}
 		}
-		if got := pcfg.Routing.PureInferenceSurfaceProviders; !reflect.DeepEqual(got, wantMap) || pcfg.hiddenMappingLost == v.reserved {
-			t.Errorf("%s: mapping %v (lost %v); want %v (lost %v)", v.name, got, pcfg.hiddenMappingLost, wantMap, !v.reserved)
+		if got := pcfg.Routing.PureInferenceSurfaceProviders; !reflect.DeepEqual(got, wantMap) || pcfg.hiddenMappingLost != v.lost {
+			t.Errorf("%s: mapping %v (lost %v); want %v (lost %v)", v.name, got, pcfg.hiddenMappingLost, wantMap, v.lost)
 		}
 		before := probeHits.Load()
 		r, err := BuildRouter(cfg)
@@ -552,8 +595,8 @@ func TestHiddenProvider_BrokenHiddenFileBehavesAsMain(t *testing.T) {
 			if v.reserved && !strings.Contains(c.Detail, "answer 503") {
 				t.Errorf("%s: doctor does not say the recovered surfaces answer 503: %s", v.name, c.Detail)
 			}
-			if !v.reserved && !strings.Contains(c.Detail, "could not be read") {
-				t.Errorf("%s: doctor does not say the mapping is lost: %s", v.name, c.Detail)
+			if v.lost != strings.Contains(c.Detail, "could not be read") {
+				t.Errorf("%s: doctor says the mapping is lost = %v; want %v: %s", v.name, !v.lost, v.lost, c.Detail)
 			}
 		}
 		if !saw {
@@ -565,10 +608,10 @@ func TestHiddenProvider_BrokenHiddenFileBehavesAsMain(t *testing.T) {
 	}
 }
 
-// Round 3 blind A2 / attack A1 scenario 1: with no providers.yaml, a broken
-// providers.hidden.yaml leaves the no-config probe and auto-discovery as on
-// main, so the node keeps its local inference.
+// With no providers.yaml, a broken providers.hidden.yaml leaves the no-config
+// probe and auto-discovery as on main, so the node keeps its local inference.
 func TestHiddenProvider_BrokenHiddenFileNoProvidersYAML(t *testing.T) {
+	isolateAgentConfig(t)
 	probe, _ := countingServer(t)
 	pointProbesAt(t, probe.URL)
 	ctl, err := BuildRouter(loadWorkspaceFiles(t, "", "", ""))
@@ -597,11 +640,12 @@ func TestHiddenProvider_BrokenHiddenFileNoProvidersYAML(t *testing.T) {
 	}
 }
 
-// Round 3 blind B1 / attack B1: a broken providers.hidden.yaml that still
-// parses as YAML keeps its mapped surface reserved, so an inference-only
-// request there gets 503 instead of the general local model. A syntax error
-// loses the mapping, and the surface routes as an unmapped one (documented).
+// A broken providers.hidden.yaml that still parses as YAML keeps its mapped
+// surface reserved, so an inference-only request there gets 503 instead of
+// the general local model. A syntax error loses the mapping, and the surface
+// routes as an unmapped one (documented).
 func TestHiddenProvider_BrokenHiddenFileHoldsSurfaceAt503(t *testing.T) {
+	isolateAgentConfig(t)
 	mainSrv, _ := fakeModelServer(t, "main-model", false)
 	providers := "providers:\n  main:\n    type: openai-compat\n    endpoint: " + mainSrv.URL + "\n    model: main-model\nrouting:\n  default: main\n  default_local: main\n"
 	route := func(cfg *Config) (Provider, error) {
@@ -637,6 +681,7 @@ func TestHiddenProvider_BrokenHiddenFileHoldsSurfaceAt503(t *testing.T) {
 // holds), and the no-config probe runs exactly as main: a hidden entry on
 // the probe address is dropped, and the probed backend is registered there.
 func TestHiddenProvider_HiddenFileWithoutProvidersYAML(t *testing.T) {
+	isolateAgentConfig(t)
 	probe, probeHits := countingServer(t)
 	pointProbesAt(t, probe.URL)
 	shadowSrv, shadowHits := fakeModelServer(t, "example-model", false)
@@ -701,11 +746,10 @@ func hungListener(t *testing.T) string {
 	return "http://" + l.Addr().String()
 }
 
-// Attack B1 / blind B3 (round 1): a hung hidden endpoint does not delay
-// BuildRouter's synchronous warm-up or a routing tick: probeAll never
-// probes it.
+// A hung hidden endpoint does not delay BuildRouter's synchronous warm-up or
+// a routing tick: probeAll never probes it.
 func TestHiddenProvider_HungEndpointKeptOffRoutingProbes(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	mainSrv, _ := fakeModelServer(t, "main-model", false)
 	hung := hungListener(t)
 	cfg := loadWorkspaceFiles(t, `providers:
@@ -762,10 +806,10 @@ routing:
 	}
 }
 
-// Blind B3 (round 1): a request served by the hidden provider is not in
-// Stats: not in RequestsByProvider, TotalRequests or the sovereignty ratio.
+// A request served by the hidden provider is not in Stats: not in
+// RequestsByProvider, TotalRequests or the sovereignty ratio.
 func TestHiddenProvider_NotInStats(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	f := buildHiddenFixture(t, true, "shadow-local", "")
 	if _, _, err := f.router.Route(shadowGrantCtx(), &CompletionRequest{PureInference: true}); err != nil {
 		t.Fatalf("mapped route: %v", err)
@@ -786,7 +830,7 @@ func TestHiddenProvider_NotInStats(t *testing.T) {
 // The target is configured and registered but its server is down, so the
 // mapped surface gets 503 and nothing else is tried.
 func TestHiddenProvider_MappedSurfaceTargetServerDown(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	f := buildHiddenFixtureShadow(t, true, false, "shadow-local", "")
 	if _, ok := f.router.hidden["shadow-local"]; !ok {
 		t.Fatal("hidden provider not registered; the case is not exercised")
@@ -811,12 +855,12 @@ func TestHiddenProvider_MappedSurfaceTargetServerDown(t *testing.T) {
 	}
 }
 
-// Blind round 2 C1: the on-device check in the mapped lookup. The target
-// is registered, available and would answer, but is not on-device (a
-// remote endpoint, or an agentic CLI): 503, and it is never called. A
-// loopback model server in the same place is served (control).
+// The on-device check in the mapped lookup. The target is registered,
+// available and would answer, but is not on-device (a remote endpoint, or an
+// agentic CLI): 503, and it is never called. A loopback model server in the
+// same place is served (control).
 func TestHiddenProvider_MappedLookupOnDeviceCheck(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	mk := func(endpoint string, cli bool) *StubProvider {
 		p := NewStubProvider("shadow-local", "answer")
 		p.endpoint = endpoint
@@ -853,6 +897,7 @@ func TestHiddenProvider_MappedLookupOnDeviceCheck(t *testing.T) {
 // as this machine, so a routable provider written with it shares a server
 // with a loopback hidden entry on the same port.
 func TestHiddenProvider_IsOwnInterfaceIP(t *testing.T) {
+	isolateAgentConfig(t)
 	saved := interfaceAddrs
 	interfaceAddrs = func() ([]net.Addr, error) {
 		return []net.Addr{&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)}, &net.IPNet{IP: net.ParseIP("192.0.2.77"), Mask: net.CIDRMask(24, 32)}}, nil
@@ -878,10 +923,11 @@ func TestHiddenProvider_IsOwnInterfaceIP(t *testing.T) {
 	}
 }
 
-// Round 3 blind A1 / attack A2: a hidden entry on the legacy target is
-// dropped, and the autonomic cycle probes that target exactly as with no
-// hidden file: same action, and the target is dialled.
+// A hidden entry on the legacy target is dropped, and the autonomic cycle
+// probes that target exactly as with no hidden file: same action, and the
+// target is dialled.
 func TestHiddenProvider_AutonomicCycleAsMain(t *testing.T) {
+	isolateAgentConfig(t)
 	srv, hits := countingServer(t)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
 	cycle := func(withHidden bool) (localHarnessCycleRecord, int64) {
@@ -913,10 +959,9 @@ func TestHiddenProvider_AutonomicCycleAsMain(t *testing.T) {
 	}
 }
 
-// Blind round 1 B3: resolveLocalProviderTimeout never takes a hidden
-// provider's timeout.
+// resolveLocalProviderTimeout never takes a hidden provider's timeout.
 func TestHiddenProvider_LocalTimeoutIgnoresHidden(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	cfg := loadWorkspaceFiles(t, `providers:
   main:
     type: openai-compat
@@ -940,10 +985,10 @@ routing:
 	}
 }
 
-// Attack B4 (round 1): a hidden provider gets no model-state reconciler,
-// even with options.model_state.manage: true.
+// A hidden provider gets no model-state reconciler, even with
+// options.model_state.manage: true.
 func TestHiddenProvider_NoModelStateReconciler(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	pc := ProviderConfig{
 		Type:     "lmstudio",
 		Endpoint: "http://127.0.0.1:18081",
@@ -967,13 +1012,13 @@ func TestHiddenProvider_NoModelStateReconciler(t *testing.T) {
 	}
 }
 
-// Attack B4 (round 1) and doctor labels: doctor lists a hidden provider
-// labelled hidden and never as a routing-health WARN or FAIL, and lists a
-// dropped hidden entry under providers.hidden.yaml. An entry dropped for a
-// server something else dials says that server may be reached by general
-// routing and to give the hidden model its own port. Nothing reports a
-// general path left alone: none is.
+// Doctor labels: doctor lists a hidden provider labelled hidden and never as
+// a routing-health WARN or FAIL, and lists a dropped hidden entry under
+// providers.hidden.yaml. An entry dropped for a server something else dials
+// says that server may be reached by general routing and to give the hidden
+// model its own port. Nothing reports a general path left alone: none is.
 func TestHiddenProvider_DoctorLabelsHidden(t *testing.T) {
+	isolateAgentConfig(t)
 	dead := closedLoopbackURL(t)
 	saved := openaiCompatWellKnownEndpoints
 	openaiCompatWellKnownEndpoints = []openaiCompatProbeEndpoint{{name: "lmstudio", endpoint: "http://127.0.0.1:18089"}}
@@ -1014,9 +1059,10 @@ func TestHiddenProvider_DoctorLabelsHidden(t *testing.T) {
 	}
 }
 
-// Blind B3 (round 1): harness dispatch by model id never constructs a
-// hidden provider whose name the static alias table resolves to (Path 1).
+// Harness dispatch by model id never constructs a hidden provider whose name
+// the static alias table resolves to (Path 1).
 func TestHiddenProvider_HarnessModelRouteRefused(t *testing.T) {
+	isolateAgentConfig(t)
 	t.Setenv(localLLMEndpointEnv, closedLoopbackURL(t))
 	root := makeWorkspace(t)
 	cfg := makeConfig(t, root)
@@ -1049,7 +1095,7 @@ func TestHiddenProvider_HarnessModelRouteRefused(t *testing.T) {
 // A router built without load (NewSimpleRouter) whose mapping names a
 // routable provider still answers 503: only a hidden provider is a target.
 func TestHiddenProvider_MappingNeverReachesRoutablePool(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	srv, hits := fakeModelServer(t, "main-model", false)
 	r := NewSimpleRouter(RoutingConfig{PureInferenceSurfaceProviders: map[string]string{"review-shadow": "main"}})
 	r.RegisterProvider(NewOpenAICompatProvider("main", ProviderConfig{Type: "openai-compat", Endpoint: srv.URL, Model: "main-model"}))
@@ -1061,11 +1107,11 @@ func TestHiddenProvider_MappingNeverReachesRoutablePool(t *testing.T) {
 	}
 }
 
-// Attack A4 (round 1) for harness dispatch: harness_provider naming a
-// dropped entry (a hidden one, or one carrying a routable key in
-// providers.yaml) falls through to the legacy path instead of failing every
-// request with "not configured".
+// For harness dispatch, harness_provider naming a dropped entry (a hidden
+// one, or one carrying a routable key in providers.yaml) falls through to the
+// legacy path instead of failing every request with "not configured".
 func TestHiddenProvider_HarnessProviderDroppedFallsThrough(t *testing.T) {
+	isolateAgentConfig(t)
 	t.Setenv(localLLMEndpointEnv, closedLoopbackURL(t))
 	shadowSrv, shadowHits := fakeModelServer(t, "example-model", false)
 	for name, files := range map[string][2]string{
@@ -1099,12 +1145,12 @@ func TestHiddenProvider_HarnessProviderDroppedFallsThrough(t *testing.T) {
 	}
 }
 
-// Brief rule 6 (attack B2/B3): a write, node-root or seat grant on a mapped
-// surface routes generally, as without the mapping, and is logged at warn
-// once per grant id. An inference-only grant, or a grant on a surface that
-// is not mapped, is not logged.
+// A write, node-root or seat grant on a mapped surface routes generally, as
+// without the mapping, and is logged at warn once per grant id. An
+// inference-only grant, or a grant on a surface that is not mapped, is not
+// logged.
 func TestHiddenProvider_NonPureGrantOnMappedSurfaceWarnsOnce(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	f := buildHiddenFixture(t, true, "shadow-local", "")
 	write := &IdentityGrant{GrantID: "g-write", Surface: "review-shadow", Scope: []string{ScopeInference, ScopeWrite}}
 	root := &IdentityGrant{GrantID: "g-root", Surface: "review-shadow", Scope: []string{nodeRootScope}}
@@ -1133,9 +1179,10 @@ func TestHiddenProvider_NonPureGrantOnMappedSurfaceWarnsOnce(t *testing.T) {
 	}
 }
 
-// Round 3 blind A1: harness dispatch Path 3 probes its target exactly as
-// with no hidden file, even when a (dropped) hidden entry names it.
+// Harness dispatch Path 3 probes its target exactly as with no hidden file,
+// even when a (dropped) hidden entry names it.
 func TestHiddenProvider_HarnessPath3AsMain(t *testing.T) {
+	isolateAgentConfig(t)
 	srv, hits := countingServer(t)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
 	dispatch := func(withHidden bool) (int64, error) {
@@ -1167,12 +1214,12 @@ func TestHiddenProvider_HarnessPath3AsMain(t *testing.T) {
 	}
 }
 
-// Round 3 attack A2 / blind A1: an entry of providers.hidden.yaml refused
-// for its routable value, or for an endpoint off loopback (a named remote
-// host on a probe port), switches nothing off: auto-discovery registers its
-// provider and the harness legacy probe dials its target, as with no hidden
-// file.
+// An entry of providers.hidden.yaml refused for its routable value, or for an
+// endpoint off loopback (a named remote host on a probe port), switches
+// nothing off: auto-discovery registers its provider and the harness legacy
+// probe dials its target, as with no hidden file.
 func TestHiddenProvider_RejectedEntrySwitchesNothingOff(t *testing.T) {
+	isolateAgentConfig(t)
 	srv, hits := countingServer(t)
 	saved := openaiCompatWellKnownEndpoints
 	openaiCompatWellKnownEndpoints = []openaiCompatProbeEndpoint{{name: "lmstudio", endpoint: srv.URL}}
@@ -1201,10 +1248,11 @@ func TestHiddenProvider_RejectedEntrySwitchesNothingOff(t *testing.T) {
 	}
 }
 
-// Round 3 blind A1 scenario 1 / attack A2 scenario 1: a configured
-// routable provider owns the legacy target; a hidden entry on the same
-// server is dropped, the provider serves, and the legacy probe still dials.
+// A configured routable provider owns the legacy target; a hidden entry on
+// the same server is dropped, the provider serves, and the legacy probe still
+// dials.
 func TestHiddenProvider_HiddenOnConfiguredServerDropsOnlyHidden(t *testing.T) {
+	isolateAgentConfig(t)
 	srv, hits := fakeModelServer(t, "main-model", false)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
 	cfg := loadWorkspaceFiles(t, "providers:\n  lms:\n    type: openai-compat\n    endpoint: "+srv.URL+"\n    model: main-model\nrouting:\n  default: lms\n", "",
@@ -1235,11 +1283,12 @@ func TestHiddenProvider_HiddenOnConfiguredServerDropsOnlyHidden(t *testing.T) {
 	}
 }
 
-// Round 3 blind A3 / attack A3: with no hidden file, routable: true in
-// providers.yaml is ignored and the entry serves exactly as on main.
-// routable: false drops the entry, and nothing else changes: discovery and
-// the legacy probe at its address run as with no routable key.
+// With no hidden file, routable: true in providers.yaml is ignored and the
+// entry serves exactly as on main. routable: false drops the entry, and
+// nothing else changes: discovery and the legacy probe at its address run as
+// with no routable key.
 func TestHiddenProvider_RoutableKeyNoHiddenFile(t *testing.T) {
+	isolateAgentConfig(t)
 	srv, hits := fakeModelServer(t, "main-model", false)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
 	saved := openaiCompatWellKnownEndpoints
@@ -1287,10 +1336,11 @@ func TestHiddenProvider_RoutableKeyNoHiddenFile(t *testing.T) {
 	}
 }
 
-// Round 3 attack A2 scenario 2: an overlay entry saying routable: false is
-// dropped and the base entry serves; one saying routable: true merges as on
-// main. Neither touches the legacy probe.
+// An overlay entry saying routable: false is dropped and the base entry
+// serves; one saying routable: true merges as on main. Neither touches the
+// legacy probe.
 func TestHiddenProvider_OverlayRoutableKey(t *testing.T) {
+	isolateAgentConfig(t)
 	srv, _ := fakeModelServer(t, "main-model", false)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
 	base := "providers:\n  lmstudio-local:\n    type: openai-compat\n    endpoint: " + srv.URL + "\n    model: main-model\nrouting:\n  default: lmstudio-local\n"
@@ -1322,12 +1372,11 @@ func TestHiddenProvider_OverlayRoutableKey(t *testing.T) {
 	}
 }
 
-// Round 3 blind B3: the mapped lookup reads the hidden availability
-// snapshot (hiddenAvail) in available(). A fresh snapshot that says down
-// wins over a provider that would answer, and one that says up wins over a
-// provider that would not.
+// The mapped lookup reads the hidden availability snapshot (hiddenAvail) in
+// available(). A fresh snapshot that says down wins over a provider that
+// would answer, and one that says up wins over a provider that would not.
 func TestHiddenProvider_AvailableReadsHiddenSnapshot(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	for _, c := range []struct {
 		name          string
 		snap, provide bool
@@ -1351,11 +1400,11 @@ func TestHiddenProvider_AvailableReadsHiddenSnapshot(t *testing.T) {
 	}
 }
 
-// Round 3 blind B3: a hidden entry named like a providers.yaml entry that
-// load dropped (routable: false there) is dropped too, by the name check,
-// though nothing else would refuse it.
+// A hidden entry named like a providers.yaml entry that load dropped
+// (routable: false there) is dropped too, by the name check, though nothing
+// else would refuse it.
 func TestHiddenProvider_NameOfDroppedEntryRefused(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	const providers = "providers:\n  main:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18080\n    model: main-model\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18082\n    model: example-model\n%s" + "routing:\n  default: main\n"
 	hidden := "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + mappingYAML
 	// Control: providers.yaml without the misplaced entry keeps the hidden one.
@@ -1378,12 +1427,14 @@ func TestHiddenProvider_NameOfDroppedEntryRefused(t *testing.T) {
 	}
 }
 
-// Brief rule 4 (round 3 blind B2/C3, attack B2/C3): the kernel's own listen
-// port, Hermes profile base_urls, stage.env endpoints, cogdoc_review's
-// ollama_endpoint and pi's registry backend are compared. A hidden entry
-// that may share a server with one of them is dropped; on another port it
-// is kept (control).
+// The kernel's own listen port, the Stage UI listeners and their Python
+// Stage upstream, Hermes profile base_urls, stage.env endpoints,
+// cogdoc_review's ollama_endpoint, the Codex CLI's config.toml base_urls,
+// Claude Code's settings env.ANTHROPIC_BASE_URL and pi's registry backend
+// are compared. A hidden entry that may share a server with one of them is
+// dropped; on another port it is kept (control).
 func TestHiddenProvider_AgentAndKernelEndpointsCompared(t *testing.T) {
+	home := isolateAgentConfig(t)
 	writeFileMkdir := func(t *testing.T, path, body string) {
 		t.Helper()
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -1391,12 +1442,6 @@ func TestHiddenProvider_AgentAndKernelEndpointsCompared(t *testing.T) {
 		}
 		writeTestFile(t, path, body)
 	}
-	home := t.TempDir()
-	saved := agentConfigHome
-	agentConfigHome = func() string { return home }
-	t.Cleanup(func() { agentConfigHome = saved })
-	t.Setenv("STAGE_STATE", filepath.Join(home, "stage-state"))
-	t.Setenv("PI_HOME", filepath.Join(home, "pi"))
 	const keptPort = "18190"
 	hidden := func(port string) string {
 		return "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:"+port) + mappingYAML
@@ -1422,13 +1467,35 @@ func TestHiddenProvider_AgentAndKernelEndpointsCompared(t *testing.T) {
 			writeFileMkdir(t, filepath.Join(cfg.WorkspaceRoot, ".cog", "hooks", "hook-config.yaml"), "cogdoc_review:\n  enabled: true\n  ollama_endpoint: http://127.0.0.1:18196\n")
 		}},
 		{"pi registry", "18197", "pi's registry", func(t *testing.T, cfg *Config) {
-			writeFileMkdir(t, filepath.Join(home, "pi", "agent", "models.json"), `{"providers":{"lmstudio":{"baseUrl":"http://127.0.0.1:18197/v1"}}}`)
+			writeFileMkdir(t, filepath.Join(home, ".pi", "agent", "models.json"), `{"providers":{"lmstudio":{"baseUrl":"http://127.0.0.1:18197/v1"}}}`)
 			writeFileMkdir(t, filepath.Join(cfg.WorkspaceRoot, ".cog", "config", "providers.yaml"), "providers:\n  pi-agent:\n    type: pi\n    options: {provider: lmstudio}\nrouting: {}\n")
+		}},
+		{"codex model_providers table", "18201", "base_url in " + filepath.Join(home, ".codex", "config.toml"), func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "model = \"example-model\"\nmodel_provider = \"local\"\n\n[model_providers.local]\nname = \"local\"\nbase_url = \"http://localhost:18201/v1\"\n")
+		}},
+		{"codex inline table", "18202", "base_url in", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "model_providers = { local = { name = \"local\", base_url = 'http://127.0.0.1:18202/v1' } }\n")
+		}},
+		{"claude-code user settings", "18203", "env.ANTHROPIC_BASE_URL in " + filepath.Join(home, ".claude", "settings.json"), func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".claude", "settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18203"}}`)
+		}},
+		{"claude-code workspace settings", "18204", "env.ANTHROPIC_BASE_URL in", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(cfg.WorkspaceRoot, ".claude", "settings.local.json"), `{"env":{"ANTHROPIC_BASE_URL":"http://localhost:18204/"}}`)
+		}},
+		{"stage_ui listener", "18205", "stage_ui listener", func(t *testing.T, cfg *Config) { cfg.StageUI.Addr = "127.0.0.1:18205" }},
+		{"stage_ui listener on every interface", "18206", "stage_ui listener", func(t *testing.T, cfg *Config) { cfg.StageUI.Addr = ":18206" }},
+		{"stage_ui upstream", "18207", "stage_ui upstream (the Python Stage)", func(t *testing.T, cfg *Config) { cfg.StageUI.Upstream = "http://127.0.0.1:18207" }},
+		{"stage_ui default upstream", "7872", "stage_ui upstream (the Python Stage)", func(t *testing.T, cfg *Config) {}},
+		{"stage_ui_listeners entry", "18208", "stage_ui_listeners.lan listener", func(t *testing.T, cfg *Config) {
+			cfg.StageUIListeners = []StageUIListenerConfig{{Name: "lan", StageUI: StageUIConfig{Addr: "[::1]:18208", Upstream: StageUIUpstreamNone}, UpstreamSet: true}}
+		}},
+		{"stage_ui_listeners upstream", "18209", "stage_ui_listeners.lan upstream", func(t *testing.T, cfg *Config) {
+			cfg.StageUIListeners = []StageUIListenerConfig{{Name: "lan", StageUI: StageUIConfig{Addr: "127.0.0.1:18210", Upstream: "http://127.0.0.1:18209"}, UpstreamSet: true}}
 		}},
 	} {
 		for _, port := range []string{c.port, keptPort} {
-			for _, f := range []string{filepath.Join(home, ".hermes"), filepath.Join(home, "stage-state"), filepath.Join(home, "pi")} {
-				if err := os.RemoveAll(f); err != nil {
+			for _, f := range []string{".hermes", "stage-state", ".pi", ".codex", ".claude"} {
+				if err := os.RemoveAll(filepath.Join(home, f)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1452,11 +1519,11 @@ func TestHiddenProvider_AgentAndKernelEndpointsCompared(t *testing.T) {
 	}
 }
 
-// Round 3 blind C2: a routable provider on a named host (which may be
-// another machine) on the same port drops a loopback hidden entry, and the
-// reason says the host name counts as this machine.
+// A routable provider on a named host (which may be another machine) on the
+// same port drops a loopback hidden entry, and the reason says the host name
+// counts as this machine.
 func TestHiddenProvider_NamedHostDropReason(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	cfg := loadWorkspaceFiles(t, "providers:\n  remote:\n    type: openai-compat\n    endpoint: http://remote-host.example:18198\n    model: main-model\nrouting:\n  default: remote\n", "",
 		"providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18198")+mappingYAML)
 	pcfg, err := loadProvidersConfig(cfg)
@@ -1468,10 +1535,9 @@ func TestHiddenProvider_NamedHostDropReason(t *testing.T) {
 	}
 }
 
-// Round 3 blind C1: the set of warned grant ids is bounded; the oldest is
-// forgotten first.
+// The set of warned grant ids is bounded; the oldest is forgotten first.
 func TestHiddenProvider_WarnedGrantsBounded(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	var w warnedGrantSet
 	for i := 0; i < maxWarnedGrants+10; i++ {
 		if !w.add(fmt.Sprintf("g%03d", i)) {
@@ -1494,7 +1560,7 @@ func TestHiddenProvider_WarnedGrantsBounded(t *testing.T) {
 // called with one (load adds hidden entries after it runs, so this holds the
 // rule for any other caller); a routable entry gets local_model (control).
 func TestHiddenProvider_ApplyLocalModelSkipsHidden(t *testing.T) {
-	t.Parallel()
+	isolateAgentConfig(t)
 	no := false
 	pcfg := ProvidersConfig{Providers: map[string]ProviderConfig{
 		"main":         {Type: "openai-compat", Endpoint: "http://127.0.0.1:18080", Model: "main-model"},
@@ -1506,5 +1572,40 @@ func TestHiddenProvider_ApplyLocalModelSkipsHidden(t *testing.T) {
 	}
 	if got := pcfg.Providers["shadow-local"].Model; got != "example-model" {
 		t.Errorf("hidden model = %q; want it left alone", got)
+	}
+}
+
+// A mapped surface whose target is missing or was dropped answers 503 to
+// an inference-only request whatever model it names (the hidden model id
+// and the hidden provider's name included), on every model route: the
+// surface is unavailable, not refused, and nothing else serves it.
+func TestHiddenProvider_UnresolvedMappedSurface503ForAnyModel(t *testing.T) {
+	isolateAgentConfig(t)
+	for _, c := range []struct{ name, mapping, endpoint string }{
+		{"target dropped (off loopback)", "shadow-local", "http://192.0.2.1:18081"},
+		{"target missing", "no-such-entry", ""},
+	} {
+		f := buildHiddenFixture(t, true, c.mapping, c.endpoint)
+		if len(f.router.hidden) != 0 && c.endpoint != "" {
+			t.Fatalf("%s: the hidden entry was kept; the case is not exercised", c.name)
+		}
+		srv := newGrantAuthTestServer(t)
+		srv.SetRouter(f.router)
+		tok := mintScopedTestGrant(t, srv, "review-shadow", ScopeInference)
+		for _, model := range []string{"", "local", "example-model", "shadow-local", "main-model"} {
+			bodies := map[string]string{
+				"/v1/chat/completions": `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":false}`,
+				"/v1/messages":         `{"model":"` + model + `","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+				"/v1/responses":        `{"model":"` + model + `","input":"hi"}`,
+			}
+			for _, path := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
+				if w := sendWithGrant(srv, http.MethodPost, path, tok, bodies[path]); w.Code != http.StatusServiceUnavailable {
+					t.Errorf("%s: %s model %q: status %d; want 503; body=%s", c.name, path, model, w.Code, w.Body.String())
+				}
+			}
+		}
+		if f.mainHits.Load() != 0 || f.shadowHits.Load() != 0 {
+			t.Errorf("%s: main hits %d, shadow hits %d; want none", c.name, f.mainHits.Load(), f.shadowHits.Load())
+		}
 	}
 }

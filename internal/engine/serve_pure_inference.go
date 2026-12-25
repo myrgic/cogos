@@ -48,7 +48,9 @@
 //     provider; or, for a grant whose surface is listed in
 //     routing.pure_inference_surface_providers, the provider listed for it
 //     and no other (it must be an entry of providers.hidden.yaml, which
-//     nothing else reaches; any other target answers 503). The router takes no provider from the request
+//     nothing else reaches; any other target answers 503, whatever model
+//     string the request names: pureMappedSurfaceUnavailable is checked
+//     before the model). The router takes no provider from the request
 //     (SimpleRouter.routePureInference). On-device is decided from where
 //     the provider runs, not from its type (pureInferenceOnDevice): a
 //     model-serving provider (not an agentic CLI) whose configured endpoint
@@ -261,6 +263,22 @@ func pureInferenceModelOverride(ctx context.Context, router Router, model string
 		return model, true
 	}
 	return "", false
+}
+
+// pureMappedSurfaceUnavailable reports whether ctx's grant makes the
+// request PureInference on a surface listed in
+// routing.pure_inference_surface_providers whose target does not resolve
+// (empty, unknown, dropped, disabled, routable or off-device, or a surface
+// held after a broken providers.hidden.yaml). The model routes answer such a
+// request 503 before checking its model string, whatever it names: the
+// surface is unavailable, not refused, and nothing else serves it.
+func pureMappedSurfaceUnavailable(ctx context.Context, router Router) bool {
+	sr, ok := router.(*SimpleRouter)
+	if !ok || sr == nil {
+		return false
+	}
+	_, mapped, err := sr.pureSurfaceProvider(ctx)
+	return mapped && err != nil
 }
 
 // seatGrantContextKey marks a request whose verified grant has no kernel

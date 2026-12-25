@@ -437,6 +437,12 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	// override reaches it.
 	pureOverride := ""
 	if pure {
+		// A mapped surface whose hidden target does not resolve answers
+		// 503 whatever model it names (pureMappedSurfaceUnavailable).
+		if pureMappedSurfaceUnavailable(r.Context(), s.router) {
+			writePureInferenceRefusal(w, http.StatusServiceUnavailable, true, pureInferenceNoLocalMessage)
+			return
+		}
 		var ok bool
 		if pureOverride, ok = pureInferenceModelOverride(r.Context(), s.router, oaiReq.Model); !ok {
 			writePureInferenceRefusal(w, http.StatusForbidden, true, pureInferenceModelNameMessage)

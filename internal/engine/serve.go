@@ -1610,6 +1610,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// harness.
 	pureOverride := ""
 	if pure {
+		// A mapped surface whose hidden target does not resolve answers
+		// 503 whatever model it names (pureMappedSurfaceUnavailable).
+		if pureMappedSurfaceUnavailable(r.Context(), s.router) {
+			writePureInferenceRefusal(w, http.StatusServiceUnavailable, false, pureInferenceNoLocalMessage)
+			return
+		}
 		var ok bool
 		if pureOverride, ok = pureInferenceModelOverride(r.Context(), s.router, req.Model); !ok {
 			writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceModelNameMessage)
