@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -30,19 +31,45 @@ import (
 )
 
 // linearLimit is the time budget for loading or recovering body: ten times
-// what it takes to parse body into yaml.Node (a linear pass), and at least
-// a quarter second. A bounded load takes a few such passes; a walk that is
-// quadratic in the input takes tens of them. A slow or busy machine
-// stretches both alike, so the check holds on a loaded CI runner too.
+// what it takes to parse every YAML document of body into yaml.Node (a
+// linear pass), and at least a quarter second. A bounded load takes a few
+// such passes; a walk that is quadratic in the input takes tens of them. A
+// slow or busy machine stretches both alike, so the check holds on a loaded
+// CI runner too. The parse is timed after a GC (so garbage left by an
+// earlier case is not collected inside it) and the fastest of three is
+// taken, so one slow parse cannot inflate the limit. It is a backstop: the
+// recovery cases also check the work done in steps (yamlMergeBudget.steps),
+// which no machine's speed changes.
 func linearLimit(t *testing.T, body string) time.Duration {
 	t.Helper()
-	start := time.Now()
-	var n yaml.Node
-	_ = yaml.Unmarshal([]byte(body), &n)
-	if limit := 10 * time.Since(start); limit > 250*time.Millisecond {
+	runtime.GC()
+	parse := time.Duration(-1)
+	for i := 0; i < 3; i++ {
+		start := time.Now()
+		dec := yaml.NewDecoder(strings.NewReader(body))
+		for {
+			var n yaml.Node
+			if dec.Decode(&n) != nil {
+				break
+			}
+		}
+		if d := time.Since(start); parse < 0 || d < parse {
+			parse = d
+		}
+	}
+	if limit := 10 * parse; limit > 250*time.Millisecond {
 		return limit
 	}
 	return 250 * time.Millisecond
+}
+
+// maxRecoverySteps is the most work recoverHiddenSurfacesWith may do with
+// budget b once it returns: every step either spends a unit of the budget
+// or is paired with one that does, apart from a few steps per call of
+// yamlMergedPairs (one per frame of a walk the budget stops, merges nest at
+// most maxYAMLMergeDepth deep).
+func maxRecoverySteps(b *yamlMergeBudget) int {
+	return 2*(maxYAMLMergePairs+maxYAMLMergeNodes) + b.calls*(2*maxYAMLMergeDepth+8)
 }
 
 // countingServer answers 200 to every request with a model list and counts
@@ -594,6 +621,17 @@ func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 			t.Errorf("%s took %v; want within %v (linear in the input)", name, d, limit)
 		}
 	}
+	// stepped checks the work of one recovery of body in steps, which no
+	// machine's speed changes: it stays within maxRecoverySteps of the
+	// budget however the file aliases or merges.
+	stepped := func(name, body string) {
+		t.Helper()
+		b := newYAMLMergeBudget()
+		_, _ = recoverHiddenSurfacesWith([]byte(body), b)
+		if limit := maxRecoverySteps(b); b.steps > limit {
+			t.Errorf("%s: the recovery took %d steps (%d calls); want at most %d (bounded by the budget)", name, b.steps, b.calls, limit)
+		}
+	}
 	for _, c := range []struct {
 		name string
 		body string
@@ -621,6 +659,7 @@ func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 		if got := pcfg.Routing.PureInferenceSurfaceProviders; !reflect.DeepEqual(got, map[string]string{"review-shadow": ""}) || pcfg.hiddenMappingLost != c.lost {
 			t.Errorf("%s: mapping %v (lost %v); want review-shadow held (lost %v)", c.name, got, pcfg.hiddenMappingLost, c.lost)
 		}
+		stepped(c.name, c.body)
 	}
 	surfaceMap := func(lines []string) string {
 		return "routing:\n  pure_inference_surface_providers:\n" + strings.Join(lines, "")
@@ -661,6 +700,7 @@ func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 		if lost != c.lost || len(surfaces) == 0 {
 			t.Errorf("%s: recovered %d surfaces (lost %v); want some (lost %v)", c.name, len(surfaces), lost, c.lost)
 		}
+		stepped(c.name, c.body)
 	}
 }
 
@@ -1817,6 +1857,23 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 	if len(big) < 45000 || len(big) >= maxHiddenFileBytes {
 		t.Fatalf("repeated keys case is %d bytes; want about 45 KB, under the size cap", len(big))
 	}
+	// aliasedUnknownKey is an entry with an unknown key keyLen bytes long,
+	// anchored and aliased by n more provider names: yaml.v3's strict
+	// decode writes the key in full into one error for each alias.
+	aliasedUnknownKey := func(keyLen, n int) string {
+		var b strings.Builder
+		b.WriteString("providers:\n  p0: &e\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    model: example-model\n    routable: false\n    ? ")
+		b.WriteString(strings.Repeat("k", keyLen))
+		b.WriteString("\n    : 1\n")
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&b, "  p%d: *e\n", i)
+		}
+		return b.String() + mappingYAML
+	}
+	longKey := aliasedUnknownKey(240000, 511)
+	if len(longKey) >= maxHiddenFileBytes {
+		t.Fatalf("long aliased key case is %d bytes, past maxHiddenFileBytes", len(longKey))
+	}
 	for _, c := range []struct {
 		name, body, why string
 	}{
@@ -1825,13 +1882,37 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 		{"more keys than a mapping may have", surfaces(maxHiddenMappingKeys + 50), "keys (at most"},
 		{"too many nodes", options("{big: [" + strings.Repeat("0,", maxHiddenFileNodes) + "0]}"), "YAML nodes"},
 		{"too many nodes through aliases", options("{a: &x [" + strings.Repeat("0,", 199) + "0], b: [" + strings.Join(refs, ", ") + "]}"), "YAML nodes"},
+		// A 240 KB unknown key aliased by 511 provider names is refused by
+		// the key cap before the strict decode would build a 120 MB error.
+		{"a 240 KB unknown key aliased 511 times", longKey, "bytes long (at most"},
+		// Under the key cap, the strict decode's error (one per alias, about
+		// 290 KB in all) is cut to one short report, marked as cut.
+		{"a 500-byte unknown key aliased 511 times", aliasedUnknownKey(500, 511), "not found in type"},
 	} {
 		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", c.body)
 		limit := linearLimit(t, c.body)
+		logs := captureSlog(t)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
 		start := time.Now()
 		pcfg, err := loadProvidersConfig(cfg)
 		if d := time.Since(start); d > limit {
 			t.Errorf("%s: load took %v; want within %v (linear in the input)", c.name, d, limit)
+		}
+		runtime.ReadMemStats(&after)
+		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {
+			t.Errorf("%s: load allocated %d MB; want a few times the file", c.name, alloc>>20)
+		}
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if len(line) > 4<<10 {
+				t.Errorf("%s: a log line is %d bytes; want one short report", c.name, len(line))
+			}
+		}
+		if len(c.body) > 200000 && strings.Contains(pcfg.hiddenBroken, "kkkkkkkk") {
+			t.Errorf("%s: the report holds the long key", c.name)
+		}
+		if strings.Contains(c.name, "500-byte") && !strings.HasSuffix(pcfg.hiddenBroken, hiddenErrorTruncated) {
+			t.Errorf("%s: report %q; want it cut and marked %q", c.name, pcfg.hiddenBroken, hiddenErrorTruncated)
 		}
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
@@ -1932,6 +2013,149 @@ func TestHiddenProvider_CodexTextAddressesShowNoSecrets(t *testing.T) {
 	want := []textAddr{{"https://gw.example", ""}, {"10.0.0.9:18083", "the bare address 10.0.0.9:18083"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("addressesInText = %v; want %v (no user info or query read as an address)", got, want)
+	}
+}
+
+// Every address a drop reason prints, for every source, is only its server
+// (scheme://host[:port]): the user info, path and query of an agent-config
+// URL, a routable provider's endpoint or the hidden entry's own endpoint
+// never reach the drop reason, the error log, the surface map's 503 warning
+// or doctor. Each case puts fake credentials (user info and a token in the
+// query) on the hidden entry's port; the comparison still drops the entry.
+func TestHiddenProvider_AgentConfigURLsShowOnlyTheServer(t *testing.T) {
+	home := isolateAgentConfig(t)
+	const port = "18081"
+	const creds = "fakeuser:fakepass@"
+	writeFileMkdir := func(t *testing.T, path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, path, body)
+	}
+	hiddenAt := func(ep string) string {
+		return "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", ep) + mappingYAML
+	}
+	for _, c := range []struct {
+		name, providers, hidden, shown string
+		setup                          func(t *testing.T, cfg *Config)
+	}{
+		{"stage.env HTTP_PROXY", "", "", "http://proxy.example:" + port, func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, "stage-state", "stage.env"), "HTTP_PROXY=http://"+creds+"proxy.example:"+port+"/p?token=faketok\n")
+		}},
+		{"hermes model.base_url", "", "", "http://127.0.0.1:" + port, func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".hermes", "profiles", "lane", "config.yaml"), "model:\n  default: example-model\n  base_url: http://"+creds+"127.0.0.1:"+port+"/v1?api_key=faketok\n")
+		}},
+		{"claude ANTHROPIC_BASE_URL", "", "", "http://localhost:" + port, func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".claude", "settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"http://`+creds+`localhost:`+port+`/?token=faketok"}}`)
+		}},
+		{"pi registry baseUrl", "providers:\n  pi-agent:\n    type: pi\n    options: {provider: lmstudio}\nrouting: {}\n", "", "http://127.0.0.1:" + port, func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".pi", "agent", "models.json"), `{"providers":{"lmstudio":{"baseUrl":"http://`+creds+`127.0.0.1:`+port+`/v1?api_key=faketok"}}}`)
+		}},
+		{"routable provider endpoint", "providers:\n  main:\n    type: openai-compat\n    endpoint: http://" + creds + "127.0.0.1:" + port + "/v1?api_key=faketok\n    model: main-model\nrouting:\n  default: main\n", "", "http://127.0.0.1:" + port, nil},
+		{"hidden endpoint", "", "http://" + creds + "127.0.0.1:" + port + "/v1?token=faketok", "http://127.0.0.1:" + port, func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, "stage-state", "stage.env"), "RELAY=http://127.0.0.1:"+port+"\n")
+		}},
+	} {
+		for _, f := range []string{".hermes", "stage-state", ".pi", ".codex", ".claude"} {
+			if err := os.RemoveAll(filepath.Join(home, f)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Each drop is logged once per process; forget the earlier ones so
+		// this case's lines are written (and checked) again.
+		hiddenLogged.Range(func(k, _ any) bool { hiddenLogged.Delete(k); return true })
+		logs := captureSlog(t)
+		providers := c.providers
+		if providers == "" {
+			providers = "providers: {}\nrouting: {}\n"
+		}
+		hidden := hiddenAt("http://127.0.0.1:" + port)
+		if c.hidden != "" {
+			hidden = hiddenAt(c.hidden)
+		}
+		cfg := loadWorkspaceFiles(t, providers, "", hidden)
+		if c.setup != nil {
+			c.setup(t, cfg)
+		}
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		why := pcfg.droppedReason(providersHiddenFileName, "shadow-local")
+		if !strings.Contains(why, c.shown) || !strings.Contains(why, "own port") {
+			t.Errorf("%s: drop reason %q; want the entry dropped, showing %q", c.name, why, c.shown)
+		}
+		var dg DoctorGroup
+		doctorProviderEndpoints(&dg, cfg.WorkspaceRoot, DoctorOptions{SkipNetwork: true})
+		var doctor strings.Builder
+		for _, ch := range dg.Checks {
+			doctor.WriteString(ch.Name + ": " + ch.Detail + "\n")
+		}
+		if !strings.Contains(doctor.String(), "dropped at load") {
+			t.Errorf("%s: doctor does not report the drop: %s", c.name, doctor.String())
+		}
+		var errLog, warn503 strings.Builder
+		for _, line := range strings.Split(logs.String(), "\n") {
+			switch {
+			case strings.Contains(line, "level=ERROR"):
+				errLog.WriteString(line + "\n")
+			case strings.Contains(line, "the surface answers 503"):
+				warn503.WriteString(line + "\n")
+			}
+		}
+		if !strings.Contains(errLog.String(), "dropped a provider entry") || !strings.Contains(warn503.String(), "target was dropped") {
+			t.Errorf("%s: want the drop logged at ERROR and the surface's 503 warning; got %q", c.name, logs.String())
+		}
+		for place, text := range map[string]string{"the drop reason": why, "the ERROR log": errLog.String(), "the 503 warning": warn503.String(), "doctor": doctor.String()} {
+			for _, secret := range []string{"fakeuser", "fakepass", "faketok"} {
+				if strings.Contains(strings.ToLower(text), secret) {
+					t.Errorf("%s: %s holds the fake secret %q: %s", c.name, place, secret, text)
+				}
+			}
+		}
+	}
+}
+
+// A probe on one of this machine's own (non-loopback) interface addresses
+// reaches a server bound to every interface, so it shares a server with a
+// hidden entry on loopback at the same port: the probe side of the
+// comparison asks the interface list, not only the hidden side.
+func TestHiddenProvider_ProbeOnOwnInterfaceIPDropsHidden(t *testing.T) {
+	isolateAgentConfig(t)
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Skipf("no interface list: %v", err)
+	}
+	var own net.IP
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && !n.IP.IsLoopback() && !n.IP.IsUnspecified() && !n.IP.IsLinkLocalUnicast() {
+			own = n.IP
+			break
+		}
+	}
+	if own == nil {
+		t.Skip("this machine has no non-loopback interface address")
+	}
+	const port = "18311"
+	for _, p := range []string{port, "18312"} {
+		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "",
+			"providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:"+port)+mappingYAML)
+		cfg.Mod3URL = "http://" + net.JoinHostPort(own.String(), p)
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		why := pcfg.droppedReason(providersHiddenFileName, "shadow-local")
+		if p != port {
+			if why != "" {
+				t.Errorf("control: dropped with mod3_url on another port: %s", why)
+			}
+			continue
+		}
+		if !strings.Contains(why, "mod3_url") {
+			t.Errorf("drop reason %q; want mod3_url on this machine's address %s to drop the hidden entry", why, own)
+		}
 	}
 }
 

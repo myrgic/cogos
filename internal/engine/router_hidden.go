@@ -321,7 +321,7 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 	hc.path = filepath.Join(cfg.CogDir, "config", providersHiddenFileName)
 	if _, err := os.Lstat(hc.path); err != nil {
 		if !os.IsNotExist(err) {
-			hc.present, hc.err, hc.mappingLost = true, err, true
+			hc.present, hc.err, hc.mappingLost = true, boundedHiddenError(err), true
 		}
 		return hc
 	}
@@ -334,15 +334,17 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 		err = fmt.Errorf("%s: %s", hc.path, skip)
 	}
 	if err != nil {
-		hc.err, hc.mappingLost = err, true
+		hc.err, hc.mappingLost = boundedHiddenError(err), true
 		return hc
 	}
 	// The strict decode below is linear only for a file of modest shape
 	// (yaml.v3 checks a mapping's keys for duplicates pairwise, and again
-	// for each alias of it), so a file of another shape is refused first,
-	// from its node tree. Its surfaces are still recovered (bounded).
+	// for each alias of it, and writes an unknown key in full into an error
+	// for each alias of its mapping), so a file of another shape is refused
+	// first, from its node tree. Its surfaces are still recovered (bounded),
+	// and the error text is cut to maxHiddenErrorBytes.
 	if err := hiddenFileShapeError(data); err != nil {
-		hc.err = err
+		hc.err = boundedHiddenError(err)
 		hc.reserved, hc.mappingLost = recoverHiddenSurfaces(data)
 		return hc
 	}
@@ -361,6 +363,7 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 		}
 	}
 	if hc.err != nil {
+		hc.err = boundedHiddenError(hc.err)
 		hc.reserved, hc.mappingLost = recoverHiddenSurfaces(data)
 		return hc
 	}
@@ -389,25 +392,58 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 // (or one that is not a regular file) is not read, and does not load.
 const maxHiddenFileBytes = 256 << 10
 
-// maxHiddenMappingKeys and maxHiddenFileNodes bound the shape of a
-// providers.hidden.yaml the strict decode reads (hiddenFileShapeError): no
-// mapping has more than maxHiddenMappingKeys keys, and the node tree, with
-// each alias counted as the size of what it names, has at most
-// maxHiddenFileNodes nodes. A hidden file is a handful of entries and one
-// surface map, far inside both.
+// maxHiddenErrorBytes caps the text of the error a providers.hidden.yaml
+// that does not load reports (boundedHiddenError): the doctor line, the log
+// line and its once-key carry at most this much of it.
+const maxHiddenErrorBytes = 1 << 10
+
+// hiddenErrorTruncated marks an error text boundedHiddenError cut short.
+const hiddenErrorTruncated = " … (truncated)"
+
+// boundedHiddenError is err with its text cut to at most
+// maxHiddenErrorBytes (at a rune boundary, hiddenErrorTruncated included),
+// so a decode error that repeats a key, or lists one error per entry, stays
+// one short report however the file is written. Its text is built once,
+// here.
+func boundedHiddenError(err error) error {
+	msg := err.Error()
+	if len(msg) <= maxHiddenErrorBytes {
+		return err
+	}
+	cut := maxHiddenErrorBytes - len(hiddenErrorTruncated)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return errors.New(msg[:cut] + hiddenErrorTruncated)
+}
+
+// maxHiddenMappingKeys, maxHiddenKeyBytes and maxHiddenFileNodes bound the
+// shape of a providers.hidden.yaml the strict decode reads
+// (hiddenFileShapeError): no mapping has more than maxHiddenMappingKeys
+// keys, no scalar key (an alias key counted as the scalar it names) is
+// longer than maxHiddenKeyBytes, and the node tree, with each alias counted
+// as the size of what it names, has at most maxHiddenFileNodes nodes. A
+// hidden file is a handful of entries with short names and one surface map,
+// far inside all three. The key cap keeps the strict decode's error text
+// linear: yaml.v3 writes an unknown key in full into one error each time an
+// alias of its mapping is decoded.
 const (
 	maxHiddenMappingKeys = 512
+	maxHiddenKeyBytes    = 1 << 10
 	maxHiddenFileNodes   = 10000
 )
 
 // hiddenFileShapeError reads data as YAML node trees (linear, no duplicate
 // check) and returns why the strict decode should not run on it, or nil:
 // a document that does not parse, a mapping with more than
-// maxHiddenMappingKeys keys or with a key written twice (the same kind and
-// text, as yaml.v3 compares them; the strict decode refuses that too, with
-// one error for every pair of copies), an alias that contains itself, or
-// more than maxHiddenFileNodes nodes with aliases expanded. Each of these is
-// a file that does not load.
+// maxHiddenMappingKeys keys, a scalar key longer than maxHiddenKeyBytes, a
+// mapping with a key written twice (the same kind and text, as yaml.v3
+// compares them), an alias that contains itself, or more than
+// maxHiddenFileNodes nodes with aliases expanded. Each of these is a file
+// that does not load. The strict decode refuses a duplicate key too (with
+// one error for every pair of copies) everywhere but inside a routable
+// value, which it decodes into a yaml.Node without that check; there this
+// check is stricter, and refuses the whole file rather than one entry.
 func hiddenFileShapeError(data []byte) error {
 	type state struct {
 		size int
@@ -447,6 +483,10 @@ func hiddenFileShapeError(data []byte) error {
 				first := make(map[key]int, len(n.Content)/2)
 				for i := 0; i+1 < len(n.Content); i += 2 {
 					k := n.Content[i]
+					if kd := yamlDeref(k); kd != nil && kd.Kind == yaml.ScalarNode && len(kd.Value) > maxHiddenKeyBytes {
+						shapeErr = fmt.Errorf("line %d: a mapping key is %d bytes long (at most %d)", k.Line, len(kd.Value), maxHiddenKeyBytes)
+						return 0
+					}
 					if line, dup := first[key{k.Kind, k.Value}]; dup {
 						shapeErr = fmt.Errorf("line %d: mapping key %q already defined at line %d", k.Line, k.Value, line)
 						return 0
@@ -501,8 +541,13 @@ func hiddenFileShapeError(data []byte) error {
 // file), or a surface key that is not a plain scalar. The surfaces it did
 // read are held either way.
 func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
+	return recoverHiddenSurfacesWith(data, newYAMLMergeBudget())
+}
+
+// recoverHiddenSurfacesWith is recoverHiddenSurfaces spending budget, so a
+// test can read the work it did (yamlMergeBudget.steps).
+func recoverHiddenSurfacesWith(data []byte, budget *yamlMergeBudget) (surfaces []string, lost bool) {
 	seen := map[string]bool{}
-	budget := newYAMLMergeBudget()
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	for {
 		var doc yaml.Node
@@ -577,9 +622,14 @@ const (
 	maxYAMLMergeNodes = 10000
 )
 
-// yamlMergeBudget is the work left to one recovery.
+// yamlMergeBudget is the work left to one recovery. steps and calls count
+// the work done, whether or not it spent a unit: steps is every walk of a
+// mapping and every turn of yamlMergedPairs' loops, and calls is every call
+// of yamlMergedPairs. They are read only by tests, which check that steps
+// stays within a small multiple of the budget, however the file is built.
 type yamlMergeBudget struct {
 	pairs, nodes int
+	steps, calls int
 }
 
 func newYAMLMergeBudget() *yamlMergeBudget {
@@ -596,6 +646,7 @@ func newYAMLMergeBudget() *yamlMergeBudget {
 // out; the pairs listed before that are returned.
 func yamlMergedPairs(n *yaml.Node, b *yamlMergeBudget) (pairs [][2]*yaml.Node, ok bool) {
 	ok = true
+	b.calls++
 	spent := false // b ran out: stop listing anything more
 	onPath := map[*yaml.Node]bool{}
 	expanded := map[*yaml.Node]bool{}
@@ -610,6 +661,7 @@ func yamlMergedPairs(n *yaml.Node, b *yamlMergeBudget) (pairs [][2]*yaml.Node, o
 		return true
 	}
 	walk = func(m *yaml.Node, depth int) {
+		b.steps++
 		if m == nil || m.Kind != yaml.MappingNode || spent || !spend() {
 			return
 		}
@@ -626,6 +678,7 @@ func yamlMergedPairs(n *yaml.Node, b *yamlMergeBudget) (pairs [][2]*yaml.Node, o
 		// m.Content is read in place (no copy), so a walk the budget stops
 		// at its first pair costs one step, not the size of m.
 		for i := 0; i+1 < len(m.Content); i += 2 {
+			b.steps++
 			if spent {
 				return
 			}
@@ -656,6 +709,7 @@ func yamlMergedPairs(n *yaml.Node, b *yamlMergeBudget) (pairs [][2]*yaml.Node, o
 					return
 				}
 				for _, item := range v.Content {
+					b.steps++
 					if spent {
 						return
 					}
@@ -805,21 +859,36 @@ func providerTypeOf(name string, pc ProviderConfig) string {
 
 // probeAddr is an address something other than a hidden provider dials or
 // serves, and what does. shown, when set, is what a drop reason prints in
-// place of endpoint (a bare host:port read from a file's text, whose host
-// may be any word of that file). key is endpoint parsed, set once per
-// sanitize pass (sanitizeHiddenProviders).
+// place of endpoint (a bare host:port read from a config value or a file's
+// text, whose host may be any word there: bareShown). key is endpoint
+// parsed, set once per sanitize pass (sanitizeHiddenProviders); it is what
+// is compared.
 type probeAddr struct {
 	endpoint, source, shown string
 	key                     dialKey
 	keyOK                   bool
 }
 
-// display is the address as a drop reason prints it.
+// display is the address as a drop reason prints it: shown, or only the
+// server of endpoint (serverOnly), never its user info, path or query.
 func (p probeAddr) display() string {
 	if p.shown != "" {
 		return p.shown
 	}
-	return p.endpoint
+	return serverOnly(p.endpoint)
+}
+
+// serverOnly is an endpoint as a drop reason, a log line or doctor prints
+// it: scheme://host[:port], the server alone. User info, path, query and
+// fragment are left out, since any of them may hold a credential (a proxy
+// password, a ?token= or ?api_key= value). An endpoint that does not parse
+// as a URL with a host is not printed at all.
+func serverOnly(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "(an address that does not parse as a URL with a host)"
+	}
+	return strings.ToLower(u.Scheme) + "://" + u.Host
 }
 
 // localProbeEndpoints lists every address something other than a
@@ -989,8 +1058,15 @@ func readRegularFileBounded(path string, max int64) (data []byte, skip string, e
 // Values that are not http(s) endpoints are left out.
 func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 	var eps []probeAddr
+	// A value with no scheme is a bare host:port, whose host may be any
+	// word of the file (a stage.env value, say), so it is shown as bareShown
+	// shows a bare host:port of the Codex text. A URL is shown as its server
+	// (probeAddr.display).
 	addShown := func(raw, source, shown string) {
 		if ep := settingEndpoint(raw); ep != "" {
+			if shown == "" && !strings.Contains(raw, "://") {
+				shown = bareShown(strings.TrimPrefix(ep, "http://"))
+			}
 			eps = append(eps, probeAddr{endpoint: ep, source: source, shown: shown})
 		}
 	}
@@ -1431,14 +1507,14 @@ func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []prob
 		return "a hidden entry must declare an explicit endpoint"
 	}
 	if !strictLoopback(pc.Endpoint) {
-		return fmt.Sprintf("endpoint %s is not on localhost or a loopback address", pc.Endpoint)
+		return fmt.Sprintf("endpoint %s is not on localhost or a loopback address", serverOnly(pc.Endpoint))
 	}
 	k, ok := parseDialKeyWith(pc.Endpoint, own)
 	if !ok {
-		return fmt.Sprintf("endpoint %s has no valid port", pc.Endpoint)
+		return fmt.Sprintf("endpoint %s has no valid port", serverOnly(pc.Endpoint))
 	}
 	if !k.plain {
-		return fmt.Sprintf("endpoint %s: write the port as a plain number (%d)", pc.Endpoint, k.port)
+		return fmt.Sprintf("endpoint %s: write the port as a plain number (%d)", serverOnly(pc.Endpoint), k.port)
 	}
 	autoNames := map[string]bool{claudeOAuthAutoProviderName: true}
 	for _, ep := range openaiCompatWellKnownEndpoints {
@@ -1479,7 +1555,7 @@ func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []prob
 	for _, probe := range probes {
 		if eok && probe.keyOK && keysMayShareServer(ek, probe.key) {
 			return fmt.Sprintf("endpoint %s may be the server at %s, which %s dials%s; that server may be reached by general routing, so give the hidden model its own port",
-				ep, probe.display(), probe.source, namedHostNote(probe.key, probe.shown != ""))
+				serverOnly(ep), probe.display(), probe.source, namedHostNote(probe.key, probe.shown != ""))
 		}
 	}
 	others := make([]string, 0, len(pcfg.Providers))
@@ -1495,7 +1571,7 @@ func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []prob
 		for _, oep := range providerDialEndpoints(n, opc) {
 			if oKey, oKeyOK := parseDialKeyWith(oep, own); eok && oKeyOK && keysMayShareServer(ek, oKey) {
 				return fmt.Sprintf("endpoint %s may be the server routable provider %q uses (%s%s); that server may be reached by general routing, so give the hidden model its own port",
-					ep, n, oep, namedHostNote(oKey, false))
+					serverOnly(ep), n, serverOnly(oep), namedHostNote(oKey, false))
 			}
 		}
 	}
