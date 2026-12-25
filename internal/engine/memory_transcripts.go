@@ -16,11 +16,12 @@
 //     flood of cogdoc hits cannot hide the transcript side entirely.
 //   - Transcript hits are ordered newest first, not by session-id order.
 //   - Fail loud. The response's "sources" map reports each side as ok,
-//     unavailable, error, or excluded. A caller can always tell a narrow
+//     partial, unavailable, error, or excluded. A caller can always tell a narrow
 //     result set from a broken transcript side.
 package engine
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -39,13 +40,20 @@ type TranscriptHit struct {
 	Timestamp    time.Time //
 }
 
+// TranscriptSearch is what a transcript search found and how much it looked at.
+type TranscriptSearch struct {
+	Hits    []TranscriptHit // newest first
+	Partial bool            // ctx ended before the search did
+	Since   time.Time       // with Partial: every turn after it was searched; zero when not known
+}
+
 // ConversationSearcher is the hook the conversations provider implements.
 // SearchTranscripts returns at most limit matches, newest first. limit 0 means
-// no cap. It returns an error
+// no cap. When ctx ends it returns what it has, Partial. It returns an error
 // when the observatory index is not loaded, so the caller can report the
 // transcript side as unavailable instead of an empty list.
 type ConversationSearcher interface {
-	SearchTranscripts(query string, limit int) ([]TranscriptHit, error)
+	SearchTranscripts(ctx context.Context, query string, limit int) (TranscriptSearch, error)
 }
 
 // conversationSearcher is the kernel-global searcher. Nil until wired at boot.
@@ -70,6 +78,11 @@ const (
 	// transcriptReserveDivisor: when transcripts match, they hold limit/divisor
 	// slots of the result window (at least 1, capped by the match count).
 	transcriptReserveDivisor = 4
+
+	// transcriptSearchBudget is how long the transcript side may take. An MCP
+	// client gives a call about a minute, and an answer that says it is
+	// partial is worth more than none.
+	transcriptSearchBudget = 10 * time.Second
 )
 
 // transcriptReserve returns how many window slots are held for transcripts
@@ -104,7 +117,7 @@ func parseMemorySearchSources(raw string) (includeTranscripts bool, err error) {
 
 // fuseMemorySearch merges the cogdoc output of SearchMemory with transcript
 // hits from the wired searcher. It is pure apart from the searcher call.
-func fuseMemorySearch(query string, cogOut any, limit int, includeTranscripts bool) map[string]any {
+func fuseMemorySearch(ctx context.Context, query string, cogOut any, limit int, includeTranscripts bool) map[string]any {
 	var cogResults []map[string]any
 	if m, ok := cogOut.(map[string]any); ok {
 		cogResults, _ = m["results"].([]map[string]any)
@@ -126,13 +139,22 @@ func fuseMemorySearch(query string, cogOut any, limit int, includeTranscripts bo
 			sources["transcripts"] = "unavailable"
 			break
 		}
-		hits, err := sr.SearchTranscripts(query, limit)
+		sctx, cancel := context.WithTimeout(ctx, transcriptSearchBudget)
+		found, err := sr.SearchTranscripts(sctx, query, limit)
+		cancel()
 		if err != nil {
 			sources["transcripts"] = "unavailable"
 			sources["transcripts_error"] = err.Error()
 			break
 		}
+		hits := found.Hits
 		sources["transcripts"] = "ok"
+		if found.Partial {
+			sources["transcripts"] = "partial"
+			if !found.Since.IsZero() {
+				sources["transcripts_since"] = found.Since.UTC().Format(time.RFC3339)
+			}
+		}
 		transcriptMatches = len(hits)
 
 		// Reserve window slots for transcripts so cogdoc hits cannot fill

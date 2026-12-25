@@ -351,7 +351,7 @@ These read the node, not the room.
 
 | Tool | Returns |
 |---|---|
-| `memory_search(query, limit)` | `{query, count, results}`, each `{path, score, title, uri, kind, match, readable}` and, where you may read the text, `excerpt`; documents and transcripts, 5 by default, at most 50 |
+| `memory_search(query, limit)` | `{query, count, results}`, each `{path, score, title, uri, kind, match, readable}` and, where you may read the text, `excerpt`; documents and transcripts, 5 by default, at most 50. A top-level `note` appears only when conversation turns were not all searched |
 | `research_search(query, limit, scope)` | documents only: research notes, or all memory documents with `scope: "all"`, 5 by default, at most 50. PDFs match by file name only |
 | `read_cogdoc(path, section, max_chars)` | `{path, kind, readable, section, content, truncated, total_chars}`; 8000 characters by default, at most 40000 |
 

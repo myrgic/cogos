@@ -940,7 +940,7 @@ func (s *Server) handleMemorySearch(w http.ResponseWriter, r *http.Request) {
 
 	// Cogdoc hits come from SearchMemory. Transcript hits come from the wired
 	// observatory searcher, and the "sources" map reports each side.
-	fused := fuseMemorySearch(query, out, limit, includeTranscripts)
+	fused := fuseMemorySearch(r.Context(), query, out, limit, includeTranscripts)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(fused)
