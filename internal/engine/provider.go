@@ -575,6 +575,14 @@ type ProviderConfig struct {
 	Headers       map[string]string      `yaml:"headers,omitempty" json:"headers,omitempty"`
 	Options       map[string]interface{} `yaml:"options,omitempty" json:"options,omitempty"`
 	Enabled       *bool                  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Routable, when explicitly false, keeps the provider out of every
+	// routing path: it is registered on the side (SimpleRouter.hidden), not
+	// in the routing pool, so no default, fallback chain, fallback tail,
+	// process-state route, alias ("local", "kernel-agent", "ollama"),
+	// provider name, "<provider>/<model>" id, model id, GET /v1/models menu,
+	// local_model override or harness dispatch can reach it. The only way in
+	// is routing.pure_inference_surface_providers. Absent means true.
+	Routable *bool `yaml:"routable,omitempty" json:"routable,omitempty"`
 }
 
 // IsEnabled returns whether the provider is active (default: true).
@@ -583,6 +591,15 @@ func (pc ProviderConfig) IsEnabled() bool {
 		return true
 	}
 	return *pc.Enabled
+}
+
+// IsRoutable reports whether general routing may select the provider
+// (default: true). See ProviderConfig.Routable.
+func (pc ProviderConfig) IsRoutable() bool {
+	if pc.Routable == nil {
+		return true
+	}
+	return *pc.Routable
 }
 
 // RoutingConfig controls Router behaviour.
@@ -598,6 +615,14 @@ type RoutingConfig struct {
 	FallbackChain       []string          `yaml:"fallback_chain" json:"fallback_chain"`
 	MaxCostPerDayUSD    float64           `yaml:"max_cost_per_day_usd,omitempty" json:"max_cost_per_day_usd,omitempty"`
 	ProcessStateRouting map[string]string `yaml:"process_state_routing,omitempty" json:"process_state_routing,omitempty"`
+	// PureInferenceSurfaceProviders maps a grant surface to the provider an
+	// inference-only request on that surface is served by
+	// (SimpleRouter.pureLocalProvider). The target must be registered and
+	// on-device (pureInferenceOnDevice); otherwise the request gets 503 and
+	// no other provider is tried. It may name a provider with routable:
+	// false, which nothing else can reach. Surfaces not listed, and every
+	// request that is not inference-only, are unaffected.
+	PureInferenceSurfaceProviders map[string]string `yaml:"pure_inference_surface_providers,omitempty" json:"pure_inference_surface_providers,omitempty"`
 }
 
 // ── Ledger integration ────────────────────────────────────────────────────────

@@ -1174,6 +1174,29 @@ func (c *LocalHarnessController) resolveProviderByProcessState() (string, bool) 
 	return name, true
 }
 
+// routableProviderConfig looks name up in the providers config for harness
+// dispatch. A provider with routable: false is reported as not configured,
+// exactly like an unknown name, so no dispatch path can construct it.
+func routableProviderConfig(pcfg ProvidersConfig, name string) (ProviderConfig, bool) {
+	pc, ok := pcfg.Providers[name]
+	if !ok || !pc.IsRoutable() {
+		return ProviderConfig{}, false
+	}
+	return pc, true
+}
+
+// routableProviderNames lists the configured providers harness dispatch may
+// name (for the "not configured" error), leaving out routable: false ones.
+func routableProviderNames(pcfg ProvidersConfig) []string {
+	known := make([]string, 0, len(pcfg.Providers))
+	for k, pc := range pcfg.Providers {
+		if pc.IsRoutable() {
+			known = append(known, k)
+		}
+	}
+	return known
+}
+
 func (c *LocalHarnessController) summary() AgentSummary {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1392,12 +1415,9 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 				Message: fmt.Sprintf("failed to load providers config: %v", perr),
 			}
 		}
-		pc, ok := pcfg.Providers[req.Provider]
+		pc, ok := routableProviderConfig(pcfg, req.Provider)
 		if !ok {
-			known := make([]string, 0, len(pcfg.Providers))
-			for k := range pcfg.Providers {
-				known = append(known, k)
-			}
+			known := routableProviderNames(pcfg)
 			return nil, &AgentControllerError{
 				Code:    "invalid_input",
 				Message: fmt.Sprintf("provider %q is not configured (known: %v)", req.Provider, known),
@@ -1484,7 +1504,7 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 		if mres := ResolveModelRequest(nil, string(req.Model), ""); mres.PreferProvider != "" {
 			pcfg, merr := loadProvidersConfig(c.cfg)
 			if merr == nil {
-				if pc, pok := pcfg.Providers[mres.PreferProvider]; pok && pc.IsEnabled() {
+				if pc, pok := routableProviderConfig(pcfg, mres.PreferProvider); pok && pc.IsEnabled() {
 					p, perr := makeProvider(mres.PreferProvider, pc, nil)
 					if perr != nil {
 						return nil, &AgentControllerError{
@@ -1542,7 +1562,7 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 			if stateProvider, stateOK := c.resolveProviderByProcessState(); stateOK {
 				pcfg, perr := loadProvidersConfig(c.cfg)
 				if perr == nil {
-					if pc, pok := pcfg.Providers[stateProvider]; pok && pc.IsEnabled() {
+					if pc, pok := routableProviderConfig(pcfg, stateProvider); pok && pc.IsEnabled() {
 						p, merr := makeProvider(stateProvider, pc, nil)
 						if merr != nil {
 							return nil, &AgentControllerError{
@@ -1609,12 +1629,9 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 						Message: fmt.Sprintf("harness_provider: failed to load providers config: %v", perr),
 					}
 				}
-				pc, ok := pcfg.Providers[hp]
+				pc, ok := routableProviderConfig(pcfg, hp)
 				if !ok {
-					known := make([]string, 0, len(pcfg.Providers))
-					for k := range pcfg.Providers {
-						known = append(known, k)
-					}
+					known := routableProviderNames(pcfg)
 					return nil, &AgentControllerError{
 						Code:    "invalid_input",
 						Message: fmt.Sprintf("harness_provider %q is not configured (known: %v)", hp, known),

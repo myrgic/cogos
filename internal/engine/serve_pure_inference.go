@@ -45,7 +45,10 @@
 //     ModelsAvailable is served on every route. Whatever was named, the provider is the one "local" names
 //     (SimpleRouter.pureLocalProvider): a provider registered under the
 //     name "local", else routing.default_local, else the one on-device
-//     provider. The router takes no provider from the request
+//     provider; or, for a grant whose surface is listed in
+//     routing.pure_inference_surface_providers, the provider listed for it
+//     and no other (it may be one configured with routable: false, which
+//     nothing else reaches). The router takes no provider from the request
 //     (SimpleRouter.routePureInference). On-device is decided from where
 //     the provider runs, not from its type (pureInferenceOnDevice): a
 //     model-serving provider (not an agentic CLI) whose configured endpoint

@@ -16,9 +16,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -52,6 +55,15 @@ type SimpleRouter struct {
 	mu        sync.RWMutex
 	providers []Provider // ordered by registration sequence
 	byName    map[string]Provider
+
+	// hidden holds the providers configured with routable: false. They are
+	// kept out of providers and byName on purpose, so every path that ranges
+	// over the routing pool (Route's preferred slot, chain and tail,
+	// ProviderForName/ProviderForModel, LocalProvider, RangeProviders and the
+	// /v1/models menu built on it, AvailableModelIDs, /v1/providers, the
+	// inference view) never sees them. Only pureLocalProvider reads it, for
+	// a surface listed in routing.pure_inference_surface_providers.
+	hidden map[string]Provider
 
 	cfg RoutingConfig
 
@@ -92,6 +104,7 @@ func NewSimpleRouter(cfg RoutingConfig) *SimpleRouter {
 	return &SimpleRouter{
 		cfg:      cfg,
 		byName:   make(map[string]Provider),
+		hidden:   make(map[string]Provider),
 		availTTL: defaultAvailTTL,
 		stopCh:   make(chan struct{}),
 	}
@@ -108,6 +121,20 @@ func (r *SimpleRouter) RegisterProvider(p Provider) {
 	sort.Slice(r.providers, func(i, j int) bool {
 		return r.providers[i].Name() < r.providers[j].Name()
 	})
+}
+
+// RegisterHiddenProvider adds a provider that general routing must never
+// select (ProviderConfig.Routable false). It is not part of the routing
+// pool: only a surface mapped in routing.pure_inference_surface_providers
+// reaches it (pureLocalProvider). Its availability is still probed in the
+// background (probeAll) so that surface does not pay an inline probe.
+func (r *SimpleRouter) RegisterHiddenProvider(p Provider) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hidden == nil {
+		r.hidden = make(map[string]Provider)
+	}
+	r.hidden[p.Name()] = p
 }
 
 // DeregisterProvider removes a provider by name.
@@ -416,7 +443,15 @@ func (r *SimpleRouter) routePureInference(ctx context.Context, req *CompletionRe
 //  3. with neither, the one on-device provider when there is exactly one;
 //     none, or several, is ErrPureInferenceNoLocalProvider: the first IsLocal
 //     provider by name may be a remote endpoint, so it is never picked.
+//
+// Before all three, a request whose grant's surface is listed in
+// routing.pure_inference_surface_providers (pureSurfaceProvider) is served
+// by the provider listed for it or by none. Steps 1-3 never consider a
+// provider with routable: false: it is not in byName or providers.
 func (r *SimpleRouter) pureLocalProvider(ctx context.Context) (Provider, error) {
+	if p, mapped, err := r.pureSurfaceProvider(ctx); mapped {
+		return p, err
+	}
 	r.mu.RLock()
 	literal, literalOK := r.byName[pureInferenceModel]
 	want := r.cfg.DefaultLocal
@@ -450,6 +485,37 @@ func (r *SimpleRouter) pureLocalProvider(ctx context.Context) (Provider, error) 
 	default:
 		return nil, fmt.Errorf("router: %w: %d on-device providers and no routing.default_local", ErrPureInferenceNoLocalProvider, len(found))
 	}
+}
+
+// pureSurfaceProvider resolves routing.pure_inference_surface_providers for
+// the grant in ctx. mapped is false, and steps 1-3 of pureLocalProvider
+// apply unchanged, unless ctx carries a grant that makes the request
+// PureInference (isPureInferenceContext: no kernel authority, not a listed
+// seat grant) and its surface is listed. A listed surface gets the provider
+// it names, routable or hidden, when that provider is registered and
+// on-device (pureInferenceOnDevice); a missing, disabled or off-device
+// target is ErrPureInferenceNoLocalProvider, with no fallback to steps 1-3.
+func (r *SimpleRouter) pureSurfaceProvider(ctx context.Context) (p Provider, mapped bool, err error) {
+	if !isPureInferenceContext(ctx) {
+		return nil, false, nil
+	}
+	g, _ := grantFromContext(ctx)
+	r.mu.RLock()
+	want, ok := r.cfg.PureInferenceSurfaceProviders[g.Surface]
+	var found bool
+	if ok && want != "" {
+		if p, found = r.hidden[want]; !found {
+			p, found = r.byName[want]
+		}
+	}
+	r.mu.RUnlock()
+	if !ok {
+		return nil, false, nil
+	}
+	if !found || !pureInferenceOnDevice(ctx, p) {
+		return nil, true, fmt.Errorf("router: %w: the provider %q mapped for this surface is not a registered on-device provider", ErrPureInferenceNoLocalProvider, want)
+	}
+	return p, true, nil
 }
 
 // available reports whether provider p is ready, reading the maintained
@@ -502,8 +568,13 @@ const probeHTTPTimeout = 10 * time.Second
 // roughly the slowest single probe — not the sum — and never blocks Route.
 func (r *SimpleRouter) probeAll(ctx context.Context) {
 	r.mu.RLock()
-	ps := make([]Provider, len(r.providers))
+	ps := make([]Provider, len(r.providers), len(r.providers)+len(r.hidden))
 	copy(ps, r.providers)
+	// Hidden providers are probed too (availability only; nothing here
+	// routes), so a mapped surface reads a fresh snapshot.
+	for _, p := range r.hidden {
+		ps = append(ps, p)
+	}
 	r.mu.RUnlock()
 
 	next := make(availSnapshot, len(ps))
@@ -615,6 +686,12 @@ func (r *SimpleRouter) Stats() RouterStats {
 				if n, ok := stats.RequestsByProvider[p.Name()]; ok {
 					local += n
 				}
+			}
+		}
+		// A hidden provider serves only on-device requests (pureSurfaceProvider).
+		for _, p := range r.hidden {
+			if n, ok := stats.RequestsByProvider[p.Name()]; ok {
+				local += n
 			}
 		}
 		r.mu.RUnlock()
@@ -777,6 +854,11 @@ func BuildRouter(cfg *Config, opts ...BuildRouterOption) (Router, error) {
 	}
 
 	pcfg, err := loadProvidersConfig(cfg)
+	if errors.Is(err, ErrNonRoutableProviderConfig) {
+		// A config that names a routable: false provider in routing is a
+		// mistake to fix, not a reason to probe for a default backend.
+		return nil, err
+	}
 	if err != nil {
 		slog.Warn("router: providers.yaml not found, probing local backends", "err", err)
 		pcfg = defaultProvidersConfig(cfg.LocalModel)
@@ -791,6 +873,11 @@ func BuildRouter(cfg *Config, opts ...BuildRouterOption) (Router, error) {
 		p, err := makeProvider(name, pc, bro.procMgr)
 		if err != nil {
 			slog.Warn("router: skipping provider", "name", name, "err", err)
+			continue
+		}
+		if !pc.IsRoutable() {
+			router.RegisterHiddenProvider(p)
+			slog.Info("router: registered outside routing (routable: false)", "name", name, "model", pc.Model)
 			continue
 		}
 		router.RegisterProvider(p)
@@ -894,7 +981,116 @@ func loadProvidersConfig(cfg *Config) (ProvidersConfig, error) {
 	}
 
 	applyLocalModelConfig(cfg, &pcfg)
+	if err := validateNonRoutableProviders(cfg, pcfg); err != nil {
+		return ProvidersConfig{}, err
+	}
 	return pcfg, nil
+}
+
+// ErrNonRoutableProviderConfig marks a providers config that BuildRouter and
+// every other loader refuse: a provider with routable: false is named where
+// general routing would select it, or listens where an endpoint probe would
+// find it.
+var ErrNonRoutableProviderConfig = errors.New("providers config: a provider with routable: false is reachable by general routing")
+
+// validateNonRoutableProviders refuses a config in which a provider with
+// routable: false could still be selected by general routing: named by
+// routing.default, routing.default_local, routing.fallback_chain,
+// routing.process_state_routing or the workspace harness_provider, named
+// like a provider auto-registration adds (lmstudio, claude-oauth), or
+// configured on a loopback endpoint that BuildRouter's auto-discovery or the
+// harness's legacy local-LLM probe dials by address rather than by name.
+func validateNonRoutableProviders(cfg *Config, pcfg ProvidersConfig) error {
+	hidden := map[string]bool{}
+	for name, pc := range pcfg.Providers {
+		if !pc.IsRoutable() {
+			hidden[name] = true
+		}
+	}
+	if len(hidden) == 0 {
+		return nil
+	}
+	refuse := func(where, name string) error {
+		return fmt.Errorf("%w: %s names %q", ErrNonRoutableProviderConfig, where, name)
+	}
+	rc := pcfg.Routing
+	if hidden[rc.Default] {
+		return refuse("routing.default", rc.Default)
+	}
+	if hidden[rc.DefaultLocal] {
+		return refuse("routing.default_local", rc.DefaultLocal)
+	}
+	for _, n := range rc.FallbackChain {
+		if hidden[n] {
+			return refuse("routing.fallback_chain", n)
+		}
+	}
+	states := make([]string, 0, len(rc.ProcessStateRouting))
+	for st := range rc.ProcessStateRouting {
+		states = append(states, st)
+	}
+	sort.Strings(states)
+	for _, st := range states {
+		if n := rc.ProcessStateRouting[st]; hidden[n] {
+			return refuse("routing.process_state_routing."+st, n)
+		}
+	}
+	if cfg != nil && hidden[cfg.HarnessProvider] {
+		return refuse("harness_provider", cfg.HarnessProvider)
+	}
+	probed := []string{resolveLocalLLMEndpoint("")}
+	// A configured name suppresses discovery under that name
+	// (autoDiscoverOpenAICompat, maybeAutoRegisterClaudeOAuth), so a hidden
+	// entry must not take one: it would take a provider out of routing.
+	autoNames := map[string]bool{claudeOAuthAutoProviderName: true}
+	for _, ep := range openaiCompatWellKnownEndpoints {
+		probed = append(probed, ep.endpoint)
+		autoNames[ep.name] = true
+	}
+	names := make([]string, 0, len(hidden))
+	for n := range hidden {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if autoNames[n] {
+			return fmt.Errorf("%w: provider %q takes a name auto-registration uses; rename it", ErrNonRoutableProviderConfig, n)
+		}
+		for _, ep := range probed {
+			if sameLoopbackHostPort(pcfg.Providers[n].Endpoint, ep) {
+				return fmt.Errorf("%w: provider %q uses %s, which an endpoint probe dials; give it its own port", ErrNonRoutableProviderConfig, n, ep)
+			}
+		}
+	}
+	return nil
+}
+
+// sameLoopbackHostPort reports whether a and b are http(s) URLs on the same
+// port of this machine (127.0.0.0/8, ::1 or localhost), the default port
+// filled in from the scheme.
+func sameLoopbackHostPort(a, b string) bool {
+	ka, oka := loopbackPortKey(a)
+	kb, okb := loopbackPortKey(b)
+	return oka && okb && ka == kb
+}
+
+func loopbackPortKey(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return port, true
 }
 
 // mergeProvidersConfig deep-merges overlay onto base and returns the result.
@@ -955,6 +1151,9 @@ func mergeProviderConfig(base, overlay ProviderConfig) ProviderConfig {
 	if overlay.Enabled != nil {
 		base.Enabled = overlay.Enabled
 	}
+	if overlay.Routable != nil {
+		base.Routable = overlay.Routable
+	}
 	if len(overlay.Headers) > 0 {
 		if base.Headers == nil {
 			base.Headers = make(map[string]string, len(overlay.Headers))
@@ -1000,6 +1199,14 @@ func mergeRoutingConfig(base, overlay RoutingConfig) RoutingConfig {
 			base.ProcessStateRouting[k] = v
 		}
 	}
+	if len(overlay.PureInferenceSurfaceProviders) > 0 {
+		if base.PureInferenceSurfaceProviders == nil {
+			base.PureInferenceSurfaceProviders = make(map[string]string, len(overlay.PureInferenceSurfaceProviders))
+		}
+		for k, v := range overlay.PureInferenceSurfaceProviders {
+			base.PureInferenceSurfaceProviders[k] = v
+		}
+	}
 	return base
 }
 
@@ -1008,6 +1215,11 @@ func applyLocalModelConfig(cfg *Config, pcfg *ProvidersConfig) {
 		return
 	}
 	for name, pc := range pcfg.Providers {
+		// A routable: false provider keeps its own model: local_model
+		// configures what general routing serves, which never includes it.
+		if !pc.IsRoutable() {
+			continue
+		}
 		providerType := pc.Type
 		if providerType == "" {
 			providerType = name
