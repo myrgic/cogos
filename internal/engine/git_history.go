@@ -3,6 +3,7 @@ package engine
 
 import (
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/go-git/go-git/v5"
@@ -13,8 +14,9 @@ import (
 
 // openRepoForWalk opens the repository at root for reading many objects in a
 // row. git.PlainOpen reopens the pack file for every object read; this keeps
-// each pack open until the returned close function is called. Linked worktrees
-// are resolved to the main repository's objects.
+// each pack open until the returned close function is called, though go-git
+// still reopens it by path for objects over 16 KiB. Linked worktrees are
+// resolved to the main repository's objects.
 //
 // The repository has no worktree attached and must stay on one goroutine.
 func openRepoForWalk(root string) (*git.Repository, func(), error) {
@@ -41,6 +43,8 @@ func openRepoForWalk(root string) (*git.Repository, func(), error) {
 
 // walkStorage counts failed object reads. object.DiffTree does not report them
 // all: a subdirectory it cannot read ends the listing early, without an error.
+// Trees are read whole here, because go-git may otherwise return one whose
+// content it has yet to read.
 type walkStorage struct {
 	*filesystem.Storage
 	failed int
@@ -48,10 +52,28 @@ type walkStorage struct {
 
 func (s *walkStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
 	obj, err := s.Storage.EncodedObject(t, h)
+	if err == nil && t == plumbing.TreeObject {
+		obj, err = readWhole(obj)
+	}
 	if err != nil {
 		s.failed++
+		return nil, err
 	}
-	return obj, err
+	return obj, nil
+}
+
+func readWhole(obj plumbing.EncodedObject) (plumbing.EncodedObject, error) {
+	r, err := obj.Reader()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	whole := &plumbing.MemoryObject{}
+	whole.SetType(obj.Type())
+	if _, err := io.Copy(whole, r); err != nil {
+		return nil, err
+	}
+	return whole, nil
 }
 
 // failedReads returns how many object reads through repo have failed, or 0 for

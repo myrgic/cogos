@@ -193,6 +193,57 @@ func TestHistoryWalk_DoesNotRememberIncompleteDiffs(t *testing.T) {
 	}
 }
 
+// git gc can replace a pack during a walk. The open pack still serves commits
+// and small trees, but go-git reopens it by path for a tree over 16 KiB.
+func TestHistoryWalk_PackReplacedDuringWalk(t *testing.T) {
+	root := t.TempDir()
+	gitCLI(t, root, "init", "-q", "-b", "main")
+	mem := filepath.Join(root, ".cog", "mem")
+	if err := os.MkdirAll(mem, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 600 {
+		if err := os.WriteFile(filepath.Join(mem, fmt.Sprintf("note-%04d.cog.md", i)), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 4 {
+		commitDoc(t, root, "note-0300.cog.md", fmt.Sprint("version ", i))
+	}
+	gitCLI(t, root, "repack", "-adq")
+	intact := &changedPathsCache{}
+	walkHistory(t, root, intact)
+	if len(intact.paths) != 4 {
+		t.Fatalf("intact walk remembered %d commits, want 4", len(intact.paths))
+	}
+
+	repo, closeRepo, err := openRepoForWalk(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRepo()
+	if _, err := repo.CommitObject(plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD"))); err != nil {
+		t.Fatal(err) // opens the pack
+	}
+	packs, err := filepath.Glob(filepath.Join(root, ".git", "objects", "pack", "*.pack"))
+	if err != nil || len(packs) != 1 {
+		t.Fatalf("packs = %v, %v; want one", packs, err)
+	}
+	if err := os.Remove(packs[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := &changedPathsCache{}
+	if _, err := batchCollectStats(repo, docScope(root), historyWindow, seen); err != nil {
+		t.Fatal(err)
+	}
+	for h, paths := range seen.paths {
+		if !slices.Equal(paths, intact.paths[h]) {
+			t.Errorf("remembered %d changed paths for %s, want %d", len(paths), h, len(intact.paths[h]))
+		}
+	}
+}
+
 // Shows why walkStorage exists. If this fails, go-git reports the error itself
 // and walkStorage can go.
 func TestCommitChangedFiles_MissesUnreadableSubdirectory(t *testing.T) {
