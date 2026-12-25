@@ -33,6 +33,9 @@ type TurnSearch struct {
 	// Since is set with Partial: every turn after it was searched. Zero when
 	// that is not known.
 	Since time.Time
+	// Unread counts the sessions whose recorded turns are missing or damaged.
+	// Their matches, if any, are not in Hits.
+	Unread int
 }
 
 // SearchTurns returns turns matching query, newest first, capped at limit
@@ -54,13 +57,14 @@ func (p *Provider) SearchTurns(ctx context.Context, query string, limit int) (Tu
 
 func (idx *Index) searchNewest(ctx context.Context, query string, limit int) TurnSearch {
 	type session struct {
-		id   string
-		last time.Time
+		id    string
+		last  time.Time
+		turns int
 	}
 	idx.mu.RLock()
 	sessions := make([]session, 0, len(idx.sessions))
 	for id, meta := range idx.sessions {
-		sessions = append(sessions, session{id, meta.LastTurnAt})
+		sessions = append(sessions, session{id, meta.LastTurnAt, meta.TurnCount})
 	}
 	idx.mu.RUnlock()
 	// A session with no known end could hold the newest turn, so it goes first.
@@ -86,11 +90,19 @@ func (idx *Index) searchNewest(ctx context.Context, query string, limit int) Tur
 			out.Partial, out.Since = true, s.last
 			break
 		}
-		if !idx.sessionMayContain(s.id, terms) {
+		may, missing := idx.sessionMayContain(s.id, terms)
+		if missing && s.turns > 0 && idx.hasSession(s.id) {
+			out.Unread++
+		}
+		if !may {
 			continue
 		}
 		hits := idx.Search(query, time.Time{}, time.Time{}, s.id, "", 0)
 		if len(hits) == 0 {
+			// Reading a damaged file drops its session from the index.
+			if !idx.hasSession(s.id) {
+				out.Unread++
+			}
 			continue
 		}
 		out.Hits = append(out.Hits, hits...)
@@ -111,25 +123,38 @@ func (idx *Index) searchNewest(ctx context.Context, query string, limit int) Tur
 	return out
 }
 
-// sessionMayContain is a pre-filter: false proves that no turn of the session
-// has every term, from the raw turns file, which costs far less than decoding
-// it. A term that JSON may write differently from the turn's text is not
-// looked for, and a session that is cached or cannot be read passes.
-func (idx *Index) sessionMayContain(sessionID string, terms []string) bool {
+func (idx *Index) hasSession(sessionID string) bool {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	_, ok := idx.sessions[sessionID]
+	return ok
+}
+
+// sessionMayContain is a pre-filter: may is false when no turn on file for the
+// session has every term, seen from the raw turns file, which costs far less
+// than decoding it. A term that JSON may write differently from the turn's
+// text is not looked for, and a session that is cached, cannot be read or is
+// cut short passes, so that decoding it finds the fault. missing reports that
+// there is no turns file.
+func (idx *Index) sessionMayContain(sessionID string, terms []string) (may, missing bool) {
 	if _, ok := idx.cache.get(sessionID); ok {
-		return true
+		return true, false
 	}
 	raw, err := os.ReadFile(idx.turnsPath(sessionID))
 	if err != nil {
-		return true
+		missing = errors.Is(err, os.ErrNotExist)
+		return !missing, missing
+	}
+	if end := bytes.TrimSpace(raw); !bytes.HasSuffix(end, []byte("]")) && string(end) != "null" {
+		return true, false
 	}
 	raw = bytes.ToLower(raw)
 	for _, term := range terms {
 		if jsonWritesAsIs(term) && !bytes.Contains(raw, []byte(strings.ToLower(term))) {
-			return false
+			return false, false
 		}
 	}
-	return true
+	return true, false
 }
 
 // jsonWritesAsIs reports whether encoding/json writes s inside a string with

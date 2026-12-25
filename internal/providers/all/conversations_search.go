@@ -26,7 +26,7 @@ func (s *conversationsSearcher) SearchTranscripts(ctx context.Context, query str
 	if err != nil {
 		return engine.TranscriptSearch{}, err
 	}
-	out := engine.TranscriptSearch{Partial: found.Partial, Since: found.Since}
+	out := engine.TranscriptSearch{Partial: found.Partial, Since: found.Since, Unread: found.Unread}
 	for _, h := range found.Hits {
 		out.Hits = append(out.Hits, engine.TranscriptHit{
 			URI:          transcriptURI(h.Source, bareSessionID(h.Source, h.SessionID), h.UUID),

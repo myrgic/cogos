@@ -23,7 +23,7 @@ import (
 type fakeSearcher struct {
 	hits  []TranscriptHit
 	err   error
-	part  TranscriptSearch // Partial and Since to report
+	part  TranscriptSearch // Partial, Since and Unread to report
 	calls int
 	query string
 }
@@ -42,7 +42,7 @@ func (f *fakeSearcher) SearchTranscripts(ctx context.Context, query string, limi
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return TranscriptSearch{Hits: out, Partial: f.part.Partial, Since: f.part.Since}, nil
+	return TranscriptSearch{Hits: out, Partial: f.part.Partial, Since: f.part.Since, Unread: f.part.Unread}, nil
 }
 
 // withSearcher installs s for one test and restores the previous value after.
@@ -345,6 +345,8 @@ func TestStageMemorySearch_SaysWhatWasNotSearched(t *testing.T) {
 		"all searched":       {&fakeSearcher{}, ""},
 		"cut, date known":    {&fakeSearcher{part: TranscriptSearch{Partial: true, Since: since}}, "2026-12-01T09:30:00Z"},
 		"cut, date unknown":  {&fakeSearcher{part: TranscriptSearch{Partial: true}}, "not every conversation"},
+		"some unreadable":    {&fakeSearcher{part: TranscriptSearch{Unread: 3}}, "could not be read: 3."},
+		"cut and unreadable": {&fakeSearcher{part: TranscriptSearch{Partial: true, Unread: 3}}, "not every conversation was searched. Conversations whose recorded turns could not be read: 3."},
 		"index not yet read": {&fakeSearcher{err: errors.New("not initialised")}, "could not be searched"},
 	} {
 		withSearcher(t, tc.s)

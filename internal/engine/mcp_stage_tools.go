@@ -392,16 +392,24 @@ func stageMemorySearchText(ctx context.Context, workspaceRoot string, in stageMe
 // said. "" when they were.
 func stageTranscriptNote(fused map[string]any) string {
 	sources, _ := fused["sources"].(map[string]any)
-	switch stageHitString(sources, "transcripts") {
-	case "partial":
-		if since := stageHitString(sources, "transcripts_since"); since != "" {
-			return "Ran out of time: conversation turns from about " + since + " and before were not all searched. CogDocs were."
-		}
-		return "Ran out of time: not every conversation was searched. CogDocs were."
-	case "unavailable":
-		return "Conversation turns could not be searched. CogDocs were."
+	unread, _ := sources["transcripts_unread"].(int)
+	cut, _ := sources["transcripts_cut"].(bool)
+	var said []string
+	switch since := stageHitString(sources, "transcripts_since"); {
+	case stageHitString(sources, "transcripts") == "unavailable":
+		said = append(said, "Conversation turns could not be searched.")
+	case since != "":
+		said = append(said, "Ran out of time: conversation turns from about "+since+" and before were not all searched.")
+	case cut:
+		said = append(said, "Ran out of time: not every conversation was searched.")
 	}
-	return ""
+	if unread > 0 {
+		said = append(said, fmt.Sprintf("Conversations whose recorded turns could not be read: %d.", unread))
+	}
+	if len(said) == 0 {
+		return ""
+	}
+	return strings.Join(append(said, "CogDocs were searched."), " ")
 }
 
 // stageTranscriptHit is one conversation turn as a memory_search result. It is

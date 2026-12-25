@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -265,5 +266,30 @@ func TestSearchNewest_OutOfTime(t *testing.T) {
 	}
 	if g, w := count(got.Hits), count(idx.Search("merge", time.Time{}, time.Time{}, "", "", 0)); g != w || g == 0 {
 		t.Errorf("%d matches after Since, a full scan has %d", g, w)
+	}
+}
+
+// A conversation whose recorded turns are gone or damaged is counted, not
+// taken for one without the words, and the rest is still searched.
+func TestSearchNewest_CountsWhatItCouldNotRead(t *testing.T) {
+	for _, q := range []string{"merge", "absent"} {
+		idx := newSearchIndex(t, 6, func(int, int) string { return "merge" })
+		for id, meta := range idx.sessions {
+			meta.TurnCount = 4
+			idx.sessions[id] = meta
+		}
+		if err := os.Remove(idx.turnsPath("session-0001")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(idx.turnsPath("session-0002"), 40); err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if q == "merge" {
+			want = 4 * 4
+		}
+		if got := idx.searchNewest(context.Background(), q, 0); got.Unread != 2 || got.Partial || len(got.Hits) != want {
+			t.Errorf("%s: %d unread, partial %v, %d hits; want 2, false, %d", q, got.Unread, got.Partial, len(got.Hits), want)
+		}
 	}
 }

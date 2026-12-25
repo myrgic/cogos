@@ -45,6 +45,7 @@ type TranscriptSearch struct {
 	Hits    []TranscriptHit // newest first
 	Partial bool            // ctx ended before the search did
 	Since   time.Time       // with Partial: every turn after it was searched; zero when not known
+	Unread  int             // conversations whose recorded turns could not be read
 }
 
 // ConversationSearcher is the hook the conversations provider implements.
@@ -150,10 +151,14 @@ func fuseMemorySearch(ctx context.Context, query string, cogOut any, limit int, 
 		hits := found.Hits
 		sources["transcripts"] = "ok"
 		if found.Partial {
-			sources["transcripts"] = "partial"
+			sources["transcripts"], sources["transcripts_cut"] = "partial", true
 			if !found.Since.IsZero() {
 				sources["transcripts_since"] = found.Since.UTC().Format(time.RFC3339)
 			}
+		}
+		if found.Unread > 0 {
+			sources["transcripts"] = "partial"
+			sources["transcripts_unread"] = found.Unread
 		}
 		transcriptMatches = len(hits)
 
