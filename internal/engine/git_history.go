@@ -62,10 +62,11 @@ func collectStats(open func() (*git.Repository, func(), error), relToAbs map[str
 	}
 }
 
-// walkStorage counts failed object reads. object.DiffTree does not report them
+// walkStorage counts failed reads of commits and trees. object.DiffTree does not report them
 // all: a subdirectory it cannot read ends the listing early, without an error.
 // Trees are read whole here, because go-git may otherwise return one whose
-// content it has yet to read.
+// content it has yet to read. Blobs do not count: only churn reads them, and it
+// asks for submodule commits as if they were blobs, which always fails.
 type walkStorage struct {
 	*filesystem.Storage
 	failed int
@@ -77,7 +78,9 @@ func (s *walkStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plu
 		obj, err = readWhole(obj)
 	}
 	if err != nil {
-		s.failed++
+		if t != plumbing.BlobObject {
+			s.failed++
+		}
 		return nil, err
 	}
 	return obj, nil
@@ -97,7 +100,7 @@ func readWhole(obj plumbing.EncodedObject) (plumbing.EncodedObject, error) {
 	return whole, nil
 }
 
-// failedReads returns how many object reads through repo have failed, or 0 for
+// failedReads returns how many commit and tree reads through repo have failed, or 0 for
 // a repository not opened by openRepoForWalk.
 func failedReads(repo *git.Repository) int {
 	if s, ok := repo.Storer.(*walkStorage); ok {

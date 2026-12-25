@@ -271,6 +271,36 @@ func TestDeltaUpdate_FailsOnUnreadableObjects(t *testing.T) {
 	}
 }
 
+// Churn asks for a submodule's commit as a blob, which no healthy parent
+// repository has. That must not look like damage and cost extra walks.
+func TestCollectStats_SubmoduleWithChurn(t *testing.T) {
+	t.Setenv("COG_SALIENCE_CHURN", "1")
+	root := historyRepo(t, 3)
+	gitCLI(t, root, "update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",sub")
+	gitCLI(t, root, "commit", "-q", "-m", "add submodule")
+	parent := gitCLI(t, root, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(root, ".cog", "mem", "d0.cog.md"), []byte("newest"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCLI(t, root, "commit", "-q", "-m", "edit", "--", ".cog")
+
+	opened := 0
+	open := func() (*git.Repository, func(), error) {
+		opened++
+		return openRepoForWalk(root)
+	}
+	if _, err := collectStats(open, docScope(root), historyWindow, nil); err != nil {
+		t.Fatal(err)
+	}
+	if opened != 1 {
+		t.Errorf("opened the repository %d times, want 1", opened)
+	}
+	f := NewAttentionalField(makeConfig(t, root))
+	if n, err := f.deltaUpdate(parent, gitCLI(t, root, "rev-parse", "HEAD")); err != nil || n != 1 {
+		t.Errorf("deltaUpdate = %d, %v; want 1 file", n, err)
+	}
+}
+
 // Shows why walkStorage exists. If this fails, go-git reports the error itself
 // and walkStorage can go.
 func TestCommitChangedFiles_MissesUnreadableSubdirectory(t *testing.T) {
@@ -317,6 +347,10 @@ func TestHistoryWalk_ConcurrentWalksShareCache(t *testing.T) {
 func openPacks(t *testing.T, root string) []string {
 	t.Helper()
 	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err = filepath.EvalSymlinks(root)
 	if err != nil {
 		t.Fatal(err)
 	}
