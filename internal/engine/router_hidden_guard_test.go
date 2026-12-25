@@ -1901,7 +1901,23 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 	// reasons would quote.
 	longType := aliasedEntry(map[string]string{"type": strings.Repeat("t", 240000)}, "")
 	longHost := aliasedEntry(map[string]string{"endpoint": "http://" + strings.Repeat("h", 240000) + ".example:1"}, "")
-	for name, body := range map[string]string{"long tag": longTag, "long type": longType, "long host": longHost} {
+	// tagExpansion is a %TAG directive with a 120 KB prefix, used on
+	// every scalar of a flow sequence filling the file to just under the
+	// size cap (about 17 000 uses): yaml.v3 writes the prefix into each
+	// node's tag while it parses, gigabytes before any budget on the node
+	// tree could refuse it. It is refused from the raw bytes, and neither
+	// the shape check nor the surface recovery parses it.
+	tagExpansion := func() string {
+		var b strings.Builder
+		b.WriteString("%TAG !e! tag:" + strings.Repeat("p", 120000) + ":\n---\n" + mappingYAML + "x: [")
+		for b.Len()+len("!e!x 1, ]\n") < maxHiddenFileBytes-16 {
+			b.WriteString("!e!x 1, ")
+		}
+		b.WriteString("!e!x 1]\n")
+		return b.String()
+	}()
+	const tagCase = "a 120 KB %TAG prefix used on 17 000 scalars"
+	for name, body := range map[string]string{"long tag": longTag, "long type": longType, "long host": longHost, "tag expansion": tagExpansion} {
 		if len(body) >= maxHiddenFileBytes {
 			t.Fatalf("%s case is %d bytes, past maxHiddenFileBytes", name, len(body))
 		}
@@ -1930,6 +1946,8 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 		// A 1 KiB key aliased 511 times is under the key cap, and past the
 		// text budget.
 		{"a 1 KiB unknown key aliased 511 times", aliasedUnknownKey(maxHiddenKeyBytes, 511), "bytes of keys, values and tags"},
+		// Refused before either parse: its mapping is lost, not recovered.
+		{tagCase, tagExpansion, "line 1: a %TAG directive"},
 	} {
 		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", c.body)
 		limit := linearLimit(t, c.body)
@@ -1980,8 +1998,31 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 				t.Errorf("%s: hidden provider %q loaded from a refused file", c.name, n)
 			}
 		}
+		if c.name == tagCase {
+			if !pcfg.hiddenMappingLost || len(pcfg.hiddenReserved) != 0 {
+				t.Errorf("%s: reserved %v (lost %v); want nothing recovered and the mapping lost", c.name, pcfg.hiddenReserved, pcfg.hiddenMappingLost)
+			}
+			if strings.Contains(pcfg.hiddenBroken, "pppppppp") {
+				t.Errorf("%s: the report holds the prefix", c.name)
+			}
+			continue
+		}
 		if _, held := pcfg.Routing.PureInferenceSurfaceProviders["review-shadow"]; !held {
 			t.Errorf("%s: review-shadow not held: %v", c.name, pcfg.Routing.PureInferenceSurfaceProviders)
+		}
+	}
+	// Surface recovery does not parse a file with a %TAG directive either,
+	// whoever calls it.
+	{
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		surfaces, lost := recoverHiddenSurfaces([]byte(tagExpansion))
+		runtime.ReadMemStats(&after)
+		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {
+			t.Errorf("recovery of the %%TAG case allocated %d MB; want it not parsed", alloc>>20)
+		}
+		if len(surfaces) != 0 || !lost {
+			t.Errorf("recovery of the %%TAG case = %v (lost %v); want nothing read and the mapping lost", surfaces, lost)
 		}
 	}
 	// A 200 KB value written once is inside the text budget.
@@ -1994,6 +2035,62 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 		if pc, ok := pcfg.Providers["shadow-local"]; !ok || pc.IsRoutable() {
 			t.Errorf("control: shadow-local = %+v, %v; want the hidden entry loaded", pc, ok)
 		}
+	}
+}
+
+// A %TAG directive is found from the raw bytes wherever yaml.v3 would read
+// one (after a byte order mark, other directives, comments or blank lines,
+// after an explicit document end, at any line break yaml.v3 reads, in a
+// UTF-16 file), and %TAG text inside a value is not taken for one: such a
+// file parses, and loads.
+func TestHiddenProvider_TagDirectiveFromRawBytes(t *testing.T) {
+	isolateAgentConfig(t)
+	utf16le := func(s string) string {
+		b := []byte{0xff, 0xfe}
+		for _, r := range s {
+			b = append(b, byte(r), byte(r>>8))
+		}
+		return string(b)
+	}
+	const dir = "%TAG !e! tag:example.invalid,2026:"
+	for in, want := range map[string]int{
+		dir + "\n---\na: 1\n": 1,
+		"# note\n%YAML 1.1\n" + dir + "\n\n  # note\n--- \na: 1\n": 3,
+		"\ufeff" + dir + "\n---\na: 1\n":                           1,
+		"a: 1\n...\n" + dir + "\n---\nb: 2\n":                      3,
+		dir:                                                        1,
+		dir + "\r---\ra: 1\r":                                      1,
+		dir + "\r\n---\r\na: 1\r\n":                                1,
+		"a: 1\n...\u2028" + dir + "\u2028---\u2028b: 2":            3,
+		"a: 1\n...\u0085" + dir + "\u0085---\u0085b: 2":            3,
+		utf16le(dir + "\n---\na: 1\n"):                             1,
+		"a: '" + dir + "'\n":                                       0,
+		"a: 1 " + dir + "\n":                                       0,
+		"a: |\n  " + dir + "\n  ---\n":                             0,
+		"a: \"x\n" + dir + "\n y\"\n":                              0,
+		"%TAGGED\na: 1\n":                                          0,
+	} {
+		if got := hiddenTagDirectiveLine([]byte(in)); got != want {
+			t.Errorf("hiddenTagDirectiveLine(%q) = %d; want %d", in, got, want)
+		}
+	}
+	// The values that hold %TAG text parse as values.
+	for _, in := range []string{"a: '" + dir + "'\n", "a: |\n  " + dir + "\n", "a: \"x\n" + dir + "\n y\"\n"} {
+		var v map[string]string
+		if err := yaml.Unmarshal([]byte(in), &v); err != nil || !strings.Contains(v["a"], "%TAG") {
+			t.Errorf("yaml.v3 reads %q as %v, %v; want a value holding the text", in, v, err)
+		}
+	}
+	// A hidden file whose values hold %TAG text loads.
+	body := "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    model: example-model\n    routable: false\n" +
+		"    options: {note: \"x\n" + dir + "\n      y\", other: '" + dir + "'}\n" + mappingYAML
+	cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", body)
+	pcfg, err := loadProvidersConfig(cfg)
+	if err != nil || pcfg.hiddenBroken != "" {
+		t.Fatalf("%v, broken %q; want a file whose values hold %%TAG text to load", err, pcfg.hiddenBroken)
+	}
+	if pc, ok := pcfg.Providers["shadow-local"]; !ok || pc.IsRoutable() {
+		t.Errorf("shadow-local = %+v, %v; want the hidden entry loaded", pc, ok)
 	}
 }
 
@@ -2075,6 +2172,8 @@ func TestHiddenProvider_CodexTextAddressesShowNoSecrets(t *testing.T) {
 // never reach the drop reason, the error log, the surface map's 503 warning
 // or doctor. Each case puts fake credentials (user info and a token in the
 // query) on the hidden entry's port; the comparison still drops the entry.
+// The hidden entry's own endpoint with them is dropped for its user info
+// before any comparison.
 func TestHiddenProvider_AgentConfigURLsShowOnlyTheServer(t *testing.T) {
 	home := isolateAgentConfig(t)
 	const port = "18081"
@@ -2109,6 +2208,9 @@ func TestHiddenProvider_AgentConfigURLsShowOnlyTheServer(t *testing.T) {
 		{"hidden endpoint", "", "http://" + creds + "127.0.0.1:" + port + "/v1?token=faketok", "http://127.0.0.1:" + port, func(t *testing.T, cfg *Config) {
 			writeFileMkdir(t, filepath.Join(home, "stage-state", "stage.env"), "RELAY=http://127.0.0.1:"+port+"\n")
 		}},
+		{"hidden endpoint path", "", "http://127.0.0.1:" + port + "/v1/faketok", "http://127.0.0.1:" + port, func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, "stage-state", "stage.env"), "RELAY=http://127.0.0.1:"+port+"\n")
+		}},
 	} {
 		for _, f := range []string{".hermes", "stage-state", ".pi", ".codex", ".claude"} {
 			if err := os.RemoveAll(filepath.Join(home, f)); err != nil {
@@ -2136,7 +2238,14 @@ func TestHiddenProvider_AgentConfigURLsShowOnlyTheServer(t *testing.T) {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		why := pcfg.droppedReason(providersHiddenFileName, "shadow-local")
-		if !strings.Contains(why, c.shown) || !strings.Contains(why, "own port") {
+		switch {
+		case c.name == "hidden endpoint":
+			// Its own user info drops it before any comparison; the
+			// reason names the part, never its value.
+			if !strings.Contains(why, "the endpoint has user info") {
+				t.Errorf("%s: drop reason %q; want the entry dropped for its user info", c.name, why)
+			}
+		case !strings.Contains(why, c.shown) || !strings.Contains(why, "own port"):
 			t.Errorf("%s: drop reason %q; want the entry dropped, showing %q", c.name, why, c.shown)
 		}
 		var dg DoctorGroup
@@ -2265,23 +2374,34 @@ func TestHiddenProvider_StageEnvBareValues(t *testing.T) {
 			t.Errorf("%s: drop reason %q shows the host %q", c.name, why, c.hidden)
 		}
 	}
+	// Brackets are read by the hidden path's own parser; doctor's placement
+	// check (hostOfSetting) reads a value as on main, where a bracketed
+	// value is no host.
 	for v, want := range map[string]string{
-		"[::1]:18081":        "::1",
-		"[2001:db8::1]":      "2001:db8::1",
-		"[::1]:18081/v1":     "::1",
-		"[::ffff:127.0.0.1]": "::ffff:127.0.0.1",
-		"[127.0.0.1]:18081":  "",
-		"[nothex]:18081":     "",
-		"[::1]:port":         "",
-		"[::1] :18081":       "",
-		"::1":                "",
-		"svc.example:18081":  "svc.example",
+		"[::1]:18081":              "::1",
+		"[2001:db8::1]:7860":       "2001:db8::1",
+		"[::1]:18081/v1":           "::1",
+		"[::ffff:127.0.0.1]:18081": "::ffff:127.0.0.1",
+		"[2001:db8::1]":            "",
+		"[127.0.0.1]:18081":        "",
+		"[nothex]:18081":           "",
+		"[::1]:port":               "",
+		"[::1] :18081":             "",
+		"[::1]:18081?k=v":          "",
+		"[::1]:18081#f":            "",
+		"u@[::1]:18081":            "",
+		"::1":                      "",
 	} {
-		if got := hostOfSetting(v); got != want {
-			t.Errorf("hostOfSetting(%q) = %q; want %q", v, got, want)
+		if got := bracketedSettingHost(v); got != want {
+			t.Errorf("bracketedSettingHost(%q) = %q; want %q", v, got, want)
 		}
 	}
-	for v, want := range map[string]string{"[::1]:18081": "http://[::1]:18081", "[::1]": "", "127.0.0.1": ""} {
+	for v, want := range map[string]string{"[::1]:18081": "", "[2001:db8::10]:7860": "", "svc.example:18081": "svc.example"} {
+		if got := hostOfSetting(v); got != want {
+			t.Errorf("hostOfSetting(%q) = %q; want %q, as on main", v, got, want)
+		}
+	}
+	for v, want := range map[string]string{"[::1]:18081": "http://[::1]:18081", "[::1]": "", "127.0.0.1": "", "svc.example:18081": "http://svc.example:18081"} {
 		if got := settingEndpoint(v); got != want {
 			t.Errorf("settingEndpoint(%q) = %q; want %q", v, got, want)
 		}
@@ -2289,9 +2409,12 @@ func TestHiddenProvider_StageEnvBareValues(t *testing.T) {
 }
 
 // doctor's network probe of a hidden entry shows its endpoint as the server
-// alone, and so the errors the probe gives, which repeat the URL it dialed
-// (net/http masks only its password): fake user info and a ?token= on each
-// kept hidden entry never reach doctor, on any of its probe lines. A
+// alone, and so the errors the probe gives, which repeat the URL it dialed:
+// a kept hidden entry's path never reaches doctor's probe lines. A hidden
+// endpoint with user info, a query or a fragment (fake credentials here,
+// one after a quote, a space or a backtick, which net/http leaves raw in a
+// probe error) is dropped at load and never probed, and its reason names
+// only the part, so none of its values is on any doctor line. A
 // providers.yaml entry's line is as on main: its endpoint as written.
 func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 	isolateAgentConfig(t)
@@ -2314,26 +2437,59 @@ func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 	}
 	closed := closedLoopbackURL(t)
 	mainEP := withCreds(closedLoopbackURL(t), "mainuser")
+	dropped := map[string]struct{ endpoint, part string }{
+		"shadow-userinfo": {strings.Replace(closed, "http://", "http://fakeuser:fakepass@", 1) + "/v1", "user info"},
+		"shadow-username": {strings.Replace(closed, "http://", "http://fakeuser@", 1) + "/v1", "user info"},
+		"shadow-token":    {closed + "/v1?token=faketok1", "a query"},
+		"shadow-quote":    {closed + "/v1?x='&token=faketok2", "a query"},
+		"shadow-dquote":   {closed + `/v1?x="&token=faketok3`, "a query"},
+		"shadow-space":    {closed + "/v1?x= &token=faketok4", "a query"},
+		"shadow-backtick": {closed + "/v1?x=`&token=faketok5", "a query"},
+		"shadow-empty-q":  {closed + "/v1?", "a query"},
+		"shadow-fragment": {closed + "/v1#faketok6", "a fragment"},
+	}
+	hidden := "providers:\n" +
+		entry("shadow-local", ok.URL+"/v1", "example-model") +
+		entry("shadow-missing", ok.URL+"/v1", "other-model") +
+		entry("shadow-list", flaky.URL+"/v1", "example-model") +
+		entry("shadow-closed", closed+"/v1", "example-model")
+	for name, d := range dropped {
+		hidden += entry(name, d.endpoint, "example-model")
+	}
 	cfg := loadWorkspaceFiles(t,
 		"providers:\n  main:\n    type: openai-compat\n    endpoint: "+mainEP+"\n    model: main-model\nrouting: {}\n", "",
-		"providers:\n"+
-			entry("shadow-local", withCreds(ok.URL, "fakeuser"), "example-model")+
-			entry("shadow-missing", withCreds(ok.URL, "fakeuser"), "other-model")+
-			entry("shadow-list", withCreds(flaky.URL, "fakeuser"), "example-model")+
-			entry("shadow-closed", withCreds(closed, "fakeuser"), "example-model")+
-			mappingYAML)
+		hidden+mappingYAML)
 	pcfg, err := loadProvidersConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pcfg.dropped) != 0 || pcfg.hiddenBroken != "" {
-		t.Fatalf("dropped %v, broken %q; want every hidden entry kept", pcfg.dropped, pcfg.hiddenBroken)
+	if pcfg.hiddenBroken != "" || len(pcfg.dropped) != len(dropped) {
+		t.Fatalf("dropped %v, broken %q; want exactly the %d entries with user info, a query or a fragment dropped", pcfg.dropped, pcfg.hiddenBroken, len(dropped))
+	}
+	for name, d := range dropped {
+		why := pcfg.droppedReason(providersHiddenFileName, name)
+		if !strings.Contains(why, "the endpoint has "+d.part) {
+			t.Errorf("%s: drop reason %q; want it dropped for %s", name, why, d.part)
+		}
 	}
 	var dg DoctorGroup
 	doctorProviderEndpoints(&dg, cfg.WorkspaceRoot, DoctorOptions{})
 	lines := map[string]string{}
 	for _, ch := range dg.Checks {
 		lines[ch.Name] = ch.Detail
+		for _, secret := range []string{"fakeuser", "fakepass", "faketok"} {
+			if strings.Contains(strings.ToLower(ch.Name+" "+ch.Detail), secret) {
+				t.Errorf("doctor line holds the fake secret %q: %s | %s", secret, ch.Name, ch.Detail)
+			}
+		}
+	}
+	for name := range dropped {
+		if detail, probed := lines["providers.yaml endpoint: "+name+" (hidden, providers.hidden.yaml; not routing health)"]; probed {
+			t.Errorf("%s: probed (%s); want a dropped entry never probed", name, detail)
+		}
+		if _, listed := lines[providersHiddenFileName+" entry: "+name]; !listed {
+			t.Errorf("%s: no doctor drop line; got %v", name, lines)
+		}
 	}
 	for name, want := range map[string]string{
 		"shadow-local":   "declared model present",
@@ -2356,10 +2512,8 @@ func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 		if !strings.Contains(detail, want) || !strings.HasPrefix(detail, server+":") && !strings.HasPrefix(detail, server+" ") {
 			t.Errorf("%s: doctor line %q; want it to start with the server %s and say %q", name, detail, server, want)
 		}
-		for _, secret := range []string{"fakeuser", "fakepass", "faketok"} {
-			if strings.Contains(strings.ToLower(detail), secret) {
-				t.Errorf("%s: doctor line holds the fake secret %q: %s", name, secret, detail)
-			}
+		if strings.Contains(detail, "/v1") {
+			t.Errorf("%s: doctor line %q shows the endpoint's path; want the server alone", name, detail)
 		}
 	}
 	if detail := lines["providers.yaml endpoint: main"]; !strings.HasPrefix(detail, mainEP+": ") {

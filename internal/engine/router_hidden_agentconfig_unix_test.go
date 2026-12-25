@@ -197,3 +197,20 @@ func TestHiddenProvider_HiddenFileNotRegularDoesNotBlock(t *testing.T) {
 		}
 	}
 }
+
+// With no providers.hidden.yaml, doctor's placement check reads a bracketed
+// stage.env value as on main: hostOfSetting reads no host from it, so it is
+// not scanned, and the check is the OK line main gives. The hidden path
+// reads brackets with its own parser (bracketedSettingHost), not this one.
+func TestHiddenProvider_PlacementBracketedStageEnvAsOnMain(t *testing.T) {
+	root, home := placementFixture(t)
+	writeFileMode(t, filepath.Join(root, ".cog", "conf", "registry", "machines", "laptop.yaml"), "hostname: Mac.localdomain\naddress: 2001:db8::10\n", 0o644)
+	writeFileMode(t, filepath.Join(home, ".hermes", "profiles", "cog", "lanes", "runs", "stage", "stage.env"),
+		"STAGE_TTS=[2001:db8::10]:7860\nSTAGE_X=[2001:db8::99]:7860\nSTAGE_L=[::1]:7860\n", 0o644)
+	g := &DoctorGroup{Name: "t"}
+	doctorPlacementDependencies(g, root, DoctorOptions{host: newFakeProc(t).host(home)})
+	const want = "0 non-loopback endpoint setting(s) scanned (providers*.yaml, stage.env, Hermes model/provider base_urls); none resolve to a node outside always_on [server]"
+	if len(g.Checks) != 1 || g.Checks[0].Status != StatusOK || g.Checks[0].Detail != want {
+		t.Fatalf("placement checks:\n%s\nwant one OK line, as on main: %s", allDetail(g), want)
+	}
+}

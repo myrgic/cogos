@@ -16,7 +16,8 @@
 //     dropped with an error log telling the operator to move it to
 //     providers.hidden.yaml for any other value.
 //   - Every entry of providers.hidden.yaml must say routable: false and
-//     declare an explicit loopback endpoint with a plainly written port. A
+//     declare an explicit loopback endpoint with a plainly written port and
+//     no user info, query or fragment. A
 //     hidden entry that general routing could reach (by name, by a routing
 //     reference, or because it may share a server with an address something
 //     else dials) is dropped on its own, with an error log; everything else
@@ -35,7 +36,8 @@
 //     node tree (every occurrence of each key, merge keys followed, in
 //     bounded work) and held at 503. When it does not (a syntax error, an
 //     unreadable file, a file that is not regular or is larger than
-//     maxHiddenFileBytes, a dangling symlink), or the recovery meets
+//     maxHiddenFileBytes, a dangling symlink, a %TAG directive, which is
+//     refused from the raw bytes and never parsed), or the recovery meets
 //     anything it cannot read without guessing, the mapping
 //     is lost (in full or in part): a surface not recovered routes as an
 //     unmapped inference-only surface until the file is fixed.
@@ -47,6 +49,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,6 +64,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -341,6 +345,17 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 		hc.err, hc.mappingLost = boundedHiddenError(err), true
 		return hc
 	}
+	// yaml.v3 writes a %TAG directive's prefix into the tag of every node
+	// that uses its handle while it parses, before any budget below can see
+	// the node tree (a 120 KB prefix used 20 000 times in a 256 KiB file is
+	// gigabytes). No hidden file needs one, so a file with a %TAG directive
+	// is refused from its raw bytes, and neither the shape check nor the
+	// surface recovery parses it: its mapping is lost.
+	if line := hiddenTagDirectiveLine(data); line > 0 {
+		hc.err = fmt.Errorf("line %d: a %%TAG directive; providers.hidden.yaml takes none", line)
+		hc.mappingLost = true
+		return hc
+	}
 	// The strict decode below is linear only for a file of modest shape
 	// (yaml.v3 checks a mapping's keys for duplicates pairwise, and again
 	// for each alias of it, and writes an unknown key in full into an error
@@ -461,9 +476,12 @@ const (
 // maxHiddenFileTextBytes of keys, values and explicit tags with aliases
 // expanded (an implicit tag is yaml.v3's short name of a core type, a few
 // bytes a node, and the node cap bounds those). A file of at most
-// maxHiddenFileBytes with no alias and no %TAG directive is inside the text
-// budget: no node's text is longer than the source it is read from, but
-// for a few double-quoted escapes. Each of these is a file
+// maxHiddenFileBytes with no alias is inside the text budget: no node's
+// text is longer than the source it is read from, but for a few
+// double-quoted escapes. The budget is measured on the parsed tree, so it
+// does not bound what yaml.v3 does while parsing: a %TAG directive's prefix
+// is written into every tag that uses it then, and a file with one is
+// refused before this runs (hiddenTagDirectiveLine). Each of these is a file
 // that does not load. The strict decode refuses a duplicate key too (with
 // one error for every pair of copies) everywhere but inside a routable
 // value, which it decodes into a yaml.Node without that check; there this
@@ -568,6 +586,82 @@ func hiddenFileShapeError(data []byte) error {
 	}
 }
 
+// hiddenTagDirectiveLine returns the line (from 1) of the first %TAG
+// directive in data, or 0 when there is none. It reads the raw bytes, with
+// no YAML parse, and errs toward finding one: a line counts when it starts
+// (after a byte order mark) with %TAG, and every line after it up to a
+// document start (---), or to the end of the file, is blank, a comment or
+// another directive (a line starting with %), which is where a directive
+// stands and the only place yaml.v3 reads one. A %TAG elsewhere (inside a
+// value, or a line of a quoted value that runs over several lines and does
+// not end there) is text, not a directive. Lines end at every break yaml.v3
+// reads (LF, CR, CRLF, NEL, LS, PS), and a file with a UTF-16 byte order
+// mark, which yaml.v3 decodes, is read as UTF-16.
+func hiddenTagDirectiveLine(data []byte) int {
+	lines := yamlSourceLines(yamlSourceText(data))
+	// One pass from the end: reach is true when the lines after the one
+	// being read, up to a document start or the end, are all blank,
+	// comments or directives.
+	found, reach := 0, true
+	for j := len(lines) - 1; j >= 0; j-- {
+		l := strings.TrimPrefix(lines[j], "\ufeff")
+		switch rest := strings.TrimLeft(l, " \t"); {
+		case strings.HasPrefix(l, "%"):
+			if reach && strings.HasPrefix(l, "%TAG") {
+				found = j + 1
+			}
+		case rest == "" || rest[0] == '#':
+		case strings.HasPrefix(l, "---") && (len(l) == 3 || l[3] == ' ' || l[3] == '\t'):
+			reach = true
+		default:
+			reach = false
+		}
+	}
+	return found
+}
+
+// yamlSourceText is data as text, decoded from UTF-16 when it starts with
+// a UTF-16 byte order mark (as yaml.v3 decodes it), and as is otherwise.
+func yamlSourceText(data []byte) string {
+	var order binary.ByteOrder
+	switch {
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe}):
+		order = binary.LittleEndian
+	case bytes.HasPrefix(data, []byte{0xfe, 0xff}):
+		order = binary.BigEndian
+	default:
+		return string(data)
+	}
+	units := make([]uint16, 0, len(data)/2)
+	for i := 2; i+1 < len(data); i += 2 {
+		units = append(units, order.Uint16(data[i:]))
+	}
+	return string(utf16.Decode(units))
+}
+
+// yamlSourceLines is text split into lines at every line break yaml.v3
+// reads: LF, CR, CRLF, NEL (U+0085), LS (U+2028) and PS (U+2029).
+func yamlSourceLines(text string) []string {
+	var lines []string
+	start := 0
+	for i := 0; i < len(text); {
+		r, n := utf8.DecodeRuneInString(text[i:])
+		switch r {
+		case '\n', '\u0085', '\u2028', '\u2029':
+			lines = append(lines, text[start:i])
+			start = i + n
+		case '\r':
+			lines = append(lines, text[start:i])
+			if strings.HasPrefix(text[i+n:], "\n") {
+				n++
+			}
+			start = i + n
+		}
+		i += n
+	}
+	return append(lines, text[start:])
+}
+
 // recoverHiddenSurfaces reads the surfaces of
 // routing.pure_inference_surface_providers from every YAML document of data
 // that parses as a node tree. It reads every occurrence of routing and of
@@ -580,7 +674,8 @@ func hiddenFileShapeError(data []byte) error {
 // itself, merges nested past maxYAMLMergeDepth, more work than
 // maxYAMLMergePairs and maxYAMLMergeNodes allow (one budget for the whole
 // file), or a surface key that is not a plain scalar. The surfaces it did
-// read are held either way.
+// read are held either way. A file with a %TAG directive is not parsed:
+// nothing is read, and lost is true.
 func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 	return recoverHiddenSurfacesWith(data, newYAMLMergeBudget())
 }
@@ -588,6 +683,11 @@ func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 // recoverHiddenSurfacesWith is recoverHiddenSurfaces spending budget, so a
 // test can read the work it did (yamlMergeBudget.steps).
 func recoverHiddenSurfacesWith(data []byte, budget *yamlMergeBudget) (surfaces []string, lost bool) {
+	// A file with a %TAG directive is not parsed at all: yaml.v3 expands its
+	// prefix into every tag while parsing (hiddenTagDirectiveLine).
+	if hiddenTagDirectiveLine(data) > 0 {
+		return nil, true
+	}
 	seen := map[string]bool{}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	for {
@@ -1391,13 +1491,14 @@ func settingEndpoint(raw string) string {
 		return ""
 	}
 	if !strings.Contains(v, "://") {
-		// A bare value names its port after the host: after the closing
-		// bracket of an IPv6 address ([::1]:8080).
-		hostEnd := 0
+		// A bare value names its port after the host. An IPv6 address is
+		// read only in brackets ([::1]:8080), here and not by doctor's
+		// placement check (hostOfSetting, as on main).
 		if strings.HasPrefix(v, "[") {
-			hostEnd = strings.Index(v, "]") + 1
-		}
-		if hostOfSetting(v) == "" || !strings.Contains(v[hostEnd:], ":") {
+			if bracketedSettingHost(v) == "" {
+				return ""
+			}
+		} else if hostOfSetting(v) == "" || !strings.Contains(v, ":") {
 			return ""
 		}
 		v = "http://" + v
@@ -1406,6 +1507,21 @@ func settingEndpoint(raw string) string {
 		return ""
 	}
 	return v
+}
+
+// bracketedSettingHost is the IPv6 host of a bare [IPv6]:port value (a
+// path optional), without its brackets, or "" when v is not one: no user
+// info, query or fragment, a port, and an IPv6 address in the brackets.
+func bracketedSettingHost(v string) string {
+	u, err := url.Parse("http://" + v)
+	if err != nil || strings.Contains(v, "#") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Port() == "" || !strings.HasPrefix(u.Host, "[") {
+		return ""
+	}
+	h := u.Hostname()
+	if net.ParseIP(h) == nil || !strings.Contains(h, ":") {
+		return ""
+	}
+	return h
 }
 
 // notOwnIP is an own-address answer for a parse that only checks an
@@ -1544,6 +1660,29 @@ func strictLoopback(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// endpointExtraPart names the part of raw past its path that a hidden
+// endpoint may not have, or "": user info, a query or a fragment. A server
+// on this machine needs none of them, and any of them may hold a
+// credential, which a probe error would repeat (net/http masks only a
+// password). The reason names the part, never its value.
+func endpointExtraPart(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if strings.Contains(raw, "#") {
+		return "a fragment"
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	switch {
+	case u.User != nil:
+		return "user info"
+	case u.RawQuery != "" || u.ForceQuery:
+		return "a query"
+	}
+	return ""
+}
+
 // ── load-time checks on the hidden entries ──────────────────────────────────
 
 // dropHidden removes the hidden entry name from pcfg and records why.
@@ -1564,6 +1703,9 @@ func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []prob
 	}
 	if strings.TrimSpace(pc.Endpoint) == "" {
 		return "a hidden entry must declare an explicit endpoint"
+	}
+	if part := endpointExtraPart(pc.Endpoint); part != "" {
+		return "the endpoint has " + part + "; a hidden endpoint takes no user info, query or fragment (a server on this machine needs none)"
 	}
 	if !strictLoopback(pc.Endpoint) {
 		return fmt.Sprintf("endpoint %s is not on localhost or a loopback address", serverOnly(pc.Endpoint))
