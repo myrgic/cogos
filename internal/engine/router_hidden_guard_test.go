@@ -493,6 +493,8 @@ var brokenHiddenVariants = []struct {
 	{"duplicate surface map key", "providers:\n" + hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18081") + "routing:\n  pure_inference_surface_providers:\n    a: shadow-local\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n", "file", true, false, []string{"a"}},
 	{"merge of a scalar", brokenTypo + "routing:\n  pure_inference_surface_providers:\n    review-shadow: shadow-local\n    <<: 5\n", "file", true, true, nil},
 	{"surface map not a mapping", brokenTypo + "routing:\n  pure_inference_surface_providers: [review-shadow]\n", "file", false, true, nil},
+	{"self-merging surface map", selfMergeYAML, "file", true, true, nil},
+	{"merge fan-out", fanOutMergeYAML(10, 6), "file", true, false, nil},
 	{"directory", "", "dir", false, true, nil},
 	{"dangling symlink", "", "symlink", false, true, nil},
 }
@@ -500,6 +502,104 @@ var brokenHiddenVariants = []struct {
 // brokenTypo is a hidden entry with an unknown key, so the file fails the
 // strict decode and only the node-tree recovery reads its mapping.
 const brokenTypo = "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    timout: 30\n    routable: false\n"
+
+// selfMergeYAML is a hidden file whose surface map merges itself four times:
+// the strict decode fails, and a walk that re-expanded the map at every
+// merge would cost 4^depth.
+const selfMergeYAML = "providers:\n  shadow-local:\n    type: openai-compat\n    endpoint: http://127.0.0.1:18081\n    routable: false\n" +
+	"routing:\n  pure_inference_surface_providers: &m\n    review-shadow: shadow-local\n    <<: [*m, *m, *m, *m]\n"
+
+// fanOutMergeYAML is a broken hidden file (brokenTypo, and unknown top-level
+// keys) whose surface map merges a chain of levels anchors, each merging
+// the one before width times: no cycle, but a walk that re-expanded each
+// merge would cost width^(levels-1).
+func fanOutMergeYAML(levels, width int) string {
+	var b strings.Builder
+	b.WriteString("x0: &a0 {review-shadow: shadow-local}\n")
+	for i := 1; i < levels; i++ {
+		refs := make([]string, width)
+		for j := range refs {
+			refs[j] = fmt.Sprintf("*a%d", i-1)
+		}
+		fmt.Fprintf(&b, "x%d: &a%d {<<: [%s]}\n", i, i, strings.Join(refs, ", "))
+	}
+	b.WriteString(brokenTypo)
+	fmt.Fprintf(&b, "routing:\n  pure_inference_surface_providers:\n    <<: *a%d\n", levels-1)
+	return b.String()
+}
+
+// Merge-key recovery is bounded in total work: a self-merging map is a
+// cycle (lost, its surface held), a fan-out of repeated merges is walked
+// once per mapping (read in full), and past maxYAMLMergePairs pairs or
+// maxYAMLMergeNodes visited mappings the rest is lost. Each case returns
+// well within a second, and the self-merge and fan-out cases load through
+// loadProvidersConfig as a broken file whose surface is held.
+func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
+	isolateAgentConfig(t)
+	timed := func(name string, f func()) {
+		t.Helper()
+		start := time.Now()
+		f()
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("%s took %v; want well under a second", name, d)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		body string
+		lost bool
+	}{
+		{"self-merge", selfMergeYAML, true},
+		{"fan-out 10 levels x 6", fanOutMergeYAML(10, 6), false},
+	} {
+		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", "")
+		writeHiddenFile(t, cfg.WorkspaceRoot, c.body)
+		var pcfg ProvidersConfig
+		var err error
+		timed(c.name, func() { pcfg, err = loadProvidersConfig(cfg) })
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if pcfg.hiddenBroken == "" {
+			t.Errorf("%s: the file loaded; want it reported broken", c.name)
+		}
+		if got := pcfg.Routing.PureInferenceSurfaceProviders; !reflect.DeepEqual(got, map[string]string{"review-shadow": ""}) || pcfg.hiddenMappingLost != c.lost {
+			t.Errorf("%s: mapping %v (lost %v); want review-shadow held (lost %v)", c.name, got, pcfg.hiddenMappingLost, c.lost)
+		}
+	}
+	surfaceMap := func(lines []string) string {
+		return "routing:\n  pure_inference_surface_providers:\n" + strings.Join(lines, "")
+	}
+	pairsYAML := func(n int) string {
+		lines := make([]string, n)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("    s%d: shadow-local\n", i)
+		}
+		return surfaceMap(lines)
+	}
+	nodesYAML := func(n int) string {
+		return surfaceMap([]string{"    review-shadow: shadow-local\n    <<: [" + strings.TrimSuffix(strings.Repeat("{}, ", n), ", ") + "]\n"})
+	}
+	for _, c := range []struct {
+		name string
+		body string
+		lost bool
+	}{
+		{"pairs under the cap", pairsYAML(maxYAMLMergePairs - 100), false},
+		{"pairs past the cap", pairsYAML(maxYAMLMergePairs + 100), true},
+		{"merged mappings under the cap", nodesYAML(maxYAMLMergeNodes - 100), false},
+		{"merged mappings past the cap", nodesYAML(maxYAMLMergeNodes + 100), true},
+		{"self-merge", selfMergeYAML, true},
+		{"fan-out 10 levels x 6", fanOutMergeYAML(10, 6), false},
+	} {
+		var surfaces []string
+		var lost bool
+		timed(c.name, func() { surfaces, lost = recoverHiddenSurfaces([]byte(c.body)) })
+		if lost != c.lost || len(surfaces) == 0 {
+			t.Errorf("%s: recovered %d surfaces (lost %v); want some (lost %v)", c.name, len(surfaces), lost, c.lost)
+		}
+	}
+}
 
 // writeBrokenHidden puts one brokenHiddenVariants state at root's
 // providers.hidden.yaml.
@@ -1470,11 +1570,26 @@ func TestHiddenProvider_AgentAndKernelEndpointsCompared(t *testing.T) {
 			writeFileMkdir(t, filepath.Join(home, ".pi", "agent", "models.json"), `{"providers":{"lmstudio":{"baseUrl":"http://127.0.0.1:18197/v1"}}}`)
 			writeFileMkdir(t, filepath.Join(cfg.WorkspaceRoot, ".cog", "config", "providers.yaml"), "providers:\n  pi-agent:\n    type: pi\n    options: {provider: lmstudio}\nrouting: {}\n")
 		}},
-		{"codex model_providers table", "18201", "base_url in " + filepath.Join(home, ".codex", "config.toml"), func(t *testing.T, cfg *Config) {
+		{"codex model_providers table", "18201", "an address in " + filepath.Join(home, ".codex", "config.toml"), func(t *testing.T, cfg *Config) {
 			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "model = \"example-model\"\nmodel_provider = \"local\"\n\n[model_providers.local]\nname = \"local\"\nbase_url = \"http://localhost:18201/v1\"\n")
 		}},
-		{"codex inline table", "18202", "base_url in", func(t *testing.T, cfg *Config) {
+		{"codex inline table", "18202", "an address in", func(t *testing.T, cfg *Config) {
 			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "model_providers = { local = { name = \"local\", base_url = 'http://127.0.0.1:18202/v1' } }\n")
+		}},
+		{"codex multi-line string", "18211", "an address in", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "[model_providers.local]\nbase_url = \"\"\"http://127.0.0.1:18211/v1\"\"\"\n")
+		}},
+		{"codex quoted key", "18212", "an address in", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "[model_providers.local]\n\"base_url\" = \"http://127.0.0.1:18212/v1\"\n")
+		}},
+		{"codex \\u escape", "18213", "an address in", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "[model_providers.local]\nbase_url = \"http://127.0.0.1:\\u0031\\u00382\\u00313/v1\"\n")
+		}},
+		{"codex \\U escape", "18214", "an address in", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "[model_providers.local]\nbase_url = \"http\\U0000003a//127.0.0.1:1821\\U00000034/v1\"\n")
+		}},
+		{"codex line-ending backslash", "18215", "an address in", func(t *testing.T, cfg *Config) {
+			writeFileMkdir(t, filepath.Join(home, ".codex", "config.toml"), "[model_providers.local]\nbase_url = \"\"\"http://127.0.0.1:\\\n    18215/v1\"\"\"\n")
 		}},
 		{"claude-code user settings", "18203", "env.ANTHROPIC_BASE_URL in " + filepath.Join(home, ".claude", "settings.json"), func(t *testing.T, cfg *Config) {
 			writeFileMkdir(t, filepath.Join(home, ".claude", "settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18203"}}`)

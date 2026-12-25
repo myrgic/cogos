@@ -58,6 +58,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -375,11 +376,14 @@ func loadHiddenConfig(cfg *Config) hiddenConfig {
 // mappings they merge. lost is true when anything it meets cannot be read
 // without guessing: a document that does not parse, a routing or
 // pure_inference_surface_providers value that is not a mapping, a merge key
-// whose value is not a mapping or a list of mappings, merges nested past
-// maxYAMLMergeDepth, or a surface key that is not a plain scalar. The
-// surfaces it did read are held either way.
+// whose value is not a mapping or a list of mappings, a mapping that merges
+// itself, merges nested past maxYAMLMergeDepth, more work than
+// maxYAMLMergePairs and maxYAMLMergeNodes allow (one budget for the whole
+// file), or a surface key that is not a plain scalar. The surfaces it did
+// read are held either way.
 func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 	seen := map[string]bool{}
+	budget := newYAMLMergeBudget()
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	for {
 		var doc yaml.Node
@@ -395,7 +399,7 @@ func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
-		routings, ok := yamlMergedValues(root, "routing")
+		routings, ok := yamlMergedValues(root, "routing", budget)
 		lost = lost || !ok
 		for _, rt := range routings {
 			if yamlIsNull(rt) {
@@ -405,7 +409,7 @@ func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 				lost = true
 				continue
 			}
-			maps, ok := yamlMergedValues(rt, "pure_inference_surface_providers")
+			maps, ok := yamlMergedValues(rt, "pure_inference_surface_providers", budget)
 			lost = lost || !ok
 			for _, m := range maps {
 				if yamlIsNull(m) {
@@ -415,7 +419,7 @@ func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 					lost = true
 					continue
 				}
-				pairs, ok := yamlMergedPairs(m)
+				pairs, ok := yamlMergedPairs(m, budget)
 				lost = lost || !ok
 				for _, kv := range pairs {
 					if kv[0].Kind != yaml.ScalarNode {
@@ -436,30 +440,78 @@ func recoverHiddenSurfaces(data []byte) (surfaces []string, lost bool) {
 	return surfaces, lost
 }
 
-// maxYAMLMergeDepth bounds how deep yamlMergedPairs follows merge keys, so
-// an alias cycle ends (as unreadable) instead of looping.
+// maxYAMLMergeDepth bounds how deep yamlMergedPairs follows merge keys:
+// merges nested deeper are unreadable.
 const maxYAMLMergeDepth = 16
+
+// maxYAMLMergePairs and maxYAMLMergeNodes bound the total work of one
+// recovery (recoverHiddenSurfaces): every pair yamlMergedPairs lists and
+// every mapping it visits (each merge target, skipped or not) spends one
+// unit, and a recovery that runs out is unreadable past that point. With the
+// cycle check and expand-once rule they keep a small broken file from
+// costing more than a linear walk of it.
+const (
+	maxYAMLMergePairs = 10000
+	maxYAMLMergeNodes = 10000
+)
+
+// yamlMergeBudget is the work left to one recovery.
+type yamlMergeBudget struct {
+	pairs, nodes int
+}
+
+func newYAMLMergeBudget() *yamlMergeBudget {
+	return &yamlMergeBudget{pairs: maxYAMLMergePairs, nodes: maxYAMLMergeNodes}
+}
 
 // yamlMergedPairs lists every key/value pair of mapping n, duplicates
 // included, with the pairs of each mapping a merge key (<<) brings in
-// appended in place of the merge key. Key aliases are followed. ok is false
-// when a merge key's value is not a mapping or a list of mappings, or when
-// merges nest past maxYAMLMergeDepth.
-func yamlMergedPairs(n *yaml.Node) (pairs [][2]*yaml.Node, ok bool) {
+// appended in place of the merge key. Key aliases are followed. A mapping
+// merged more than once in one walk is expanded only the first time (its
+// pairs are listed already). ok is false when a merge key's value is not a
+// mapping or a list of mappings, when a mapping merges itself (directly or
+// through others), when merges nest past maxYAMLMergeDepth, or when b runs
+// out; the pairs listed before that are returned.
+func yamlMergedPairs(n *yaml.Node, b *yamlMergeBudget) (pairs [][2]*yaml.Node, ok bool) {
 	ok = true
+	spent := false // b ran out: stop listing anything more
+	onPath := map[*yaml.Node]bool{}
+	expanded := map[*yaml.Node]bool{}
 	var walk func(m *yaml.Node, depth int)
 	walk = func(m *yaml.Node, depth int) {
-		if depth > maxYAMLMergeDepth {
+		if spent {
+			return
+		}
+		if b.nodes <= 0 {
+			ok, spent = false, true
+			return
+		}
+		b.nodes--
+		if depth > maxYAMLMergeDepth || onPath[m] {
 			ok = false
 			return
 		}
+		if expanded[m] {
+			return
+		}
+		expanded[m] = true
+		onPath[m] = true
+		defer delete(onPath, m)
 		for _, kv := range yamlMappingPairs(m) {
+			if spent {
+				return
+			}
 			k := yamlDeref(kv[0])
 			if k == nil {
 				ok = false
 				continue
 			}
 			if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!merge" {
+				if b.pairs <= 0 {
+					ok, spent = false, true
+					return
+				}
+				b.pairs--
 				pairs = append(pairs, [2]*yaml.Node{k, kv[1]})
 				continue
 			}
@@ -485,10 +537,10 @@ func yamlMergedPairs(n *yaml.Node) (pairs [][2]*yaml.Node, ok bool) {
 }
 
 // yamlMergedValues returns the value of every occurrence of key in mapping
-// n, merged mappings included (yamlMergedPairs). A key with no value gives
-// a null node.
-func yamlMergedValues(n *yaml.Node, key string) (vals []*yaml.Node, ok bool) {
-	pairs, ok := yamlMergedPairs(n)
+// n, merged mappings included (yamlMergedPairs, spending b). A key with no
+// value gives a null node.
+func yamlMergedValues(n *yaml.Node, key string, b *yamlMergeBudget) (vals []*yaml.Node, ok bool) {
+	pairs, ok := yamlMergedPairs(n, b)
 	for _, kv := range pairs {
 		if kv[0].Kind == yaml.ScalarNode && kv[0].Value == key {
 			v := kv[1]
@@ -706,11 +758,59 @@ var agentConfigHome = func() string {
 	return h
 }
 
+// maxAgentConfigBytes caps each agent-side config file read for the address
+// comparison (readAgentConfig).
+const maxAgentConfigBytes = 1 << 20
+
+// readAgentConfig reads an agent-side config file for the address
+// comparison. Only a regular file (after symlinks) of at most
+// maxAgentConfigBytes is read; it is opened without blocking where the
+// platform allows (contentOpenFlags) and read through a limit, so a FIFO, a
+// device, a directory or an oversized file is skipped (with a warning, once
+// per path) instead of hanging or exhausting memory. A skipped file is an
+// unknown, read as giving no address, like a missing one.
+func readAgentConfig(path string) ([]byte, error) {
+	skip := func(why string) ([]byte, error) {
+		logHiddenOnce("agentconfig\x00"+path+"\x00"+why, func() {
+			slog.Warn("router: agent config skipped for the hidden-provider address comparison; its addresses are unknown",
+				"file", path, "reason", why)
+		})
+		return nil, fmt.Errorf("%s: %s", path, why)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return skip("not a regular file")
+	}
+	if fi.Size() > maxAgentConfigBytes {
+		return skip(fmt.Sprintf("larger than %d bytes", maxAgentConfigBytes))
+	}
+	f, err := os.OpenFile(path, contentOpenFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if fi, err = f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return skip("not a regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxAgentConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAgentConfigBytes {
+		return skip(fmt.Sprintf("larger than %d bytes", maxAgentConfigBytes))
+	}
+	return data, nil
+}
+
 // agentProbeEndpoints lists the endpoints agent-side config dials, read
-// without side effects (plain file reads, no helper is run): Hermes profile
-// base_urls and stage.env values (the same files doctor's placement check
-// scans), cogdoc_review's ollama_endpoint in .cog/hooks/hook-config.yaml,
-// every base_url in the Codex CLI's config.toml (codexConfigBaseURLs), the
+// without side effects (bounded reads of regular files, readAgentConfig; no
+// helper is run): Hermes profile base_urls and stage.env values (the same
+// files doctor's placement check scans), cogdoc_review's ollama_endpoint in
+// .cog/hooks/hook-config.yaml, every address in the Codex CLI's config.toml
+// (codexConfigBaseURLs), the
 // env.ANTHROPIC_BASE_URL of Claude Code's settings files
 // (claudeSettingsBaseURLs), and the baseUrl pi's own registry
 // (agent/models.json) gives the backend of each routable pi provider.
@@ -723,7 +823,7 @@ func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 		}
 	}
 	home := agentConfigHome()
-	for _, p := range loadHermesProfiles(home) {
+	for _, p := range loadHermesProfilesWith(home, readAgentConfig) {
 		add(p.ModelBaseURL, "model.base_url in "+p.label())
 		pn := make([]string, 0, len(p.Providers))
 		for n := range p.Providers {
@@ -735,7 +835,7 @@ func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 		}
 	}
 	for _, f := range stageEnvFiles(home) {
-		raw, err := os.ReadFile(f)
+		raw, err := readAgentConfig(f)
 		if err != nil {
 			continue
 		}
@@ -750,7 +850,7 @@ func agentProbeEndpoints(cfg *Config, pcfg ProvidersConfig) []probeAddr {
 		}
 	}
 	if cfg != nil && cfg.WorkspaceRoot != "" {
-		if data, err := os.ReadFile(filepath.Join(cfg.WorkspaceRoot, ".cog", "hooks", "hook-config.yaml")); err == nil {
+		if data, err := readAgentConfig(filepath.Join(cfg.WorkspaceRoot, ".cog", "hooks", "hook-config.yaml")); err == nil {
 			var hk struct {
 				CogdocReview struct {
 					OllamaEndpoint string `yaml:"ollama_endpoint"`
@@ -797,34 +897,87 @@ type configValue struct {
 	value, source string
 }
 
-// codexBaseURLRe matches a base_url key and its quoted value anywhere in a
-// TOML file: a [model_providers.<name>] table line, a dotted key
-// (model_providers.<name>.base_url = ...) or an inline table
-// ({ base_url = "..." }). No TOML dependency: reading every base_url, not
-// only those under model_providers, can only compare more addresses.
-var codexBaseURLRe = regexp.MustCompile(`(?m)(?:^|[\s{,.])base_url\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)')`)
+// codexURLRe and codexHostPortRe find every http(s) URL and every bare
+// host:port in a file's text, wherever it is (any key, a comment, a
+// multi-line string). tomlEscapeRe and tomlLineContRe are the TOML escapes
+// (\uXXXX, \UXXXXXXXX, \xHH) and the line-ending backslash of multi-line
+// basic strings, which can spell an address in pieces.
+var (
+	codexURLRe      = regexp.MustCompile("(?i)https?://[^\\s\"'<>\\\\`]+")
+	codexHostPortRe = regexp.MustCompile(`(?i)(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?):[0-9]{1,5}\b`)
+	tomlEscapeRe    = regexp.MustCompile(`\\(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2})`)
+	tomlLineContRe  = regexp.MustCompile(`\\[ \t]*\r?\n\s*`)
+)
 
-// codexConfigBaseURLs reads every base_url in $CODEX_HOME/config.toml
+// tomlUnescape decodes the escapes and line-ending backslashes of text, as
+// a TOML basic string would. It is applied to the whole file, literal
+// strings and comments included: a decode where TOML would not decode can
+// only add addresses.
+func tomlUnescape(text string) string {
+	text = tomlLineContRe.ReplaceAllString(text, "")
+	return tomlEscapeRe.ReplaceAllStringFunc(text, func(m string) string {
+		v, err := strconv.ParseUint(m[2:], 16, 32)
+		if err != nil || !utf8.ValidRune(rune(v)) {
+			return m
+		}
+		return string(rune(v))
+	})
+}
+
+// addressesInText lists, once each, every http(s) URL in text as
+// scheme://host[:port] (its path, query and any user info left out: only
+// the server is compared) and every bare host:port.
+func addressesInText(text string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(v string) {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, m := range codexURLRe.FindAllString(text, -1) {
+		i := strings.Index(m, "://")
+		auth := m[i+3:]
+		if j := strings.IndexAny(auth, "/?#"); j >= 0 {
+			auth = auth[:j]
+		}
+		if j := strings.LastIndex(auth, "@"); j >= 0 {
+			auth = auth[j+1:]
+		}
+		trim := ",;)]}"
+		if strings.HasPrefix(auth, "[") {
+			trim = ",;)}"
+		}
+		add(strings.ToLower(m[:i]) + "://" + strings.TrimRight(auth, trim))
+	}
+	for _, m := range codexHostPortRe.FindAllString(text, -1) {
+		add(m)
+	}
+	return out
+}
+
+// codexConfigBaseURLs lists the addresses in $CODEX_HOME/config.toml
 // (~/.codex/config.toml with no CODEX_HOME; codexHomeDir), which a routable
-// codex provider's CLI dials for its [model_providers.*] entries. A missing
-// or unreadable file gives none.
+// codex provider's CLI dials for its [model_providers.*] entries. It does
+// not parse TOML: it takes every http(s) URL and bare host:port anywhere in
+// the file, before and after decoding escapes (addressesInText), so a
+// base_url in any TOML form is compared; an address that is not a base_url
+// can only drop more hidden entries. A missing, unreadable or skipped file
+// (readAgentConfig) gives none.
 func codexConfigBaseURLs() []configValue {
 	dir := codexHomeDir()
 	if dir == "" {
 		return nil
 	}
 	path := filepath.Join(dir, "config.toml")
-	data, err := os.ReadFile(path)
+	data, err := readAgentConfig(path)
 	if err != nil {
 		return nil
 	}
 	var out []configValue
-	for _, m := range codexBaseURLRe.FindAllStringSubmatch(string(data), -1) {
-		v := m[1]
-		if v == "" {
-			v = m[2]
-		}
-		out = append(out, configValue{v, "base_url in " + path})
+	for _, v := range addressesInText(string(data) + "\n" + tomlUnescape(string(data))) {
+		out = append(out, configValue{v, "an address in " + path})
 	}
 	return out
 }
@@ -833,7 +986,8 @@ func codexConfigBaseURLs() []configValue {
 // settings files: settings.json in its config directory (claudeConfigDir)
 // and, under workspaceRoot, .claude/settings.json and
 // .claude/settings.local.json. A routable claude-code provider's CLI dials
-// that URL. Missing or unparseable files give none.
+// that URL. Missing, unparseable or skipped files (readAgentConfig) give
+// none.
 func claudeSettingsBaseURLs(workspaceRoot string) []configValue {
 	files := []string{filepath.Join(claudeConfigDir(), "settings.json")}
 	if workspaceRoot != "" {
@@ -843,7 +997,7 @@ func claudeSettingsBaseURLs(workspaceRoot string) []configValue {
 	}
 	var out []configValue
 	for _, f := range dedupeStrings(files) {
-		data, err := os.ReadFile(f)
+		data, err := readAgentConfig(f)
 		if err != nil {
 			continue
 		}
@@ -868,7 +1022,7 @@ func piRegistryBaseURL(provider string) string {
 	if err != nil {
 		return ""
 	}
-	data, err := os.ReadFile(filepath.Join(home, "agent", "models.json"))
+	data, err := readAgentConfig(filepath.Join(home, "agent", "models.json"))
 	if err != nil {
 		return ""
 	}
