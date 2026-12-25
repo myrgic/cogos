@@ -9,7 +9,8 @@
 //
 // What it does: a queued front turn loads the room's front session on the
 // SAME harness and account Python's front uses (HermesACPDriver.Create with
-// Load: the room's acp_session, a fresh session when that load fails), builds
+// Load: the room's acp_session, a fresh session when that load fails, told the
+// room's last lines: stageFrontSeed), builds
 // the prompt from the room's own history and board exactly as prompt_blocks
 // does, sends it with Prompt and waits for the session's turn_end (the
 // HermesRunExecutor pattern), then appends the reply to the same room.
@@ -21,13 +22,15 @@
 // Python's _turn_accepted: the session sent at least one session/update for
 // this turn. A turn that fails AFTER it was accepted is still settled
 // (_settle_turn(accepted=self._turn_accepted) in run()'s except); a turn that
-// failed before any update is not, and the next turn re-sends the notes.
+// failed before any update is not, and the next turn re-sends the notes. The
+// context mark follows the same rule: a turn the session never accepted leaves
+// it where it was, so the next turn's catch-up still carries what was said.
 //
 // Explicitly NOT here (deferred, named in the PR): mid-turn ack / forward /
 // owner interrupt and the long-turn alarm (frontloop._fl_watch), refusal
 // rewind, streaming edits and the reply bubble, media export (MEDIA: paths
 // are stripped from the reply text, nothing is exported), Discord mirroring,
-// session rotation (the seed is consumed, rotation never triggers),
+// session rotation (its seed slot is used only for a fresh session, below),
 // the opencode seat's quota fallback, the stage-voice MCP server on the
 // session, and the prompt parts whose inputs the kernel does not hold yet
 // (discord_ctx, heard/voice/device tags, attachments, speech_note, dead_note,
@@ -38,7 +41,7 @@
 // (stage_front_backend.go), reached only from the native Stage backend, whose
 // binding table, room map and group:stage-writes fence still refuse every
 // real turn until the cutover opens them. Room turn state goes through
-// StageFrontStateStore; the wiring holds it in memory.
+// StageFrontStateStore; the wiring keeps it on disk (stage_front_state.go).
 //
 // The note constants are generated into stage_front_notes.go from
 // stage-python 611027f's venv (json-quoted); regenerate the same way.
@@ -50,6 +53,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -64,6 +68,7 @@ const (
 	stageFrontUnknownAuthor = "unknown"
 	stageFrontCatchupBudget = 6000
 	stageFrontCatchupLine   = 1000
+	stageFrontSeedLines     = 12 // rotation.SEED_EXCHANGES * 2
 	stageFrontBoardLimit    = 1500
 	stageFrontEventBuffer   = 1024
 )
@@ -84,6 +89,10 @@ type StageFrontTurnState struct {
 	BubbleNoteTurns int    `json:"bubble_note_turns"`
 	CtxLastMID      string `json:"ctx_last_mid,omitempty"`
 	RotationSeed    string `json:"rotation_seed,omitempty"`
+	// Unseeded: ACPSession is a fresh session that has not yet been told what
+	// was said in the room before it opened (stageFrontSeed). The seed is built
+	// from the room at each turn until one is accepted, never stored.
+	Unseeded bool `json:"unseeded,omitempty"`
 }
 
 // StageFrontStateStore holds each room's front-turn state.
@@ -365,22 +374,21 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 	var trigger string
 	var bp stageFrontPromptOut
 	accepted := false
-	defer func() {
-		// finally: advance the context mark to the trigger, even on error
-		// (the session still saw it), when the trigger is in the history.
-		if trigger != "" {
-			if hist, herr := t.cfg.Rooms.FrontHistory(roomID); herr == nil {
-				for _, h := range hist {
-					if h.ID == trigger {
-						st.CtxLastMID = trigger
-						break
-					}
-				}
-			}
-		}
+	save := func() {
 		if serr := t.cfg.State.SaveFrontState(roomID, st); serr != nil {
 			slog.Warn("stage front turner: save state", "room", roomID, "err", serr)
 		}
+	}
+	defer func() {
+		// finally: advance the context mark to the trigger, even on error,
+		// when the trigger is in the history and the session saw it. A turn it
+		// never accepted keeps the old mark: those lines are still unseen.
+		if trigger != "" && accepted {
+			if hist, herr := t.cfg.Rooms.FrontHistory(roomID); herr == nil && stageFrontLineIndex(hist, trigger) >= 0 {
+				st.CtxLastMID = trigger
+			}
+		}
+		save()
 	}()
 	fail := func(err error) {
 		// except: settle on what the session accepted (#284), then say so.
@@ -391,10 +399,14 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 		}
 	}
 
+	opened := st
 	sess, err := t.ensure(ctx, roomID, q, &st)
 	if err != nil {
 		fail(err)
 		return
+	}
+	if st != opened {
+		save() // a kernel that dies mid-turn still knows which session it opened
 	}
 	hist, err := t.cfg.Rooms.FrontHistory(roomID)
 	if err != nil {
@@ -406,10 +418,15 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 		fail(err)
 		return
 	}
-	bp = stageFrontPrompt(stageFrontPromptIn{
+	in := stageFrontPromptIn{
 		RoomID: roomID, Item: item, History: hist, Board: board, Private: t.cfg.Rooms.FrontPrivate(roomID),
 		Here: t.cfg.Here, Workspace: t.cfg.Workspace, People: t.cfg.People,
-	}, &st)
+	}
+	seeding := st.Unseeded && !stageFrontIsSlash(item.Text)
+	if seeding {
+		st.RotationSeed = stageFrontSeed(in, st.CtxLastMID)
+	}
+	bp = stageFrontPrompt(in, &st)
 	trigger = bp.Trigger
 	blocks, _ := json.Marshal([]map[string]any{{"type": "text", "text": bp.Text}})
 
@@ -432,6 +449,11 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 	}
 	t.setBusy(q, false) // front_turn_end: when it returns or raises
 	accepted = res.accepted
+	if accepted && seeding && trigger == "" && stageFrontLineIndex(hist, st.CtxLastMID) < 0 && len(hist) > 0 {
+		// A machine turn has no line of its own to mark. With no mark either,
+		// the seed took the session up to the newest line: count on from there.
+		st.CtxLastMID = hist[len(hist)-1].ID
+	}
 	if errors.Is(err, errStageFrontSessionEnded) || errors.Is(err, ErrManagedSessionNotFound) || errors.Is(err, ErrSessionNotLive) {
 		// The process is gone, or the session was reaped/detached under us:
 		// the next turn re-ensures instead of reusing a dead session forever.
@@ -472,7 +494,14 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 // ensure is Room.ensure's session half: a live session is reused untouched
 // (Python returns early while the process runs, so primed is NOT forced on
 // it); otherwise load the room's front session, or start a fresh one when
-// there is none or the load fails.
+// there is none or the load fails. A load that times out is tried once more:
+// the kernel may just be back up and busy, and giving up on it costs the room
+// its conversation (stage-python learned this from two lost rooms).
+//
+// Python marks a loaded session primed whatever the room says, because it
+// never saved primed. Here it is saved with the session it belongs to, so it
+// is kept: a session that was opened but never accepted a turn, or was reset,
+// still needs its notes after a restart.
 func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *stageFrontRoomQ, st *StageFrontTurnState) (stageFrontSession, error) {
 	if q.live != nil && q.live.ID() == st.ACPSession && stageFrontSessionLive(q.live) {
 		return q.live, nil
@@ -486,10 +515,11 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 		lo := opts
 		lo.Load = st.ACPSession
 		s, err := t.cfg.sessions.Create(ctx, lo)
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			slog.Warn("stage front turner: load timed out, trying once more", "room", roomID, "session", st.ACPSession, "err", err)
+			s, err = t.cfg.sessions.Create(ctx, lo)
+		}
 		if err == nil {
-			if !st.Primed { // resumed and not primed -> primed
-				st.Primed = true
-			}
 			st.ACPSession = s.ID()
 			q.live = s
 			t.noteFront(roomID, s.ID())
@@ -501,7 +531,8 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 	if err != nil {
 		return nil, err
 	}
-	st.ACPSession, st.Primed = s.ID(), false
+	// A new session has heard nothing: every note, and the room so far.
+	st.ACPSession, st.Primed, st.Caps, st.Unseeded = s.ID(), false, 0, true
 	q.live = s
 	t.noteFront(roomID, s.ID())
 	return s, nil
@@ -552,10 +583,10 @@ var _ interface{ live() error } = (*HermesACPSession)(nil)
 func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {
 	switch {
 	case accepted && reset:
-		st.Primed, st.Caps = false, 0
+		st.Primed, st.Caps, st.Unseeded = false, 0, false // a reset asks for a clean slate
 	case accepted && slash:
 	case accepted:
-		st.Primed, st.Caps = true, stageFrontCaps
+		st.Primed, st.Caps, st.Unseeded = true, stageFrontCaps, false
 	}
 }
 
@@ -669,10 +700,9 @@ func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFront
 	item := in.Item
 	text := item.Text
 	out := stageFrontPromptOut{}
-	out.Slash = strings.HasPrefix(stageFrontPyLStrip(text), "/")
+	out.Slash = stageFrontIsSlash(text)
 	if out.Slash {
-		s := strings.ToLower(stageFrontPyStrip(text))
-		out.Reset = s == "/reset" || s == "/new"
+		out.Reset = stageFrontIsReset(text)
 		out.Text = stageFrontPyStrip(text)
 		return out
 	}
@@ -722,6 +752,23 @@ func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFront
 	return out
 }
 
+func stageFrontIsSlash(text string) bool {
+	return strings.HasPrefix(stageFrontPyLStrip(text), "/")
+}
+
+func stageFrontIsReset(text string) bool {
+	s := strings.ToLower(stageFrontPyStrip(text))
+	return s == "/reset" || s == "/new"
+}
+
+// stageFrontLineIndex is where the line with this id is, or -1 ("" is no line).
+func stageFrontLineIndex(hist []StageFrontLine, id string) int {
+	if id == "" {
+		return -1
+	}
+	return slices.IndexFunc(hist, func(h StageFrontLine) bool { return h.ID == id })
+}
+
 // stageFrontFromLabel names who a turn is from; ok is false for the owner's
 // own words, which carry no label.
 func stageFrontFromLabel(people StageFrontPeople, item StageTurnItem) (label string, ok bool) {
@@ -756,16 +803,7 @@ const stageFrontCallsignNote = ". The one exception is a Cog seat with a callsig
 // stageFrontCatchup is Room._unseen_catchup, with callsigns and approval
 // outcomes (stage_front_approvals.go) added.
 func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
-	if mark == "" {
-		return ""
-	}
-	idx := -1
-	for i, h := range in.History {
-		if h.ID == mark {
-			idx = i
-			break
-		}
-	}
+	idx := stageFrontLineIndex(in.History, mark)
 	if idx < 0 {
 		return ""
 	}
@@ -791,19 +829,7 @@ func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	var kept []string
-	used := 0
-	for i := len(lines) - 1; i >= 0; i-- {
-		n := len([]rune(lines[i]))
-		if used+n+1 > stageFrontCatchupBudget && len(kept) > 0 {
-			break
-		}
-		kept = append(kept, lines[i])
-		used += n + 1
-	}
-	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
-		kept[i], kept[j] = kept[j], kept[i]
-	}
+	kept := stageFrontNewestWithin(lines, stageFrontCatchupBudget)
 	body := ""
 	if omitted := len(lines) - len(kept); omitted > 0 {
 		body = fmt.Sprintf("- […%d earlier line(s) omitted]\n", omitted)
@@ -814,6 +840,77 @@ func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 		"(Cog, Cog Dot, Cog Duet, Cog Codex) are YOUR OWN earlier words from another seat; EVERY other " +
 		"label (a person, a collaborator, a guest agent like Rook) is a DIFFERENT speaker, not you" + callsigns + ":]\n" +
 		body + "\n\n"
+}
+
+// stageFrontNewestWithin is the newest run of lines that fits budget runes (at
+// least one line), oldest first.
+func stageFrontNewestWithin(lines []string, budget int) []string {
+	used := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		used += len([]rune(lines[i])) + 1
+		if used > budget && i < len(lines)-1 {
+			return lines[i+1:]
+		}
+	}
+	return lines
+}
+
+// stageFrontSeed tells a fresh session what was said in the room before it
+// opened: the last lines people and Cog wrote, up to the turn's own line. It is
+// rotation.py's seed with the catch-up's labels, limits and defanging, for the
+// times the kernel has to open a new session on a room that already has a
+// conversation (its session would not load, or no saved state names one).
+//
+// People's lines after the mark are left out, since the catch-up carries exactly
+// those, and nothing from before the room's last /reset or /new comes back.
+func stageFrontSeed(in stageFrontPromptIn, mark string) string {
+	hist := in.History
+	markAt := stageFrontLineIndex(hist, mark)
+	if i := stageFrontLineIndex(hist, in.Item.MessageID); i >= 0 {
+		hist = hist[:i]
+	}
+	var lines []string
+	callsigns := ""
+	for i, h := range hist {
+		if h.Kind != "me" && h.Kind != "cog" {
+			continue
+		}
+		if h.Kind == "me" && stageFrontIsReset(h.Text) {
+			lines, callsigns = nil, ""
+			continue
+		}
+		if h.Kind == "me" && markAt >= 0 && i > markAt {
+			continue
+		}
+		txt := stageFrontDefang(h.Text)
+		if txt == "" {
+			continue
+		}
+		label := "you"
+		if h.Kind == "me" {
+			label = stageFrontWithCallsign(stageFrontSpeakerLabel(in.People, h), h.Callsign)
+			if h.Callsign != "" {
+				callsigns = stageFrontCallsignNote
+			}
+		}
+		cut := stageFrontTrunc(txt, stageFrontCatchupLine)
+		if cut != txt {
+			cut += "…"
+		}
+		lines = append(lines, "- ["+label+"] "+cut)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > stageFrontSeedLines {
+		lines = lines[len(lines)-stageFrontSeedLines:]
+	}
+	return "[session restarted] The stage started you a fresh session for this room, so you have no memory of its " +
+		"earlier conversation beyond the last lines of it below. They are already recorded here and are context, not " +
+		"new requests. Each line is prefixed with its speaker. \"you\" is your own earlier reply here, and a line " +
+		"labelled with a Cog seat (Cog, Cog Dot, Cog Duet, Cog Codex) is YOUR OWN words from another seat; EVERY other " +
+		"label is a DIFFERENT speaker, not you" + callsigns + ":\n" +
+		strings.Join(stageFrontNewestWithin(lines, stageFrontCatchupBudget), "\n") + "\n\n"
 }
 
 // stageFrontSpeakerLabel is Room._speaker_label.
