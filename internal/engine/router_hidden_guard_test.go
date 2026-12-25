@@ -1138,7 +1138,7 @@ func TestHiddenProvider_NonPureGrantOnMappedSurfaceWarnsOnce(t *testing.T) {
 func TestHiddenProvider_HarnessPath3AsMain(t *testing.T) {
 	srv, hits := countingServer(t)
 	t.Setenv(localLLMEndpointEnv, srv.URL)
-	dispatch := func(withHidden bool) (error, int64) {
+	dispatch := func(withHidden bool) (int64, error) {
 		root := makeWorkspace(t)
 		cfg := makeConfig(t, root)
 		writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), "providers: {}\nrouting: {}\n")
@@ -1155,10 +1155,10 @@ func TestHiddenProvider_HarnessPath3AsMain(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, dispErr := ctrl.DispatchToHarness(ctx, DispatchRequest{Task: "t", N: 1, TimeoutSeconds: 3})
-		return dispErr, hits.Load() - before
+		return hits.Load() - before, dispErr
 	}
-	ctlErr, ctlHits := dispatch(false)
-	err, n := dispatch(true)
+	ctlHits, ctlErr := dispatch(false)
+	n, err := dispatch(true)
 	if n == 0 || ctlHits == 0 {
 		t.Errorf("Path 3 dialled its target %d times (control %d); want it probed as on main", n, ctlHits)
 	}
