@@ -1983,16 +1983,6 @@
     },
     {
       "file": "internal/kernelrestart/host.go",
-      "primitive": "os.MkdirTemp",
-      "func": "buildFrom",
-      "pattern": "dirname({dir})",
-      "category": "unanchored",
-      "resolved": true,
-      "subsystem": "internal:kernelrestart",
-      "raw": "filepath.Dir(dir)"
-    },
-    {
-      "file": "internal/kernelrestart/host.go",
       "primitive": "io.Copy",
       "func": "copyExecutable",
       "pattern": "{dir}/cogos",
@@ -2010,6 +2000,16 @@
       "resolved": true,
       "subsystem": "internal:kernelrestart",
       "raw": "to"
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "primitive": "os.MkdirTemp",
+      "func": "newSource",
+      "pattern": "{root}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "root"
     },
     {
       "file": "internal/kernelrestart/record.go",
@@ -3824,7 +3824,7 @@
     },
     {
       "file": "internal/kernelrestart/host.go",
-      "func": "func literal",
+      "func": "(*source).run",
       "subsystem": "internal:kernelrestart",
       "raw": "exec.CommandContext(ctx, name, args...)",
       "dir": "",
