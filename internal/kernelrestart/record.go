@@ -83,6 +83,17 @@ type Target struct {
 }
 
 var (
+	unitRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9@._:-]*\.service$`)
+	healthRE = regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]{1,5}/health$`)
+)
+
+// valid wants a service and a loopback address: these reach a command line and
+// decide what counts as healthy.
+func (t Target) valid() bool {
+	return filepath.IsAbs(t.Root) && unitRE.MatchString(t.Unit) && healthRE.MatchString(t.HealthURL)
+}
+
+var (
 	idRe     = regexp.MustCompile(`^[0-9]{8}t[0-9]{6}-[0-9a-f]{8}$`)
 	commitRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	// A deployed version ends in the commit it was built from: dev-main-g5b23e01.
@@ -133,13 +144,13 @@ var ErrRunning = errors.New("a restart is already running")
 // ErrNoRecord is returned when there is no such run.
 var ErrNoRecord = errors.New("no such restart")
 
-// Store keeps the run records of one workspace.
+// Store keeps the run records of one installation.
 type Store struct{ dir string }
 
-// NewStore is the store of a workspace. It creates nothing.
-func NewStore(workspace string) *Store {
-	return &Store{dir: filepath.Join(workspace, ".cog", "run", "kernel-restart")}
-}
+// NewStore is the store of the installation at root (Target.Root). It creates
+// nothing. The records lie beside the builds, not in the workspace, where
+// agents write: whoever can change them can replace the kernel itself.
+func NewStore(root string) *Store { return &Store{dir: filepath.Join(root, ".restarts")} }
 
 func (s *Store) path(id string) string { return filepath.Join(s.dir, "runs", id+".json") }
 
@@ -274,7 +285,11 @@ func (s *Store) Read(id string, now time.Time) (*Record, error) {
 	}
 	l, err := s.lock(0)
 	if errors.Is(err, filelock.ErrLockTimeout) {
-		return r, nil // its updater is at work
+		// An updater is at work, and only the newest run can be its.
+		if last, err := s.newest(); err != nil || last == nil || last.ID == r.ID {
+			return r, err
+		}
+		return r.interrupted(), nil
 	}
 	if err != nil {
 		return nil, err
@@ -284,10 +299,13 @@ func (s *Store) Read(id string, now time.Time) (*Record, error) {
 	if r, err = s.load(r.ID); err != nil || r.State.Terminal() {
 		return r, err
 	}
-	was := r.State
+	return r.interrupted(), nil
+}
+
+func (r *Record) interrupted() *Record {
+	r.ForDuet = fmt.Sprintf("The restart was interrupted while it was %s and has no result. Check which version is running before trying again.", r.State)
 	r.State = StateInterrupted
-	r.ForDuet = fmt.Sprintf("The restart was interrupted while it was %s and has no result. Check which version is running before trying again.", was)
-	return r, nil
+	return r
 }
 
 // Drop ends a queued run whose updater could not be started, and reports

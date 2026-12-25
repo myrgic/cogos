@@ -56,7 +56,7 @@ func (h Host) Health(ctx context.Context) (Health, error) {
 func (h Host) Unit(ctx context.Context) (UnitInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := userCommand(ctx, "systemctl", "--user", "show", "-p", "InvocationID,ActiveState,MainPID", h.Target.Unit).Output()
+	out, err := userCommand(ctx, "systemctl", "--user", "show", "-p", "InvocationID,ActiveState,MainPID", "--", h.Target.Unit).Output()
 	if err != nil {
 		return UnitInfo{}, err
 	}
@@ -80,8 +80,8 @@ func (h Host) Unit(ctx context.Context) (UnitInfo, error) {
 func (h Host) Restart(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	_ = userCommand(ctx, "systemctl", "--user", "reset-failed", h.Target.Unit).Run()
-	err := userCommand(ctx, "systemctl", "--user", "restart", h.Target.Unit).Run()
+	_ = userCommand(ctx, "systemctl", "--user", "reset-failed", "--", h.Target.Unit).Run()
+	err := userCommand(ctx, "systemctl", "--user", "restart", "--", h.Target.Unit).Run()
 	if ctx.Err() != nil {
 		return nil // the order stands, systemd is still at it
 	}
@@ -118,18 +118,25 @@ func userCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 // Build fetches exactly commit into a new directory and builds it there. It
 // downloads no Go module: one that is not on the machine yet fails the build,
 // because installing it is not a restart's to decide. The modules that are
-// there are taken as they are.
+// there are taken as they are. The sources lie beside dir, not in the shared
+// temporary directory, so that they stay what was checked while they compile.
 func (h Host) Build(ctx context.Context, commit, version, dir string) error {
 	return buildFrom(ctx, RepoURL, commit, version, dir)
 }
 
 func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
-	src, err := os.MkdirTemp("", "cogos-build-")
+	work, err := os.MkdirTemp(filepath.Dir(dir), ".source-")
 	if err != nil {
-		return errors.New("no temporary directory")
+		return errors.New("the builds directory cannot be written")
 	}
-	defer os.RemoveAll(src)
-	env, err := buildEnv()
+	defer os.RemoveAll(work)
+	src, tmp := filepath.Join(work, "src"), filepath.Join(work, "tmp")
+	for _, d := range []string{src, tmp} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			return errors.New("the builds directory cannot be written")
+		}
+	}
+	env, err := buildEnv(tmp)
 	if err != nil {
 		return err
 	}
@@ -179,7 +186,7 @@ func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
 // buildEnv is all a build may see of the environment: no key or token of the
 // kernel's gets into it, and no setting of the user's for git or Go. The
 // repository's own go.work applies, as it does in CI: the build needs it.
-func buildEnv() ([]string, error) {
+func buildEnv(tmp string) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, errors.New("no home directory")
@@ -199,8 +206,10 @@ func buildEnv() ([]string, error) {
 	}
 	env := []string{"HOME=" + home, "PATH=" + path, "LANG=C.UTF-8",
 		"GOPROXY=off", "GOFLAGS=-mod=readonly", "GOTOOLCHAIN=local", "GOENV=off",
+		"CGO_ENABLED=1", // or a missing C compiler leaves the search index out without a word
+		"TMPDIR=" + tmp,
 		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
-	for _, k := range []string{"GOMODCACHE", "GOCACHE", "GOPATH", "TMPDIR",
+	for _, k := range []string{"GOMODCACHE", "GOCACHE", "GOPATH",
 		"HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)

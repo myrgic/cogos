@@ -162,7 +162,8 @@ type rig struct {
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	g := &rig{machine: newMachine(t), store: NewStore(t.TempDir()), review: &reviewer{}, evErr: map[State]error{}}
+	g := &rig{machine: newMachine(t), review: &reviewer{}, evErr: map[State]error{}}
+	g.store = NewStore(g.root)
 	g.up = &Updater{Root: g.root, Store: g.store, Review: g.review, System: g.machine, Timing: DefaultTiming,
 		Now:   func() time.Time { return g.now },
 		Sleep: func(_ context.Context, d time.Duration) { g.now = g.now.Add(d) },
@@ -231,7 +232,7 @@ func TestRun_PutsAReviewedBuildLive(t *testing.T) {
 		t.Error("the previous build was not kept")
 	}
 	ents, _ := os.ReadDir(g.root)
-	if len(ents) != 3 { // both builds and the link
+	if len(ents) != 4 { // both builds, the link and the records
 		t.Errorf("left behind: %v", ents)
 	}
 	if len(g.events) != 2 || g.events[0].State != StateRestarting {
@@ -316,9 +317,14 @@ func TestRun_RefusesWhatWasNotReviewed(t *testing.T) {
 
 func TestRun_AFailedBuildChangesNothing(t *testing.T) {
 	g := newRig(t)
+	for _, d := range []string{".source-1", ".building-1"} { // of an updater that died
+		if err := os.MkdirAll(filepath.Join(g.root, d, "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	g.buildErr = errors.New("the compiler stopped")
 	g.untouched(g.run(newCommit), StateBuildFailed)
-	if ents, _ := os.ReadDir(g.root); len(ents) != 2 {
+	if ents, _ := os.ReadDir(g.root); len(ents) != 3 {
 		t.Errorf("left behind: %v", ents)
 	}
 }
@@ -463,6 +469,10 @@ func TestRun_RecordDoesNotAddUp(t *testing.T) {
 		"another version":          func(r *Record) { r.Version = "evil" },
 		"a short commit":           func(r *Record) { r.Commit = "bbbbbbb" },
 		"another installation":     func(r *Record) { r.Target.Root = "/elsewhere" },
+		"an option for a unit":     func(r *Record) { r.Target.Unit = "--root=/x.service" },
+		"no service":               func(r *Record) { r.Target.Unit = "default.target" },
+		"health of another host":   func(r *Record) { r.Target.HealthURL = "http://127.0.0.1.example.com/health" },
+		"health of another page":   func(r *Record) { r.Target.HealthURL = "http://127.0.0.1:1/x/health" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := newRig(t)
@@ -506,6 +516,16 @@ func TestRun_SameBuild(t *testing.T) {
 		g := newRig(t)
 		g.onRestart = func() {
 			g.sick[oldV] = map[int]string{0: "silent"}[len(g.restarts)]
+		}
+		if r := g.run(""); r.State != StateLive || len(g.restarts) != 2 {
+			t.Fatalf("%s: %s, restarts %v", r.State, r.ForDuet, g.restarts)
+		}
+	})
+	t.Run("healthy on the second try, which systemd reports late", func(t *testing.T) {
+		g := newRig(t)
+		g.onRestart = func() {
+			g.sick[oldV] = map[int]string{0: "silent"}[len(g.restarts)]
+			g.restartLate = map[int]error{1: errors.New("exit status 1")}[len(g.restarts)]
 		}
 		if r := g.run(""); r.State != StateLive || len(g.restarts) != 2 {
 			t.Fatalf("%s: %s, restarts %v", r.State, r.ForDuet, g.restarts)
@@ -698,6 +718,26 @@ func TestRead_Interrupted(t *testing.T) {
 	// It must not come alive much later either.
 	if r, err := g.up.Run(context.Background(), id); err != nil || r.State != StateFailed || len(g.restarts) != 0 {
 		t.Errorf("a stale request ran: %+v, %v", r, err)
+	}
+}
+
+// A dead run stays interrupted while the updater of a later one is at work.
+func TestRead_InterruptedWhileAnotherRuns(t *testing.T) {
+	g := newRig(t)
+	dead := g.queue(newCommit)
+	g.now = g.now.Add(2 * time.Minute)
+	next, seen := g.queue(newCommit), 0
+	g.afterHealth = func() {
+		seen++
+		if r, err := g.store.Read(dead, g.now); err != nil || r.State != StateInterrupted {
+			t.Errorf("the dead run: %+v, %v", r, err)
+		}
+		if r, err := g.store.Read(next, g.now); err != nil || r.State == StateInterrupted {
+			t.Errorf("the run at work: %+v, %v", r, err)
+		}
+	}
+	if r, err := g.up.Run(context.Background(), next); err != nil || r.State != StateLive || seen == 0 {
+		t.Fatalf("%+v, %v, looked %d times", r, err, seen)
 	}
 }
 

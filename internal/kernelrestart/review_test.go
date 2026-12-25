@@ -24,17 +24,18 @@ type obj = map[string]any
 // record is a small public record of the repository: two merges, m1 (PR 1, a
 // merge commit) and m2 (PR 2, squashed), on top of the live commit.
 type record struct {
-	status  string // of compare live...target
-	onMain  string // of compare target...main
-	total   int
-	commits map[string]obj
-	order   []string
-	pulls   []obj
-	checks  map[string][]obj
-	reviews map[int][]obj
-	files   map[string][]obj // what a merge changed on main
-	fail    map[string]int   // path fragment -> status code
-	calls   []string
+	status     string // of compare live...target
+	onMain     string // of compare target...main
+	total      int
+	commits    map[string]obj
+	order      []string
+	pulls      []obj
+	checks     map[string][]obj
+	reviews    map[int][]obj
+	files      map[string][]obj // what a merge changed on main
+	fail       map[string]int   // path fragment -> status code
+	calls      []string
+	moreChecks int // listed in total_count only
 }
 
 func check(id int, name, headSHA, conclusion string) obj {
@@ -98,7 +99,7 @@ func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	var n int
 	var s string
 	switch {
-	case strings.HasSuffix(path, "...main"):
+	case strings.HasSuffix(path, "...refs/heads/main"):
 		out = obj{"status": r.onMain, "base_commit": obj{"sha": path[len("/compare/") : len("/compare/")+40]}, "commits": []obj{}}
 	case strings.HasPrefix(path, "/compare/"):
 		cs := []obj{}
@@ -114,7 +115,7 @@ func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		out = append([]obj{}, rs[min(len(rs), 100*(page-1)):min(len(rs), 100*page)]...)
 	case strings.HasSuffix(path, "/check-runs"):
 		s = path[len("/commits/") : len("/commits/")+40]
-		out = obj{"total_count": len(r.checks[s]), "check_runs": r.checks[s]}
+		out = obj{"total_count": len(r.checks[s]) + r.moreChecks, "check_runs": r.checks[s]}
 	case strings.HasSuffix(path, "/pulls"):
 		out = []obj{}
 	case r.files[strings.TrimPrefix(path, "/commits/")] != nil:
@@ -211,8 +212,9 @@ func TestVerify_Refuses(t *testing.T) {
 		"not on main":                    {func(r *record) { r.onMain = "diverged" }, "is not on main", false},
 		"older than live":                {func(r *record) { r.status = "behind" }, "only goes forward", false},
 		"same as live":                   {func(r *record) { r.status = "identical" }, "only goes forward", false},
-		"live is not on main's own line": {func(r *record) { delete(r.commits, shaM1); r.order = []string{shaH1, shaM2} }, "not on main's own line", false},
-		"a loop in the answer":           {func(r *record) { r.commits[shaM1] = commit(shaM1, shaM2) }, "not on main's own line", false},
+		"live is on a side branch":       {func(r *record) { delete(r.commits, shaM1); r.order = []string{shaH1, shaM2} }, "not on the line of merges", false},
+		"a loop in the answer":           {func(r *record) { r.commits[shaM1] = commit(shaM1, shaM2) }, "not on the line of merges", false},
+		"checks left out of the answer":  {func(r *record) { r.moreChecks = 1 }, "too many check results", false},
 		"commits left out of the answer": {func(r *record) { r.total = 1 }, "too many commits", false},
 		"GitHub down":                    {func(r *record) { r.fail["/reviews"] = 502 }, "GitHub answered 502", true},
 		"limit used up":                  {func(r *record) { r.fail["/check-runs"] = 403 }, "hourly limit", true},

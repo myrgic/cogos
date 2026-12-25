@@ -143,7 +143,7 @@ type ghReview struct {
 // Verify decides whether target may replace the build of live (a commit id,
 // possibly short). It needs all of:
 //
-//   - target is on main's own line of merges, ahead of live, and not blocked
+//   - target is on main, ahead of live, and not blocked
 //   - main's tests passed on target itself
 //   - every merge from live to target was made by GitHub from a pull request
 //     into main whose last commit passed every required check, and whose
@@ -164,7 +164,7 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 		return nil, refuse("commit %s is on the never-deploy list", target[:7])
 	}
 	var onMain ghCompare
-	if err := g.get(ctx, "/compare/"+target+"...main?per_page=1", &onMain); err != nil {
+	if err := g.get(ctx, "/compare/"+target+"...refs/heads/main?per_page=1", &onMain); err != nil {
 		return nil, err
 	}
 	if onMain.BaseCommit.SHA != target || (onMain.Status != "ahead" && onMain.Status != "identical") {
@@ -188,11 +188,11 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	for _, c := range cmp.Commits {
 		bySHA[c.SHA] = c
 	}
-	var line []ghCommit // main's own merges, newest first
+	var line []ghCommit // target and its first parents down to live, newest first
 	for sha := target; sha != base; {
 		c, ok := bySHA[sha]
 		if !ok || len(c.Parents) == 0 {
-			return nil, refuse("the live build %s is not on main's own line of merges", live)
+			return nil, refuse("the live build %s is not on the line of merges that leads to this commit", live)
 		}
 		delete(bySHA, sha) // each commit once, so a malformed answer cannot loop
 		if line = append(line, c); len(line) > maxMerges {

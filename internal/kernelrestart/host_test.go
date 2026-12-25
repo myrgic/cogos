@@ -58,7 +58,7 @@ case "$2" in show) printf 'MainPID=42\nActiveState=active\nInvocationID=abc\n';;
 	}
 	b, _ := os.ReadFile(log)
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(lines) != 3 || !strings.HasSuffix(lines[1], " --user reset-failed cogos-kernel.service") || !strings.HasSuffix(lines[2], " --user restart cogos-kernel.service") {
+	if len(lines) != 3 || !strings.HasSuffix(lines[1], " --user reset-failed -- cogos-kernel.service") || !strings.HasSuffix(lines[2], " --user restart -- cogos-kernel.service") {
 		t.Errorf("commands:\n%s", b)
 	}
 	if !strings.HasPrefix(lines[0], "/run/user/") {
@@ -124,15 +124,23 @@ func TestBuildFrom(t *testing.T) {
 	git("init", "-q")
 	git("config", "uploadpack.allowAnySHA1InWant", "true")
 	script := "\t@printf '#!/bin/sh\\necho \"cogos version=%s build=now\"\\n' \"$(VERSION)\" > cog; chmod +x cog\n"
-	good := commitMakefile("\t@test \"$$GOPROXY\" = off && test -z \"$$SOME_TOKEN\"\n" + script)
+	builds := t.TempDir()
+	good := commitMakefile("\t@test \"$$GOPROXY\" = off && test -z \"$$SOME_TOKEN\" && test \"$$CGO_ENABLED\" = 1\n" +
+		"\t@case \"$$PWD $$TMPDIR\" in " + builds + "/.source-*/src\\ " + builds + "/.source-*/tmp) ;; *) exit 1 ;; esac\n" + script)
 	lies := commitMakefile("\t@printf '#!/bin/sh\\necho \"cogos version=other build=now\"\\n' > cog; chmod +x cog\n")
 	needs := commitMakefile("\t@echo 'module lookup disabled by GOPROXY=off' >&2; exit 1\n")
 	breaks := commitMakefile("\t@echo 'undefined: foo' >&2; exit 1\n")
 	nothing := commitMakefile("\t@true\n")
 
-	dir := t.TempDir()
+	dir := filepath.Join(builds, "new")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := buildFrom(context.Background(), repo, good, "dev-main-gabc", dir); err != nil {
 		t.Fatal(err)
+	}
+	if left, err := os.ReadDir(builds); err != nil || len(left) != 1 {
+		t.Errorf("the sources were left behind: %v, %v", left, err)
 	}
 	if out, err := exec.Command(filepath.Join(dir, "cogos"), "version").Output(); err != nil || !strings.Contains(string(out), "version=dev-main-gabc ") {
 		t.Errorf("built %q, %v", out, err)

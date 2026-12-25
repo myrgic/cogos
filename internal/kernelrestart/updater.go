@@ -105,13 +105,14 @@ func (u *Updater) Run(ctx context.Context, id string) (*Record, error) {
 	if u.Now().Sub(rec.RequestedAt) > queuedGrace {
 		return r.finish(StateFailed, "The restart started too late after it was asked for, so nothing was changed.")
 	}
-	// The record is a file. What it says beside the commit has to follow from
-	// the commit and from where this program runs.
+	// The record is a file. Its versions have to follow from its commit, its
+	// installation has to be this program's own, and precheck holds the
+	// previous version against the live link.
 	want := rec.PreviousVersion
 	if rec.Commit != "" {
 		want = VersionFor(rec.Commit)
 	}
-	if (rec.Commit != "" && !ValidCommit(rec.Commit)) || rec.Version != want || rec.Target.Root != u.Root {
+	if (rec.Commit != "" && !ValidCommit(rec.Commit)) || rec.Version != want || rec.Target.Root != u.Root || !rec.Target.valid() {
 		return r.finish(StateFailed, "The request on record does not add up, so nothing was changed.")
 	}
 	return r.do(ctx)
@@ -223,6 +224,12 @@ func (r *run) build(ctx context.Context) error {
 	if r.rec.Version == r.rec.PreviousVersion {
 		return errors.New("it has the live build's name")
 	}
+	for _, pattern := range []string{".building-*", ".source-*"} { // of an updater that died
+		left, _ := filepath.Glob(filepath.Join(r.rec.Target.Root, pattern))
+		for _, p := range left {
+			_ = os.RemoveAll(p)
+		}
+	}
 	staging, err := os.MkdirTemp(r.rec.Target.Root, ".building-")
 	if err != nil {
 		return errors.New("the builds directory cannot be written")
@@ -317,8 +324,8 @@ func (r *run) restart(ctx context.Context) (*Record, error) {
 	if now, err := r.System.Unit(ctx); err == nil && now.InvocationID != "" {
 		was = now
 	}
-	err = r.System.Restart(ctx)
-	if again := r.awaitHealthy(ctx, r.rec.Version, was.InvocationID); err != nil || again != "" {
+	_ = r.System.Restart(ctx) // what counts is whether it answers
+	if again := r.awaitHealthy(ctx, r.rec.Version, was.InvocationID); again != "" {
 		return r.finish(StateFailed, "The kernel was restarted twice on the same build and is not healthy ("+firstOf(again, why)+"). It needs a person to look.")
 	}
 	return r.finish(StateLive, "The kernel restarted on the same build, "+r.rec.Version+", and was healthy on the second try.")

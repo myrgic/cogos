@@ -46,14 +46,14 @@ type kernelRestartConfigSection struct {
 
 // applyKernelRestartSection keeps the exact ids of registered agent seats. The
 // Stage page is not one: whatever runs in a browser tab must not restart the
-// kernel.
+// kernel. Nor is the Stage app.
 func applyKernelRestartSection(cfg *Config, s *kernelRestartConfigSection) {
 	if s == nil {
 		return
 	}
 	cfg.KernelRestartClients = nil
 	for _, id := range s.Clients {
-		if _, seat := stageOAuthSeats[id]; !seat || id == stageOAuthStageWebClient {
+		if _, seat := stageOAuthSeats[id]; !seat || id == stageOAuthStageWebClient || id == stageOAuthAndroidClient {
 			slog.Error("kernel_restart: clients names a client that is not a registered agent seat; ignored", "client_id", id)
 			continue
 		}
@@ -75,6 +75,9 @@ type kernelRestartHost struct {
 	// locate finds this kernel's own installation, or says why it is not one
 	// that can be restarted from here.
 	locate func(ctx context.Context) (t kernelrestart.Target, exe string, err error)
+	// root is the directory of that installation alone, also in the middle of
+	// a restart, when the current link names another build.
+	root   func() (string, error)
 	review kernelrestart.Reviewer
 	launch func(ctx context.Context, exe, workspace, id string) error
 	now    func() time.Time
@@ -91,9 +94,13 @@ func (m *MCPServer) kernelRestartHost() kernelRestartHost {
 	return kernelRestartHost{
 		version: Version,
 		locate:  func(ctx context.Context) (kernelrestart.Target, string, error) { return locateKernelInstall(ctx, port) },
-		review:  &kernelrestart.GitHub{},
-		launch:  kernelrestart.Launch,
-		now:     time.Now,
+		root: func() (string, error) {
+			_, root, err := kernelInstallRoot()
+			return root, err
+		},
+		review: &kernelrestart.GitHub{},
+		launch: kernelrestart.Launch,
+		now:    time.Now,
 	}
 }
 
@@ -106,16 +113,12 @@ func locateKernelInstall(ctx context.Context, port int) (kernelrestart.Target, s
 	if runtime.GOOS != "linux" {
 		return no("it does not run under systemd")
 	}
-	exe, err := os.Executable()
-	if err == nil {
-		exe, err = filepath.EvalSymlinks(exe)
-	}
+	exe, root, err := kernelInstallRoot()
 	if err != nil {
-		return no("its own program file is gone")
+		return no(err.Error())
 	}
-	root, ok := kernelInstallRoot(exe, Version)
-	if !ok {
-		return no("it does not run from a versioned directory that the current link names")
+	if !currentIs(root, filepath.Dir(exe)) {
+		return no("the current link does not name the build that runs")
 	}
 	unit := procCgroupUnit("/proc", os.Getpid())
 	if unit == "" {
@@ -128,13 +131,30 @@ func locateKernelInstall(ctx context.Context, port int) (kernelrestart.Target, s
 	return t, exe, nil
 }
 
-// kernelInstallRoot is the directory that holds the versions, when exe is
-// <root>/<version>/cogos and <root>/current links to that version.
-func kernelInstallRoot(exe, version string) (root string, ok bool) {
+// kernelInstallRoot is this program's own file and the directory that holds the
+// versions, when it runs from <root>/<version>/cogos.
+func kernelInstallRoot() (exe, root string, err error) {
+	if exe, err = os.Executable(); err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	if err != nil {
+		return "", "", errors.New("its own program file is gone")
+	}
+	root, ok := installRootOf(exe, Version)
+	if !ok {
+		return "", "", errors.New("it does not run from a directory named after its version")
+	}
+	return exe, root, nil
+}
+
+func currentIs(root, dir string) bool {
+	live, err := filepath.EvalSymlinks(filepath.Join(root, "current"))
+	return err == nil && live == dir
+}
+
+func installRootOf(exe, version string) (root string, ok bool) {
 	dir := filepath.Dir(exe)
-	root = filepath.Dir(dir)
-	current, err := filepath.EvalSymlinks(filepath.Join(root, "current"))
-	return root, err == nil && filepath.Base(exe) == "cogos" && filepath.Base(dir) == version && current == dir
+	return filepath.Dir(dir), filepath.Base(exe) == "cogos" && filepath.Base(dir) == version
 }
 
 const stageRestartKernelDescription = "Put a reviewed build of this kernel live and restart it, or restart the build that runs.\n" +
@@ -266,7 +286,7 @@ func (m *MCPServer) stageRestartKernelText(ctx context.Context, in stageRestartK
 	if err != nil {
 		return stageErr(err.Error()+"; nothing was changed", false)
 	}
-	store := kernelrestart.NewStore(m.cfg.WorkspaceRoot)
+	store := kernelrestart.NewStore(target.Root)
 	if err := store.MayStart(in.Commit, host.now()); err != nil {
 		return kernelRestartNotQueued(err)
 	}
@@ -371,7 +391,11 @@ func (m *MCPServer) stageRestartStatusText(ctx context.Context, id string) strin
 		return stageErr(refusal, false)
 	}
 	host := m.kernelRestartHost()
-	r, err := kernelrestart.NewStore(m.cfg.WorkspaceRoot).Read(id, host.now())
+	root, err := host.root()
+	if err != nil {
+		return stageErr("this kernel cannot be restarted from here: "+err.Error(), false)
+	}
+	r, err := kernelrestart.NewStore(root).Read(id, host.now())
 	if errors.Is(err, kernelrestart.ErrNoRecord) {
 		return stageErr("no such restart", false)
 	}
@@ -426,14 +450,19 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		return 2
 	}
 	now := time.Now()
-	store := kernelrestart.NewStore(workspace)
+	_, root, err := kernelInstallRoot()
+	if err != nil {
+		fmt.Fprintln(stderr, "kernel-restart: this program cannot restart the kernel:", err)
+		return 1
+	}
+	store := kernelrestart.NewStore(root)
 	rec, err := store.Read(args[2], now)
 	if err != nil {
 		fmt.Fprintln(stderr, "kernel-restart:", err)
 		return 1
 	}
 	up := &kernelrestart.Updater{
-		Store: store, Review: &kernelrestart.GitHub{}, System: kernelrestart.Host{Target: rec.Target},
+		Root: root, Store: store, Review: &kernelrestart.GitHub{}, System: kernelrestart.Host{Target: rec.Target},
 		Timing: kernelrestart.DefaultTiming, Now: time.Now,
 		Sleep: func(ctx context.Context, d time.Duration) {
 			select {
@@ -444,14 +473,6 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		Event: func(r kernelrestart.Record) error {
 			return appendKernelRestartEvent(workspace, "kernel.restart."+string(r.State), r)
 		},
-	}
-	// What the request says about the installation has to be this program's own.
-	if exe, err := os.Executable(); err == nil {
-		if exe, err = filepath.EvalSymlinks(exe); err == nil {
-			if root, ok := kernelInstallRoot(exe, Version); ok {
-				up.Root = root
-			}
-		}
 	}
 	rec, err = up.Run(context.Background(), args[2])
 	if err != nil {

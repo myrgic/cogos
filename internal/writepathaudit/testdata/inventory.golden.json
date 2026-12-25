@@ -1985,11 +1985,11 @@
       "file": "internal/kernelrestart/host.go",
       "primitive": "os.MkdirTemp",
       "func": "buildFrom",
-      "pattern": "\u003cTempDir\u003e",
-      "category": "elsewhere",
+      "pattern": "dirname({dir})",
+      "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:kernelrestart",
-      "raw": "\"\""
+      "raw": "filepath.Dir(dir)"
     },
     {
       "file": "internal/kernelrestart/host.go",
@@ -2015,8 +2015,8 @@
       "file": "internal/kernelrestart/record.go",
       "primitive": "os.MkdirAll",
       "func": "(*Store).lock",
-      "pattern": "{workspace}/.cog/run/kernel-restart/runs",
-      "category": "cog",
+      "pattern": "{root}/.restarts/runs",
+      "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:kernelrestart",
       "raw": "filepath.Join(s.dir, \"runs\")"
@@ -2025,8 +2025,8 @@
       "file": "internal/kernelrestart/record.go",
       "primitive": "os.CreateTemp",
       "func": "(*Store).write",
-      "pattern": "{workspace}/.cog/run/kernel-restart/runs",
-      "category": "cog",
+      "pattern": "{root}/.restarts/runs",
+      "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:kernelrestart",
       "raw": "dir"
@@ -3194,10 +3194,10 @@
   ],
   "summary": {
     "total": 319,
-    "cog": 132,
+    "cog": 130,
     "home": 2,
-    "elsewhere": 13,
-    "unanchored": 120,
+    "elsewhere": 12,
+    "unanchored": 123,
     "dynamic": 52,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 15,

@@ -39,7 +39,8 @@ func (f *fakeReviewer) Verify(_ context.Context, live, target string) ([]kernelr
 type restartFixture struct {
 	t         *testing.T
 	m         *MCPServer
-	root      string
+	root      string // of the workspace
+	install   string
 	now       time.Time
 	review    fakeReviewer
 	launched  []string
@@ -50,13 +51,14 @@ type restartFixture struct {
 func newRestartFixture(t *testing.T) *restartFixture {
 	t.Helper()
 	m, root := newToolSetTestServer(t)
-	f := &restartFixture{t: t, m: m, root: root, now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
+	f := &restartFixture{t: t, m: m, root: root, install: t.TempDir(), now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
 	m.cfg.KernelRestartClients = []string{stageOAuthDuetClient}
 	m.kernelRestart = &kernelRestartHost{
 		version: kernelrestart.VersionFor(restartLive),
 		locate: func(context.Context) (kernelrestart.Target, string, error) {
-			return kernelrestart.Target{Root: "/srv/kernel", Unit: "kernel.service", HealthURL: "http://127.0.0.1:1/health"}, "/srv/kernel/v/cogos", f.locateErr
+			return kernelrestart.Target{Root: f.install, Unit: "kernel.service", HealthURL: "http://127.0.0.1:1/health"}, "/srv/kernel/v/cogos", f.locateErr
 		},
+		root:   func() (string, error) { return f.install, f.locateErr },
 		review: &f.review,
 		launch: func(ctx context.Context, exe, workspace, id string) error {
 			if ctx.Err() != nil || exe != "/srv/kernel/v/cogos" || workspace != root {
@@ -70,7 +72,7 @@ func newRestartFixture(t *testing.T) *restartFixture {
 	return f
 }
 
-func (f *restartFixture) store() *kernelrestart.Store { return kernelrestart.NewStore(f.root) }
+func (f *restartFixture) store() *kernelrestart.Store { return kernelrestart.NewStore(f.install) }
 
 // call runs restart_kernel as the listed seat.
 func (f *restartFixture) call(args string) map[string]any {
@@ -202,13 +204,13 @@ func TestRestartKernel_Config(t *testing.T) {
 		}
 	}
 	logs := captureSlog(t)
-	got := load(fmt.Sprintf("kernel_restart:\n  clients: [%q, %q, %q, %q, %q, %q, %q]\n", stageOAuthDuetClient, stageOAuthDuetClient,
-		stageOAuthStageWebClient, stageOAuthClaudeAIClient, stageOAuthDuetClient+"/", strings.ToUpper(stageOAuthDuetClient), "*"))
+	got := load(fmt.Sprintf("kernel_restart:\n  clients: [%q, %q, %q, %q, %q, %q, %q, %q]\n", stageOAuthDuetClient, stageOAuthDuetClient,
+		stageOAuthStageWebClient, stageOAuthAndroidClient, stageOAuthClaudeAIClient, stageOAuthDuetClient+"/", strings.ToUpper(stageOAuthDuetClient), "*"))
 	if !slices.Equal(got, []string{stageOAuthDuetClient}) {
 		t.Errorf("clients = %v, want Duet once", got)
 	}
-	if n := strings.Count(logs.String(), "kernel_restart: clients names"); n != 5 {
-		t.Errorf("%d ignored ids were logged, want 5: %s", n, logs)
+	if n := strings.Count(logs.String(), "kernel_restart: clients names"); n != 6 {
+		t.Errorf("%d ignored ids were logged, want 6: %s", n, logs)
 	}
 	if got := load(fmt.Sprintf("v3:\n  kernel_restart:\n    clients: [%q]\n", stageOAuthDuetClient)); !slices.Equal(got, []string{stageOAuthDuetClient}) {
 		t.Errorf("under v3: %v", got)
@@ -262,6 +264,9 @@ func TestRestartKernel_RefusedCommits(t *testing.T) {
 	if got := f.call(restartReal(restartNew)); !strings.Contains(fmt.Sprint(got["error"]), "cannot be restarted from here") {
 		t.Errorf("elsewhere: %v", got)
 	}
+	if got := f.status(""); !strings.Contains(fmt.Sprint(got["error"]), "cannot be restarted from here") {
+		t.Errorf("status elsewhere: %v", got)
+	}
 	f.untouched()
 }
 
@@ -299,7 +304,7 @@ func TestRestartKernel_QueuesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	if rec.Commit != restartNew || rec.Version != "dev-main-gbbbbbbb" || rec.PreviousVersion != "dev-main-gaaaaaaa" ||
-		rec.RequestedBy != stageOAuthDuetClient || rec.Target.Root != "/srv/kernel" || rec.Target.Unit != "kernel.service" {
+		rec.RequestedBy != stageOAuthDuetClient || rec.Target.Root != f.install || rec.Target.Unit != "kernel.service" {
 		t.Errorf("record = %+v", rec)
 	}
 	if n := f.ledger("kernel.restart.requested"); n != 1 {
@@ -378,7 +383,7 @@ func TestRestartKernel_LaunchFailsButRuns(t *testing.T) {
 	f.launchErr = errors.New("timed out")
 	inner := f.m.kernelRestart.launch
 	f.m.kernelRestart.launch = func(ctx context.Context, exe, workspace, id string) error {
-		up := &kernelrestart.Updater{Root: "/srv/kernel", Store: f.store(), Review: &fakeReviewer{err: &kernelrestart.Refusal{Msg: "no"}},
+		up := &kernelrestart.Updater{Root: f.install, Store: f.store(), Review: &fakeReviewer{err: &kernelrestart.Refusal{Msg: "no"}},
 			Now: func() time.Time { return f.now }, Event: func(kernelrestart.Record) error { return nil }}
 		if _, err := up.Run(ctx, id); err != nil {
 			t.Error(err)
@@ -398,7 +403,7 @@ func TestRestartKernel_LaunchFailsButRuns(t *testing.T) {
 func TestRestartKernel_TooSoon(t *testing.T) {
 	f := newRestartFixture(t)
 	id := kernelrestart.NewID(f.now)
-	dir := filepath.Join(f.root, ".cog", "run", "kernel-restart", "runs")
+	dir := filepath.Join(f.install, ".restarts", "runs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -509,19 +514,22 @@ func TestKernelInstallRoot(t *testing.T) {
 		}
 	}
 	exe := filepath.Join(root, "v1", "cogos")
-	if _, ok := kernelInstallRoot(exe, "v1"); ok {
-		t.Error("taken without a current link")
+	if got, ok := installRootOf(exe, "v1"); !ok || got != root {
+		t.Errorf("= %q, %v", got, ok)
+	}
+	for _, tc := range [][2]string{{exe, "v2"}, {filepath.Join(root, "v1", "cog"), "v1"}} {
+		if _, ok := installRootOf(tc[0], tc[1]); ok {
+			t.Errorf("%v was taken", tc)
+		}
+	}
+	if currentIs(root, filepath.Dir(exe)) {
+		t.Error("live without a current link")
 	}
 	if err := os.Symlink("v1", filepath.Join(root, "current")); err != nil {
 		t.Skip("no symlinks here:", err)
 	}
-	if got, ok := kernelInstallRoot(exe, "v1"); !ok || got != root {
-		t.Errorf("= %q, %v", got, ok)
-	}
-	for _, tc := range [][2]string{{exe, "v2"}, {filepath.Join(root, "v2", "cogos"), "v2"}, {filepath.Join(root, "v1", "cog"), "v1"}} {
-		if _, ok := kernelInstallRoot(tc[0], tc[1]); ok {
-			t.Errorf("%v was taken", tc)
-		}
+	if !currentIs(root, filepath.Dir(exe)) || currentIs(root, filepath.Join(root, "v2")) {
+		t.Error("the current link was misread")
 	}
 }
 
