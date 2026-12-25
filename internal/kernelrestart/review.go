@@ -26,7 +26,8 @@ const (
 
 	// maxMerges bounds one deploy. Unauthenticated reads are capped at 60 an
 	// hour, a dry run and a real run both check, and each check costs five and
-	// three more for each merge.
+	// three more for each merge. An old pull request or one with over a hundred
+	// reviews costs a read more, so a check that needs those may have to wait.
 	maxMerges = 8
 
 	// maxFiles is where GitHub starts to cut a commit's list of files.
@@ -158,6 +159,7 @@ type ghJobs struct {
 	Jobs       []struct {
 		RunID      int64  `json:"run_id"`
 		RunAttempt int    `json:"run_attempt"`
+		RunnerID   int64  `json:"runner_id"` // none on a posted check
 		HeadSHA    string `json:"head_sha"`
 		Name       string `json:"name"`
 		Status     string `json:"status"`
@@ -333,9 +335,15 @@ func mergedPull(ps []ghPull, sha string) *ghPull {
 // testsRan wants main's own CI to have run on target, with each of ciJobs passed
 // in that run. It does not look at the checks on target, since any workflow can
 // post a check of any name on any commit. GitHub alone writes down which
-// workflow file ran, for which event, and how each job ended. For a push it runs
+// workflow file ran, for which event, and how the run ended. For a push it runs
 // the file as it is in the pushed commit, and leavesTheGateAlone keeps changes
 // to that file out of what goes live.
+//
+// GitHub gives a push of a tag called main the same event and branch as a push
+// to main. A rerun keeps its run, so main has one run for each commit, and a
+// second one is a refusal, not a second chance. Whoever may delete main's run can
+// still leave only the tag's: the same workflow on the same commit, but not the
+// run that main had.
 func (g *GitHub) testsRan(ctx context.Context, target string) error {
 	what := "main at " + target[:7]
 	var runs ghRuns
@@ -345,19 +353,19 @@ func (g *GitHub) testsRan(ctx context.Context, target string) error {
 	if runs.TotalCount > len(runs.WorkflowRuns) {
 		return refuse("%s has too many CI runs to read", what)
 	}
-	newest := -1
+	found, at := 0, 0
 	for i, r := range runs.WorkflowRuns {
-		if r.Path != ciWorkflow || r.Event != "push" || r.HeadBranch != "main" || r.HeadSHA != target || r.HeadRepository.FullName != repoSlug {
-			continue
-		}
-		if newest < 0 || r.ID > runs.WorkflowRuns[newest].ID {
-			newest = i
+		if r.Path == ciWorkflow && r.Event == "push" && r.HeadBranch == "main" && r.HeadSHA == target && r.HeadRepository.FullName == repoSlug {
+			found, at = found+1, i
 		}
 	}
-	if newest < 0 {
-		return refuse("CI never ran on %s", what)
+	switch {
+	case found == 0: // it starts some seconds after the merge
+		return &Refusal{Msg: "there is no CI run on " + what + " yet", Later: true}
+	case found > 1:
+		return refuse("there is more than one CI run on %s, so main's own cannot be told", what)
 	}
-	run := runs.WorkflowRuns[newest]
+	run := runs.WorkflowRuns[at]
 	switch {
 	case run.Status != "completed":
 		return &Refusal{Msg: "CI on " + what + " has not finished", Later: true}
@@ -365,7 +373,9 @@ func (g *GitHub) testsRan(ctx context.Context, target string) error {
 		return refuse("CI did not pass on %s", what)
 	}
 	var got ghJobs
-	if err := g.get(ctx, fmt.Sprintf("/actions/runs/%d/jobs?filter=latest&per_page=100", run.ID), &got); err != nil {
+	// All attempts: of two jobs with one name, "latest" shows only the newer,
+	// which can be a posted check.
+	if err := g.get(ctx, fmt.Sprintf("/actions/runs/%d/jobs?filter=all&per_page=100", run.ID), &got); err != nil {
 		return err
 	}
 	if got.TotalCount > len(got.Jobs) {
@@ -374,7 +384,9 @@ func (g *GitHub) testsRan(ctx context.Context, target string) error {
 	for _, name := range ciJobs {
 		seen, passed := 0, true
 		for _, j := range got.Jobs {
-			if j.Name != name || j.RunID != run.ID || j.RunAttempt != run.RunAttempt || j.HeadSHA != target {
+			// GitHub lists checks that a workflow posted among the jobs. Only
+			// a job that ran has a runner.
+			if j.Name != name || j.RunnerID == 0 || j.RunID != run.ID || j.RunAttempt != run.RunAttempt || j.HeadSHA != target {
 				continue
 			}
 			seen++

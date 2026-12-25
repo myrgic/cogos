@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -61,7 +62,14 @@ func ghRun(id int, path, headSHA, conclusion string) obj {
 }
 
 func job(name, conclusion string) obj {
-	return obj{"run_id": ciRun, "run_attempt": 1, "head_sha": shaM2, "name": name, "status": "completed", "conclusion": conclusion}
+	return obj{"run_id": ciRun, "run_attempt": 1, "runner_id": 1000, "head_sha": shaM2, "name": name, "status": "completed", "conclusion": conclusion}
+}
+
+// postedJob is how GitHub lists a check that a workflow posted, among the jobs.
+func postedJob(name, conclusion string) obj {
+	j := job(name, conclusion)
+	j["runner_id"] = nil
+	return j
 }
 
 func review(login, typ, state, commit string) obj {
@@ -132,7 +140,7 @@ func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		out = append([]obj{}, rs[min(len(rs), 100*(page-1)):min(len(rs), 100*page)]...)
 	case path == "/actions/runs" && req.URL.RawQuery == "event=push&branch=main&per_page=100&head_sha="+shaM2:
 		out = obj{"total_count": len(r.runs) + r.moreRuns, "workflow_runs": r.runs}
-	case path == fmt.Sprintf("/actions/runs/%d/jobs", ciRun) && req.URL.RawQuery == "filter=latest&per_page=100":
+	case path == fmt.Sprintf("/actions/runs/%d/jobs", ciRun) && req.URL.RawQuery == "filter=all&per_page=100":
 		out = obj{"total_count": len(r.jobs) + r.moreJobs, "jobs": r.jobs}
 	case strings.HasSuffix(path, "/check-runs"):
 		s = path[len("/commits/") : len("/commits/")+40]
@@ -225,16 +233,20 @@ func TestVerify_Refuses(t *testing.T) {
 		"checks posted on main, but CI never ran": {func(r *record) {
 			r.checks[shaM2] = allChecks(shaM2)
 			r.runs = nil
-		}, "CI never ran on main", false},
-		"another workflow ran the tests":   {func(r *record) { r.runs[1]["path"] = ".github/workflows/ci.yaml" }, "CI never ran on main", false},
-		"CI ran, but not for a push":       {func(r *record) { r.runs[1]["event"] = "workflow_dispatch" }, "CI never ran on main", false},
-		"CI ran on another branch":         {func(r *record) { r.runs[1]["head_branch"] = "main2" }, "CI never ran on main", false},
-		"CI ran on another commit":         {func(r *record) { r.runs[1]["head_sha"] = shaH2 }, "CI never ran on main", false},
-		"CI ran in a fork":                 {func(r *record) { r.runs[1]["head_repository"] = obj{"full_name": "someone/cogos"} }, "CI never ran on main", false},
-		"CI failed":                        {func(r *record) { r.runs[1]["conclusion"] = "failure" }, "CI did not pass on main", false},
-		"CI cancelled":                     {func(r *record) { r.runs[1]["conclusion"] = "cancelled" }, "CI did not pass on main", false},
-		"CI still running":                 {func(r *record) { r.runs[1]["status"] = "in_progress"; r.runs[1]["conclusion"] = nil }, "CI on main at ccccccc has not finished", true},
-		"CI ran again and failed":          {func(r *record) { r.runs = append(r.runs, ghRun(ciRun+9, ciWorkflow, shaM2, "failure")) }, "CI did not pass on main", false},
+		}, "no CI run on main at ccccccc yet", true},
+		"another workflow ran the tests": {func(r *record) { r.runs[1]["path"] = ".github/workflows/ci.yaml" }, "no CI run on main at ccccccc yet", true},
+		"CI ran, but not for a push":     {func(r *record) { r.runs[1]["event"] = "workflow_dispatch" }, "no CI run on main at ccccccc yet", true},
+		"CI ran on another branch":       {func(r *record) { r.runs[1]["head_branch"] = "main2" }, "no CI run on main at ccccccc yet", true},
+		"CI ran on another commit":       {func(r *record) { r.runs[1]["head_sha"] = shaH2 }, "no CI run on main at ccccccc yet", true},
+		"CI ran in a fork":               {func(r *record) { r.runs[1]["head_repository"] = obj{"full_name": "someone/cogos"} }, "no CI run on main at ccccccc yet", true},
+		"CI failed":                      {func(r *record) { r.runs[1]["conclusion"] = "failure" }, "CI did not pass on main", false},
+		"CI cancelled":                   {func(r *record) { r.runs[1]["conclusion"] = "cancelled" }, "CI did not pass on main", false},
+		"CI still running":               {func(r *record) { r.runs[1]["status"] = "in_progress"; r.runs[1]["conclusion"] = nil }, "CI on main at ccccccc has not finished", true},
+		"a tag called main passed after main failed": {func(r *record) {
+			r.runs = append(r.runs, ghRun(ciRun-1, ciWorkflow, shaM2, "failure"))
+		}, "more than one CI run on main", false},
+		"a tag called main failed":         {func(r *record) { r.runs = append(r.runs, ghRun(ciRun+9, ciWorkflow, shaM2, "failure")) }, "more than one CI run on main", false},
+		"a job is only a posted check":     {func(r *record) { r.jobs[2] = postedJob("test", "success") }, "did not run the test job exactly once", false},
 		"CI passed, one job failed":        {func(r *record) { r.jobs[2]["conclusion"] = "failure" }, "did not pass the test job", false},
 		"CI passed, one job skipped":       {func(r *record) { r.jobs[2]["conclusion"] = "skipped" }, "did not pass the test job", false},
 		"CI passed, one job still running": {func(r *record) { r.jobs[2]["status"] = "in_progress" }, "did not pass the test job", false},
@@ -296,14 +308,24 @@ func TestVerify_ReviewCheckRerunAfterDraft(t *testing.T) {
 
 func TestVerify_CIPassedOnARerun(t *testing.T) {
 	r := goodRecord()
-	// An older run failed; the newest was run again, all jobs with it.
-	r.runs = append(r.runs, ghRun(ciRun-1, ciWorkflow, shaM2, "failure"))
+	// The first attempt failed one job. A rerun lists every job again.
 	r.runs[1]["run_attempt"] = 2
 	for _, j := range r.jobs {
-		j["run_attempt"] = 2
+		again := maps.Clone(j)
+		again["run_attempt"] = 2
+		r.jobs = append(r.jobs, again)
 	}
-	// What anyone posted on the commit itself is not asked for.
+	r.jobs[2]["conclusion"] = "failure"
+	if _, err := r.verify(t, shaM2); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What a workflow posted neither helps nor harms, on the commit or in the run.
+func TestVerify_PostedChecksOnMainDoNotCount(t *testing.T) {
+	r := goodRecord()
 	r.checks[shaM2] = []obj{check(9, "test", shaM2, "failure")}
+	r.jobs = append(r.jobs, postedJob("test", "failure"), postedJob("lint", "success"))
 	if _, err := r.verify(t, shaM2); err != nil {
 		t.Fatal(err)
 	}
