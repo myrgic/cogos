@@ -18,12 +18,15 @@ type stageReadCogdocIn struct {
 	Path     string `json:"path"`
 	Section  string `json:"section,omitempty"`
 	MaxChars *int   `json:"max_chars,omitempty"`
+	Offset   int    `json:"offset,omitempty"`
 }
 
 func (m *MCPServer) registerStageCogdocTools() {
 	addScopedTool(m, &mcp.Tool{
 		Name: "read_cogdoc", Title: "Read cogdoc",
-		Description:  "Read one Markdown CogDoc from this node's workspace. Pass the path or URI from memory_search, or a path under .cog/mem, optionally with #heading or section. Returns content, total_chars and truncated. Raw PDFs are not readable.",
+		Description: "Read one Markdown CogDoc from this node's workspace. Pass the path or URI from memory_search, or a path under .cog/mem, optionally with #heading or section. " +
+			"Returns at most max_chars characters of content (default 8000, at most 40000), total_chars and truncated. " +
+			"When truncated is true, call again with offset=next_offset for the rest. A section that is not there is answered with the document's sections. Raw PDFs are not readable.",
 		Annotations:  &mcp.ToolAnnotations{Title: "Read cogdoc", ReadOnlyHint: true, DestructiveHint: stageBool(false)},
 		OutputSchema: stageTextOutputSchema("read_cogdoc"),
 	}, withToolObserver(m, "read_cogdoc", m.toolStageReadCogdoc))
@@ -253,11 +256,11 @@ func stageReadCogdocText(workspace string, in stageReadCogdocIn, owner bool) str
 	}
 	content := strings.ToValidUTF8(string(data), "\uFFFD")
 	if section != "" {
-		var found bool
-		content, found = stageCogdocSection(content, section)
+		text, found := stageCogdocSection(content, section)
 		if !found {
-			return pyJSON(pyObj{{"path", displayPath}, {"error", "no section " + section}})
+			return pyJSON(pyObj{{"path", displayPath}, {"error", "no section " + section}, {"sections", stageCogdocHeadings(content)}})
 		}
+		content = text
 	}
 	capChars := 8000
 	if in.MaxChars != nil {
@@ -265,8 +268,15 @@ func stageReadCogdocText(workspace string, in stageReadCogdocIn, owner bool) str
 	}
 	runes := []rune(content)
 	total := len(runes)
+	start := max(0, min(in.Offset, total))
+	end := min(total, start+capChars)
+	var next any
+	if end < total {
+		next = end
+	}
 	return pyJSON(pyObj{{"path", displayPath}, {"kind", "cogdoc"}, {"readable", true}, {"section", section},
-		{"content", string(runes[:min(total, capChars)])}, {"truncated", total > capChars}, {"total_chars", total}})
+		{"content", string(runes[start:end])}, {"truncated", end < total}, {"total_chars", total},
+		{"offset", start}, {"next_offset", next}})
 }
 
 func stageMemoryRelative(root, full string) (string, bool) {
@@ -300,6 +310,20 @@ func stageCogdocHeadingIs(heading, want string) bool {
 
 func stageCogdocNormal(s string) string {
 	return strings.Join(strings.Fields(stageCogdocSlug(s)), "-")
+}
+
+// stageCogdocHeadingsMax bounds the headings a missing section is answered with.
+const stageCogdocHeadingsMax = 100
+
+// stageCogdocHeadings is the headings a section can be asked for by, in order.
+func stageCogdocHeadings(content string) []any {
+	out := []any{}
+	for _, line := range strings.Split(content, "\n") {
+		if h := stageCogdocHeading.FindStringSubmatch(line); h != nil && len(out) < stageCogdocHeadingsMax {
+			out = append(out, clipRunes(strings.TrimSpace(h[2]), 200))
+		}
+	}
+	return out
 }
 
 func stageCogdocSection(content, section string) (string, bool) {

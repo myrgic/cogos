@@ -360,3 +360,81 @@ func TestStageCallerIsOwner(t *testing.T) {
 		}
 	}
 }
+
+// A document longer than one call may return is read to its end by following
+// next_offset, whole and within a section.
+func TestStageReadCogdocReadsOnToTheEnd(t *testing.T) {
+	m, root := newToolSetTestServer(t)
+	section := "## Long\n" + strings.Repeat("é1234567\n", 5500) + "the end"
+	doc := "# Doc\nintro\n" + section
+	writeTestFile(t, filepath.Join(root, ".cog", "mem", "long.md"), doc)
+	srv := serveWithToolSets(t, m)
+
+	type page struct {
+		Content            string
+		Truncated          bool
+		TotalChars, Offset int
+		NextOffset         *int
+	}
+	read := func(args map[string]any) (p page) {
+		t.Helper()
+		args["path"] = "long.md"
+		var raw struct {
+			Content    string
+			Truncated  bool
+			TotalChars int  `json:"total_chars"`
+			Offset     int  `json:"offset"`
+			NextOffset *int `json:"next_offset"`
+		}
+		if err := json.Unmarshal([]byte(probeResultText(callStageTool(t, srv.URL, "read_cogdoc", args))), &raw); err != nil {
+			t.Fatal(err)
+		}
+		return page(raw)
+	}
+	for _, tc := range []struct{ section, want string }{{"", doc}, {"Long", section}} {
+		var got strings.Builder
+		offset, calls := 0, 0
+		for {
+			p := read(map[string]any{"section": tc.section, "max_chars": 40000, "offset": offset})
+			if calls++; calls > 5 || p.Offset != offset || p.TotalChars != len([]rune(tc.want)) || p.Truncated != (p.NextOffset != nil) {
+				t.Fatalf("section %q, call %d at %d: %d chars, %+v", tc.section, calls, offset, len([]rune(p.Content)), p.NextOffset)
+			}
+			got.WriteString(p.Content)
+			if p.NextOffset == nil {
+				break
+			}
+			offset = *p.NextOffset
+		}
+		if got.String() != tc.want || calls != 2 {
+			t.Errorf("section %q: the %d parts are not the text", tc.section, calls)
+		}
+	}
+	for offset, want := range map[int]int{-5: 0, 1 << 40: len([]rune(doc))} {
+		if p := read(map[string]any{"offset": offset}); p.Offset != want {
+			t.Errorf("offset %d read from %d, want %d", offset, p.Offset, want)
+		}
+	}
+	if p := read(map[string]any{"offset": 1 << 40}); p.Content != "" || p.Truncated {
+		t.Errorf("past the end: %+v", p)
+	}
+}
+
+// A section that is not there is answered with the ones that are.
+func TestStageReadCogdocNamesTheSections(t *testing.T) {
+	m, root := newToolSetTestServer(t)
+	writeTestFile(t, filepath.Join(root, ".cog", "mem", "doc.md"), "# One\nbody\n## Two things {#two}\nmore\n")
+	srv := serveWithToolSets(t, m)
+	var out struct {
+		Error    string
+		Sections []string
+	}
+	text := probeResultText(callStageTool(t, srv.URL, "read_cogdoc", map[string]any{"path": "doc.md", "section": "Too"}))
+	if err := json.Unmarshal([]byte(text), &out); err != nil || out.Error != "no section Too" || !slices.Equal(out.Sections, []string{"One", "Two things {#two}"}) {
+		t.Fatalf("%v: %s", err, text)
+	}
+	for _, s := range out.Sections {
+		if got := probeResultText(callStageTool(t, srv.URL, "read_cogdoc", map[string]any{"path": "doc.md", "section": s})); strings.Contains(got, `"error"`) {
+			t.Errorf("section %q was offered and does not open: %s", s, got)
+		}
+	}
+}
