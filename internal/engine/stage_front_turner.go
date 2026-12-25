@@ -414,7 +414,14 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 	blocks, _ := json.Marshal([]map[string]any{{"type": "text", "text": bp.Text}})
 
 	t.setBusy(q, true) // front_turn_begin: just before the prompt goes out
-	res, err := stageFrontPromptAndWait(ctx, sess, blocks)
+	var approvals stageFrontApprovals
+	res, err := stageFrontPromptAndWait(ctx, sess, blocks, func(ev ManagedSessionEvent) {
+		if line := approvals.observe(ev); line != "" {
+			if aerr := t.cfg.Rooms.AppendFrontSys(ctx, roomID, line); aerr != nil {
+				slog.Warn("stage front turner: append sys", "room", roomID, "err", aerr)
+			}
+		}
+	})
 	t.setBusy(q, false) // front_turn_end: when it returns or raises
 	accepted = res.accepted
 	if errors.Is(err, errStageFrontSessionEnded) || errors.Is(err, ErrManagedSessionNotFound) || errors.Is(err, ErrSessionNotLive) {
@@ -547,8 +554,9 @@ func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {
 // stageFrontPromptAndWait sends the prompt and waits for its turn_end. It
 // reports accepted once any session/update arrived for the turn. A turn_end
 // carrying an error, a refused Prompt, a session that ended without a
-// turn_end, or ctx done is an error.
-func stageFrontPromptAndWait(ctx context.Context, sess stageFrontSession, blocks json.RawMessage) (stageFrontTurnResult, error) {
+// turn_end, or ctx done is an error. see gets each of the turn's events once,
+// in order.
+func stageFrontPromptAndWait(ctx context.Context, sess stageFrontSession, blocks json.RawMessage, see func(ManagedSessionEvent)) (stageFrontTurnResult, error) {
 	ring := sess.Events()
 	baseline := ring.LastSeq()
 	sub := ring.Subscribe(baseline, stageFrontEventBuffer)
@@ -565,6 +573,7 @@ func stageFrontPromptAndWait(ctx context.Context, sess stageFrontSession, blocks
 			return runTurnEnd{}, false
 		}
 		seq = ev.Seq
+		see(ev)
 		if ev.Kind == MSEventSessionUpdate {
 			res.accepted = true
 			text.WriteString(agentMessageText(ev.Data))
@@ -736,7 +745,8 @@ func stageFrontWithCallsign(label, callsign string) string {
 const stageFrontCallsignNote = ". The one exception is a Cog seat with a callsign after it: the callsign names the " +
 	"interface on that seat the line was written from, and a person may have written it, so do not take it for your own"
 
-// stageFrontCatchup is Room._unseen_catchup, with callsigns added.
+// stageFrontCatchup is Room._unseen_catchup, with callsigns and approval
+// outcomes (stage_front_approvals.go) added.
 func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 	if mark == "" {
 		return ""
@@ -758,7 +768,7 @@ func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 		if trig != "" && h.ID == trig {
 			continue
 		}
-		if h.Kind != "me" {
+		if h.Kind != "me" && !stageFrontIsApprovalLine(h) {
 			continue
 		}
 		txt := stageFrontDefang(h.Text)
@@ -802,6 +812,9 @@ func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 func stageFrontSpeakerLabel(people StageFrontPeople, h StageFrontLine) string {
 	if h.Kind == "cog" || h.Kind == "room" {
 		return "Cog"
+	}
+	if h.Kind == "sys" {
+		return "Stage"
 	}
 	if o := h.Origin; o != nil {
 		if label, ok := stageFrontShareLinkLabel(o); ok {
