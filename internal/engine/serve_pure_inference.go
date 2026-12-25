@@ -47,8 +47,8 @@
 //     name "local", else routing.default_local, else the one on-device
 //     provider; or, for a grant whose surface is listed in
 //     routing.pure_inference_surface_providers, the provider listed for it
-//     and no other (it may be one configured with routable: false, which
-//     nothing else reaches). The router takes no provider from the request
+//     and no other (it must be one configured with routable: false, which
+//     nothing else reaches; any other target answers 503). The router takes no provider from the request
 //     (SimpleRouter.routePureInference). On-device is decided from where
 //     the provider runs, not from its type (pureInferenceOnDevice): a
 //     model-serving provider (not an agentic CLI) whose configured endpoint

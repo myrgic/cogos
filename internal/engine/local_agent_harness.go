@@ -751,7 +751,12 @@ func (c *LocalHarnessController) runCycle(parent context.Context, reason string,
 
 	outcome := localHarnessCycleOutcome{record: record}
 
-	target, err := detectLocalLLMTarget(ctx, "")
+	// The legacy probe never dials a server a routable: false entry uses.
+	var target LocalLLMTarget
+	err := legacyLocalProbeRefusal(c.cfg)
+	if err == nil {
+		target, err = detectLocalLLMTarget(ctx, "")
+	}
 	if err != nil {
 		outcome.record.Action = "error"
 		outcome.record.Reason = err.Error()
@@ -1620,7 +1625,19 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 			// stays below explicit req.Provider, model-alias routing (Path 0), and
 			// process-state routing (Path 2) per the field's documented intent.
 			usedHarnessProvider := false
+			hpDropped := false
 			if !usedStateRoute && c.cfg != nil && c.cfg.HarnessProvider != "" {
+				if pcfg, perr := loadProvidersConfig(c.cfg); perr == nil {
+					if why, dropped := pcfg.droppedHidden[c.cfg.HarnessProvider]; dropped {
+						// harness_provider named a routable: false entry, which
+						// load dropped. Dispatch must not depend on it: fall
+						// through to Path 3 as if harness_provider were unset.
+						slog.Error("harness_provider names a dropped routable: false provider; using the legacy local path", "provider", c.cfg.HarnessProvider, "reason", why)
+						hpDropped = true
+					}
+				}
+			}
+			if !usedStateRoute && !hpDropped && c.cfg != nil && c.cfg.HarnessProvider != "" {
 				hp := c.cfg.HarnessProvider
 				pcfg, perr := loadProvidersConfig(c.cfg)
 				if perr != nil {
@@ -1684,7 +1701,11 @@ func (c *LocalHarnessController) DispatchToHarness(ctx context.Context, req Disp
 				recordPinResolutionTyped("dispatch:harness-provider", pc.Model, model, pinReason, note)
 			}
 			if !usedStateRoute && !usedHarnessProvider {
-				// Path 3: legacy model-enum routing via local-LLM probe.
+				// Path 3: legacy model-enum routing via local-LLM probe. It
+				// never dials a server a routable: false entry uses.
+				if rerr := legacyLocalProbeRefusal(c.cfg); rerr != nil {
+					return nil, rerr
+				}
 				target, terr := detectLocalLLMTarget(ctx, "")
 				if terr != nil {
 					return nil, terr

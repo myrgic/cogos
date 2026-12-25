@@ -216,7 +216,11 @@ func doctorPlacementDependencies(g *DoctorGroup, root string, opts DoctorOptions
 					continue
 				}
 				if h := hostOfSetting(pc.Endpoint); h != "" {
-					refs = append(refs, endpointRef{fmt.Sprintf("providers.%s.endpoint (.cog/config/providers*.yaml)", n), h})
+					label := fmt.Sprintf("providers.%s.endpoint (.cog/config/providers*.yaml)", n)
+					if !pc.IsRoutable() {
+						label = fmt.Sprintf("providers.%s.endpoint (hidden, routable: false; .cog/config/providers*.yaml)", n)
+					}
+					refs = append(refs, endpointRef{label, h})
 				}
 			}
 		}

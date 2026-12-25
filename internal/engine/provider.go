@@ -539,6 +539,16 @@ type ProvidersConfig struct {
 	Providers   map[string]ProviderConfig `yaml:"providers" json:"providers"`
 	Routing     RoutingConfig             `yaml:"routing" json:"routing"`
 	ClaudeOAuth ClaudeOAuthAutoConfig     `yaml:"claude_oauth,omitempty" json:"claude_oauth,omitempty"`
+
+	// Set by loadProvidersConfig (router_hidden.go), never by YAML.
+	// hiddenClaims lists the endpoints routable: false entries dial (kept,
+	// dropped or disabled), which auto-discovery and the harness legacy
+	// probe leave alone. droppedHidden maps each dropped entry to why.
+	// localUntrusted means a broken providers.local.yaml may hide a local
+	// server, so nothing probes local ports.
+	hiddenClaims   []string
+	droppedHidden  map[string]string
+	localUntrusted bool
 }
 
 // ClaudeOAuthAutoConfig controls discovery-based auto-registration of the
@@ -581,7 +591,9 @@ type ProviderConfig struct {
 	// process-state route, alias ("local", "kernel-agent", "ollama"),
 	// provider name, "<provider>/<model>" id, model id, GET /v1/models menu,
 	// local_model override or harness dispatch can reach it. The only way in
-	// is routing.pure_inference_surface_providers. Absent means true.
+	// is routing.pure_inference_surface_providers. Absent means true. Load
+	// drops an entry that general routing could still reach, and nothing
+	// else (sanitizeHiddenProviders, router_hidden.go).
 	Routable *bool `yaml:"routable,omitempty" json:"routable,omitempty"`
 }
 
@@ -617,11 +629,11 @@ type RoutingConfig struct {
 	ProcessStateRouting map[string]string `yaml:"process_state_routing,omitempty" json:"process_state_routing,omitempty"`
 	// PureInferenceSurfaceProviders maps a grant surface to the provider an
 	// inference-only request on that surface is served by
-	// (SimpleRouter.pureLocalProvider). The target must be registered and
-	// on-device (pureInferenceOnDevice); otherwise the request gets 503 and
-	// no other provider is tried. It may name a provider with routable:
-	// false, which nothing else can reach. Surfaces not listed, and every
-	// request that is not inference-only, are unaffected.
+	// (SimpleRouter.pureLocalProvider). The target must be an enabled
+	// provider with routable: false, registered and on-device
+	// (pureInferenceOnDevice); otherwise the request gets 503 and no other
+	// provider is tried. Surfaces not listed, and every request that is not
+	// inference-only, are unaffected.
 	PureInferenceSurfaceProviders map[string]string `yaml:"pure_inference_surface_providers,omitempty" json:"pure_inference_surface_providers,omitempty"`
 }
 

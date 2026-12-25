@@ -57,8 +57,15 @@ type hiddenFixture struct {
 // router with no auto-discovery.
 func buildHiddenFixture(t *testing.T, mainUp bool, mapping, shadowEndpoint string) hiddenFixture {
 	t.Helper()
+	return buildHiddenFixtureShadow(t, mainUp, true, mapping, shadowEndpoint)
+}
+
+// buildHiddenFixtureShadow is buildHiddenFixture with the hidden server's
+// state chosen too: shadowUp false makes it answer 503 to everything.
+func buildHiddenFixtureShadow(t *testing.T, mainUp, shadowUp bool, mapping, shadowEndpoint string) hiddenFixture {
+	t.Helper()
 	mainSrv, mainHits := fakeModelServer(t, "main-model", !mainUp)
-	shadowSrv, shadowHits := fakeModelServer(t, "example-model", false)
+	shadowSrv, shadowHits := fakeModelServer(t, "example-model", !shadowUp)
 	if shadowEndpoint == "" {
 		shadowEndpoint = shadowSrv.URL
 	}
@@ -283,47 +290,74 @@ func TestHiddenProvider_MappedSurfaceNoFallback(t *testing.T) {
 	}
 }
 
-// Config load refuses a hidden provider named where general routing would
-// select it, or listening where an endpoint probe would find it, and
-// BuildRouter returns that error instead of probing for a default backend.
-func TestHiddenProvider_ConfigRejectsRoutingReferences(t *testing.T) {
+// Config load drops a hidden entry that general routing could reach (named
+// by routing, named like an auto-registered provider, of a type that cannot
+// be hidden, with no explicit endpoint, off loopback, or on a server a probe
+// or a routable provider dials). Only that entry goes: the routable
+// provider still loads and serves, routing no longer names the dropped
+// entry, and the mapped surface answers 503.
+func TestHiddenProvider_ConfigDropsUnsafeEntryOnly(t *testing.T) {
 	t.Parallel()
 	const base = `providers:
   main:
     type: openai-compat
-    endpoint: http://127.0.0.1:18080
+    endpoint: %MAIN%
     model: main-model
   shadow-local:
-    type: openai-compat
+    type: %TYPE%
     endpoint: %ENDPOINT%
     model: example-model
     routable: false
 routing:
 `
+	const mapping = "  pure_inference_surface_providers:\n    review-shadow: %NAME%\n"
 	cases := []struct {
-		name, routing, kernel, endpoint string
+		name, routing, kernel, endpoint, typ, main string
 	}{
-		{"default", "  default: shadow-local\n", "", ""},
-		{"default_local", "  default: main\n  default_local: shadow-local\n", "", ""},
-		{"fallback_chain", "  default: main\n  fallback_chain: [main, shadow-local]\n", "", ""},
-		{"process_state_routing", "  default: main\n  process_state_routing:\n    receptive: shadow-local\n", "", ""},
-		{"harness_provider", "  default: main\n", "harness_provider: shadow-local\n", ""},
-		{"auto-discovery port", "  default: main\n", "", "http://localhost:1234"},
-		{"legacy probe port", "  default: main\n", "", "http://127.0.0.1:1234/v1"},
-		{"auto-registered name lmstudio", "  default: main\n", "", "rename:lmstudio"},
-		{"auto-registered name claude-oauth", "  default: main\n", "", "rename:claude-oauth"},
+		{name: "default", routing: "  default: shadow-local\n"},
+		{name: "default_local", routing: "  default: main\n  default_local: shadow-local\n"},
+		{name: "fallback_chain", routing: "  default: main\n  fallback_chain: [main, shadow-local]\n"},
+		{name: "process_state_routing", routing: "  default: main\n  process_state_routing:\n    receptive: shadow-local\n"},
+		{name: "harness_provider", routing: "  default: main\n", kernel: "harness_provider: shadow-local\n"},
+		{name: "auto-discovery port", routing: "  default: main\n", endpoint: "http://localhost:1234"},
+		{name: "legacy probe port", routing: "  default: main\n", endpoint: "http://127.0.0.1:1234/v1"},
+		{name: "ollama default port", routing: "  default: main\n", endpoint: "http://127.0.0.1:11434"},
+		{name: "ipv6 loopback on a probe port", routing: "  default: main\n", endpoint: "http://[::1]:1234"},
+		{name: "empty endpoint", routing: "  default: main\n", endpoint: "none"},
+		{name: "empty endpoint ollama", routing: "  default: main\n", endpoint: "none", typ: "ollama"},
+		{name: "off loopback", routing: "  default: main\n", endpoint: "http://192.0.2.1:18081"},
+		{name: "type cannot be hidden", routing: "  default: main\n", typ: "mlx-supervised"},
+		{name: "cli type", routing: "  default: main\n", typ: "claude-code"},
+		{name: "shares the routable server (localhost vs 127.0.0.1)", routing: "  default: main\n", endpoint: "http://127.0.0.1:18080", main: "http://localhost:18080"},
+		{name: "shares the routable server (0.0.0.0)", routing: "  default: main\n", endpoint: "http://localhost:18080", main: "http://0.0.0.0:18080/v1"},
+		{name: "shares the routable server (ipv6)", routing: "  default: main\n", endpoint: "http://[::1]:18080", main: "http://127.0.0.1:18080"},
+		{name: "shares a named routable host's port", routing: "  default: main\n", endpoint: "http://127.0.0.1:18080", main: "http://inference.example.test:18080"},
+		{name: "auto-registered name lmstudio", routing: "  default: main\n", endpoint: "rename:lmstudio"},
+		{name: "auto-registered name claude-oauth", routing: "  default: main\n", endpoint: "rename:claude-oauth"},
+		{name: "auto-registered name ollama", routing: "  default: main\n", endpoint: "rename:ollama"},
 	}
 	for _, c := range cases {
 		root := makeWorkspace(t)
-		ep, yml := c.endpoint, base
+		ep, yml, hiddenName := c.endpoint, base, "shadow-local"
 		if name, ok := strings.CutPrefix(ep, "rename:"); ok {
 			yml = strings.Replace(yml, "  shadow-local:\n", "  "+name+":\n", 1)
-			ep = ""
+			hiddenName, ep = name, ""
 		}
-		if ep == "" {
+		switch ep {
+		case "":
 			ep = "http://127.0.0.1:18081"
+		case "none":
+			yml = strings.Replace(yml, "    endpoint: %ENDPOINT%\n", "", 1)
 		}
-		writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), strings.Replace(yml, "%ENDPOINT%", ep, 1)+c.routing)
+		typ, mainEP := c.typ, c.main
+		if typ == "" {
+			typ = "openai-compat"
+		}
+		if mainEP == "" {
+			mainEP = "http://127.0.0.1:18080"
+		}
+		yml = strings.NewReplacer("%ENDPOINT%", ep, "%TYPE%", typ, "%MAIN%", mainEP).Replace(yml)
+		writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), yml+c.routing+strings.Replace(mapping, "%NAME%", hiddenName, 1))
 		if c.kernel != "" {
 			writeTestFile(t, filepath.Join(root, ".cog", "config", "kernel.yaml"), c.kernel)
 		}
@@ -331,11 +365,112 @@ routing:
 		if err != nil {
 			t.Fatalf("%s: LoadConfig: %v", c.name, err)
 		}
-		if _, err := loadProvidersConfig(cfg); !errors.Is(err, ErrNonRoutableProviderConfig) {
-			t.Errorf("%s: loadProvidersConfig err = %v; want ErrNonRoutableProviderConfig", c.name, err)
+		pcfg, err := loadProvidersConfig(cfg)
+		if err != nil {
+			t.Errorf("%s: loadProvidersConfig err = %v; want the rest of the config loaded", c.name, err)
+			continue
 		}
-		if r, err := BuildRouter(cfg, WithoutAutoDiscovery()); !errors.Is(err, ErrNonRoutableProviderConfig) || r != nil {
-			t.Errorf("%s: BuildRouter = %v, %v; want the config error and no router", c.name, r, err)
+		if _, kept := pcfg.Providers[hiddenName]; kept || pcfg.droppedHidden[hiddenName] == "" {
+			t.Errorf("%s: hidden entry kept=%v dropped=%q; want it dropped", c.name, kept, pcfg.droppedHidden[hiddenName])
+		}
+		if _, ok := pcfg.Providers["main"]; !ok {
+			t.Errorf("%s: main was dropped too", c.name)
+		}
+		rc := pcfg.Routing
+		if rc.Default == hiddenName || rc.DefaultLocal == hiddenName || rc.ProcessStateRouting["receptive"] == hiddenName {
+			t.Errorf("%s: routing still names the dropped entry: %+v", c.name, rc)
+		}
+		for _, n := range rc.FallbackChain {
+			if n == hiddenName {
+				t.Errorf("%s: fallback_chain still names the dropped entry", c.name)
+			}
+		}
+		if target, mapped := rc.PureInferenceSurfaceProviders["review-shadow"]; !mapped || target != "" {
+			t.Errorf("%s: review-shadow mapping = %q, %v; want kept with no target (503)", c.name, target, mapped)
+		}
+		r, err := BuildRouter(cfg, WithoutAutoDiscovery())
+		if err != nil || r == nil {
+			t.Errorf("%s: BuildRouter = %v, %v; want a router with the rest", c.name, r, err)
+			continue
+		}
+		sr := r.(*SimpleRouter)
+		if _, ok := sr.ProviderForName("main"); !ok {
+			t.Errorf("%s: main not registered", c.name)
+		}
+		g := &IdentityGrant{Surface: "review-shadow", Scope: []string{ScopeInference}}
+		if _, _, err := sr.Route(contextWithGrant(context.Background(), g), &CompletionRequest{PureInference: true}); !errors.Is(err, ErrPureInferenceNoLocalProvider) {
+			t.Errorf("%s: review-shadow Route err = %v; want ErrPureInferenceNoLocalProvider", c.name, err)
+		}
+	}
+}
+
+// A refused mapping is reported at load: an empty surface key is removed,
+// and a target that is empty, unknown, disabled or routable is cleared so
+// the surface answers 503 and never reaches anything else.
+func TestHiddenProvider_MappingTargetsCheckedAtLoad(t *testing.T) {
+	t.Parallel()
+	root := makeWorkspace(t)
+	writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), `providers:
+  main:
+    type: openai-compat
+    endpoint: http://127.0.0.1:18080
+    model: main-model
+  shadow-local:
+    type: openai-compat
+    endpoint: http://127.0.0.1:18081
+    model: example-model
+    routable: false
+  shadow-off:
+    type: openai-compat
+    endpoint: http://127.0.0.1:18082
+    model: example-model
+    routable: false
+    enabled: false
+routing:
+  default: main
+  pure_inference_surface_providers:
+    "": shadow-local
+    s-empty: ""
+    s-unknown: no-such-provider
+    s-disabled: shadow-off
+    s-routable: main
+    s-ok: shadow-local
+`)
+	cfg, err := LoadConfig(root, 0)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	pcfg, err := loadProvidersConfig(cfg)
+	if err != nil {
+		t.Fatalf("loadProvidersConfig: %v", err)
+	}
+	m := pcfg.Routing.PureInferenceSurfaceProviders
+	if _, ok := m[""]; ok {
+		t.Error("empty surface key kept")
+	}
+	for _, s := range []string{"s-empty", "s-unknown", "s-disabled", "s-routable"} {
+		if target, ok := m[s]; !ok || target != "" {
+			t.Errorf("%s = %q, %v; want kept with no target", s, target, ok)
+		}
+	}
+	if m["s-ok"] != "shadow-local" {
+		t.Errorf("s-ok = %q; want shadow-local", m["s-ok"])
+	}
+	r, err := BuildRouter(cfg, WithoutAutoDiscovery())
+	if err != nil {
+		t.Fatalf("BuildRouter: %v", err)
+	}
+	for _, s := range []string{"", "s-empty", "s-unknown", "s-disabled", "s-routable"} {
+		g := &IdentityGrant{Surface: s, Scope: []string{ScopeInference}}
+		_, mapped, err := r.(*SimpleRouter).pureSurfaceProvider(contextWithGrant(context.Background(), g))
+		if s == "" {
+			if mapped {
+				t.Error("an empty surface is mapped")
+			}
+			continue
+		}
+		if !mapped || !errors.Is(err, ErrPureInferenceNoLocalProvider) {
+			t.Errorf("%s: mapped=%v err=%v; want mapped and ErrPureInferenceNoLocalProvider", s, mapped, err)
 		}
 	}
 }

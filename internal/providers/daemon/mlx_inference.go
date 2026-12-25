@@ -111,6 +111,10 @@ type mlxEntry struct {
 // type == "mlx-supervised". Errors are silently ignored (missing file = empty).
 // providers.local.yaml is processed second so its entries overlay the base file.
 func loadMLXEntries(root string) []mlxEntry {
+	hidden, untrusted := hiddenProviderNames(root)
+	if untrusted {
+		return nil
+	}
 	var result []mlxEntry
 
 	for _, filename := range []string{"providers.yaml", "providers.local.yaml"} {
@@ -126,6 +130,9 @@ func loadMLXEntries(root string) []mlxEntry {
 			existing[e.name] = i
 		}
 		for _, e := range entries {
+			if hidden[e.name] {
+				continue // routable: false: not part of operations
+			}
 			if idx, ok := existing[e.name]; ok {
 				result[idx] = e
 			} else {

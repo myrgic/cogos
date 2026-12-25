@@ -225,6 +225,10 @@ type modelStateEntry struct {
 // loadModelStateEntries reads providers(.local).yaml and returns entries whose
 // options.model_state.manage is true. providers.local.yaml overlays the base.
 func loadModelStateEntries(root string) []modelStateEntry {
+	hidden, untrusted := hiddenProviderNames(root)
+	if untrusted {
+		return nil
+	}
 	var result []modelStateEntry
 
 	for _, filename := range []string{"providers.yaml", "providers.local.yaml"} {
@@ -239,6 +243,9 @@ func loadModelStateEntries(root string) []modelStateEntry {
 			existing[e.name] = i
 		}
 		for _, e := range entries {
+			if hidden[e.name] {
+				continue // routable: false: not part of operations
+			}
 			if idx, ok := existing[e.name]; ok {
 				result[idx] = e
 			} else {

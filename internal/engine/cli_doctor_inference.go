@@ -113,6 +113,17 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 	}
 	sort.Strings(names)
 
+	dropped := make([]string, 0, len(pcfg.droppedHidden))
+	for name := range pcfg.droppedHidden {
+		dropped = append(dropped, name)
+	}
+	sort.Strings(dropped)
+	for _, name := range dropped {
+		g.add("providers.yaml hidden provider: "+name, StatusWarn, "dropped at load, its mapped surfaces answer 503: "+pcfg.droppedHidden[name])
+	}
+
+	outer := g
+	var hiddenChecks []*DoctorGroup
 	checked := 0
 	for _, name := range names {
 		pc := pcfg.Providers[name]
@@ -126,7 +137,16 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 		if pc.Endpoint == "" || cliProviderTypes[typ] {
 			continue
 		}
-		checked++
+		// A routable: false provider is listed, labelled hidden, and never
+		// counted as routing health: no result of its probe is WARN or FAIL.
+		g := outer
+		if !pc.IsRoutable() {
+			g = &DoctorGroup{}
+			hiddenChecks = append(hiddenChecks, g)
+			name += " (hidden, routable: false; not routing health)"
+		} else {
+			checked++
+		}
 
 		if opts.SkipNetwork {
 			g.add("providers.yaml endpoint: "+name, StatusUnknown, "skipped (--skip-network)")
@@ -195,6 +215,14 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 		cancel()
 		g.add("providers.yaml endpoint: "+name, StatusOK,
 			fmt.Sprintf("%s answered ping in %s%s", pc.Endpoint, latency.Round(time.Millisecond), authNote))
+	}
+	for _, hg := range hiddenChecks {
+		for _, c := range hg.Checks {
+			if c.Status == StatusWarn || c.Status == StatusFail {
+				c.Status = StatusUnknown
+			}
+			outer.Checks = append(outer.Checks, c)
+		}
 	}
 	if checked == 0 {
 		g.add("providers.yaml endpoints", StatusOK, "no enabled HTTP-backed providers declared")
