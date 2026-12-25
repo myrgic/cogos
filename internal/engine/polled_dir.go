@@ -1,21 +1,19 @@
 // polled_dir.go — change detection for directories too large for fsnotify.
 //
-// Re-reading and lstat'ing every entry on every tick costs O(corpus) syscalls
-// even when nothing changed. polledDir finds the same changes from three
-// cheaper signals:
+// Re-listing a directory and lstat'ing every entry on every tick costs
+// O(corpus) syscalls even when nothing changed. polledDir re-lists only when
+// there is a reason to:
 //
-//  1. The directory's own mtime, read every tick. Creating, deleting or
-//     renaming an entry moves it, including the rename-over of an atomic save.
-//     When it moves, the directory is re-listed and every relevant entry is
-//     lstat'd.
-//  2. Files modified within polledHotWindow, lstat'd every tick. An in-place
-//     write does not move the directory mtime, and these are the likely ones.
-//  3. A rotating sweep over the remaining files, which bounds how late an
-//     in-place write to a long-idle file is noticed: one sweep interval plus
-//     one tick.
+//  1. The directory's own mtime moved. Creating, deleting or renaming an entry
+//     moves it, including the rename-over of an atomic save.
+//  2. The last listing is older than the re-list interval. This catches what
+//     the directory mtime does not show: an in-place write to a file that was
+//     idle, or a tool that restored the directory mtime after adding files
+//     (tar, rsync -t). It bounds how late any change is noticed to one
+//     interval plus one tick.
 //
-// Signal 1 relies on the filesystem updating directory mtimes, which APFS,
-// ext4, xfs, btrfs and NTFS do.
+// Between listings, only files modified within polledHotWindow are lstat'd, so
+// that repeated in-place writes to a file in use are noticed on the next tick.
 package engine
 
 import (
@@ -36,15 +34,16 @@ const (
 	// granule as the listing would otherwise leave the mtime looking unmoved.
 	polledSettle = 2 * time.Second
 
-	// polledFastSweep and polledSlowSweep are the periods over which every
-	// file in a directory is re-checked for in-place writes.
-	polledFastSweep = time.Minute
-	polledSlowSweep = 10 * time.Minute
+	// polledFastRelist and polledSlowRelist are the longest a listing is
+	// trusted while the directory mtime stands still.
+	polledFastRelist = time.Minute
+	polledSlowRelist = 10 * time.Minute
 
-	// Directories with at most polledSmallEntries relevant entries always
-	// sweep fast. Up to polledFastMaxEntries they sweep fast while something
-	// in them changed within polledActiveWindow. Larger ones sweep slowly:
-	// there the lstat cost outweighs earlier notice of an in-place write.
+	// Directories with at most polledSmallEntries relevant entries always use
+	// polledFastRelist. Up to polledFastMaxEntries they use it while something
+	// in them changed within polledActiveWindow. Larger ones use
+	// polledSlowRelist: there the cost of a listing outweighs earlier notice
+	// of an in-place write.
 	polledSmallEntries   = 1024
 	polledFastMaxEntries = 24000
 	polledActiveWindow   = 7 * 24 * time.Hour
@@ -87,12 +86,10 @@ type polledDir struct {
 	mtime   time.Time // read before the listing, so a change during it shows next tick
 	settled bool      // false forces a re-list on the next scan
 
-	entries []polledEntry // subdirectories and *.cog.md files, sorted by name
-	newest  time.Time     // latest mtime seen on the directory or a file in it
+	listedAt time.Time
+	interval time.Duration // longest a listing is trusted
 
-	cursor   int       // next entry for the sweep
-	lastScan time.Time // when the sweep last advanced
-	sweep    time.Duration
+	entries []polledEntry // subdirectories and *.cog.md files, sorted by name
 
 	stats polledStats
 }
@@ -105,11 +102,10 @@ type polledStats struct {
 
 // newPolledDir seeds a polledDir with the directory's current contents.
 func newPolledDir(path string, now time.Time) *polledDir {
-	d := &polledDir{path: path, lastScan: now}
+	d := &polledDir{path: path}
 	if info, err := os.Stat(path); err == nil {
 		d.relist(info, now)
 	}
-	d.chooseSweep(now)
 	return d
 }
 
@@ -120,32 +116,27 @@ func (d *polledDir) scan(now time.Time) ([]polledEntry, bool) {
 	if err != nil {
 		return nil, false
 	}
-
-	var changed []polledEntry
-	if !d.settled || fileIno(info) != d.ino || !info.ModTime().Equal(d.mtime) {
-		changed = d.relist(info, now)
-	} else {
-		changed = d.recheck(now)
+	if !d.settled || fileIno(info) != d.ino || !info.ModTime().Equal(d.mtime) ||
+		now.Sub(d.listedAt) >= d.interval {
+		return d.relist(info, now), true
 	}
-	d.lastScan = now
-	d.chooseSweep(now)
-	return changed, true
+	return d.recheckHot(now), true
 }
 
 // relist re-reads the directory and lstats every relevant entry. info is the
 // directory's own FileInfo, taken before the read.
 func (d *polledDir) relist(info os.FileInfo, now time.Time) []polledEntry {
-	d.settled = false
 	d.stats.listings++
 	listing, err := os.ReadDir(d.path)
 	if err != nil {
-		return nil // keep the previous state and retry on the next scan
+		return nil // the reason for this listing stands, so the next scan retries
 	}
 
 	var changed []polledEntry
 	complete := true
 	entries := make([]polledEntry, 0, len(d.entries))
 	old := d.entries
+	active := within(info.ModTime(), now, polledActiveWindow)
 	for _, e := range listing {
 		if !e.IsDir() && !strings.HasSuffix(e.Name(), ".cog.md") {
 			continue
@@ -156,8 +147,10 @@ func (d *polledDir) relist(info os.FileInfo, now time.Time) []polledEntry {
 		}
 		seen := len(old) > 0 && old[0].name == e.Name()
 
+		// Not e.Info: on Windows it returns times cached in the directory,
+		// which can lag the ones recheckHot reads.
 		d.stats.lstats++
-		fi, err := e.Info()
+		fi, err := os.Lstat(filepath.Join(d.path, e.Name()))
 		if err != nil {
 			complete = false
 			if seen {
@@ -169,41 +162,27 @@ func (d *polledDir) relist(info os.FileInfo, now time.Time) []polledEntry {
 		if !seen || cur.changedFrom(old[0].polledFile) {
 			changed = append(changed, cur)
 		}
-		d.note(cur.polledFile)
+		active = active || (!cur.dir && within(cur.mtime, now, polledActiveWindow))
 		entries = append(entries, cur)
 	}
 
 	d.entries = entries
-	d.cursor = 0
 	d.ino = fileIno(info)
 	d.mtime = info.ModTime()
-	if d.mtime.After(d.newest) {
-		d.newest = d.mtime
-	}
+	d.listedAt = now
+	d.setInterval(active)
 	age := now.Sub(d.mtime)
 	d.settled = complete && (age >= polledSettle || age <= -polledSettle)
 	return changed
 }
 
-// recheck lstats the hot files and the next slice of the sweep, each file at
-// most once.
-func (d *polledDir) recheck(now time.Time) []polledEntry {
-	n := len(d.entries)
-	budget := n
-	if elapsed := now.Sub(d.lastScan); elapsed < d.sweep {
-		budget = int((int64(n)*int64(max(elapsed, 0)) + int64(d.sweep) - 1) / int64(d.sweep))
-	}
-	start := d.cursor
-
+// recheckHot lstats the recently modified files. Subdirectories are skipped:
+// replacing one moves this directory's mtime.
+func (d *polledDir) recheckHot(now time.Time) []polledEntry {
 	var changed []polledEntry
 	for i := range d.entries {
 		e := &d.entries[i]
-		if e.dir {
-			continue // replacing a subdirectory moves this directory's mtime
-		}
-		age := now.Sub(e.mtime)
-		hot := age >= 0 && age < polledHotWindow
-		if inSweep := (i-start+n)%n < budget; !hot && !inSweep {
+		if e.dir || !within(e.mtime, now, polledHotWindow) {
 			continue
 		}
 		d.stats.lstats++
@@ -213,33 +192,30 @@ func (d *polledDir) recheck(now time.Time) []polledEntry {
 		}
 		if cur := newPolledFile(fi); cur.changedFrom(e.polledFile) {
 			e.polledFile = cur
-			d.note(cur)
 			changed = append(changed, *e)
 		}
-	}
-	if n > 0 {
-		d.cursor = (start + budget) % n
 	}
 	return changed
 }
 
-func (d *polledDir) note(f polledFile) {
-	if !f.dir && f.mtime.After(d.newest) {
-		d.newest = f.mtime
-	}
+// within reports whether t lies in the window before now. A time in the future
+// does not, so a file with a bad clock is not treated as recent forever.
+func within(t, now time.Time, window time.Duration) bool {
+	age := now.Sub(t)
+	return age >= 0 && age < window
 }
 
-// chooseSweep picks the sweep period and logs when it changes, since it decides
-// how late an in-place write can be noticed.
-func (d *polledDir) chooseSweep(now time.Time) {
+// setInterval picks the re-list interval and logs when it changes, since it
+// decides how late an in-place write can be noticed.
+func (d *polledDir) setInterval(active bool) {
 	n := len(d.entries)
-	sweep := polledSlowSweep
-	if n <= polledSmallEntries || (n <= polledFastMaxEntries && now.Sub(d.newest) < polledActiveWindow) {
-		sweep = polledFastSweep
+	interval := polledSlowRelist
+	if n <= polledSmallEntries || (n <= polledFastMaxEntries && active) {
+		interval = polledFastRelist
 	}
-	if d.sweep != 0 && d.sweep != sweep {
-		slog.Info("mem_watcher: in-place edit check interval changed",
-			"path", d.path, "entries", n, "from", d.sweep, "to", sweep)
+	if d.interval != 0 && d.interval != interval {
+		slog.Info("mem_watcher: re-list interval changed",
+			"path", d.path, "entries", n, "from", d.interval, "to", interval)
 	}
-	d.sweep = sweep
+	d.interval = interval
 }

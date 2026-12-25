@@ -217,7 +217,7 @@ func (w *MemWatcher) watchDir(fsw *fsnotify.Watcher, path string) {
 			w.polled[path] = d
 			slog.Warn("mem_watcher: directory too large for fsnotify, polling instead",
 				"path", path, "cap", memWatcherDirEntryCap, "interval", w.pollInterval,
-				"in_place_interval", d.sweep)
+				"relist_interval", d.interval)
 		}
 		return
 	}
@@ -246,7 +246,7 @@ func (w *MemWatcher) demoteOversized(fsw *fsnotify.Watcher) {
 		w.polled[dir] = d
 		slog.Warn("mem_watcher: directory grew past fsnotify cap, polling instead",
 			"path", dir, "cap", memWatcherDirEntryCap, "interval", w.pollInterval,
-			"in_place_interval", d.sweep)
+			"relist_interval", d.interval)
 	}
 }
 

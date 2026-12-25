@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-const testTick = 30 * time.Second
+const (
+	testTick  = 30 * time.Second
+	testMonth = 30 * 24 * time.Hour
+)
 
 // polledFixture is a directory of n idle .cog.md files whose own mtime is idle
 // too, and the polledDir watching it. Time is simulated: each tick advances now.
@@ -86,29 +89,33 @@ func (f *polledFixture) ticksUntil(name string, limit int) int {
 	return 0
 }
 
-// An idle directory costs one stat plus its share of the sweep. The re-list it
-// replaces cost one listing and one lstat per entry, every tick.
+// An idle directory costs one stat per tick, and a full re-list once per
+// interval. Before, every tick was a full re-list.
 func TestPolledDir_IdleCost(t *testing.T) {
-	const month = 30 * 24 * time.Hour
 	for _, tc := range []struct {
-		name       string
-		n          int
-		age        time.Duration
-		wantLstats int
+		name     string
+		n        int
+		age      time.Duration
+		interval time.Duration
 	}{
-		{"small", 400, month, 200},              // half per 30 s tick: 60 s sweep
-		{"large idle", 2000, month, 100},        // a twentieth: 10 min sweep
-		{"large active", 2000, time.Hour, 1000}, // changed this week: 60 s sweep
+		{"small", 400, testMonth, polledFastRelist},
+		{"large idle", 2000, testMonth, polledSlowRelist},
+		{"large active", 2000, time.Hour, polledFastRelist},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPolledFixture(t, tc.n, tc.age)
-			for range 25 {
+			ticks := int(tc.interval / testTick)
+			for i := 1; i <= 3*ticks; i++ {
 				got, cost := f.tick()
 				if len(got) != 0 {
 					t.Fatalf("idle directory reported %v", got)
 				}
-				if want := (polledStats{listings: 0, lstats: tc.wantLstats}); cost != want {
-					t.Fatalf("cost per tick = %+v, want %+v (re-list: 1 listing, %d lstats)", cost, want, tc.n+1)
+				want := polledStats{}
+				if i%ticks == 0 {
+					want = polledStats{listings: 1, lstats: tc.n}
+				}
+				if cost != want {
+					t.Fatalf("tick %d cost %+v, want %+v", i, cost, want)
 				}
 			}
 		})
@@ -116,17 +123,16 @@ func TestPolledDir_IdleCost(t *testing.T) {
 }
 
 func TestPolledDir_EntryChanges(t *testing.T) {
-	const month = 30 * 24 * time.Hour
-	old := time.Now().Add(-month)
+	old := time.Now().Add(-testMonth)
 
 	t.Run("new file", func(t *testing.T) {
-		f := newPolledFixture(t, 2000, month)
+		f := newPolledFixture(t, 2000, testMonth)
 		f.write("new.cog.md", "x", old)
 		f.wantChanged("new.cog.md")
 		f.wantChanged()
 	})
 	t.Run("new subdirectory", func(t *testing.T) {
-		f := newPolledFixture(t, 300, month)
+		f := newPolledFixture(t, 300, testMonth)
 		if err := os.Mkdir(filepath.Join(f.dir, "sub"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -138,12 +144,12 @@ func TestPolledDir_EntryChanges(t *testing.T) {
 		f.wantChanged()
 	})
 	t.Run("irrelevant file", func(t *testing.T) {
-		f := newPolledFixture(t, 300, month)
+		f := newPolledFixture(t, 300, testMonth)
 		f.write("notes.txt", "x", old)
 		f.wantChanged()
 	})
 	t.Run("atomic save over an idle file", func(t *testing.T) {
-		f := newPolledFixture(t, 2000, month)
+		f := newPolledFixture(t, 2000, testMonth)
 		f.write("tmp", "changed", f.now)
 		target := "f001999.cog.md"
 		if err := os.Rename(filepath.Join(f.dir, "tmp"), filepath.Join(f.dir, target)); err != nil {
@@ -152,7 +158,7 @@ func TestPolledDir_EntryChanges(t *testing.T) {
 		f.wantChanged(target)
 	})
 	t.Run("removed file", func(t *testing.T) {
-		f := newPolledFixture(t, 300, month)
+		f := newPolledFixture(t, 300, testMonth)
 		if err := os.Remove(filepath.Join(f.dir, "f000007.cog.md")); err != nil {
 			t.Fatal(err)
 		}
@@ -164,7 +170,7 @@ func TestPolledDir_EntryChanges(t *testing.T) {
 		f.wantChanged("f000007.cog.md")
 	})
 	t.Run("directory removed", func(t *testing.T) {
-		f := newPolledFixture(t, 1, month)
+		f := newPolledFixture(t, 1, testMonth)
 		if err := os.RemoveAll(f.dir); err != nil {
 			t.Fatal(err)
 		}
@@ -174,58 +180,93 @@ func TestPolledDir_EntryChanges(t *testing.T) {
 	})
 }
 
-// In-place writes leave the directory mtime alone, so they depend on the hot
-// set and the sweep.
+// In-place writes leave the directory mtime alone.
 func TestPolledDir_InPlaceWrites(t *testing.T) {
-	const month = 30 * 24 * time.Hour
-
 	t.Run("recently modified file, next tick", func(t *testing.T) {
-		f := newPolledFixture(t, 2000, month)
-		f.write("f001500.cog.md", "a", f.now)
-		f.setDirTime(f.now.Add(-month))
-		f.ticksUntil("f001500.cog.md", 20)
+		f := newPolledFixture(t, 2000, testMonth)
+		f.write("hot.cog.md", "x", f.now)
+		f.setDirTime(f.now.Add(-testMonth / 2))
+		f.wantChanged("hot.cog.md")
+		f.write("hot.cog.md", "edit", f.now)
+		got, cost := f.tick()
+		if want := (polledStats{lstats: 1}); !slices.Equal(got, []string{"hot.cog.md"}) || cost != want {
+			t.Fatalf("changed = %v at cost %+v, want the one hot file at %+v", got, cost, want)
+		}
+		f.wantChanged()
 		for i := range 5 {
-			f.write("f001500.cog.md", fmt.Sprint("edit ", i), f.now)
-			f.wantChanged("f001500.cog.md")
+			f.write("hot.cog.md", fmt.Sprint("edit ", i), f.now)
+			f.wantChanged("hot.cog.md")
 		}
 	})
-	t.Run("idle file, within one sweep", func(t *testing.T) {
-		for _, tc := range []struct{ n, ticks int }{{400, 3}, {2000, 21}} {
-			for _, i := range []int{0, tc.n / 2, tc.n - 1} {
-				f := newPolledFixture(t, tc.n, month)
-				f.tick()
-				name := fmt.Sprintf("f%06d.cog.md", i)
-				f.write(name, "edited", f.now)
-				f.ticksUntil(name, tc.ticks)
-			}
+	t.Run("idle files, within one interval", func(t *testing.T) {
+		f := newPolledFixture(t, 1500, testMonth)
+		f.tick()
+		for i := range 1500 {
+			f.write(fmt.Sprintf("f%06d.cog.md", i), "edited", f.now.Add(-time.Hour))
+		}
+		var got []string
+		for range int(polledSlowRelist / testTick) {
+			names, _ := f.tick()
+			got = append(got, names...)
+		}
+		if len(got) != 1500 || !slices.IsSorted(got) {
+			t.Fatalf("%d of 1500 edited files reported, want each once", len(got))
 		}
 	})
-	t.Run("future mtime is not permanently hot", func(t *testing.T) {
-		f := newPolledFixture(t, 2000, month)
+	t.Run("size alone", func(t *testing.T) {
+		f := newPolledFixture(t, 300, testMonth)
+		f.write("f000001.cog.md", "longer", f.d.entries[1].mtime)
+		if n := f.ticksUntil("f000001.cog.md", 2); n != 2 {
+			t.Fatalf("reported after %d ticks, want 2", n)
+		}
+	})
+	t.Run("future mtime is neither hot nor active", func(t *testing.T) {
+		f := newPolledFixture(t, 2000, testMonth)
 		f.write("f000000.cog.md", "x", f.now.Add(1000*time.Hour))
-		f.setDirTime(f.now.Add(-month))
-		f.ticksUntil("f000000.cog.md", 21)
-		for range 25 {
-			if e := f.d.entries[0]; !e.mtime.After(f.now) {
-				t.Fatalf("fixture mtime %v is not in the future", e.mtime)
-			}
-			sweep := (len(f.d.entries)*int(testTick) + int(f.d.sweep) - 1) / int(f.d.sweep)
-			if _, cost := f.tick(); cost.lstats != sweep {
-				t.Fatalf("lstats = %d, want the sweep alone (%d)", cost.lstats, sweep)
-			}
+		f.setDirTime(f.now.Add(-testMonth / 2))
+		f.wantChanged("f000000.cog.md")
+		if f.d.interval != polledSlowRelist {
+			t.Fatalf("interval = %v, want %v", f.d.interval, polledSlowRelist)
 		}
-	})
-	t.Run("each file checked at most once per tick", func(t *testing.T) {
-		f := newPolledFixture(t, 300, time.Minute) // all hot, all also swept
-		if _, cost := f.tick(); cost.lstats != 300 {
-			t.Fatalf("lstats = %d, want 300", cost.lstats)
+		if _, cost := f.tick(); cost != (polledStats{}) {
+			t.Fatalf("cost = %+v, want none", cost)
 		}
 	})
 }
 
+// Tools that restore times (tar, rsync -t) can add a file and leave the
+// directory mtime where it was.
+func TestPolledDir_NewFileUnderRestoredDirTime(t *testing.T) {
+	f := newPolledFixture(t, 2000, testMonth)
+	f.write("late.cog.md", "x", f.now.Add(-testMonth))
+	f.setDirTime(f.d.mtime)
+	want := int(polledSlowRelist / testTick)
+	if got := f.ticksUntil("late.cog.md", want); got != want {
+		t.Fatalf("reported after %d ticks, want %d", got, want)
+	}
+}
+
+// A failed read keeps the old listing, so recovery does not report every file.
+func TestPolledDir_UnreadableDirectory(t *testing.T) {
+	f := newPolledFixture(t, 300, testMonth)
+	if err := os.Chmod(f.dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(f.dir, 0o755) })
+	if _, err := os.ReadDir(f.dir); err == nil {
+		t.Skip("permissions do not stop this user from reading the directory")
+	}
+	f.write("new.cog.md", "x", f.now)
+	f.wantChanged()
+	if err := os.Chmod(f.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.wantChanged("new.cog.md")
+}
+
 // A replacement that keeps name, size and mtime is only visible by inode.
 func TestPolledDir_SameTimestampReplacement(t *testing.T) {
-	f := newPolledFixture(t, 300, 30*24*time.Hour)
+	f := newPolledFixture(t, 300, testMonth)
 	target := filepath.Join(f.dir, "f000100.cog.md")
 	info, err := os.Stat(target)
 	if err != nil {
@@ -244,7 +285,7 @@ func TestPolledDir_SameTimestampReplacement(t *testing.T) {
 // A change that lands in the same timestamp granule as a listing leaves the
 // directory mtime unmoved, so a listing of a just-modified directory is redone.
 func TestPolledDir_RelistsUntilSettled(t *testing.T) {
-	f := newPolledFixture(t, 300, 30*24*time.Hour)
+	f := newPolledFixture(t, 300, testMonth)
 	granule := f.now.Add(testTick) // the instant of the next scan
 	f.write("first.cog.md", "x", f.now)
 	f.setDirTime(granule)
@@ -261,7 +302,7 @@ func TestPolledDir_RelistsUntilSettled(t *testing.T) {
 // Replacing the whole directory with one that looks the same from outside must
 // not leave the old listing in place.
 func TestPolledDir_RecreatedDirectory(t *testing.T) {
-	f := newPolledFixture(t, 300, 30*24*time.Hour)
+	f := newPolledFixture(t, 300, testMonth)
 	info, err := os.Stat(f.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -283,24 +324,55 @@ func TestPolledDir_RecreatedDirectory(t *testing.T) {
 	}
 }
 
-func TestPolledDir_SweepTiers(t *testing.T) {
-	now := time.Now()
+func TestPolledDir_Intervals(t *testing.T) {
 	for _, tc := range []struct {
-		n    int
-		age  time.Duration
-		want time.Duration
+		n      int
+		active bool
+		want   time.Duration
 	}{
-		{polledSmallEntries, 365 * 24 * time.Hour, polledFastSweep},
-		{polledSmallEntries + 1, 365 * 24 * time.Hour, polledSlowSweep},
-		{polledSmallEntries + 1, time.Hour, polledFastSweep},
-		{polledFastMaxEntries, time.Hour, polledFastSweep},
-		{polledFastMaxEntries + 1, time.Hour, polledSlowSweep},
+		{polledSmallEntries, false, polledFastRelist},
+		{polledSmallEntries + 1, false, polledSlowRelist},
+		{polledSmallEntries + 1, true, polledFastRelist},
+		{polledFastMaxEntries, true, polledFastRelist},
+		{polledFastMaxEntries + 1, true, polledSlowRelist},
 	} {
-		d := &polledDir{entries: make([]polledEntry, tc.n), newest: now.Add(-tc.age)}
-		d.chooseSweep(now)
-		if d.sweep != tc.want {
-			t.Errorf("%d entries, newest %v old: sweep = %v, want %v", tc.n, tc.age, d.sweep, tc.want)
+		d := &polledDir{entries: make([]polledEntry, tc.n)}
+		d.setInterval(tc.active)
+		if d.interval != tc.want {
+			t.Errorf("%d entries, active %v: interval = %v, want %v", tc.n, tc.active, d.interval, tc.want)
 		}
+	}
+}
+
+// Either the directory or a file in it counts as activity.
+func TestPolledDir_ActivitySources(t *testing.T) {
+	f := newPolledFixture(t, 1500, testMonth)
+	f.setDirTime(f.now.Add(-time.Hour))
+	if d := newPolledDir(f.dir, f.now); d.interval != polledFastRelist {
+		t.Errorf("recent directory mtime: interval = %v, want %v", d.interval, polledFastRelist)
+	}
+	f.write("f000000.cog.md", "x", f.now.Add(-time.Hour))
+	f.setDirTime(f.now.Add(-testMonth))
+	if d := newPolledDir(f.dir, f.now); d.interval != polledFastRelist {
+		t.Errorf("recent file mtime: interval = %v, want %v", d.interval, polledFastRelist)
+	}
+}
+
+// The interval follows activity both ways while the directory is polled.
+func TestPolledDir_IntervalFollowsActivity(t *testing.T) {
+	f := newPolledFixture(t, 1500, testMonth)
+	if f.d.interval != polledSlowRelist {
+		t.Fatalf("idle interval = %v, want %v", f.d.interval, polledSlowRelist)
+	}
+	f.write("new.cog.md", "x", f.now)
+	f.wantChanged("new.cog.md")
+	if f.d.interval != polledFastRelist {
+		t.Fatalf("interval after a change = %v, want %v", f.d.interval, polledFastRelist)
+	}
+	f.now = f.now.Add(polledActiveWindow)
+	f.wantChanged()
+	if f.d.interval != polledSlowRelist {
+		t.Fatalf("interval after a quiet week = %v, want %v", f.d.interval, polledSlowRelist)
 	}
 }
 
@@ -308,7 +380,7 @@ func TestPolledDir_SweepTiers(t *testing.T) {
 // full re-list it replaces.
 func BenchmarkPolledDir_IdleTick(b *testing.B) {
 	for _, n := range []int{1000, 10000} {
-		f := newPolledFixture(b, n, 30*24*time.Hour)
+		f := newPolledFixture(b, n, testMonth)
 		b.Run(fmt.Sprintf("relist/%d", n), func(b *testing.B) {
 			for b.Loop() {
 				entries, err := os.ReadDir(f.dir)
