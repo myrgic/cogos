@@ -137,9 +137,11 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 		// An entry of providers.hidden.yaml is listed, labelled hidden, and
 		// never counted as routing health: no result of its probe is WARN or
 		// FAIL.
-		// Its endpoint, and the errors its probe gives (which repeat the URL),
-		// are shown as the server alone (serverOnly), never its user info,
-		// path or query; a providers.yaml entry's lines are unchanged.
+		// Its endpoint, and the URLs in the errors its probe gives, are shown
+		// as the server alone (serverOnly). A kept hidden endpoint has no
+		// user info, query or fragment and no path but /v1 (load drops any
+		// other), so a non-2xx ping, which names the bare path, shows at
+		// most /v1/models. A providers.yaml entry's lines are unchanged.
 		g := outer
 		endpoint := pc.Endpoint
 		errText := func(err error) string { return err.Error() }

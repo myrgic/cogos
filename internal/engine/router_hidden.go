@@ -16,12 +16,12 @@
 //     dropped with an error log telling the operator to move it to
 //     providers.hidden.yaml for any other value.
 //   - Every entry of providers.hidden.yaml must say routable: false and
-//     declare an explicit loopback endpoint with a plainly written port and
-//     no user info, query or fragment. A
-//     hidden entry that general routing could reach (by name, by a routing
-//     reference, or because it may share a server with an address something
-//     else dials) is dropped on its own, with an error log; everything else
-//     loads. A dropped entry changes nothing else: a routing reference to it
+//     declare an explicit loopback endpoint with a plainly written port,
+//     no user info, query or fragment, and no path but /v1. A hidden entry
+//     that general routing could reach (by name, by a routing reference, or
+//     because it may share a server with an address something else dials)
+//     is dropped on its own, with an error log; everything else loads. A
+//     dropped entry changes nothing else: a routing reference to it
 //     (routing.default_local, process_state_routing, ...) is left as it is,
 //     and resolves to nothing, exactly as a reference to an entry in no file.
 //   - A surface mapped to a dropped, unknown, disabled or routable target
@@ -1509,12 +1509,18 @@ func settingEndpoint(raw string) string {
 	return v
 }
 
-// bracketedSettingHost is the IPv6 host of a bare [IPv6]:port value (a
-// path optional), without its brackets, or "" when v is not one: no user
-// info, query or fragment, a port, and an IPv6 address in the brackets.
+// bracketedSettingHost is the IPv6 host of a bare [IPv6]:port value,
+// without its brackets, or "" when v is not one: an IPv6 address in the
+// brackets and a port. Any path, query or fragment after the port is
+// ignored, as the IPv4 form reads only its host and port, so the value is
+// still compared; it is shown as its address alone (bareShown).
 func bracketedSettingHost(v string) string {
-	u, err := url.Parse("http://" + v)
-	if err != nil || strings.Contains(v, "#") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Port() == "" || !strings.HasPrefix(u.Host, "[") {
+	hostPort := v
+	if i := strings.IndexAny(v, "/?#"); i >= 0 {
+		hostPort = v[:i]
+	}
+	u, err := url.Parse("http://" + hostPort)
+	if err != nil || u.Host != hostPort || u.Port() == "" || !strings.HasPrefix(u.Host, "[") {
 		return ""
 	}
 	h := u.Hostname()
@@ -1660,11 +1666,13 @@ func strictLoopback(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// endpointExtraPart names the part of raw past its path that a hidden
-// endpoint may not have, or "": user info, a query or a fragment. A server
+// endpointExtraPart names the part of raw past its server that a hidden
+// endpoint may not have, or "": user info, a query, a fragment, or a path
+// other than none, / or /v1 (one trailing slash allowed: /v1/). A server
 // on this machine needs none of them, and any of them may hold a
 // credential, which a probe error would repeat (net/http masks only a
-// password). The reason names the part, never its value.
+// password, and a non-2xx ping names the bare path). The reason names the
+// part, never its value.
 func endpointExtraPart(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if strings.Contains(raw, "#") {
@@ -1679,9 +1687,14 @@ func endpointExtraPart(raw string) string {
 		return "user info"
 	case u.RawQuery != "" || u.ForceQuery:
 		return "a query"
+	case !hiddenEndpointPaths[u.Path]:
+		return "a path other than /v1"
 	}
 	return ""
 }
+
+// hiddenEndpointPaths are the paths a hidden endpoint may have.
+var hiddenEndpointPaths = map[string]bool{"": true, "/": true, "/v1": true, "/v1/": true}
 
 // ── load-time checks on the hidden entries ──────────────────────────────────
 
@@ -1705,7 +1718,7 @@ func hiddenRefusal(cfg *Config, pcfg ProvidersConfig, name string, probes []prob
 		return "a hidden entry must declare an explicit endpoint"
 	}
 	if part := endpointExtraPart(pc.Endpoint); part != "" {
-		return "the endpoint has " + part + "; a hidden endpoint takes no user info, query or fragment (a server on this machine needs none)"
+		return "the endpoint has " + part + "; a hidden endpoint takes no user info, query or fragment, and no path but /v1 (a server on this machine needs no other)"
 	}
 	if !strictLoopback(pc.Endpoint) {
 		return fmt.Sprintf("endpoint %s is not on localhost or a loopback address", serverOnly(pc.Endpoint))

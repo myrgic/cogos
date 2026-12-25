@@ -39,9 +39,14 @@ import (
 // earlier case is not collected inside it) and the fastest of three is
 // taken, so one slow parse cannot inflate the limit. It is a backstop: the
 // recovery cases also check the work done in steps (yamlMergeBudget.steps),
-// which no machine's speed changes.
+// which no machine's speed changes. A body with a %TAG directive is never
+// parsed here: yaml.v3 expands the prefix while it parses, so timing that
+// parse is the cost the load refuses to pay; such a case takes a fixed limit.
 func linearLimit(t *testing.T, body string) time.Duration {
 	t.Helper()
+	if hiddenTagDirectiveLine([]byte(body)) != 0 {
+		t.Fatalf("linearLimit: the body has a %%TAG directive, which expands in the parse; give the case a fixed limit")
+	}
 	runtime.GC()
 	parse := time.Duration(-1)
 	for i := 0; i < 3; i++ {
@@ -1950,7 +1955,12 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 		{tagCase, tagExpansion, "line 1: a %TAG directive"},
 	} {
 		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", c.body)
-		limit := linearLimit(t, c.body)
+		// The load never parses the %TAG case, so it takes a fixed limit;
+		// linearLimit would parse it (three times) to calibrate one.
+		limit := 250 * time.Millisecond
+		if c.name != tagCase {
+			limit = linearLimit(t, c.body)
+		}
 		logs := captureSlog(t)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
@@ -2055,6 +2065,8 @@ func TestHiddenProvider_TagDirectiveFromRawBytes(t *testing.T) {
 	const dir = "%TAG !e! tag:example.invalid,2026:"
 	for in, want := range map[string]int{
 		dir + "\n---\na: 1\n": 1,
+		// Another directive after %TAG does not end the directives.
+		dir + "\n%YAML 1.1\n---\na: 1\n":                           1,
 		"# note\n%YAML 1.1\n" + dir + "\n\n  # note\n--- \na: 1\n": 3,
 		"\ufeff" + dir + "\n---\na: 1\n":                           1,
 		"a: 1\n...\n" + dir + "\n---\nb: 2\n":                      3,
@@ -2172,8 +2184,8 @@ func TestHiddenProvider_CodexTextAddressesShowNoSecrets(t *testing.T) {
 // never reach the drop reason, the error log, the surface map's 503 warning
 // or doctor. Each case puts fake credentials (user info and a token in the
 // query) on the hidden entry's port; the comparison still drops the entry.
-// The hidden entry's own endpoint with them is dropped for its user info
-// before any comparison.
+// The hidden entry's own endpoint with them is dropped for its user info,
+// and with a fake value in its path for the path, before any comparison.
 func TestHiddenProvider_AgentConfigURLsShowOnlyTheServer(t *testing.T) {
 	home := isolateAgentConfig(t)
 	const port = "18081"
@@ -2244,6 +2256,10 @@ func TestHiddenProvider_AgentConfigURLsShowOnlyTheServer(t *testing.T) {
 			// reason names the part, never its value.
 			if !strings.Contains(why, "the endpoint has user info") {
 				t.Errorf("%s: drop reason %q; want the entry dropped for its user info", c.name, why)
+			}
+		case c.name == "hidden endpoint path":
+			if !strings.Contains(why, "the endpoint has a path other than /v1") {
+				t.Errorf("%s: drop reason %q; want the entry dropped for its path", c.name, why)
 			}
 		case !strings.Contains(why, c.shown) || !strings.Contains(why, "own port"):
 			t.Errorf("%s: drop reason %q; want the entry dropped, showing %q", c.name, why, c.shown)
@@ -2346,6 +2362,10 @@ func TestHiddenProvider_StageEnvBareValues(t *testing.T) {
 		{"bracketed IPv6", "[::1]:" + port, "the bare address [::1]:" + port, ""},
 		{"bracketed IPv6, another port", "[::1]:18082", "", ""},
 		{"bracketed IPv6 with no port", "[::1]", "", ""},
+		// A path, query or fragment after the port is ignored, as for the
+		// IPv4 form: the value is compared, and shown as the address alone.
+		{"bracketed IPv6 with a path and a query", "[::1]:" + port + "/v1?k=fakeval", "the bare address [::1]:" + port, "fakeval"},
+		{"bracketed IPv6 with a fragment", "[::1]:" + port + "#fakefrag", "the bare address [::1]:" + port, "fakefrag"},
 	} {
 		if err := os.RemoveAll(filepath.Join(home, "stage-state")); err != nil {
 			t.Fatal(err)
@@ -2387,8 +2407,10 @@ func TestHiddenProvider_StageEnvBareValues(t *testing.T) {
 		"[nothex]:18081":           "",
 		"[::1]:port":               "",
 		"[::1] :18081":             "",
-		"[::1]:18081?k=v":          "",
-		"[::1]:18081#f":            "",
+		"[::1]:18081?k=v":          "::1",
+		"[::1]:18081#f":            "::1",
+		"[::1]:18081/v1?k=v":       "::1",
+		"[::1]?k=v":                "",
 		"u@[::1]:18081":            "",
 		"::1":                      "",
 	} {
@@ -2409,13 +2431,14 @@ func TestHiddenProvider_StageEnvBareValues(t *testing.T) {
 }
 
 // doctor's network probe of a hidden entry shows its endpoint as the server
-// alone, and so the errors the probe gives, which repeat the URL it dialed:
-// a kept hidden entry's path never reaches doctor's probe lines. A hidden
-// endpoint with user info, a query or a fragment (fake credentials here,
-// one after a quote, a space or a backtick, which net/http leaves raw in a
-// probe error) is dropped at load and never probed, and its reason names
-// only the part, so none of its values is on any doctor line. A
-// providers.yaml entry's line is as on main: its endpoint as written.
+// alone, and so the URLs in the errors the probe gives, which repeat the URL
+// it dialed. A hidden endpoint with user info, a query, a fragment or a
+// path other than /v1 (fake credentials here, one after a quote, a space or
+// a backtick, which net/http leaves raw in a probe error, and one in the
+// path of a server that answers 404, which the ping error names bare) is
+// dropped at load and never probed, and its reason names only the part, so
+// none of its values is on any doctor line; a kept entry's path is at most
+// /v1. A providers.yaml entry's line is as on main: its endpoint as written.
 func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 	isolateAgentConfig(t)
 	ok, _ := countingServer(t)
@@ -2429,6 +2452,8 @@ func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"example-model"}]}`))
 	}))
 	t.Cleanup(flaky.Close)
+	notFound := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(notFound.Close)
 	withCreds := func(base, user string) string {
 		return strings.Replace(base, "http://", "http://"+user+":"+user+"pass@", 1) + "/v1?token=" + user + "tok"
 	}
@@ -2438,15 +2463,17 @@ func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 	closed := closedLoopbackURL(t)
 	mainEP := withCreds(closedLoopbackURL(t), "mainuser")
 	dropped := map[string]struct{ endpoint, part string }{
-		"shadow-userinfo": {strings.Replace(closed, "http://", "http://fakeuser:fakepass@", 1) + "/v1", "user info"},
-		"shadow-username": {strings.Replace(closed, "http://", "http://fakeuser@", 1) + "/v1", "user info"},
-		"shadow-token":    {closed + "/v1?token=faketok1", "a query"},
-		"shadow-quote":    {closed + "/v1?x='&token=faketok2", "a query"},
-		"shadow-dquote":   {closed + `/v1?x="&token=faketok3`, "a query"},
-		"shadow-space":    {closed + "/v1?x= &token=faketok4", "a query"},
-		"shadow-backtick": {closed + "/v1?x=`&token=faketok5", "a query"},
-		"shadow-empty-q":  {closed + "/v1?", "a query"},
-		"shadow-fragment": {closed + "/v1#faketok6", "a fragment"},
+		"shadow-userinfo":   {strings.Replace(closed, "http://", "http://fakeuser:fakepass@", 1) + "/v1", "user info"},
+		"shadow-username":   {strings.Replace(closed, "http://", "http://fakeuser@", 1) + "/v1", "user info"},
+		"shadow-token":      {closed + "/v1?token=faketok1", "a query"},
+		"shadow-quote":      {closed + "/v1?x='&token=faketok2", "a query"},
+		"shadow-dquote":     {closed + `/v1?x="&token=faketok3`, "a query"},
+		"shadow-space":      {closed + "/v1?x= &token=faketok4", "a query"},
+		"shadow-backtick":   {closed + "/v1?x=`&token=faketok5", "a query"},
+		"shadow-empty-q":    {closed + "/v1?", "a query"},
+		"shadow-fragment":   {closed + "/v1#faketok6", "a fragment"},
+		"shadow-404-path":   {notFound.URL + "/faketok7/v1", "a path other than /v1"},
+		"shadow-path-quote": {closed + "/v1'faketok8", "a path other than /v1"},
 	}
 	hidden := "providers:\n" +
 		entry("shadow-local", ok.URL+"/v1", "example-model") +
@@ -2464,7 +2491,7 @@ func TestHiddenProvider_DoctorNetworkProbeShowsOnlyTheServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	if pcfg.hiddenBroken != "" || len(pcfg.dropped) != len(dropped) {
-		t.Fatalf("dropped %v, broken %q; want exactly the %d entries with user info, a query or a fragment dropped", pcfg.dropped, pcfg.hiddenBroken, len(dropped))
+		t.Fatalf("dropped %v, broken %q; want exactly the %d entries with user info, a query, a fragment or another path dropped", pcfg.dropped, pcfg.hiddenBroken, len(dropped))
 	}
 	for name, d := range dropped {
 		why := pcfg.droppedReason(providersHiddenFileName, name)
