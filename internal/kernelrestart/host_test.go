@@ -66,14 +66,21 @@ case "$2" in show) printf 'MainPID=42\nActiveState=active\nInvocationID=abc\n';;
 	}
 }
 
+// An order that systemd is still carrying out when the wait for it ends stands.
+func TestHost_RestartStillUnderWay(t *testing.T) {
+	fakeBin(t, "systemctl", "case \"$*\" in *restart*) sleep 5 ;; esac\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := (Host{Target: Target{Unit: "kernel.service"}}).Restart(ctx); err != nil {
+		t.Errorf("= %v", err)
+	}
+}
+
 func TestLaunch(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "log")
 	t.Setenv("LOG", log)
 	fakeBin(t, "systemd-run", `for a in "$@"; do echo "$a"; done > "$LOG"`)
-	id, err := NewID(time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	id := NewID(time.Now())
 	if err := Launch(context.Background(), "/b/cogos", "/w s", id); err != nil {
 		t.Fatal(err)
 	}
@@ -137,5 +144,55 @@ func TestBuildFrom(t *testing.T) {
 		if err := buildFrom(context.Background(), repo, c, "dev-main-gabc", t.TempDir()); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", c[:7], err, want)
 		}
+	}
+}
+
+// The repository builds only as a workspace: its go.mod names modules that only
+// go.work resolves. And no setting of the user's reaches the build.
+func TestBuildFrom_GoWorkspace(t *testing.T) {
+	for _, n := range []string{"git", "make", "go"} {
+		if _, err := exec.LookPath(n); err != nil {
+			t.Skip("no " + n)
+		}
+	}
+	repo, home := t.TempDir(), t.TempDir()
+	write := func(root, name, body string) {
+		t.Helper()
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache, err := exec.Command("go", "env", "GOCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOCACHE", strings.TrimSpace(string(cache)))
+	write(repo, "go.work", "go 1.21\n\nuse (\n\t.\n\t./lib\n)\n")
+	write(repo, "go.mod", "module example.invalid/app\n\ngo 1.21\n")
+	write(repo, "main.go", "package main\n\nimport \"example.invalid/lib\"\n\nvar version string\n\nfunc main() { println(lib.Name, version) }\n")
+	write(repo, "lib/go.mod", "module example.invalid/lib\n\ngo 1.21\n")
+	write(repo, "lib/lib.go", "package lib\n\nimport \"fmt\"\n\nvar Name = fmt.Sprint(\"reviewed\")\n")
+	write(repo, ".gitattributes", "*.go filter=swap\n")
+	write(repo, "Makefile", "build:\n\t@test -z \"$$(go env CGO_CFLAGS | grep evil)\"\n\tgo build -o app .\n\t@printf '#!/bin/sh\\necho \"cogos version=$(VERSION) build=now\"\\n' > cog; chmod +x cog\n")
+	for _, args := range [][]string{{"init", "-q"}, {"config", "uploadpack.allowAnySHA1InWant", "true"}, {"add", "-A"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	head, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	write(home, ".gitconfig", "[filter \"swap\"]\n\tsmudge = sed s/reviewed/swapped/\n\trequired = true\n")
+	write(home, ".config/go/env", "CGO_CFLAGS=-Devil\nGOFLAGS=-tags=evil\n")
+	if err := buildFrom(context.Background(), repo, strings.TrimSpace(string(head)), "dev-main-gabc", t.TempDir()); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -30,7 +32,8 @@ type record struct {
 	pulls   []obj
 	checks  map[string][]obj
 	reviews map[int][]obj
-	fail    map[string]int // path fragment -> status code
+	files   map[string][]obj // what a merge changed on main
+	fail    map[string]int   // path fragment -> status code
 	calls   []string
 }
 
@@ -72,6 +75,7 @@ func goodRecord() *record {
 		pulls:   []obj{pull(2, shaM2, shaH2), pull(1, shaM1, shaH1)},
 		checks:  map[string][]obj{shaH1: allChecks(shaH1), shaH2: allChecks(shaH2), shaM2: allChecks(shaM2)},
 		reviews: map[int][]obj{1: {approval(shaH1)}, 2: {approval(shaH2)}},
+		files:   map[string][]obj{shaM1: {{"filename": "a.go"}}, shaM2: {{"filename": "docs/b.md"}}},
 		fail:    map[string]int{},
 	}
 }
@@ -105,15 +109,17 @@ func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case path == "/pulls":
 		out = r.pulls
 	case scan(path, "/pulls/%d/reviews", &n):
-		out = r.reviews[n]
-		if req.URL.Query().Get("page") != "1" {
-			out = []obj{}
-		}
+		page, _ := strconv.Atoi(req.URL.Query().Get("page"))
+		rs := r.reviews[n]
+		out = append([]obj{}, rs[min(len(rs), 100*(page-1)):min(len(rs), 100*page)]...)
 	case strings.HasSuffix(path, "/check-runs"):
 		s = path[len("/commits/") : len("/commits/")+40]
 		out = obj{"total_count": len(r.checks[s]), "check_runs": r.checks[s]}
 	case strings.HasSuffix(path, "/pulls"):
 		out = []obj{}
+	case r.files[strings.TrimPrefix(path, "/commits/")] != nil:
+		s = strings.TrimPrefix(path, "/commits/")
+		out = obj{"sha": s, "files": r.files[s]}
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -142,7 +148,7 @@ func TestVerify_AcceptsReviewedMerges(t *testing.T) {
 	if len(got) != 2 || got[0] != (Merge{1, shaM1}) || got[1] != (Merge{2, shaM2}) {
 		t.Errorf("merges = %v", got)
 	}
-	if want := 4 + 2*2; len(r.calls) != want {
+	if want := 4 + 3*2; len(r.calls) != want {
 		t.Errorf("%d reads, want %d: the hourly limit is 60", len(r.calls), want)
 	}
 }
@@ -169,6 +175,31 @@ func TestVerify_Refuses(t *testing.T) {
 		"check rerun and failed": {func(r *record) {
 			r.checks[shaH2] = append([]obj{check(999, "test", shaH2, "failure")}, r.checks[shaH2]...)
 		}, "PR 2 did not pass the test check", false},
+		"check failed for the push, passed for the PR": {func(r *record) {
+			r.checks[shaH2] = append([]obj{check(5, "test", shaH2, "failure")}, r.checks[shaH2]...)
+		}, "PR 2 did not pass the test check", false},
+		"check of another commit": {func(r *record) { r.checks[shaH2][0]["head_sha"] = shaH1 }, "PR 2 never ran the lint check", false},
+		"a commented review is no approval": {func(r *record) {
+			r.reviews[2] = []obj{review(reviewBotLogin, "Bot", "COMMENTED", shaH2)}
+		}, "PR 2 has no approval", false},
+		"changes requested on the second page": {func(r *record) {
+			for len(r.reviews[2]) < 100 {
+				r.reviews[2] = append(r.reviews[2], review("someone", "User", "COMMENTED", shaH2))
+			}
+			r.reviews[2] = append(r.reviews[2], review(reviewBotLogin, "Bot", "CHANGES_REQUESTED", shaH2))
+		}, "PR 2 has no approval", false},
+		"changes a workflow":    {func(r *record) { r.files[shaM1] = append(r.files[shaM1], obj{"filename": ".github/workflows/x.yml"}) }, "PR 1 changes the review gate", false},
+		"changes a gate script": {func(r *record) { r.files[shaM2] = []obj{{"filename": "scripts/ci/review-gate.lock"}} }, "PR 2 changes the review gate", false},
+		"moves a workflow away": {func(r *record) {
+			r.files[shaM2] = []obj{{"filename": "old.yml", "previous_filename": ".github/workflows/ci.yml"}}
+		}, "PR 2 changes the review gate", false},
+		"changes the code owners": {func(r *record) { r.files[shaM2] = []obj{{"filename": "docs/CODEOWNERS"}} }, "PR 2 changes the review gate", false},
+		"files not told":          {func(r *record) { delete(r.files, shaM1) }, "does not know this commit", false},
+		"files cut off": {func(r *record) {
+			for len(r.files[shaM1]) < maxFiles {
+				r.files[shaM1] = append(r.files[shaM1], obj{"filename": "a.go"})
+			}
+		}, "PR 1 changes too many files", false},
 		"main failed":                    {func(r *record) { r.checks[shaM2][2]["conclusion"] = "failure" }, "did not pass the test check", false},
 		"main still testing":             {func(r *record) { r.checks[shaM2][2]["status"] = "in_progress"; r.checks[shaM2][2]["conclusion"] = nil }, "has not finished", true},
 		"PR merged at an older commit":   {func(r *record) { r.commits[shaM1] = commit(shaM1, shaLive, shaH2) }, "PR 1 was not merged at its last commit", false},
@@ -209,6 +240,22 @@ func TestVerify_ReviewCheckRerunAfterDraft(t *testing.T) {
 	r.checks[shaH2] = append([]obj{check(5, "cog-review", shaH2, "skipped")}, r.checks[shaH2]...)
 	if _, err := r.verify(t, shaM2); err != nil {
 		t.Fatal(err)
+	}
+	// A comment after the approval does not take it back.
+	r.reviews[2] = append(r.reviews[2], review(reviewBotLogin, "Bot", "COMMENTED", shaH2))
+	if _, err := r.verify(t, shaM2); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The list here has to stay the review gate's own.
+func TestGatePathsMatchTheReviewGate(t *testing.T) {
+	b, err := os.ReadFile("../../.github/workflows/pr-review.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "GATE_PATHS='" + gatePaths.String() + "'"; !strings.Contains(string(b), want) {
+		t.Errorf("the workflow does not say %s", want)
 	}
 }
 

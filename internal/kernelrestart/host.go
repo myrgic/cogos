@@ -117,7 +117,8 @@ func userCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 
 // Build fetches exactly commit into a new directory and builds it there. It
 // downloads no Go module: one that is not on the machine yet fails the build,
-// because installing it is not a restart's to decide.
+// because installing it is not a restart's to decide. The modules that are
+// there are taken as they are.
 func (h Host) Build(ctx context.Context, commit, version, dir string) error {
 	return buildFrom(ctx, RepoURL, commit, version, dir)
 }
@@ -155,6 +156,9 @@ func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
 	if head, err := git("rev-parse", "HEAD"); err != nil || strings.TrimSpace(head) != commit {
 		return errors.New("the checkout is not the commit that was reviewed")
 	}
+	if left, err := git("status", "--porcelain"); err != nil || strings.TrimSpace(left) != "" {
+		return errors.New("the checkout differs from the commit that was reviewed")
+	}
 	if out, err := run("make", "build", "VERSION="+version); err != nil {
 		if strings.Contains(out, "GOPROXY=off") {
 			return errors.New("it needs a Go module that is not on this machine yet, and installing one is not done from here")
@@ -173,7 +177,8 @@ func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
 }
 
 // buildEnv is all a build may see of the environment: no key or token of the
-// kernel's gets into it.
+// kernel's gets into it, and no setting of the user's for git or Go. The
+// repository's own go.work applies, as it does in CI: the build needs it.
 func buildEnv() ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -193,8 +198,8 @@ func buildEnv() ([]string, error) {
 		}
 	}
 	env := []string{"HOME=" + home, "PATH=" + path, "LANG=C.UTF-8",
-		"GOPROXY=off", "GOFLAGS=-mod=readonly", "GOTOOLCHAIN=local", "GOWORK=off",
-		"GIT_TERMINAL_PROMPT=0"}
+		"GOPROXY=off", "GOFLAGS=-mod=readonly", "GOTOOLCHAIN=local", "GOENV=off",
+		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
 	for _, k := range []string{"GOMODCACHE", "GOCACHE", "GOPATH", "TMPDIR",
 		"HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"} {
 		if v := os.Getenv(k); v != "" {

@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -144,6 +145,7 @@ const stageRestartKernelDescription = "Put a reviewed build of this kernel live 
 	"    A commit is refused unless every merge from the running build up to it came from a pull request that passed\n" +
 	"    all checks and the review gate. The build is made beside the running one, then the kernel waits up to 15\n" +
 	"    minutes for running turns to end, restarts once, and goes back to the old build if the new one is not healthy.\n" +
+	"    Restarts are at least 10 minutes apart, and a commit that was rolled back is not taken again.\n" +
 	"    A real call answers at once with {restart_id, state}. The restart cuts this connection for a few minutes:\n" +
 	"    reconnect, then read the result with kernel_restart_status. Do not call again to retry before you read it.\n" +
 	"    Output JSON: {dry_run, live_version, version, commit, merges: [{pr, commit}]} or {restart_id, state,\n" +
@@ -265,12 +267,10 @@ func (m *MCPServer) stageRestartKernelText(ctx context.Context, in stageRestartK
 		return stageErr(err.Error()+"; nothing was changed", false)
 	}
 	store := kernelrestart.NewStore(m.cfg.WorkspaceRoot)
-	if active, err := store.Active(host.now()); err != nil {
-		return stageErr("the record of the last restart cannot be read; nothing was changed", true)
-	} else if active != nil {
-		return stageErr(stageRestartRunning, true)
+	if err := store.MayStart(in.Commit, host.now()); err != nil {
+		return kernelRestartNotQueued(err)
 	}
-	version := Version
+	version := host.version
 	if in.Commit != "" {
 		if version = kernelrestart.VersionFor(in.Commit); version == host.version {
 			return stageErr("this commit is the build that runs; leave commit empty to restart it; nothing was changed", false)
@@ -280,32 +280,70 @@ func (m *MCPServer) stageRestartKernelText(ctx context.Context, in stageRestartK
 		return m.stageRestartDryRun(ctx, host, in.Commit, version)
 	}
 
-	id, err := kernelrestart.NewID(host.now())
-	if err != nil {
-		return stageErr("no restart id could be made; nothing was changed", true)
-	}
+	id := kernelrestart.NewID(host.now())
 	rec, err := store.Queue(kernelrestart.Record{ID: id, Commit: in.Commit, Version: version, PreviousVersion: host.version,
 		RequestedBy: client, Target: target}, host.now(), func() error {
 		return appendKernelRestartEvent(m.cfg.WorkspaceRoot, "kernel.restart.requested", kernelrestart.Record{
 			ID: id, State: kernelrestart.StateQueued, Commit: in.Commit, Version: version, PreviousVersion: host.version, RequestedBy: client})
 	})
-	if errors.Is(err, kernelrestart.ErrRunning) {
-		return stageErr(stageRestartRunning, true)
-	}
 	if err != nil {
-		slog.Error("restart_kernel: not queued", "err", err)
-		return stageErr("the request could not be recorded; nothing was changed", true)
+		return kernelRestartNotQueued(err)
 	}
 	// The caller hanging up must not stop the updater halfway into its start.
 	if err := host.launch(context.WithoutCancel(ctx), exe, m.cfg.WorkspaceRoot, id); err != nil {
 		slog.Error("restart_kernel: the updater did not start", "id", id, "err", err)
-		_ = store.Drop(id, host.now(), "The updater could not be started, so nothing was changed.")
-		return stageErr("the updater could not be started; nothing was changed", true)
+		if store.Drop(id, host.now(), "The updater could not be started, so nothing was changed.") {
+			return stageErr("the updater could not be started; nothing was changed", true)
+		}
+		// systemd reported an error, but the updater has the run.
 	}
 	slog.Info("restart_kernel: queued", "id", id, "version", version, "client_id", client)
 	return pyJSON(pyObj{{"restart_id", rec.ID}, {"state", string(rec.State)}, {"live_version", host.version},
 		{"version", version}, {"commit", in.Commit},
 		{"note", "this connection will drop when the kernel restarts; reconnect and call kernel_restart_status"}})
+}
+
+// kernelRestartNotQueued answers a call that Store.MayStart or Store.Queue
+// turned away.
+func kernelRestartNotQueued(err error) string {
+	var r *kernelrestart.Refusal
+	switch {
+	case errors.Is(err, kernelrestart.ErrRunning):
+		return stageErr(stageRestartRunning, true)
+	case errors.As(err, &r):
+		return stageErr("refused: "+r.Msg+"; nothing was changed", r.Later)
+	}
+	slog.Error("restart_kernel: not queued", "err", err)
+	return stageErr("the record of restarts could not be read or written; nothing was changed", true)
+}
+
+// kernelRestartDryRuns keeps dry runs from using up the hourly GitHub reads
+// that a real run needs: one at a time, and what passed is kept for a while. A
+// real run never uses what is kept.
+type kernelRestartDryRuns struct {
+	mu     sync.Mutex
+	of     string // running build and commit
+	at     time.Time
+	merges []kernelrestart.Merge
+}
+
+const kernelRestartDryRunKept = 5 * time.Minute
+
+func (d *kernelRestartDryRuns) verify(ctx context.Context, host kernelRestartHost, live, commit string) ([]kernelrestart.Merge, error) {
+	if !d.mu.TryLock() {
+		return nil, &kernelrestart.Refusal{Msg: "another check is running", Later: true}
+	}
+	defer d.mu.Unlock()
+	of := live + " " + commit
+	if since := host.now().Sub(d.at); d.of == of && since >= 0 && since < kernelRestartDryRunKept {
+		return d.merges, nil
+	}
+	ms, err := host.review.Verify(ctx, live, commit)
+	if err != nil {
+		return nil, err
+	}
+	d.of, d.at, d.merges = of, host.now(), ms
+	return ms, nil
 }
 
 func (m *MCPServer) stageRestartDryRun(ctx context.Context, host kernelRestartHost, commit, version string) string {
@@ -317,7 +355,7 @@ func (m *MCPServer) stageRestartDryRun(ctx context.Context, host kernelRestartHo
 		}
 		vctx, cancel := context.WithTimeout(ctx, 50*time.Second)
 		defer cancel()
-		ms, err := host.review.Verify(vctx, live, commit)
+		ms, err := m.kernelRestartDryRuns.verify(vctx, host, live, commit)
 		if err != nil {
 			var r *kernelrestart.Refusal
 			return stageErr("refused: "+err.Error(), errors.As(err, &r) && r.Later)
@@ -406,6 +444,14 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		Event: func(r kernelrestart.Record) error {
 			return appendKernelRestartEvent(workspace, "kernel.restart."+string(r.State), r)
 		},
+	}
+	// What the request says about the installation has to be this program's own.
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			if root, ok := kernelInstallRoot(exe, Version); ok {
+				up.Root = root
+			}
+		}
 	}
 	rec, err = up.Run(context.Background(), args[2])
 	if err != nil {

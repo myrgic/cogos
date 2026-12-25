@@ -66,6 +66,7 @@ var DefaultTiming = Timing{
 
 // Updater carries out one queued run.
 type Updater struct {
+	Root   string // the installation that this updater's own program is in
 	Store  *Store
 	Review Reviewer
 	System System
@@ -103,6 +104,15 @@ func (u *Updater) Run(ctx context.Context, id string) (*Record, error) {
 	r := &run{Updater: u, rec: rec}
 	if u.Now().Sub(rec.RequestedAt) > queuedGrace {
 		return r.finish(StateFailed, "The restart started too late after it was asked for, so nothing was changed.")
+	}
+	// The record is a file. What it says beside the commit has to follow from
+	// the commit and from where this program runs.
+	want := rec.PreviousVersion
+	if rec.Commit != "" {
+		want = VersionFor(rec.Commit)
+	}
+	if (rec.Commit != "" && !ValidCommit(rec.Commit)) || rec.Version != want || rec.Target.Root != u.Root {
+		return r.finish(StateFailed, "The request on record does not add up, so nothing was changed.")
 	}
 	return r.do(ctx)
 }
@@ -228,11 +238,23 @@ func (r *run) build(ctx context.Context) error {
 		return errors.New("the build left no kernel")
 	}
 	if _, err := os.Lstat(dest); err == nil {
+		r.dropReplaced(dest)
 		if err := os.Rename(dest, dest+".replaced-"+r.rec.ID); err != nil {
 			return errors.New("an earlier copy of this build could not be moved aside")
 		}
 	}
 	return os.Rename(staging, dest)
+}
+
+// dropReplaced removes the copies of this build that earlier runs moved aside,
+// so that they do not pile up. The names are this package's own.
+func (r *run) dropReplaced(dest string) {
+	old, _ := filepath.Glob(dest + ".replaced-*")
+	for _, p := range old {
+		if ValidID(strings.TrimPrefix(p, dest+".replaced-")) {
+			_ = os.RemoveAll(p)
+		}
+	}
 }
 
 func (r *run) waitIdle(ctx context.Context) bool {
@@ -267,7 +289,9 @@ func (r *run) restart(ctx context.Context) (*Record, error) {
 		}
 	}
 	down := r.Now()
+	r.rec.Restarted = true
 	if err := r.System.Restart(ctx); err != nil && r.untouched(ctx, was) {
+		r.rec.Restarted = false
 		if !same {
 			if err := r.point(r.rec.PreviousVersion); err != nil {
 				return r.finish(StateFailed, "The kernel was not restarted, but the link to the live build could not be moved back: the next start would run "+r.rec.Version+".")
@@ -348,7 +372,7 @@ func (r *run) awaitHealthy(ctx context.Context, version, old string) string {
 			why = "its health is " + clip(h.Status, 40)
 		case h.Workspace != r.before.Workspace:
 			why = "it opened another workspace"
-		case h.IndexBroken:
+		case h.IndexBroken && !r.before.IndexBroken:
 			why = "it was built without its search index"
 		case unit.InvocationID != start:
 			why, start, streak = "it keeps restarting", unit.InvocationID, 1

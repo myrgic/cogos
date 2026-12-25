@@ -7,11 +7,13 @@
 //
 // The kernel only writes the run record and starts the updater as its own
 // systemd user unit, because everything in the kernel's own unit stops with it.
-// The updater then does the work, trusting nothing in the request but the
-// commit id:
+// The updater then does the work. It takes the commit id from the request,
+// checks everything about it again, and refuses a request whose other fields do
+// not follow from it:
 //
 //	verifying   the commit is on main, ahead of the live build, and every merge
-//	            between them was reviewed and tested (see GitHub.Verify)
+//	            between them was reviewed and tested (see GitHub.Verify, also
+//	            for how far that record can be trusted)
 //	building    a fresh checkout of exactly that commit, with no downloads of
 //	            Go modules, beside the live build
 //	waiting     until no agent turn runs, for a bounded time
@@ -22,9 +24,10 @@
 // refused, build_failed and busy. An unhealthy build ends in rolled_back: the
 // link goes back and the old build is restarted and checked the same way.
 //
-// One run at a time: the updater holds a file lock for its whole life. The
-// record is a file under the workspace, so its result can be read after the
-// restart has cut every connection.
+// One run at a time: the updater holds a file lock for its whole life. Two
+// restarts are at least ten minutes apart, and a commit that was rolled back is
+// not taken again. The record is a file under the workspace, so its result can
+// be read after the restart has cut every connection.
 //
 // What this does not do: it does not survive the machine going down between the
 // swap and the check, and it is no boundary against someone who already has a

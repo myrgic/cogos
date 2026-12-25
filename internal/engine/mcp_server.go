@@ -77,7 +77,8 @@ type MCPServer struct {
 
 	// kernelRestart is what restart_kernel works with; nil is the machine
 	// itself (mcp_stage_restart.go). Tests set it.
-	kernelRestart *kernelRestartHost
+	kernelRestart        *kernelRestartHost
+	kernelRestartDryRuns kernelRestartDryRuns
 
 	// ledgerStreams is the Server's store, shared so the HTTP routes and the
 	// connector tools append under one lock (serve_mcp.go).

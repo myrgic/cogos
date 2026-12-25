@@ -1,8 +1,6 @@
 package kernelrestart
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,7 +69,8 @@ type Record struct {
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	Merges          []Merge    `json:"merges,omitempty"`
 	Steps           []Step     `json:"steps,omitempty"`
-	ForDuet         string     `json:"for_duet,omitempty"` // the result in one sentence, once it is over
+	ForDuet         string     `json:"for_duet,omitempty"`  // the result in one sentence, once it is over
+	Restarted       bool       `json:"restarted,omitempty"` // the kernel went down for this run
 
 	Target Target `json:"target"`
 }
@@ -108,13 +107,10 @@ func CommitOfVersion(version string) (string, bool) {
 	return m[1], true
 }
 
-// NewID names a run by its time, so that ids sort in order.
-func NewID(now time.Time) (string, error) {
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return now.UTC().Format("20060102t150405") + "-" + hex.EncodeToString(b[:]), nil
+// NewID names a run by its time, to the nanosecond, so that ids sort in order.
+func NewID(now time.Time) string {
+	now = now.UTC()
+	return now.Format("20060102t150405") + fmt.Sprintf("-%08x", now.Nanosecond())
 }
 
 const (
@@ -126,6 +122,9 @@ const (
 	// startWait is the updater's: a status call holds the lock for a moment.
 	startWait = 2 * time.Second
 	maxSteps  = 200
+	// restartGap is the least time between two restarts, so that no caller can
+	// keep the kernel down: it needs a minute or two to come up.
+	restartGap = 10 * time.Minute
 )
 
 // ErrRunning is returned by Queue while another run is active.
@@ -153,7 +152,7 @@ func (s *Store) lock(wait time.Duration) (*filelock.FileLock, error) {
 
 // Queue writes a new queued record, or returns ErrRunning and the active run.
 // before runs under the lock, ahead of the write: an error from it queues
-// nothing.
+// nothing. A *Refusal says why this run may not follow the ones before it.
 func (s *Store) Queue(r Record, now time.Time, before func() error) (*Record, error) {
 	l, err := s.lock(lockWait)
 	if errors.Is(err, filelock.ErrLockTimeout) {
@@ -170,8 +169,14 @@ func (s *Store) Queue(r Record, now time.Time, before func() error) (*Record, er
 	}
 	// The lock is free, so the last run is over, or its updater died, or its
 	// updater has not started yet. Only the last of these blocks.
-	if last != nil && last.State == StateQueued && now.Sub(last.RequestedAt) < queuedGrace {
+	if last != nil && last.starting(now) {
 		return last, ErrRunning
+	}
+	if last != nil && r.ID <= last.ID {
+		return nil, refuse("the last restart's record is from a later time than this machine's clock shows")
+	}
+	if err := s.allowed(r.Commit, now); err != nil {
+		return nil, err
 	}
 	if before != nil {
 		if err := before(); err != nil {
@@ -184,6 +189,57 @@ func (s *Store) Queue(r Record, now time.Time, before func() error) (*Record, er
 		return nil, err
 	}
 	return &r, nil
+}
+
+// starting reports whether r still waits for its updater to come up.
+func (r *Record) starting(now time.Time) bool {
+	waited := now.Sub(r.RequestedAt)
+	return r.State == StateQueued && waited < queuedGrace && waited > -queuedGrace
+}
+
+// allowed holds a restart against the runs before it: not right after another
+// one, and no commit that had to be rolled back. Such a commit stays refused
+// for good, since main moves on; removing its record by hand lifts that.
+func (s *Store) allowed(commit string, now time.Time) error {
+	ids, err := s.ids()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		r, err := s.load(id)
+		if err != nil {
+			return err
+		}
+		// A run that has no result died; at these states the kernel may be down.
+		died := r.State == StateRestarting || r.State == StateChecking
+		if !r.Restarted && !died {
+			continue
+		}
+		if commit != "" && r.Commit == commit && r.State != StateLive {
+			return refuse("this commit was put live before and did not come up healthy (restart %s); fix it on main and use a later commit", id)
+		}
+		end := r.RequestedAt
+		if r.FinishedAt != nil {
+			end = *r.FinishedAt
+		} else if n := len(r.Steps); n > 0 {
+			end = r.Steps[n-1].At
+		}
+		if since := now.Sub(end); since < restartGap && since > -restartGap {
+			return &Refusal{Msg: fmt.Sprintf("the kernel was restarted less than %d minutes ago", int(restartGap.Minutes())), Later: true}
+		}
+	}
+	return nil
+}
+
+// MayStart is why Queue would not take a run of commit now, or nil. It is a
+// look ahead, for a dry run.
+func (s *Store) MayStart(commit string, now time.Time) error {
+	if active, err := s.Active(now); err != nil {
+		return err
+	} else if active != nil {
+		return ErrRunning
+	}
+	return s.allowed(commit, now)
 }
 
 // Active is the run that is under way, if one is.
@@ -213,7 +269,7 @@ func (s *Store) Read(id string, now time.Time) (*Record, error) {
 	if err != nil || r.State.Terminal() {
 		return r, err
 	}
-	if r.State == StateQueued && now.Sub(r.RequestedAt) < queuedGrace {
+	if r.starting(now) {
 		return r, nil
 	}
 	l, err := s.lock(0)
@@ -234,21 +290,21 @@ func (s *Store) Read(id string, now time.Time) (*Record, error) {
 	return r, nil
 }
 
-// Drop ends a queued run whose updater could not be started. While an updater
-// holds the lock it leaves the run alone: that one did start.
-func (s *Store) Drop(id string, now time.Time, sentence string) error {
+// Drop ends a queued run whose updater could not be started, and reports
+// whether it did. It leaves a run alone that an updater has taken after all.
+func (s *Store) Drop(id string, now time.Time, sentence string) bool {
 	l, err := s.lock(lockWait)
 	if err != nil {
-		return err
+		return false
 	}
 	defer l.Release()
 	r, err := s.load(id)
 	if err != nil || r.State != StateQueued {
-		return err
+		return false
 	}
 	at := now.UTC()
 	r.State, r.FinishedAt, r.ForDuet = StateFailed, &at, sentence
-	return s.write(r)
+	return s.write(r) == nil
 }
 
 func (s *Store) load(id string) (*Record, error) {
@@ -273,6 +329,15 @@ func (s *Store) load(id string) (*Record, error) {
 }
 
 func (s *Store) newest() (*Record, error) {
+	ids, err := s.ids()
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	return s.load(ids[len(ids)-1])
+}
+
+// ids are the runs on record, oldest first.
+func (s *Store) ids() ([]string, error) {
 	ents, err := os.ReadDir(filepath.Join(s.dir, "runs"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -286,11 +351,8 @@ func (s *Store) newest() (*Record, error) {
 			ids = append(ids, id)
 		}
 	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
 	sort.Strings(ids)
-	return s.load(ids[len(ids)-1])
+	return ids, nil
 }
 
 func (s *Store) write(r *Record) error {

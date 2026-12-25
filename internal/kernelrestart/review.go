@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -20,9 +21,19 @@ const (
 	actionsAppID   = 15368 // GitHub Actions, the app that runs the checks
 
 	// maxMerges bounds one deploy. Unauthenticated reads are capped at 60 an
-	// hour, a dry run and a real run both check, and each merge costs two.
-	maxMerges = 12
+	// hour, a dry run and a real run both check, and each merge costs three.
+	maxMerges = 8
+
+	// maxFiles is where GitHub starts to cut a commit's list of files.
+	maxFiles = 300
 )
+
+// gatePaths is what decides a review: the review gate and CI. On a pull request
+// GitHub runs the pull request's own copy of a workflow, so one that edits
+// these could write its own approval and checks. The gate never approves such a
+// pull request (GATE_PATHS in .github/workflows/pr-review.yml, keep the two the
+// same), which makes an approval on one a sign of just that.
+var gatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$)`)
 
 // blockedCommits must never be a deploy's target. They stay in main's history,
 // so this is about building them, not about descending from them.
@@ -37,8 +48,10 @@ func Blocked(commit string) bool { return blockedCommits[commit] }
 
 var (
 	mainChecks = []string{"lint", "build", "test", "e2e"}
-	prChecks   = []string{"lint", "build", "test", "e2e", "cog-review"}
+	prChecks   = []string{"lint", "build", "test", "e2e", gateCheck}
 )
+
+const gateCheck = "cog-review"
 
 // Refusal is why a commit may not go live. Its text is for the caller.
 type Refusal struct {
@@ -72,6 +85,14 @@ type ghCommit struct {
 	Parents []struct {
 		SHA string `json:"sha"`
 	} `json:"parents"`
+}
+
+type ghFiles struct {
+	SHA   string `json:"sha"`
+	Files []struct {
+		Filename         string `json:"filename"`
+		PreviousFilename string `json:"previous_filename"`
+	} `json:"files"`
 }
 
 type ghCompare struct {
@@ -127,8 +148,14 @@ type ghReview struct {
 //   - every merge from live to target was made by GitHub from a pull request
 //     into main whose last commit passed every required check, and whose
 //     newest verdict from the review gate, on that same commit, is an approval
+//   - no such merge changed the review gate or CI
 //
 // Anything it cannot read is a refusal.
+//
+// It is as good as the record. GitHub gives every workflow in the repository
+// the same identity, so whoever may push a workflow file to any branch can
+// write the gate's approval and checks onto a commit. Only the repository's
+// settings can close that; branch protection rests on the same record.
 func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, error) {
 	if !ValidCommit(target) {
 		return nil, refuse("the commit must be the full 40-character id")
@@ -237,7 +264,25 @@ func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull)
 	if verdict != "APPROVED" {
 		return 0, refuse("PR %d has no approval from the review gate on its last commit", pr.Number)
 	}
-	return pr.Number, nil
+	return pr.Number, g.leavesTheGateAlone(ctx, c.SHA, pr.Number)
+}
+
+// leavesTheGateAlone looks at what merge changed on main, not at what the pull
+// request says it changed.
+func (g *GitHub) leavesTheGateAlone(ctx context.Context, merge string, pr int) error {
+	var got ghFiles
+	if err := g.get(ctx, "/commits/"+merge, &got); err != nil {
+		return err
+	}
+	if got.SHA != merge || got.Files == nil || len(got.Files) >= maxFiles {
+		return refuse("PR %d changes too many files to check", pr)
+	}
+	for _, f := range got.Files {
+		if gatePaths.MatchString(f.Filename) || gatePaths.MatchString(f.PreviousFilename) {
+			return refuse("PR %d changes the review gate or CI itself, so its review does not count here; it has to go live by hand", pr)
+		}
+	}
+	return nil
 }
 
 func mergedPull(ps []ghPull, sha string) *ghPull {
@@ -249,7 +294,10 @@ func mergedPull(ps []ghPull, sha string) *ghPull {
 	return nil
 }
 
-// checksPassed wants the newest run of each named check on sha to have passed.
+// checksPassed wants each named check on sha to have passed. CI runs twice on a
+// commit, for the push and for the pull request, and both count. The review
+// gate runs again whenever the pull request is touched, also while it is a
+// draft, so of its runs only the newest counts.
 func (g *GitHub) checksPassed(ctx context.Context, sha string, names []string, what string) error {
 	var got ghChecks
 	if err := g.get(ctx, "/commits/"+sha+"/check-runs?filter=latest&per_page=100", &got); err != nil {
@@ -259,20 +307,29 @@ func (g *GitHub) checksPassed(ctx context.Context, sha string, names []string, w
 		return refuse("%s has too many check results to read", what)
 	}
 	for _, name := range names {
-		var id int64
-		status, conclusion := "", ""
-		for _, r := range got.CheckRuns {
-			if r.Name == name && r.App.ID == actionsAppID && r.HeadSHA == sha && r.ID > id {
-				id, status, conclusion = r.ID, r.Status, r.Conclusion
+		var newest int64
+		finished, passed := true, true
+		for _, r := range got.CheckRuns { // the newest of each suite
+			if r.Name != name || r.App.ID != actionsAppID || r.HeadSHA != sha {
+				continue
 			}
+			if name == gateCheck {
+				if r.ID < newest {
+					continue
+				}
+				finished, passed = true, true
+			}
+			newest = max(newest, r.ID)
+			finished = finished && r.Status == "completed"
+			passed = passed && (r.Status != "completed" || r.Conclusion == "success")
 		}
 		switch {
-		case id == 0:
+		case newest == 0:
 			return refuse("%s never ran the %s check", what, name)
-		case status != "completed":
-			return &Refusal{Msg: fmt.Sprintf("the %s check on %s has not finished", name, what), Later: true}
-		case conclusion != "success":
+		case !passed:
 			return refuse("%s did not pass the %s check", what, name)
+		case !finished:
+			return &Refusal{Msg: fmt.Sprintf("the %s check on %s has not finished", name, what), Later: true}
 		}
 	}
 	return nil

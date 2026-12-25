@@ -225,14 +225,24 @@ func TestRestartKernel_DryRun(t *testing.T) {
 	if got := f.call(`{}`); got["dry_run"] != true || got["version"] != "dev-main-gaaaaaaa" || f.review.calls != 1 {
 		t.Errorf("dry run of the same build = %v after %d reads", got, f.review.calls)
 	}
+	// The same question again costs GitHub nothing, for five minutes.
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); len(got["merges"].([]any)) != 1 || f.review.calls != 1 {
+		t.Errorf("asked again = %v after %d reads", got, f.review.calls)
+	}
+	f.now = f.now.Add(kernelRestartDryRunKept)
 	f.review.err = &kernelrestart.Refusal{Msg: "PR 7 has no approval"}
 	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 has no approval" || got["retryable"] != false {
 		t.Errorf("refused dry run = %v", got)
 	}
 	f.review.err = &kernelrestart.Refusal{Msg: "tests still run", Later: true}
-	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["retryable"] != true {
-		t.Errorf("refused for now = %v", got)
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["retryable"] != true || f.review.calls != 3 {
+		t.Errorf("refused for now = %v after %d reads", got, f.review.calls)
 	}
+	f.m.kernelRestartDryRuns.mu.Lock()
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["retryable"] != true || f.review.calls != 3 {
+		t.Errorf("two checks at once: %v after %d reads", got, f.review.calls)
+	}
+	f.m.kernelRestartDryRuns.mu.Unlock()
 	f.untouched()
 }
 
@@ -361,6 +371,60 @@ func TestRestartKernel_LaunchFails(t *testing.T) {
 	}
 }
 
+// systemd can report an error for an updater that did start. The caller then
+// gets the id to follow, not word that nothing happened.
+func TestRestartKernel_LaunchFailsButRuns(t *testing.T) {
+	f := newRestartFixture(t)
+	f.launchErr = errors.New("timed out")
+	inner := f.m.kernelRestart.launch
+	f.m.kernelRestart.launch = func(ctx context.Context, exe, workspace, id string) error {
+		up := &kernelrestart.Updater{Root: "/srv/kernel", Store: f.store(), Review: &fakeReviewer{err: &kernelrestart.Refusal{Msg: "no"}},
+			Now: func() time.Time { return f.now }, Event: func(kernelrestart.Record) error { return nil }}
+		if _, err := up.Run(ctx, id); err != nil {
+			t.Error(err)
+		}
+		return inner(ctx, exe, workspace, id)
+	}
+	got := f.call(restartReal(restartNew))
+	if got["restart_id"] == nil {
+		t.Fatalf("= %v", got)
+	}
+	if got := f.status(""); got["state"] != "refused" {
+		t.Errorf("status = %v", got)
+	}
+}
+
+// Right after a restart the tool refuses the next one, a dry run too.
+func TestRestartKernel_TooSoon(t *testing.T) {
+	f := newRestartFixture(t)
+	id := kernelrestart.NewID(f.now)
+	dir := filepath.Join(f.root, ".cog", "run", "kernel-restart", "runs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(kernelrestart.Record{ID: id, State: kernelrestart.StateRolledBack, Commit: restartNew, Restarted: true,
+		RequestedAt: f.now, FinishedAt: &f.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(time.Minute)
+	for _, args := range []string{restartReal(""), `{}`} {
+		if got := f.call(args); got["retryable"] != true || !strings.Contains(fmt.Sprint(got["error"]), "less than 10 minutes ago") {
+			t.Errorf("%s = %v", args, got)
+		}
+	}
+	f.now = f.now.Add(time.Hour)
+	if got := f.call(restartReal(restartNew)); got["retryable"] != false || !strings.Contains(fmt.Sprint(got["error"]), "did not come up healthy") {
+		t.Errorf("the commit that was rolled back = %v", got)
+	}
+	if len(f.launched) != 0 {
+		t.Errorf("launched %v", f.launched)
+	}
+}
+
 // A caller that hangs up does not stop the updater from being started (the
 // fixture's launch checks its context).
 func TestRestartKernel_CallerGone(t *testing.T) {
@@ -384,8 +448,8 @@ func TestKernelRestartStatus_AfterReconnect(t *testing.T) {
 		t.Errorf("while it waits: %v", got)
 	}
 	// What the updater does meanwhile, without the kernel.
-	if err := f.store().Drop(id, f.now, "The kernel runs dev-main-gbbbbbbb."); err != nil {
-		t.Fatal(err)
+	if !f.store().Drop(id, f.now, "The kernel runs dev-main-gbbbbbbb.") {
+		t.Fatal("not dropped")
 	}
 
 	cfg := makeConfig(t, f.root)
@@ -464,10 +528,7 @@ func TestKernelInstallRoot(t *testing.T) {
 // The updater takes one id and nothing else, and only a queued one.
 func TestKernelRestartCmd_Refuses(t *testing.T) {
 	root := makeWorkspace(t)
-	id, err := kernelrestart.NewID(time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	id := kernelrestart.NewID(time.Now())
 	for name, args := range map[string][]string{
 		"nothing": nil, "no id": {"run"}, "a path": {"run", "--id", "../x"}, "more": {"run", "--id", id, "--force"},
 		"unknown id": {"run", "--id", id}, "a commit": {"run", "--commit", restartNew},

@@ -38,6 +38,8 @@ type machine struct {
 	buildErr    error
 	built       []string
 	onRestart   func()
+	restartLate error // the order fails, but the kernel went down for it
+	deaf        bool  // the order is taken, but nothing restarts
 	unitErr     error
 	afterHealth func()
 }
@@ -118,11 +120,14 @@ func (m *machine) Restart(context.Context) error {
 	if m.restartErr != nil {
 		return m.restartErr
 	}
+	if m.deaf {
+		return nil
+	}
 	m.running = m.current()
 	m.restarts = append(m.restarts, m.running)
 	m.inv++
 	m.startedAt = m.now
-	return nil
+	return m.restartLate
 }
 
 func (m *machine) Build(_ context.Context, commit, version, dir string) error {
@@ -158,7 +163,7 @@ type rig struct {
 func newRig(t *testing.T) *rig {
 	t.Helper()
 	g := &rig{machine: newMachine(t), store: NewStore(t.TempDir()), review: &reviewer{}, evErr: map[State]error{}}
-	g.up = &Updater{Store: g.store, Review: g.review, System: g.machine, Timing: DefaultTiming,
+	g.up = &Updater{Root: g.root, Store: g.store, Review: g.review, System: g.machine, Timing: DefaultTiming,
 		Now:   func() time.Time { return g.now },
 		Sleep: func(_ context.Context, d time.Duration) { g.now = g.now.Add(d) },
 		Event: func(r Record) error { g.events = append(g.events, r); return g.evErr[r.State] },
@@ -168,10 +173,7 @@ func newRig(t *testing.T) *rig {
 
 func (g *rig) queue(commit string) string {
 	g.t.Helper()
-	id, err := NewID(g.now)
-	if err != nil {
-		g.t.Fatal(err)
-	}
+	id := NewID(g.now)
 	r := Record{ID: id, Commit: commit, Version: oldV, PreviousVersion: oldV, RequestedBy: "seat",
 		Target: Target{Root: g.root, Unit: "cogos-kernel.service", HealthURL: "http://127.0.0.1:1/health"}}
 	if commit != "" {
@@ -324,14 +326,16 @@ func TestRun_AFailedBuildChangesNothing(t *testing.T) {
 func TestRun_NeverUsesABuildThatWasThereAlready(t *testing.T) {
 	g := newRig(t)
 	g.install(newV, "planted")
+	g.install(newV+".replaced-"+NewID(g.now.Add(-time.Hour)), "moved aside earlier")
+	g.install(newV+".replaced-by-hand", "not ours")
 	if r := g.run(newCommit); r.State != StateLive {
 		t.Fatalf("%s: %s", r.State, r.ForDuet)
 	}
 	if b, _ := os.ReadFile(filepath.Join(g.root, newV, "cogos")); string(b) != "built from "+newCommit {
 		t.Errorf("live build is %q", b)
 	}
-	if got, _ := filepath.Glob(filepath.Join(g.root, newV+".replaced-*")); len(got) != 1 {
-		t.Errorf("the build that was there is gone: %v", got)
+	if got, _ := filepath.Glob(filepath.Join(g.root, newV+".replaced-*")); len(got) != 2 {
+		t.Errorf("want the build that was there and the one that is not ours: %v", got)
 	}
 }
 
@@ -388,6 +392,102 @@ func TestRun_SystemdRefusesTheRestart(t *testing.T) {
 	g.untouched(g.run(newCommit), StateFailed)
 }
 
+// systemd can report a failed restart when the old kernel is gone already.
+func TestRun_RestartFailsHalfway(t *testing.T) {
+	g := newRig(t)
+	g.restartLate = errors.New("start failed")
+	g.sick[newV] = "crashes"
+	if r := g.run(newCommit); r.State != StateRolledBack || g.current() != oldV || g.running != oldV {
+		t.Fatalf("%s: %s (link %s, running %s)", r.State, r.ForDuet, g.current(), g.running)
+	}
+}
+
+// The old kernel answering healthy all along is not a restart.
+func TestRun_NothingRestarted(t *testing.T) {
+	g := newRig(t)
+	g.deaf = true
+	if r := g.run(""); r.State != StateFailed || !strings.Contains(r.ForDuet, "did not restart") {
+		t.Fatalf("%s: %s", r.State, r.ForDuet)
+	}
+}
+
+func TestRun_StartsOnlyFromAHealthyKernel(t *testing.T) {
+	for _, how := range []string{"silent", "status", "version"} {
+		g := newRig(t)
+		g.sick[oldV] = how
+		g.untouched(g.run(newCommit), StateFailed)
+	}
+}
+
+// A live build that reports no index is no reason to roll its own restart, or
+// a rollback to it, back.
+func TestRun_IndexMissingBefore(t *testing.T) {
+	g := newRig(t)
+	g.sick[oldV] = "index"
+	g.sick[newV] = "silent"
+	if r := g.run(newCommit); r.State != StateRolledBack {
+		t.Fatalf("%s: %s", r.State, r.ForDuet)
+	}
+}
+
+// One good answer between bad ones is neither idle nor healthy.
+func TestRun_NeedsAnswersInARow(t *testing.T) {
+	t.Run("idle", func(t *testing.T) {
+		g := newRig(t)
+		n := 0
+		g.turns = func() *int { n++; return num(n % 2) }
+		g.untouched(g.run(newCommit), StateBusy)
+	})
+	t.Run("healthy", func(t *testing.T) {
+		g := newRig(t)
+		g.sick[newV] = "status"
+		g.afterHealth = func() {
+			if g.running == newV {
+				if g.sick[newV] == "" {
+					g.sick[newV] = "status"
+				} else {
+					g.sick[newV] = ""
+				}
+			}
+		}
+		if r := g.run(newCommit); r.State != StateRolledBack {
+			t.Fatalf("%s: %s", r.State, r.ForDuet)
+		}
+	})
+}
+
+// A record whose fields do not follow from its commit is not carried out.
+func TestRun_RecordDoesNotAddUp(t *testing.T) {
+	for name, change := range map[string]func(*Record){
+		"another build, no commit": func(r *Record) { r.Commit, r.Version = "", "evil" },
+		"another version":          func(r *Record) { r.Version = "evil" },
+		"a short commit":           func(r *Record) { r.Commit = "bbbbbbb" },
+		"another installation":     func(r *Record) { r.Target.Root = "/elsewhere" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRig(t)
+			g.install("evil", "planted")
+			id := g.queue(newCommit)
+			rec, err := g.store.load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change(rec)
+			if err := g.store.write(rec); err != nil {
+				t.Fatal(err)
+			}
+			got, err := g.up.Run(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.untouched(got, StateFailed)
+			if !strings.Contains(got.ForDuet, "does not add up") || len(g.built) != 0 {
+				t.Errorf("%s, built %v", got.ForDuet, g.built)
+			}
+		})
+	}
+}
+
 func TestRun_NothingHappensWithoutALedgerEntry(t *testing.T) {
 	g := newRig(t)
 	g.evErr[StateRestarting] = errors.New("disk full")
@@ -425,7 +525,7 @@ func TestQueue_OneAtATime(t *testing.T) {
 	first := g.queue(newCommit)
 	again := func(want string) {
 		t.Helper()
-		id, _ := NewID(g.now.Add(time.Second))
+		id := NewID(g.now.Add(time.Second))
 		r, err := g.store.Queue(Record{ID: id}, g.now, func() error { t.Error("a refused request got past the check"); return nil })
 		if !errors.Is(err, ErrRunning) || r == nil || r.ID != first {
 			t.Fatalf("%s: a second restart was taken: %v, %v", want, r, err)
@@ -462,16 +562,115 @@ func TestQueue_OneAtATime(t *testing.T) {
 	if _, err := g.up.Run(context.Background(), first); err == nil {
 		t.Error("a finished restart ran again")
 	}
-	g.now = g.now.Add(time.Second)
-	id, _ := NewID(g.now)
+	g.now = g.now.Add(restartGap)
+	id := NewID(g.now)
 	if _, err := g.store.Queue(Record{ID: id}, g.now, nil); err != nil {
 		t.Errorf("a finished restart blocks the next: %v", err)
 	}
 }
 
+// Restarts keep their distance, whoever asks for them.
+func TestQueue_RestartsKeepTheirDistance(t *testing.T) {
+	g := newRig(t)
+	ask := func(commit string) error {
+		err := g.store.MayStart(commit, g.now)
+		if _, qerr := g.store.Queue(Record{ID: NewID(g.now), Commit: commit}, g.now, func() error { return errors.New("asked") }); (err == nil) != (qerr.Error() == "asked") {
+			t.Errorf("MayStart says %v, Queue %v", err, qerr)
+		}
+		return err
+	}
+	g.review.err = refuse("no")
+	g.untouched(g.run(newCommit), StateRefused)
+	g.now = g.now.Add(time.Second)
+	if err := ask(""); err != nil {
+		t.Errorf("a run that restarted nothing holds the next one up: %v", err)
+	}
+	g.review.err = nil
+	if r := g.run(""); r.State != StateLive {
+		t.Fatal(r.ForDuet)
+	}
+	g.now = g.now.Add(restartGap - time.Second)
+	var ref *Refusal
+	if err := ask(""); !errors.As(err, &ref) || !ref.Later {
+		t.Errorf("a second restart right after: %v", err)
+	}
+	g.now = g.now.Add(2 * time.Second)
+	if err := ask(newCommit); err != nil {
+		t.Errorf("after the gap: %v", err)
+	}
+}
+
+func TestQueue_ARolledBackCommitIsNotTakenAgain(t *testing.T) {
+	g := newRig(t)
+	g.sick[newV] = "silent"
+	if r := g.run(newCommit); r.State != StateRolledBack {
+		t.Fatal(r.ForDuet)
+	}
+	g.now = g.now.Add(24 * time.Hour)
+	var ref *Refusal
+	if err := g.store.MayStart(newCommit, g.now); !errors.As(err, &ref) || ref.Later || !strings.Contains(ref.Msg, "did not come up healthy") {
+		t.Errorf("again: %v", err)
+	}
+	for _, c := range []string{"", oldCommit} {
+		if err := g.store.MayStart(c, g.now); err != nil {
+			t.Errorf("%q: %v", c, err)
+		}
+	}
+}
+
+// An updater that died in the middle counts as a restart.
+func TestQueue_AfterAnUpdaterDiedRestarting(t *testing.T) {
+	g := newRig(t)
+	id := g.queue(newCommit)
+	rec, _ := g.store.load(id)
+	rec.State, rec.Steps = StateChecking, []Step{{At: g.now, State: StateChecking}}
+	if err := g.store.write(rec); err != nil {
+		t.Fatal(err)
+	}
+	g.now = g.now.Add(time.Minute)
+	if err := g.store.MayStart("", g.now); err == nil {
+		t.Error("a restart was taken a minute later")
+	}
+	g.now = g.now.Add(restartGap)
+	if err := g.store.MayStart("", g.now); err != nil {
+		t.Error(err)
+	}
+	if err := g.store.MayStart(newCommit, g.now); err == nil {
+		t.Error("the commit was taken again")
+	}
+}
+
+// Ids sort by time within a second too, and a record from the future is told,
+// not mistaken for a running restart.
+func TestQueue_Order(t *testing.T) {
+	g := newRig(t)
+	g.review.err = refuse("no")
+	for i := 0; i < 5; i++ {
+		g.untouched(g.run(newCommit), StateRefused)
+		g.now = g.now.Add(time.Millisecond)
+	}
+	g.now = g.now.Add(-time.Hour)
+	_, err := g.store.Queue(Record{ID: NewID(g.now)}, g.now, nil)
+	var ref *Refusal
+	if !errors.As(err, &ref) || !strings.Contains(ref.Msg, "clock") {
+		t.Errorf("after the clock went back: %v", err)
+	}
+	r, err := g.store.newest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.State = StateQueued
+	if err := g.store.write(r); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := g.store.Active(g.now); a != nil || err != nil {
+		t.Errorf("active = %v, %v", a, err)
+	}
+}
+
 func TestQueue_ARefusedCheckQueuesNothing(t *testing.T) {
 	g := newRig(t)
-	id, _ := NewID(g.now)
+	id := NewID(g.now)
 	no := errors.New("no")
 	if _, err := g.store.Queue(Record{ID: id}, g.now, func() error { return no }); !errors.Is(err, no) {
 		t.Fatal(err)
@@ -505,8 +704,8 @@ func TestRead_Interrupted(t *testing.T) {
 func TestDrop(t *testing.T) {
 	g := newRig(t)
 	id := g.queue(newCommit)
-	if err := g.store.Drop(id, g.now, "it could not be started"); err != nil {
-		t.Fatal(err)
+	if !g.store.Drop(id, g.now, "it could not be started") {
+		t.Fatal("not dropped")
 	}
 	if r, err := g.store.Read(id, g.now); err != nil || r.State != StateFailed || r.ForDuet != "it could not be started" {
 		t.Fatalf("%+v, %v", r, err)
@@ -517,8 +716,8 @@ func TestDrop(t *testing.T) {
 	// One that ended is left as it is.
 	g.now = g.now.Add(time.Second)
 	r := g.run(newCommit)
-	if err := g.store.Drop(r.ID, g.now, "no"); err != nil {
-		t.Fatal(err)
+	if g.store.Drop(r.ID, g.now, "no") {
+		t.Error("a finished run was dropped")
 	}
 	if again, _ := g.store.Read(r.ID, g.now); again.State != StateLive {
 		t.Errorf("a finished run was changed: %+v", again)
