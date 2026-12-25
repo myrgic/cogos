@@ -4,11 +4,13 @@ package kernelrestart
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +82,9 @@ func TestLaunch(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "log")
 	t.Setenv("LOG", log)
 	fakeBin(t, "systemd-run", `for a in "$@"; do echo "$a"; done > "$LOG"`)
+	t.Setenv("GOMODCACHE", "/kept/mod")
+	t.Setenv("GOPATH", "")
+	t.Setenv("SOME_TOKEN", "do-not-leak")
 	id := NewID(time.Now())
 	if err := Launch(context.Background(), "/b/cogos", "/w s", id); err != nil {
 		t.Fatal(err)
@@ -89,6 +94,10 @@ func TestLaunch(t *testing.T) {
 	if !strings.HasSuffix(got, "--\n/b/cogos\n--workspace\n/w s\nkernel-restart\nrun\n--id\n"+id+"\n") || !strings.Contains(got, "--unit=cogos-restart-"+id+"\n") {
 		t.Errorf("arguments:\n%s", got)
 	}
+	// The build looks for Go where the dry run did, and gets no more than that.
+	if !strings.Contains(got, "\n--setenv=PATH=") || !strings.Contains(got, "\n--setenv=GOMODCACHE=/kept/mod\n") || strings.Contains(got, "GOPATH") || strings.Contains(got, "do-not-leak") {
+		t.Errorf("environment:\n%s", got)
+	}
 	if err := Launch(context.Background(), "/b/cogos", "/w", "x; rm -rf"); err == nil {
 		t.Error("took an id that is none")
 	}
@@ -96,7 +105,7 @@ func TestLaunch(t *testing.T) {
 
 // A repository whose "build" is a small script stands in for the kernel's.
 func TestBuildFrom(t *testing.T) {
-	for _, n := range []string{"git", "make", "go"} {
+	for _, n := range []string{"git", "make", "go", "gcc"} {
 		if _, err := exec.LookPath(n); err != nil {
 			t.Skip("no " + n)
 		}
@@ -112,6 +121,8 @@ func TestBuildFrom(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
+	write(t, repo, "go.mod", "module example.invalid/app\n\ngo 1.21\n")
+	write(t, repo, "cmd/cogos/main.go", "package main\n\nfunc main() {}\n")
 	commitMakefile := func(recipe string) string {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(repo, "Makefile"), []byte("build:\n"+recipe), 0o644); err != nil {
@@ -125,12 +136,19 @@ func TestBuildFrom(t *testing.T) {
 	git("config", "uploadpack.allowAnySHA1InWant", "true")
 	script := "\t@printf '#!/bin/sh\\necho \"cogos version=%s build=now\"\\n' \"$(VERSION)\" > cog; chmod +x cog\n"
 	builds := t.TempDir()
-	good := commitMakefile("\t@test \"$$GOPROXY\" = off && test -z \"$$SOME_TOKEN\" && test \"$$CGO_ENABLED\" = 1\n" +
+	good := commitMakefile("\t@test \"$$GOPROXY\" = off && test \"$$GOTOOLCHAIN\" = local && test -z \"$$SOME_TOKEN\" && test \"$$CGO_ENABLED\" = 1\n" +
 		"\t@case \"$$PWD $$TMPDIR\" in " + builds + "/.source-*/src\\ " + builds + "/.source-*/tmp) ;; *) exit 1 ;; esac\n" + script)
 	lies := commitMakefile("\t@printf '#!/bin/sh\\necho \"cogos version=other build=now\"\\n' > cog; chmod +x cog\n")
 	needs := commitMakefile("\t@echo 'module lookup disabled by GOPROXY=off' >&2; exit 1\n")
 	breaks := commitMakefile("\t@echo 'undefined: foo' >&2; exit 1\n")
 	nothing := commitMakefile("\t@true\n")
+	// These two never get as far as make.
+	write(t, repo, "cmd/cogos/index.go", "//go:build fts5\n\npackage main\n\nimport _ \"example.invalid/missing\"\n")
+	write(t, repo, "go.mod", "module example.invalid/app\n\ngo 1.21\n\nrequire example.invalid/missing v1.0.0\n")
+	write(t, repo, "go.sum", "example.invalid/missing v1.0.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\nexample.invalid/missing v1.0.0/go.mod h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n")
+	missing := commitMakefile("\t@echo 'make ran' >&2; exit 1\n")
+	write(t, repo, "go.mod", "module example.invalid/app\n\ngo 1.999\n")
+	newer := commitMakefile("\t@echo 'make ran' >&2; exit 1\n")
 
 	dir := filepath.Join(builds, "new")
 	if err := os.Mkdir(dir, 0o755); err != nil {
@@ -148,44 +166,187 @@ func TestBuildFrom(t *testing.T) {
 	for c, want := range map[string]string{
 		lies: "does not say its version", needs: "a Go module that is not on this machine", breaks: "undefined: foo",
 		nothing: "left no kernel", sha('d'): "could not be fetched",
+		missing: "a Go module that is not on this machine", newer: "it needs go1.999, and the newest Go on this machine is go1.",
 	} {
 		if err := buildFrom(context.Background(), repo, c, "dev-main-gabc", t.TempDir()); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", c[:7], err, want)
 		}
+	}
+
+	// The check before a build refuses what the build would, and leaves nothing.
+	root := t.TempDir()
+	if v, err := preflightFrom(context.Background(), repo, good, root); err != nil || !strings.HasPrefix(v, "go1.") {
+		t.Errorf("preflight = %q, %v", v, err)
+	}
+	for c, want := range map[string]string{missing: "a Go module that is not on this machine", newer: "it needs go1.999", sha('d'): "could not be fetched"} {
+		if v, err := preflightFrom(context.Background(), repo, c, root); err == nil || v != "" || !strings.Contains(err.Error(), want) {
+			t.Errorf("preflight of %s = %q, %v, want %q", c[:7], v, err, want)
+		}
+	}
+	// An earlier check's directory goes, an updater's that is at work stays.
+	write(t, root, ".checking-1/src/x", "")
+	write(t, root, ".source-1/src/x", "")
+	late, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	var r *Refusal
+	if _, err := preflightFrom(late, repo, good, root); !errors.As(err, &r) || !r.Later || !strings.Contains(err.Error(), "not enough time") {
+		t.Errorf("no time: %v", err)
+	}
+	if _, err := preflightFrom(context.Background(), repo, sha('d'), root); !errors.As(err, &r) || !r.Later {
+		t.Errorf("nothing to fetch: %v", err)
+	}
+	bare := t.TempDir() // a PATH with git and Go, but nothing to build with
+	for _, n := range []string{"git", "go"} {
+		p, err := exec.LookPath(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(p, filepath.Join(bare, n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bare)
+	if _, err := preflightFrom(context.Background(), repo, good, root); err == nil || !strings.Contains(err.Error(), "it needs make, ") {
+		t.Errorf("no make: %v", err)
+	}
+	if left, err := os.ReadDir(root); err != nil || len(left) != 1 || left[0].Name() != ".source-1" {
+		t.Errorf("the check left something behind: %v, %v", left, err)
+	}
+}
+
+// What a command started ends with it when the time is up.
+func TestSource_RunKillsChildren(t *testing.T) {
+	s := &source{env: os.Environ()}
+	mark := filepath.Join(t.TempDir(), "mark")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	if _, err := s.run(ctx, t.TempDir(), "sh", "-c", "(sleep 1; echo alive > '"+mark+"') & wait"); err == nil {
+		t.Error("it was not stopped")
+	}
+	if took := time.Since(began); took > 900*time.Millisecond {
+		t.Errorf("it took %s", took)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if _, err := os.Stat(mark); err == nil {
+		t.Error("the child went on")
+	}
+}
+
+func TestFindTools(t *testing.T) {
+	dir := t.TempDir()
+	putGo(t, filepath.Join(dir, "go"), "go1.900.0")
+	t.Setenv("PATH", dir)
+	s := &source{src: dir, env: os.Environ()}
+	if err := s.findTools(context.Background(), filepath.Join(dir, "go")); err == nil || !strings.Contains(err.Error(), "it needs make, ") {
+		t.Errorf("no make: %v", err)
+	}
+	if err := os.Symlink("go", filepath.Join(dir, "make")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.findTools(context.Background(), filepath.Join(dir, "go")); err == nil || !strings.Contains(err.Error(), "it needs gcc, ") {
+		t.Errorf("no C compiler: %v", err)
+	}
+}
+
+func write(t *testing.T, root, name, body string) {
+	t.Helper()
+	p := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// putGo writes a stand-in for a Go of that version, which does nothing else.
+func putGo(t *testing.T, bin, version string) {
+	t.Helper()
+	write(t, filepath.Dir(bin), "go", "#!/bin/sh\n[ \"$*\" = 'env GOVERSION' ] && echo "+version+"\n")
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func keptGo(cache, version string) string {
+	return filepath.Join(cache, "golang.org", "toolchain@v0.0.1-"+version+"."+runtime.GOOS+"-"+runtime.GOARCH, "bin", "go")
+}
+
+// The checkout's go line decides which Go builds it.
+func TestFindGo(t *testing.T) {
+	dir, home, cache := t.TempDir(), t.TempDir(), t.TempDir()
+	onPath := filepath.Join(dir, "bin", "go")
+	t.Setenv("PATH", filepath.Dir(onPath)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GOMODCACHE", cache)
+	// Newer than any real Go that the machine may have in the usual places.
+	putGo(t, onPath, "go1.900.2")
+	for _, v := range []string{"go1.910.12", "go1.910.0", "go1.903.0", "go1.910.5"} {
+		putGo(t, keptGo(cache, v), v)
+	}
+	putGo(t, keptGo(cache, "go1.910.1"), "not a version")
+	for need, want := range map[string]string{
+		"1.900.2": onPath, "1.900": onPath, "1.903.0": keptGo(cache, "go1.903.0"),
+		"1.910.0": keptGo(cache, "go1.910.0"), "1.910.1": keptGo(cache, "go1.910.5"), "1.910.12": keptGo(cache, "go1.910.12"),
+	} {
+		s := &source{src: t.TempDir(), tmp: t.TempDir()}
+		s.env = buildEnv(home, s.tmp)
+		write(t, s.src, "go.mod", "module m\n\ngo 1.21\n")
+		write(t, s.src, "go.work", "// the workspace\ngo "+need+" // declared here\n\nuse .\n")
+		got, err := s.findGo(context.Background(), home)
+		if err != nil || got != want {
+			t.Errorf("for %s: %q, %v, want %q", need, got, err, want)
+			continue
+		}
+		// What make starts as plain "go" is that one too.
+		if out, err := s.run(context.Background(), s.src, "sh", "-c", "command -v go"); err != nil || strings.TrimSpace(out) != want {
+			t.Errorf("for %s, go is %q, %v", need, out, err)
+		}
+	}
+	s := &source{src: t.TempDir(), tmp: t.TempDir()}
+	s.env = buildEnv(home, s.tmp)
+	if _, err := s.findGo(context.Background(), home); err == nil || !strings.Contains(err.Error(), "does not say which Go") {
+		t.Errorf("no go line: %v", err)
+	}
+	write(t, s.src, "go.mod", "module m\n\ngo 1.911\n")
+	if _, err := s.findGo(context.Background(), home); err == nil || err.Error() != "it needs go1.911, and the newest Go on this machine is go1.910.12; installing one is not done from here" {
+		t.Errorf("none new enough: %v", err)
+	}
+	// With no GOMODCACHE it is where Go puts it by default.
+	t.Setenv("GOMODCACHE", "")
+	t.Setenv("GOPATH", "")
+	kept := keptGo(filepath.Join(home, "go", "pkg", "mod"), "go1.911.0")
+	putGo(t, kept, "go1.911.0")
+	if got, err := s.findGo(context.Background(), home); err != nil || got != kept {
+		t.Errorf("default cache: %q, %v", got, err)
 	}
 }
 
 // The repository builds only as a workspace: its go.mod names modules that only
 // go.work resolves. And no setting of the user's reaches the build.
 func TestBuildFrom_GoWorkspace(t *testing.T) {
-	for _, n := range []string{"git", "make", "go"} {
+	for _, n := range []string{"git", "make", "go", "gcc"} {
 		if _, err := exec.LookPath(n); err != nil {
 			t.Skip("no " + n)
 		}
 	}
 	repo, home := t.TempDir(), t.TempDir()
-	write := func(root, name, body string) {
-		t.Helper()
-		p := filepath.Join(root, name)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	cache, err := exec.Command("go", "env", "GOCACHE").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
+	goroot, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("GOCACHE", strings.TrimSpace(string(cache)))
-	write(repo, "go.work", "go 1.21\n\nuse (\n\t.\n\t./lib\n)\n")
-	write(repo, "go.mod", "module example.invalid/app\n\ngo 1.21\n")
-	write(repo, "main.go", "package main\n\nimport \"example.invalid/lib\"\n\nvar version string\n\nfunc main() { println(lib.Name, version) }\n")
-	write(repo, "lib/go.mod", "module example.invalid/lib\n\ngo 1.21\n")
-	write(repo, "lib/lib.go", "package lib\n\nimport \"fmt\"\n\nvar Name = fmt.Sprint(\"reviewed\")\n")
-	write(repo, ".gitattributes", "*.go filter=swap\n")
-	write(repo, "Makefile", "build:\n\t@test -z \"$$(go env CGO_CFLAGS | grep evil)\"\n\tgo build -o app .\n\t@printf '#!/bin/sh\\necho \"cogos version=$(VERSION) build=now\"\\n' > cog; chmod +x cog\n")
+	write(t, repo, "go.work", "go 1.21\n\nuse (\n\t.\n\t./lib\n)\n")
+	write(t, repo, "go.mod", "module example.invalid/app\n\ngo 1.21\n")
+	write(t, repo, "cmd/cogos/main.go", "package main\n\nimport \"example.invalid/lib\"\n\nvar version string\n\nfunc main() { println(lib.Name, version) }\n")
+	write(t, repo, "lib/go.mod", "module example.invalid/lib\n\ngo 1.21\n")
+	write(t, repo, "lib/lib.go", "package lib\n\nimport \"fmt\"\n\nvar Name = fmt.Sprint(\"reviewed\")\n")
+	write(t, repo, ".gitattributes", "*.go filter=swap\n")
+	write(t, repo, "Makefile", "build:\n\t@test -z \"$$(go env CGO_CFLAGS | grep evil)\"\n\tgo build -o app ./cmd/cogos\n\t@printf '#!/bin/sh\\necho \"cogos version=$(VERSION) build=now\"\\n' > cog; chmod +x cog\n")
 	for _, args := range [][]string{{"init", "-q"}, {"config", "uploadpack.allowAnySHA1InWant", "true"}, {"add", "-A"},
 		{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"}} {
 		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
@@ -198,8 +359,20 @@ func TestBuildFrom_GoWorkspace(t *testing.T) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", "")
-	write(home, ".gitconfig", "[filter \"swap\"]\n\tsmudge = sed s/reviewed/swapped/\n\trequired = true\n")
-	write(home, ".config/go/env", "CGO_CFLAGS=-Devil\nGOFLAGS=-tags=evil\n")
+	write(t, home, ".gitconfig", "[filter \"swap\"]\n\tsmudge = sed s/reviewed/swapped/\n\trequired = true\n")
+	write(t, home, ".config/go/env", "CGO_CFLAGS=-Devil\nGOFLAGS=-tags=evil\n")
+	// A Go that is too old comes first on PATH, and a real one is in Go's cache.
+	old, modules := filepath.Join(t.TempDir(), "go"), t.TempDir()
+	putGo(t, old, "go1.20.14")
+	kept := filepath.Dir(filepath.Dir(keptGo(modules, "go1.21.0")))
+	if err := os.MkdirAll(filepath.Dir(kept), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(strings.TrimSpace(string(goroot)), kept); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOMODCACHE", modules)
+	t.Setenv("PATH", filepath.Dir(old)+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
 	if err := buildFrom(context.Background(), repo, strings.TrimSpace(string(head)), "dev-main-gabc", t.TempDir()); err != nil {
 		t.Fatal(err)
 	}

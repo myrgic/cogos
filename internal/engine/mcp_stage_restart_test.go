@@ -43,6 +43,8 @@ type restartFixture struct {
 	install   string
 	now       time.Time
 	review    fakeReviewer
+	builds    int // preflights
+	buildErr  error
 	launched  []string
 	launchErr error
 	locateErr error
@@ -60,6 +62,12 @@ func newRestartFixture(t *testing.T) *restartFixture {
 		},
 		root:   func() (string, error) { return f.install, f.locateErr },
 		review: &f.review,
+		preflight: func(_ context.Context, target kernelrestart.Target, commit string) (string, error) {
+			if f.builds++; target.Root != f.install || commit != restartNew {
+				t.Errorf("preflight(%q, %q)", target.Root, commit)
+			}
+			return "go1.25.0", f.buildErr
+		},
 		launch: func(ctx context.Context, exe, workspace, id string) error {
 			if ctx.Err() != nil || exe != "/srv/kernel/v/cogos" || workspace != root {
 				t.Errorf("launch(%v, %q, %q)", ctx.Err(), exe, workspace)
@@ -221,19 +229,32 @@ func TestRestartKernel_Config(t *testing.T) {
 func TestRestartKernel_DryRun(t *testing.T) {
 	f := newRestartFixture(t)
 	got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew))
-	if got["dry_run"] != true || got["version"] != "dev-main-gbbbbbbb" || got["live_version"] != "dev-main-gaaaaaaa" || len(got["merges"].([]any)) != 1 {
+	if got["dry_run"] != true || got["version"] != "dev-main-gbbbbbbb" || got["live_version"] != "dev-main-gaaaaaaa" || len(got["merges"].([]any)) != 1 || got["go"] != "go1.25.0" {
 		t.Errorf("dry run = %v", got)
 	}
-	if got := f.call(`{}`); got["dry_run"] != true || got["version"] != "dev-main-gaaaaaaa" || f.review.calls != 1 {
+	if got := f.call(`{}`); got["dry_run"] != true || got["version"] != "dev-main-gaaaaaaa" || f.review.calls != 1 || f.builds != 1 {
 		t.Errorf("dry run of the same build = %v after %d reads", got, f.review.calls)
 	}
 	// The same question again costs GitHub nothing, for five minutes.
 	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); len(got["merges"].([]any)) != 1 || f.review.calls != 1 {
 		t.Errorf("asked again = %v after %d reads", got, f.review.calls)
 	}
+	// What the machine lacks is looked at each time, and not kept.
+	f.buildErr = errors.New("it needs go1.25.0, and the newest Go on this machine is go1.22.2")
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: the build would fail: "+f.buildErr.Error() || got["retryable"] != false || f.review.calls != 1 {
+		t.Errorf("no Go for it = %v after %d reads", got, f.review.calls)
+	}
+	f.buildErr = &kernelrestart.Refusal{Msg: "the commit could not be fetched", Later: true}
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: the commit could not be fetched" || got["retryable"] != true {
+		t.Errorf("sources out of reach = %v", got)
+	}
+	f.buildErr = nil
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["go"] != "go1.25.0" || f.builds != 5 || f.review.calls != 1 {
+		t.Errorf("with a Go for it = %v after %d preflights, %d reads", got, f.builds, f.review.calls)
+	}
 	f.now = f.now.Add(kernelRestartDryRunKept)
 	f.review.err = &kernelrestart.Refusal{Msg: "PR 7 has no approval"}
-	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 has no approval" || got["retryable"] != false {
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 has no approval" || got["retryable"] != false || f.builds != 5 {
 		t.Errorf("refused dry run = %v", got)
 	}
 	f.review.err = &kernelrestart.Refusal{Msg: "tests still run", Later: true}
