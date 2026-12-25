@@ -341,9 +341,10 @@ func mergedPull(ps []ghPull, sha string) *ghPull {
 //
 // GitHub gives a push of a tag called main the same event and branch as a push
 // to main. A rerun keeps its run, so main has one run for each commit, and a
-// second one is a refusal, not a second chance. Whoever may delete main's run can
-// still leave only the tag's: the same workflow on the same commit, but not the
-// run that main had.
+// second one is a refusal, not a second chance. What is left: a workflow on any
+// branch can ask for the right to delete runs, so whoever may push can remove
+// main's run and leave only the tag's. That is the same workflow on the same
+// commit, but with a cache that the tag may have filled before.
 func (g *GitHub) testsRan(ctx context.Context, target string) error {
 	what := "main at " + target[:7]
 	var runs ghRuns

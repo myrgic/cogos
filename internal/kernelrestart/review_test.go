@@ -65,7 +65,8 @@ func job(name, conclusion string) obj {
 	return obj{"run_id": ciRun, "run_attempt": 1, "runner_id": 1000, "head_sha": shaM2, "name": name, "status": "completed", "conclusion": conclusion}
 }
 
-// postedJob is how GitHub lists a check that a workflow posted, among the jobs.
+// postedJob is how GitHub lists a check that a workflow posted, among the jobs. A
+// job that was skipped has no runner either.
 func postedJob(name, conclusion string) obj {
 	j := job(name, conclusion)
 	j["runner_id"] = nil
@@ -248,7 +249,7 @@ func TestVerify_Refuses(t *testing.T) {
 		"a tag called main failed":         {func(r *record) { r.runs = append(r.runs, ghRun(ciRun+9, ciWorkflow, shaM2, "failure")) }, "more than one CI run on main", false},
 		"a job is only a posted check":     {func(r *record) { r.jobs[2] = postedJob("test", "success") }, "did not run the test job exactly once", false},
 		"CI passed, one job failed":        {func(r *record) { r.jobs[2]["conclusion"] = "failure" }, "did not pass the test job", false},
-		"CI passed, one job skipped":       {func(r *record) { r.jobs[2]["conclusion"] = "skipped" }, "did not pass the test job", false},
+		"CI passed, one job skipped":       {func(r *record) { r.jobs[2] = postedJob("test", "skipped") }, "did not run the test job exactly once", false},
 		"CI passed, one job still running": {func(r *record) { r.jobs[2]["status"] = "in_progress" }, "did not pass the test job", false},
 		"CI passed, one job missing":       {func(r *record) { r.jobs = r.jobs[1:] }, "did not run the lint job exactly once", false},
 		"CI passed, one job there twice":   {func(r *record) { r.jobs = append(r.jobs, job("e2e", "success")) }, "did not run the e2e job exactly once", false},
