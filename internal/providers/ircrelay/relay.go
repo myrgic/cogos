@@ -41,7 +41,9 @@ type Identity struct {
 }
 
 // Journal must atomically and durably claim the (channel, principal, seat,
-// request ID) tuple before returning claimed=true. A duplicate returns the
+// request ID) tuple before returning claimed=true. The channel (a channel or a
+// nick) is compared by foldTarget, as IRC names are case-insensitive: one
+// request ID to #lab and to #LAB is one attempt. A duplicate returns the
 // existing entry and never grants another claim. An ambiguous journal error
 // must not be reported as a successful claim. Observe must preserve terminal
 // evidence and cannot reopen an attempt for sending.
@@ -86,6 +88,20 @@ func isChannel(target string) bool { return strings.HasPrefix(target, "#") }
 func targetName(target string) bool {
 	return channelName.MatchString(target) ||
 		ircNick.MatchString(target) && !strings.HasSuffix(strings.ToLower(target), "serv")
+}
+
+// foldTarget is target in the case a Journal keys it by. A target that
+// passed targetName is ASCII letters, digits, '_', '-' and a leading '#', so
+// ASCII lowercase is the server's casemapping too (rfc1459 differs only on
+// []\~, which no target may hold) and agrees with the client's EqualFold.
+func foldTarget(target string) string {
+	b := []byte(target)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 var seatName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`)

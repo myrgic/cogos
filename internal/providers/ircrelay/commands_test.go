@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -91,9 +92,22 @@ func TestIRCClientListsChannelsAndPeople(t *testing.T) {
 // A mistyped name must not open a channel, on the way to a read or by Join.
 func TestIRCClientJoinOpensAChannelOnlyWhenAsked(t *testing.T) {
 	none := []string{"@label=ask LIST #new", "@label=ask :irc 323 Rook :End of LIST"}
-	c := fakeIRCJoin(t, "Rook", "", script(none))
-	if _, err := c.Join(context.Background(), "#new", false); err == nil {
-		t.Fatal("joined a channel that is not there")
+	// After the empty LIST the fake stays on the line, so a JOIN sent without
+	// create would reach it.
+	var joined atomic.Bool
+	c := fakeIRCJoin(t, "Rook", "", func(r *bufio.Reader, w net.Conn) error {
+		if err := script(none)(r, w); err != nil {
+			return err
+		}
+		if line, err := r.ReadString('\n'); err == nil && strings.HasPrefix(line, "@label=ask JOIN ") {
+			joined.Store(true)
+		}
+		return nil
+	})
+	_, err := c.Join(context.Background(), "#new", false)
+	wantRefusal(t, err, "no channel of that name is visible to you; set create to open it")
+	if joined.Load() {
+		t.Fatal("sent JOIN for a channel that is not there, without create")
 	}
 	c = fakeIRCJoin(t, "Rook", "", script(none,
 		[]string{"@label=ask JOIN #new", "@label=ask :Rook!u@h JOIN #new"},
@@ -104,7 +118,7 @@ func TestIRCClientJoinOpensAChannelOnlyWhenAsked(t *testing.T) {
 	}
 	c = fakeIRCJoin(t, "Rook", "", script([]string{"CHATHISTORY LATEST #new * 32",
 		":irc FAIL CHATHISTORY INVALID_TARGET LATEST #new :Messages could not be retrieved"}))
-	_, err := c.Sync(context.Background(), SyncRequest{Target: "#new"})
+	_, err = c.Sync(context.Background(), SyncRequest{Target: "#new"})
 	wantRefusal(t, err, "Messages could not be retrieved")
 }
 

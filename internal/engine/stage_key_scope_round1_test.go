@@ -316,7 +316,7 @@ func TestEdgeCheck_NoUpstreamFailsClosed(t *testing.T) {
 		{oauthActor, false, true, ""},
 		{stageRelayPerson, true, true, ""},
 	} {
-		c := newConnectorAuth(StageUIConnectorAuthEnforce, tc.actor, tc.noDefault, none, nil, nil)
+		c := newConnectorAuth(StageUIConnectorAuthEnforce, tc.actor, tc.noDefault, tc.noDefault, none, nil, nil)
 		if c.closed != tc.closed || c.actor != tc.want {
 			t.Errorf("actor %q noDefault %v: closed %v actor %q, want closed %v actor %q", tc.actor, tc.noDefault, c.closed, c.actor, tc.closed, tc.want)
 		}
@@ -341,5 +341,48 @@ func TestEdgeCheck_NoUpstreamFailsClosed(t *testing.T) {
 	}
 	if g.connector.stats().Refused != 1 {
 		t.Errorf("edge refusals = %d, want 1 (the edge, not the door, refused it)", g.connector.stats().Refused)
+	}
+}
+
+// An entry that proxies to an upstream and whose connector_actor names the
+// owner admits no key at the edge, an IRC seat key included: the edge check
+// answers the Stage's 403 and the upstream never sees the request. The IRC
+// seat-key branch belongs to the native door alone (no upstream).
+func TestStageUIListeners_ConnectorActorOwnerRefusedWithUpstreamRefusesIRCKey(t *testing.T) {
+	py, pyHits := stubUpstream(t, "python")
+	f := newNativeFixtureWithEntries(t, func(c *Config) {
+		c.StageUI = StageUIConfig{Addr: "127.0.0.1:0", Upstream: StageUIUpstreamNone, PublicHost: k5PublicHost}
+		c.StageUIListeners = []StageUIListenerConfig{{Name: "stage-up", UpstreamSet: true, StageUI: StageUIConfig{
+			Addr: "127.0.0.1:0", Upstream: py.URL, PublicHost: k5PublicHost,
+			ConnectorAuth: StageUIConnectorAuthEnforce, ConnectorActor: oauthActor,
+		}}}
+	})
+	up := f.s.stageUIListenerAddr("stage-up")
+	if up == "" {
+		t.Fatal("stage-up did not start")
+	}
+	f.s.stageUIMu.Lock()
+	g := f.s.stageUIListeners["stage-up"].guard
+	f.s.stageUIMu.Unlock()
+	if g.connector == nil || !g.connector.closed {
+		t.Fatalf("stage-up's edge check is not closed: %+v", g.connector)
+	}
+	if g.connector.native {
+		t.Error("stage-up's edge check runs the native door's IRC seat-key branch, with an upstream")
+	}
+	const key = "IRCSEATKEYBEHINDUPSTREAM0001"
+	if _, err := f.links.Import(ircLink("stage/irc/Vroku", "vroku", key), ""); err != nil {
+		t.Fatal(err)
+	}
+	if l, ok := f.links.Resolve(key); !ok || !isStageIRCLink(l) {
+		t.Fatalf("the fixture's key is not an IRC seat key: %+v", l)
+	}
+	before := pyHits.Load()
+	code, body := hostDo(t, up, k5PublicHost, "POST", "/mcp-connector/"+key+"/mcp", keyScopeInit)
+	if code != 403 || body != string(stageConnectorKeyRefusal) {
+		t.Errorf("stage-up, IRC seat key: %d %.120q, want the Stage's 403", code, body)
+	}
+	if n := pyHits.Load() - before; n != 0 {
+		t.Errorf("the upstream saw %d request(s) for a refused IRC seat key", n)
 	}
 }

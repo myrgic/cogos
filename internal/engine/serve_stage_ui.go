@@ -314,7 +314,9 @@ type StageUIConfig struct {
 	// connectorActorRefused is set by the stage_ui_listeners builder when the
 	// entry's connector_actor names the owner (stageConnectorActorIsOwner):
 	// the builder clears ConnectorActor, and the edge check and the native
-	// key door then admit no key at all, whatever the upstream.
+	// key door then admit no share key. The one exception is the native door
+	// (no upstream), which still admits an IRC seat key, since that key does
+	// not depend on connector_actor; a listener with an upstream admits none.
 	connectorActorRefused bool
 
 	// mcpEvents supplies the MCP Events service the OAuth door answers
@@ -706,7 +708,10 @@ func newStageUIHandlerG(c StageUIConfig) (http.Handler, *stageGuard, error) {
 		// A listener that proxies to the Python Stage keeps the Stage's own
 		// claude-web default (DefaultStageConnectorActor).
 		noDefault := noUpstream || c.connectorActorRefused
-		guard.connector = newConnectorAuth(connMode, c.ConnectorActor, noDefault, links, c.oauth, c.oauthResource)
+		// The IRC seat-key branch is the native door's: only a listener with no
+		// upstream runs it, so a refused connector_actor still closes the edge
+		// of a proxying listener to every key.
+		guard.connector = newConnectorAuth(connMode, c.ConnectorActor, noDefault, noUpstream, links, c.oauth, c.oauthResource)
 		if guard.connector.closed {
 			if stageConnectorActorIsOwner(c.ConnectorActor) {
 				slog.Error("stage-ui: the edge check refuses every key: stage_ui.connector_actor names the owner, and a share key never acts as the owner",

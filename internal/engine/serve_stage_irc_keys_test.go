@@ -129,3 +129,57 @@ func TestIRCKeys_RefusalsWriteNothing(t *testing.T) {
 		t.Fatal("a refused call wrote to the key store")
 	}
 }
+
+// With the write-route grant gate disabled no grant is checked, so these
+// routes would have no authentication at all: both refuse outright, with or
+// without a grant, and write nothing. A key issued before stays live.
+func TestIRCKeys_RefusedWithGrantGateDisabled(t *testing.T) {
+	f := newIRCKeyFixture(t)
+	code, issued, _ := f.post(t, stageIRCKeysRoute, f.admin, `{"account":"Rook","ttl_hours":1}`)
+	key, _ := issued["value"].(string)
+	if code != http.StatusCreated || key == "" {
+		t.Fatalf("issue with the gate on: %d", code)
+	}
+	f.srv.cfg.WriteRouteGrantAuthDisabled = true
+	t.Cleanup(func() { f.srv.cfg.WriteRouteGrantAuthDisabled = false })
+	before, appends := f.storeIDs(), f.appends.Load()
+	for _, tc := range []struct{ name, path, grant, body string }{
+		{"issue, no grant", stageIRCKeysRoute, "", `{"account":"Vroku","ttl_hours":1}`},
+		{"issue, admin grant", stageIRCKeysRoute, f.admin, `{"account":"Vroku","ttl_hours":1}`},
+		{"revoke, no grant", stageIRCKeysRevokeRoute, "", `{"account":"Rook"}`},
+		{"revoke, admin grant", stageIRCKeysRevokeRoute, f.admin, `{"account":"Rook"}`},
+	} {
+		code, body, _ := f.post(t, tc.path, tc.grant, tc.body)
+		if code != http.StatusForbidden || body["value"] != nil || body["revoked"] != nil {
+			t.Errorf("%s: %d, want 403 and no key or revocation", tc.name, code)
+		}
+	}
+	if f.storeIDs() != before || f.appends.Load() != appends {
+		t.Fatal("a refused call wrote to the key store")
+	}
+	if _, live := f.srv.shareLinks.ResolveConnector(key); !live {
+		t.Fatal("a refused revoke ended the key")
+	}
+}
+
+// Once Python owns the key store again, revoke is fenced like issue: 409,
+// and the key stays live.
+func TestIRCKeys_RevokeFencedWhenPythonOwnsTheStore(t *testing.T) {
+	f := newIRCKeyFixture(t)
+	code, issued, _ := f.post(t, stageIRCKeysRoute, f.admin, `{"account":"Vroku","ttl_hours":1}`)
+	key, _ := issued["value"].(string)
+	if code != http.StatusCreated || key == "" {
+		t.Fatalf("issue: %d", code)
+	}
+	f.setStageKeysOwner(t, StageOwnerPython)
+	before, appends := f.storeIDs(), f.appends.Load()
+	if code, body, _ := f.post(t, stageIRCKeysRevokeRoute, f.admin, `{"account":"Vroku"}`); code != http.StatusConflict || body["revoked"] != nil {
+		t.Fatalf("revoke while python owns the store: %d, want 409", code)
+	}
+	if f.storeIDs() != before || f.appends.Load() != appends {
+		t.Fatal("a fenced revoke wrote to the key store")
+	}
+	if _, live := f.srv.shareLinks.ResolveConnector(key); !live {
+		t.Fatal("a fenced revoke ended the key")
+	}
+}
