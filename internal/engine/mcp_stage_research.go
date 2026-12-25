@@ -28,7 +28,7 @@ var (
 func (m *MCPServer) registerStageResearchSearch() {
 	addScopedTool(m, &mcp.Tool{
 		Name: "research_search", Title: "Search research library",
-		Description:  "Search memory CogDocs in plain words: scope research (default) searches research notes and paper notes, and scope all the full memory corpus. Best match first; match is all when a document has every meaningful word and partial when it has only some. PDF matches are filename-only.",
+		Description:  "Search memory CogDocs in plain words: scope research (default) searches research notes and paper notes, and scope all everything under .cog/mem. Neither searches the architecture documents (RFCs, ADRs) or conversations: use memory_search for those. Best match first; match is all when a document has every meaningful word and partial when it has only some. PDF matches are filename-only.",
 		Annotations:  &mcp.ToolAnnotations{Title: "Search research library", ReadOnlyHint: true, DestructiveHint: stageBool(false)},
 		OutputSchema: stageTextOutputSchema("research_search"),
 	}, withToolObserver(m, "research_search", m.toolStageResearchSearch))

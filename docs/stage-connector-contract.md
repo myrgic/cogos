@@ -352,7 +352,7 @@ These read the node, not the room.
 | Tool | Returns |
 |---|---|
 | `memory_search(query, limit)` | `{query, count, results}`, each `{path, score, title, uri, kind, match, readable}` and, where you may read the text, `excerpt`; documents and transcripts, 5 by default, at most 50. A top-level `note` appears only when conversation turns were not all searched |
-| `research_search(query, limit, scope)` | documents only: research notes, or all memory documents with `scope: "all"`, 5 by default, at most 50. PDFs match by file name only |
+| `research_search(query, limit, scope)` | documents only: research notes, or everything under `.cog/mem` with `scope: "all"`, 5 by default, at most 50. PDFs match by file name only. Architecture documents (RFCs, ADRs) are not in either scope; `memory_search` finds them |
 | `read_cogdoc(path, section, max_chars, offset)` | `{path, kind, readable, section, content, truncated, total_chars, offset, next_offset}`; 8000 characters by default, at most 40000 a call. While `truncated` is true, call again with `offset` set to `next_offset` for the rest; it is null at the end. If `total_chars` changes between parts, or the answer is the `error` that `offset` is past the end, the document was edited meanwhile: start again. A `section` that is not there is an `error` with the document's `sections`, the first 100, and `sections_truncated` |
 
 Ask in plain words. Words such as "how" and "the" are ignored, and a document that has only some of the others comes back too, lower down, with `match: "partial"` instead of `"all"`. A query with a quoted phrase or an uppercase `OR` is taken as written. Results come best first; compare a `score` only with others of the same answer. A search none of whose words occur returns nothing.
