@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/version"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -95,10 +99,15 @@ func Launch(ctx context.Context, exe, workspace, id string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, err := userCommand(ctx, "systemd-run", "--user", "--collect", "--quiet",
-		"--unit=cogos-restart-"+id, "--property=Type=exec",
-		"--setenv=PATH="+os.Getenv("PATH"),
-		"--", exe, "--workspace", workspace, "kernel-restart", "run", "--id", id).CombinedOutput()
+	args := []string{"--user", "--collect", "--quiet", "--unit=cogos-restart-" + id, "--property=Type=exec",
+		"--setenv=PATH=" + os.Getenv("PATH")}
+	for _, k := range goVars { // or the build would look elsewhere than Preflight did
+		if v := os.Getenv(k); v != "" {
+			args = append(args, "--setenv="+k+"="+v)
+		}
+	}
+	out, err := userCommand(ctx, "systemd-run", append(args,
+		"--", exe, "--workspace", workspace, "kernel-restart", "run", "--id", id)...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("systemd-run: %w: %s", err, clip(string(out), 200))
 	}
@@ -116,40 +125,115 @@ func userCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 }
 
 // Build fetches exactly commit into a new directory and builds it there. It
-// downloads no Go module: one that is not on the machine yet fails the build,
-// because installing it is not a restart's to decide. The modules that are
-// there are taken as they are. The sources lie beside dir, not in the shared
-// temporary directory, so that they stay what was checked while they compile.
+// downloads no Go toolchain and no Go module: one that is not on the machine
+// yet fails the build, because installing it is not a restart's to decide. The
+// modules that are there are taken as they are. The sources lie beside dir, not
+// in the shared temporary directory, so that they stay what was checked while
+// they compile.
 func (h Host) Build(ctx context.Context, commit, version, dir string) error {
 	return buildFrom(ctx, RepoURL, commit, version, dir)
 }
 
-func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
-	work, err := os.MkdirTemp(filepath.Dir(dir), ".source-")
+// Preflight does everything that Build does before it compiles, keeps nothing,
+// and says which Go would build commit.
+func (h Host) Preflight(ctx context.Context, commit string) (goVersion string, err error) {
+	return preflightFrom(ctx, RepoURL, commit, h.Target.Root)
+}
+
+func preflightFrom(ctx context.Context, repo, commit, root string) (string, error) {
+	s, err := newSource(ctx, repo, commit, root)
 	if err != nil {
-		return errors.New("the builds directory cannot be written")
+		return "", err
 	}
-	defer os.RemoveAll(work)
-	src, tmp := filepath.Join(work, "src"), filepath.Join(work, "tmp")
-	for _, d := range []string{src, tmp} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			return errors.New("the builds directory cannot be written")
-		}
-	}
-	env, err := buildEnv(tmp)
+	defer s.remove()
+	return s.goVersion, nil
+}
+
+func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
+	s, err := newSource(ctx, repo, commit, filepath.Dir(dir))
 	if err != nil {
 		return err
 	}
-	run := func(name string, args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, name, args...)
-		cmd.Dir, cmd.Env, cmd.WaitDelay = src, env, 5*time.Second
-		var out bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &out, &out
-		err := cmd.Run()
-		return out.String(), err
+	defer s.remove()
+	if out, err := s.run(ctx, s.src, "make", "build", "VERSION="+version); err != nil {
+		if strings.Contains(out, "GOPROXY=off") {
+			return errNoModule
+		}
+		return fmt.Errorf("the compiler stopped (%s)", clip(tail(out), 300))
 	}
+	bin := filepath.Join(dir, "cogos")
+	if err := copyExecutable(filepath.Join(s.src, "cog"), bin); err != nil {
+		return errors.New("the build left no kernel")
+	}
+	out, err := s.run(ctx, s.src, bin, "version")
+	if err != nil || !strings.Contains(" "+out, " version="+version+" ") {
+		return errors.New("the new kernel does not run, or does not say its version")
+	}
+	return nil
+}
+
+var errNoModule = errors.New("it needs a Go module that is not on this machine yet, and installing one is not done from here")
+
+// source is a checkout of one commit that is ready to compile: a Go that is new
+// enough for it is first on env's PATH, and every module it needs is there.
+type source struct {
+	work, src, tmp string
+	env            []string
+	goVersion      string // like go1.25.0
+}
+
+func (s *source) remove() { _ = os.RemoveAll(s.work) }
+
+func (s *source) run(ctx context.Context, dir, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, s.env, 5*time.Second
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	return out.String(), err
+}
+
+// newSource makes a source in a new directory under root. The caller removes it.
+func newSource(ctx context.Context, repo, commit, root string) (_ *source, err error) {
+	work, err := os.MkdirTemp(root, ".source-")
+	if err != nil {
+		return nil, errors.New("the builds directory cannot be written")
+	}
+	s := &source{work: work, src: filepath.Join(work, "src"), tmp: filepath.Join(work, "tmp")}
+	defer func() {
+		if err != nil {
+			s.remove()
+		}
+	}()
+	for _, d := range []string{s.src, s.tmp} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			return nil, errors.New("the builds directory cannot be written")
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, errors.New("no home directory")
+	}
+	s.env = buildEnv(home, s.tmp)
+	if err := s.fetch(ctx, repo, commit); err != nil {
+		return nil, err
+	}
+	goBin, err := s.findGo(ctx, home)
+	if err != nil {
+		return nil, err
+	}
+	if out, err := s.run(ctx, s.src, goBin, "list", "-deps", "-tags", "fts5", "./cmd/cogos"); err != nil {
+		if strings.Contains(out, "GOPROXY=off") {
+			return nil, errNoModule
+		}
+		return nil, fmt.Errorf("Go cannot load the sources (%s)", clip(tail(out), 300))
+	}
+	return s, nil
+}
+
+func (s *source) fetch(ctx context.Context, repo, commit string) error {
 	git := func(args ...string) (string, error) {
-		return run("git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "init.defaultBranch=main"}, args...)...)
+		return s.run(ctx, s.src, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "init.defaultBranch=main"}, args...)...)
 	}
 	if _, err := git("init", "--quiet"); err != nil {
 		return errors.New("git could not start")
@@ -166,56 +250,112 @@ func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
 	if left, err := git("status", "--porcelain"); err != nil || strings.TrimSpace(left) != "" {
 		return errors.New("the checkout differs from the commit that was reviewed")
 	}
-	if out, err := run("make", "build", "VERSION="+version); err != nil {
-		if strings.Contains(out, "GOPROXY=off") {
-			return errors.New("it needs a Go module that is not on this machine yet, and installing one is not done from here")
-		}
-		return fmt.Errorf("the compiler stopped (%s)", clip(tail(out), 300))
-	}
-	bin := filepath.Join(dir, "cogos")
-	if err := copyExecutable(filepath.Join(src, "cog"), bin); err != nil {
-		return errors.New("the build left no kernel")
-	}
-	out, err := run(bin, "version")
-	if err != nil || !strings.Contains(" "+out, " version="+version+" ") {
-		return errors.New("the new kernel does not run, or does not say its version")
-	}
 	return nil
 }
+
+// findGo puts the Go that builds the checkout first on env's PATH. The checkout
+// declares which one it needs, on the go line of its go.work. The first that is
+// new enough is taken: from PATH, from the usual places, and then the oldest of
+// the toolchains that Go keeps in its module cache. Go would find those by
+// itself with GOTOOLCHAIN=auto, but would also download one, or ask its checksum
+// server first.
+func (s *source) findGo(ctx context.Context, home string) (string, error) {
+	need, err := neededGo(s.src)
+	if err != nil {
+		return "", err
+	}
+	path := os.Getenv("PATH")
+	newest := ""
+	for _, bin := range goCandidates(path, home) {
+		if fi, err := os.Stat(bin); err != nil || fi.IsDir() {
+			continue
+		}
+		// Not in the checkout, where a Go that is too old only complains.
+		out, err := s.run(ctx, s.tmp, bin, "env", "GOVERSION")
+		if ctx.Err() != nil {
+			return "", errors.New("there was no time to look for a Go toolchain")
+		}
+		f := strings.Fields(out)
+		if err != nil || len(f) == 0 || !version.IsValid(f[0]) {
+			continue
+		}
+		if version.Compare(f[0], need) >= 0 {
+			s.goVersion = f[0]
+			s.env = append(s.env, "PATH="+filepath.Dir(bin)+string(os.PathListSeparator)+path)
+			return bin, nil
+		}
+		if newest == "" || version.Compare(f[0], newest) > 0 {
+			newest = f[0]
+		}
+	}
+	if newest == "" {
+		return "", fmt.Errorf("there is no Go toolchain on this machine, and it needs %s; installing one is not done from here", need)
+	}
+	return "", fmt.Errorf("it needs %s, and the newest Go on this machine is %s; installing one is not done from here", need, newest)
+}
+
+var goLine = regexp.MustCompile(`(?m)^go[ \t]+([0-9][^\s/]*)`)
+
+func neededGo(src string) (string, error) {
+	for _, name := range []string{"go.work", "go.mod"} {
+		b, err := os.ReadFile(filepath.Join(src, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if m := goLine.FindSubmatch(b); err == nil && m != nil && version.IsValid("go"+string(m[1])) {
+			return "go" + string(m[1]), nil
+		}
+		break
+	}
+	return "", errors.New("the commit does not say which Go it needs")
+}
+
+// goCandidates is every place where a Go may be, the preferred ones first.
+func goCandidates(path, home string) []string {
+	var bins []string
+	for _, d := range append(filepath.SplitList(path), "/usr/local/go/bin", filepath.Join(home, "go", "bin"), filepath.Join(home, ".local", "go", "bin")) {
+		if filepath.IsAbs(d) {
+			bins = append(bins, filepath.Join(d, "go"))
+		}
+	}
+	cache := os.Getenv("GOMODCACHE")
+	if cache == "" {
+		gopath := filepath.Join(home, "go")
+		if l := filepath.SplitList(os.Getenv("GOPATH")); len(l) > 0 && l[0] != "" {
+			gopath = l[0]
+		}
+		cache = filepath.Join(gopath, "pkg", "mod")
+	}
+	before, after := filepath.Join(cache, "golang.org", "toolchain@v0.0.1-"), "."+runtime.GOOS+"-"+runtime.GOARCH
+	kept, _ := filepath.Glob(before + "go*" + after)
+	slices.SortFunc(kept, func(a, b string) int {
+		cut := func(d string) string { return strings.TrimSuffix(strings.TrimPrefix(d, before), after) }
+		return version.Compare(cut(a), cut(b))
+	})
+	for _, d := range kept {
+		bins = append(bins, filepath.Join(d, "bin", "go"))
+	}
+	return bins
+}
+
+// goVars are the settings that say where Go keeps things.
+var goVars = []string{"GOMODCACHE", "GOCACHE", "GOPATH"}
 
 // buildEnv is all a build may see of the environment: no key or token of the
 // kernel's gets into it, and no setting of the user's for git or Go. The
 // repository's own go.work applies, as it does in CI: the build needs it.
-func buildEnv(tmp string) ([]string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, errors.New("no home directory")
-	}
-	path := os.Getenv("PATH")
-	if _, err := exec.LookPath("go"); err != nil {
-		found := false
-		for _, d := range []string{"/usr/local/go/bin", filepath.Join(home, "go", "bin"), filepath.Join(home, ".local", "go", "bin")} {
-			if _, err := os.Stat(filepath.Join(d, "go")); err == nil {
-				path, found = d+string(os.PathListSeparator)+path, true
-				break
-			}
-		}
-		if !found {
-			return nil, errors.New("there is no Go toolchain on this machine")
-		}
-	}
-	env := []string{"HOME=" + home, "PATH=" + path, "LANG=C.UTF-8",
+func buildEnv(home, tmp string) []string {
+	env := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8",
 		"GOPROXY=off", "GOFLAGS=-mod=readonly", "GOTOOLCHAIN=local", "GOENV=off",
 		"CGO_ENABLED=1", // or a missing C compiler leaves the search index out without a word
 		"TMPDIR=" + tmp,
 		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
-	for _, k := range []string{"GOMODCACHE", "GOCACHE", "GOPATH",
-		"HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"} {
+	for _, k := range append([]string{"HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"}, goVars...) {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
 	}
-	return env, nil
+	return env
 }
 
 func copyExecutable(from, to string) error {

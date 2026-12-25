@@ -16,7 +16,8 @@
 //	            between them was reviewed and tested (see GitHub.Verify, also
 //	            for how far that record can be trusted)
 //	building    a fresh checkout of exactly that commit, beside the live build,
-//	            with no downloads of Go modules
+//	            with a Go toolchain and Go modules that are already on the
+//	            machine (Host.Preflight says beforehand whether they are)
 //	waiting     until no agent turn runs, for a bounded time
 //	restarting  the "current" link moves in one rename, then one restart (a
 //	            restart of the same build is tried a second time if need be)
