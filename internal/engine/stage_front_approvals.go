@@ -6,7 +6,8 @@
 // approval denied by ACP client". So Cog, and whoever reads its reply, took an
 // unanswered request for a refusal and stopped. The kernel knows which it was
 // (MSEventPermissionResolved), so the front turner writes one sys line as it
-// happens, and the next turn's catch-up carries it to Cog.
+// happens, and the next turn's catch-up carries it to Cog. A request still
+// open when the turn ends is one the agent gave up on, and gets its line then.
 //
 // The line says that a request ended and how. It never says what was asked, or
 // the hold's id: a room has readers list_pending shows no approval to
@@ -28,22 +29,29 @@ const (
 	stageFrontApprovalTimedOut = stageFrontApprovalMark + "a request from this turn got no answer in time, so it did not run. " +
 		"Nobody declined it. It can be asked again when the owner is there to answer."
 	stageFrontApprovalDeclined   = stageFrontApprovalMark + "the owner declined a request from this turn, so it did not run."
-	stageFrontApprovalWithdrawn  = stageFrontApprovalMark + "a request from this turn was cancelled before the owner answered it, so it did not run."
+	stageFrontApprovalWithdrawn  = stageFrontApprovalMark + "a request from this turn was cancelled before it was allowed, so it did not run."
 	stageFrontApprovalUnholdable = stageFrontApprovalMark + "a request from this turn could not be put to the owner, so it did not run. Nobody declined it."
 )
 
 // stageFrontApprovals follows one turn's permission requests.
 type stageFrontApprovals struct {
-	rejects map[string]map[string]bool // request id -> the option ids that say no
+	open map[string]stageFrontRequest // by request id
 }
 
-// observe returns the line to write for ev, or "". A request that ended with
-// its turn or its session has none: the turn's own outcome says that.
+// stageFrontRequest is a request that has not ended.
+type stageFrontRequest struct {
+	held    bool            // the owner can be asked: it has a hold to answer
+	rejects map[string]bool // the option ids that say no
+}
+
+// observe returns the line to write for ev, or "". The end of a request that
+// an earlier turn made is not this turn's to tell.
 func (a *stageFrontApprovals) observe(ev ManagedSessionEvent) string {
 	switch ev.Kind {
 	case MSEventPermissionRequest:
 		var d struct {
 			RequestID string `json:"request_id"`
+			HoldID    string `json:"hold_id"`
 			Params    struct {
 				Options []struct {
 					OptionID string                   `json:"optionId"`
@@ -54,16 +62,16 @@ func (a *stageFrontApprovals) observe(ev ManagedSessionEvent) string {
 		if json.Unmarshal(ev.Data, &d) != nil {
 			return ""
 		}
-		no := map[string]bool{}
+		r := stageFrontRequest{held: d.HoldID != "", rejects: map[string]bool{}}
 		for _, o := range d.Params.Options {
 			if o.Kind == acp.PermissionOptionKindRejectOnce || o.Kind == acp.PermissionOptionKindRejectAlways {
-				no[o.OptionID] = true
+				r.rejects[o.OptionID] = true
 			}
 		}
-		if a.rejects == nil {
-			a.rejects = map[string]map[string]bool{}
+		if a.open == nil {
+			a.open = map[string]stageFrontRequest{}
 		}
-		a.rejects[d.RequestID] = no
+		a.open[d.RequestID] = r
 	case MSEventPermissionResolved:
 		var d struct {
 			RequestID string `json:"request_id"`
@@ -74,22 +82,46 @@ func (a *stageFrontApprovals) observe(ev ManagedSessionEvent) string {
 		if json.Unmarshal(ev.Data, &d) != nil {
 			return ""
 		}
+		r, ours := a.open[d.RequestID]
+		if !ours {
+			return ""
+		}
+		delete(a.open, d.RequestID)
 		if d.Outcome == "selected" {
-			if a.rejects[d.RequestID][d.OptionID] {
+			if r.rejects[d.OptionID] {
 				return stageFrontApprovalDeclined
 			}
 			return ""
 		}
 		switch d.By {
 		case "timeout":
-			return stageFrontApprovalTimedOut
-		case "client":
-			return stageFrontApprovalWithdrawn
+			return r.unanswered()
 		case "unholdable":
 			return stageFrontApprovalUnholdable
 		}
+		return stageFrontApprovalWithdrawn // by a client, or with its turn or session
 	}
 	return ""
+}
+
+// turnEnded returns the lines for the requests still open when the turn ends:
+// the agent has its own time limit, and when that is the shorter one it gives
+// up and says nothing to the kernel.
+func (a *stageFrontApprovals) turnEnded() (lines []string) {
+	for _, r := range a.open {
+		lines = append(lines, r.unanswered())
+	}
+	a.open = nil
+	return lines
+}
+
+// unanswered is the line for a request nobody answered. One with no hold
+// (approval.native is off) could not have been allowed, then or later.
+func (r stageFrontRequest) unanswered() string {
+	if !r.held {
+		return stageFrontApprovalUnholdable
+	}
+	return stageFrontApprovalTimedOut
 }
 
 // stageFrontIsApprovalLine reports whether a room line is one of the above.

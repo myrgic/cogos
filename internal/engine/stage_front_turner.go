@@ -415,13 +415,21 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 
 	t.setBusy(q, true) // front_turn_begin: just before the prompt goes out
 	var approvals stageFrontApprovals
+	say := func(line string) {
+		if aerr := t.cfg.Rooms.AppendFrontSys(ctx, roomID, line); aerr != nil {
+			slog.Warn("stage front turner: append sys", "room", roomID, "err", aerr)
+		}
+	}
 	res, err := stageFrontPromptAndWait(ctx, sess, blocks, func(ev ManagedSessionEvent) {
 		if line := approvals.observe(ev); line != "" {
-			if aerr := t.cfg.Rooms.AppendFrontSys(ctx, roomID, line); aerr != nil {
-				slog.Warn("stage front turner: append sys", "room", roomID, "err", aerr)
-			}
+			say(line)
 		}
 	})
+	if ctx.Err() == nil { // else the wait ended, not the turn
+		for _, line := range approvals.turnEnded() {
+			say(line)
+		}
+	}
 	t.setBusy(q, false) // front_turn_end: when it returns or raises
 	accepted = res.accepted
 	if errors.Is(err, errStageFrontSessionEnded) || errors.Is(err, ErrManagedSessionNotFound) || errors.Is(err, ErrSessionNotLive) {

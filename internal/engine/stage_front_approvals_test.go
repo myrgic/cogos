@@ -44,6 +44,11 @@ func TestStageFrontApprovals_FromTheDriversEvents(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, []string{stageFrontApprovalWithdrawn}},
+		"turn cancelled": {0, func(t *testing.T, s *HermesACPSession, _ *approval.Broker, _ parkedPerm) {
+			if err := s.Cancel(); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{stageFrontApprovalWithdrawn}},
 		"allowed":  {0, answer("allow"), nil},
 		"declined": {0, answer("deny"), []string{stageFrontApprovalDeclined}},
 	} {
@@ -93,6 +98,53 @@ func TestStageFrontTurn_SaysARequestTimedOut(t *testing.T) {
 	}
 	if s := rooms.sys[0]; strings.Contains(s, "ap-") || strings.Contains(s, "secret") {
 		t.Errorf("the room is told what was asked: %q", s)
+	}
+}
+
+// The agent's own time limit can be the shorter one: it gives up, tells the
+// kernel nothing and ends its turn with the request open. The kernel's later
+// timeout belongs to no turn, so the next one does not tell it again.
+func TestStageFrontTurn_SaysARequestWasLeftOpen(t *testing.T) {
+	tr, rooms, _, _ := newTestFrontTurner(t, nil)
+	turn := 0
+	tr.cfg.sessions.(*fakeFrontSessions).sess.onPrompt = func(s *fakeFrontSession, _ string) (string, error) {
+		if turn++; turn == 1 {
+			s.ring.Append(MSEventPermissionRequest, map[string]any{"request_id": "perm-1", "hold_id": "ap-0a1b2c"})
+		} else {
+			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": "perm-1", "outcome": "cancelled", "by": "timeout"})
+		}
+		go func() {
+			s.say("done")
+			s.end("", "")
+		}()
+		return "", nil
+	}
+	for _, id := range []string{"m-1", "m-2"} {
+		if err := tr.QueueFrontTurn(context.Background(), StageTurnItem{RoomID: "a1b2c3", MessageID: id, Text: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		waitFrontIdle(t, tr, "a1b2c3")
+	}
+	rooms.mu.Lock()
+	defer rooms.mu.Unlock()
+	if !slices.Equal(rooms.sys, []string{stageFrontApprovalTimedOut}) || len(rooms.replies) != 2 {
+		t.Fatalf("sys %q, replies %q", rooms.sys, rooms.replies)
+	}
+}
+
+// With no hold (approval.native is off) nobody can allow the request, so the
+// room is not told to ask again.
+func TestStageFrontApprovals_NoHold(t *testing.T) {
+	var a stageFrontApprovals
+	ring := NewEventRing("s", 16)
+	req := ring.Append(MSEventPermissionRequest, map[string]any{"request_id": "perm-1"})
+	a.observe(req)
+	if got := a.observe(ring.Append(MSEventPermissionResolved, map[string]any{"request_id": "perm-1", "outcome": "cancelled", "by": "timeout"})); got != stageFrontApprovalUnholdable {
+		t.Errorf("timed out: %q", got)
+	}
+	a.observe(req)
+	if got := a.turnEnded(); !slices.Equal(got, []string{stageFrontApprovalUnholdable}) {
+		t.Errorf("left open: %q", got)
 	}
 }
 
