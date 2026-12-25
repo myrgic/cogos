@@ -196,6 +196,15 @@ func (s *Server) handleRunOpen(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "forbidden", "this grant may not start runtime class "+strconv.Quote(opts.Class))
 		return
 	}
+	// A grant without write gets a default-class session in the default
+	// shape, as on POST /v1/managed-sessions (managedSessionRestricted);
+	// Create holds the session to it, and the same check runs here first so
+	// a refusal leaves no run behind.
+	opts.Restricted = managedSessionRestricted(r)
+	if err := exec.driver.CheckRestrictedRequest(opts); err != nil {
+		writeManagedSessionError(w, err)
+		return
+	}
 
 	run, err := st.OpenKernelRun(in.RunOpen, actor)
 	if err != nil {

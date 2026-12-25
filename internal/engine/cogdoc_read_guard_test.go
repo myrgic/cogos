@@ -177,7 +177,8 @@ func TestContentPathClass_GenericSecretsAndFolding(t *testing.T) {
 		"docs/auth.md":                    contentOrdinary, // auth.* only under .cog/config
 		".cog/config/auth.yaml":           contentSecret,
 		".cog/config/discord/server.yaml": contentSecret,
-		".cog/config/kernel.yaml":         contentOrdinary,
+		".cog/config/kernel.yaml":         contentAdmin, // admin, not secret (cogdocAdminClass)
+		".cog/config/providers.yaml":      contentOrdinary,
 		"docs/kube/config":                contentOrdinary,
 		"src/main.go":                     contentOrdinary,
 		"project/\u212Aeys.md":            contentOrdinary, // Kelvin sign folds to "keys.md": not a rule

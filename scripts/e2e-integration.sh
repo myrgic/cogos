@@ -322,7 +322,9 @@ echo ""
 # ── Phase 7: Memory Search ──────────────────────────────────────────────────
 
 echo "Phase 7: Memory search"
-SEARCH=$(curl -sf "$BASE/memory/search?query=architecture&limit=5" 2>/dev/null || echo "CURL_FAILED")
+# Memory search returns memory excerpts, so it needs a write-scoped grant
+# (serve_grant_auth.go); the node-root token from Phase 4 carries it.
+SEARCH=$(curl -sf ${GRANT_HEADER_ARG:+-H "$GRANT_HEADER_ARG"} "$BASE/memory/search?query=architecture&limit=5" 2>/dev/null || echo "CURL_FAILED")
 
 if echo "$SEARCH" | grep -q "architecture\|results\|path"; then
     echo "  PASS  memory search found results"

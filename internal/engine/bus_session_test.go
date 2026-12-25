@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/myrgic/cogos/pkg/pathsafe"
 )
@@ -457,16 +456,18 @@ func TestBusSessionByteCompatJSONShape(t *testing.T) {
 //  1. Appending 3 events to prime the cache.
 //  2. Clearing the cache entry manually (simulating a cold process restart).
 //  3. Appending a 4th event — this causes one file scan to reprime the cache.
-//  4. Appending 1000 more events — each should hit the cache (no additional
-//     file scan).  The test asserts that the chain stays intact and that wall
-//     time is O(n) rather than O(n²); no instrumentation hook is needed
-//     because a 1000-event O(n²) scan at 182 MB would take seconds on any
-//     CI machine, while the O(n) path finishes in milliseconds.
+//  4. Emptying events.jsonl behind the manager's back, then appending more
+//     events. A cache hit carries on from seq 4 and its hash; anything that
+//     went back to the file would find it empty and start again at seq 1.
+//
+// It checks where the seq comes from, not how long appends take: a wall-clock
+// limit here failed on busy CI runners, and a miss reads only the last line,
+// so timing could no longer tell a miss from a hit anyway.
 func TestAppendEvent_CacheAvoidsScan(t *testing.T) {
 	// Not parallel: sets eventsFileMaxBytes to prevent rotation interference.
 	root := t.TempDir()
 
-	// Ensure rotation does not trigger during the 1000-event bulk run.
+	// Ensure rotation does not trigger while appending.
 	original := eventsFileMaxBytes
 	eventsFileMaxBytes = 1 << 30 // 1 GiB — won't be reached in this test
 	t.Cleanup(func() { eventsFileMaxBytes = original })
@@ -499,37 +500,35 @@ func TestAppendEvent_CacheAvoidsScan(t *testing.T) {
 		t.Errorf("expected seq=4 after reprime, got %d", e4.Seq)
 	}
 
-	// Append 1000 more events — all should use the cache (no file scan per call).
-	start := time.Now()
-	const n = 1000
+	// From here a file scan and a cache hit give different answers.
+	if err := os.Truncate(mgr.EventsPath("cache-bus"), 0); err != nil {
+		t.Fatalf("truncate events file: %v", err)
+	}
+
+	const n = 20
 	for i := 0; i < n; i++ {
 		if _, err := mgr.AppendEvent("cache-bus", "m", "tester", map[string]interface{}{"i": i + 4}); err != nil {
-			t.Fatalf("bulk AppendEvent %d: %v", i, err)
+			t.Fatalf("AppendEvent %d after truncate: %v", i, err)
 		}
 	}
-	elapsed := time.Since(start)
 
-	// With the cache, 1000 appends should complete in well under 2 seconds on
-	// any modern machine.  Without the cache (O(n) scan per append on a growing
-	// file) this would be O(n²) and would take many seconds even on tiny files.
-	if elapsed > 2*time.Second {
-		t.Errorf("1000 cache-hit appends took %v; expected O(n) (cache miss would be O(n²))", elapsed)
-	}
-
-	// Verify chain integrity on the last event.
 	events, err := mgr.ReadEvents("cache-bus")
 	if err != nil {
 		t.Fatalf("ReadEvents: %v", err)
 	}
-	want := 4 + n
-	if len(events) != want {
-		t.Errorf("want %d events, got %d", want, len(events))
+	if len(events) != n {
+		t.Fatalf("want %d events, got %d", n, len(events))
 	}
-	// Sequential seqs, no gaps.
+	// The seq and the hash chain both carry on from the 4th event.
+	prevHash := e4.Hash
 	for i, ev := range events {
-		if ev.Seq != i+1 {
-			t.Errorf("event %d: seq=%d, want %d", i, ev.Seq, i+1)
+		if want := e4.Seq + 1 + i; ev.Seq != want {
+			t.Errorf("event %d: seq=%d, want %d (did the append re-read the file?)", i, ev.Seq, want)
 		}
+		if ev.PrevHash != prevHash {
+			t.Errorf("event %d: prev_hash=%q, want %q", i, ev.PrevHash, prevHash)
+		}
+		prevHash = ev.Hash
 	}
 }
 

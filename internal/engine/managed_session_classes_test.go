@@ -307,18 +307,19 @@ func TestRuntimeClass_HTTPScopeAuthority(t *testing.T) {
 
 func TestRuntimeClass_HTTPListFilteredByClassAuthority(t *testing.T) {
 	srv, ts := classServer(t)
-	cwd := t.TempDir()
 	chatOnly := mintScopedTestGrant(t, srv, "guest-surface", ScopeManagedSessionsClassPrefix+"chat")
 	chatCollab := mintScopedTestGrant(t, srv, "two-class", ScopeManagedSessionsClassPrefix+"chat", ScopeManagedSessionsClassPrefix+"collab")
 	owner := mintActorTestGrant(t, srv, "discord-chaz", "chaz", ScopeManagedSessions)
 	star := mintScopedTestGrant(t, srv, "class-star", ScopeManagedSessionsClassPrefix+"*")
 	node := mintScopedTestGrant(t, srv, "node-like", nodeRootScope)
 
-	// One session per class, including the default class (class "").
+	// One session per class, including the default class (class "", which
+	// a grant without write creates in the default cwd).
 	for _, c := range []string{"chat", "collab", ""} {
-		body := map[string]any{"cwd": cwd}
+		body := map[string]any{}
 		if c != "" {
 			body["class"] = c
+			body["cwd"] = t.TempDir()
 		}
 		if code := g0Do(t, ts, owner, "POST", "/v1/managed-sessions", body, nil); code != http.StatusCreated {
 			t.Fatalf("owner create class %q = %d", c, code)
@@ -357,15 +358,22 @@ func TestRuntimeClass_HTTPDefaultPathUnchangedForUnscopedGrants(t *testing.T) {
 	srv, ts := classServer(t)
 	srv.managedSessions = fakeHermesDriver(t, nil) // today's driver, no registry
 	ts.Config.Handler = srv.Handler()
-	// Legacy stage-studio (write) and bare managed-sessions grants create with no class.
-	for name, tok := range map[string]string{
-		"stage-studio": mintScopedTestGrant(t, srv, "stage-studio", ScopeWrite),
-		"bare":         mintActorTestGrant(t, srv, "discord-chaz", "chaz", ScopeManagedSessions),
-	} {
-		var info ManagedSessionInfo
-		if code := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"profile": "cog", "cwd": t.TempDir()}, &info); code != http.StatusCreated || info.Class != "" || info.Profile != "cog" {
-			t.Errorf("%s default create = %d %+v", name, code, info)
-		}
+	// Legacy stage-studio (write) grants create with no class and may choose
+	// the profile and cwd.
+	studio := mintScopedTestGrant(t, srv, "stage-studio", ScopeWrite)
+	var info ManagedSessionInfo
+	if code := g0Do(t, ts, studio, "POST", "/v1/managed-sessions", map[string]any{"profile": "cog", "cwd": t.TempDir()}, &info); code != http.StatusCreated || info.Class != "" || info.Profile != "cog" {
+		t.Errorf("stage-studio default create = %d %+v", code, info)
+	}
+	// A bare managed-sessions grant creates with no class in the default
+	// shape; choosing a profile needs write.
+	bare := mintActorTestGrant(t, srv, "discord-chaz", "chaz", ScopeManagedSessions)
+	var bareInfo ManagedSessionInfo
+	if code := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{}, &bareInfo); code != http.StatusCreated || bareInfo.Class != "" || bareInfo.Profile != "" {
+		t.Errorf("bare default create = %d %+v", code, bareInfo)
+	}
+	if code := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{"profile": "cog"}, nil); code != http.StatusForbidden {
+		t.Errorf("bare default create with a profile = %d, want 403", code)
 	}
 }
 

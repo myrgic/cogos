@@ -43,7 +43,6 @@ func TestLedgerFamilyTools_NeedLedgerRead(t *testing.T) {
 	root := makeWorkspace(t)
 	m := guardTestServer(t, root)
 	appendTestEvent(t, root, "sess-guard", "insight.captured", map[string]interface{}{"summary": guardLedgerMarker}, "")
-	writeProbeFile(t, filepath.Join(root, ".cog", "run", "kernel.log.jsonl"), `{"level":"INFO","msg":"`+guardLedgerMarker+`"}`+"\n")
 
 	gated := map[string]any{
 		"cog_read_ledger":       map[string]any{"session_id": "sess-guard"},
@@ -51,7 +50,6 @@ func TestLedgerFamilyTools_NeedLedgerRead(t *testing.T) {
 		"cog_tail_events":       map[string]any{"max_events": 1, "max_duration": "1s"},
 		"cog_read_tool_calls":   map[string]any{"include_args": true, "include_output": true},
 		"cog_tail_tool_calls":   map[string]any{},
-		"cog_tail_kernel_log":   map[string]any{},
 		"cog_read_conversation": map[string]any{"session_id": "sess-guard"},
 		"cog_search_traces":     map[string]any{"substring": "PROBE"},
 	}
@@ -68,7 +66,7 @@ func TestLedgerFamilyTools_NeedLedgerRead(t *testing.T) {
 	}
 	// With the scope (or node-root) they answer.
 	for _, scopes := range [][]string{{ScopeWrite, ScopeLedgerRead}, {nodeRootScope}} {
-		for _, name := range []string{"cog_read_ledger", "cog_read_events", "cog_tail_kernel_log"} {
+		for _, name := range []string{"cog_read_ledger", "cog_read_events"} {
 			if text := callDeferred(t, m, name, stampedRequest(scopes...), gated[name]); !strings.Contains(text, guardLedgerMarker) {
 				t.Errorf("%s with %v: %.300q, want the ledger content", name, scopes, text)
 			}
@@ -79,6 +77,40 @@ func TestLedgerFamilyTools_NeedLedgerRead(t *testing.T) {
 	op.stdioOperator.Store(true)
 	if text := callDeferred(t, op, "cog_read_events", nil, gated["cog_read_events"]); !strings.Contains(text, guardLedgerMarker) {
 		t.Errorf("stdio operator cog_read_events: %.300q, want the ledger content", text)
+	}
+}
+
+// The kernel log and the raw kernel.yaml are admin reads over HTTP
+// (GET /v1/kernel-log, GET /v1/config?include_raw_yaml); the MCP tools that
+// return them need admin too.
+func TestKernelLogAndRawConfigTools_NeedAdmin(t *testing.T) {
+	t.Parallel()
+	root := makeWorkspace(t)
+	m := guardTestServer(t, root)
+	m.cfg.EnableConfigMutation = true
+	writeProbeFile(t, filepath.Join(root, ".cog", "run", "kernel.log.jsonl"), `{"level":"INFO","msg":"`+guardLedgerMarker+`"}`+"\n")
+	writeProbeFile(t, filepath.Join(root, ".cog", "config", "kernel.yaml"), "port: 6931\n# "+guardLedgerMarker+"\n")
+
+	for _, req := range []*mcp.CallToolRequest{stampedRequest(ScopeWrite), stampedRequest(ScopeWrite, ScopeLedgerRead), nil} {
+		if text := callDeferred(t, m, "cog_tail_kernel_log", req, map[string]any{}); strings.Contains(text, guardLedgerMarker) || !strings.Contains(text, ScopeAdmin) {
+			t.Errorf("cog_tail_kernel_log without admin: %.200q, want an admin refusal", text)
+		}
+		text := callDeferred(t, m, "cog_read_config", req, map[string]any{"include_raw_yaml": true})
+		if strings.Contains(text, guardLedgerMarker) || !strings.Contains(text, "refused") {
+			t.Errorf("cog_read_config include_raw_yaml without admin: %.200q, want a refusal", text)
+		}
+	}
+	// Without the raw file, cog_read_config keeps its own gate only.
+	if text := callDeferred(t, m, "cog_read_config", stampedRequest(ScopeWrite), map[string]any{}); strings.Contains(text, "refused") {
+		t.Errorf("cog_read_config without include_raw_yaml: %.200q, want the effective config", text)
+	}
+	for _, scopes := range [][]string{{ScopeWrite, ScopeAdmin}, {nodeRootScope}} {
+		if text := callDeferred(t, m, "cog_tail_kernel_log", stampedRequest(scopes...), map[string]any{}); !strings.Contains(text, guardLedgerMarker) {
+			t.Errorf("cog_tail_kernel_log with %v: %.300q, want the log", scopes, text)
+		}
+		if text := callDeferred(t, m, "cog_read_config", stampedRequest(scopes...), map[string]any{"include_raw_yaml": true}); !strings.Contains(text, guardLedgerMarker) {
+			t.Errorf("cog_read_config include_raw_yaml with %v: %.300q, want the raw file", scopes, text)
+		}
 	}
 }
 

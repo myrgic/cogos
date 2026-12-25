@@ -52,8 +52,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 // doctorInferenceSurface runs the four inference-surface mechanical checks
@@ -65,6 +63,7 @@ func doctorInferenceSurface(report *DoctorReport, root string, opts DoctorOption
 	doctorProviderArgvVsCLI(g, root, opts)
 	doctorAliasTargetsInCatalog(g, root, opts)
 	doctorExternalClientsToKernel(g, root, opts)
+	doctorModelProbes(g, root, opts)
 }
 
 // ---------------------------------------------------------------------------
@@ -569,6 +568,21 @@ type externalClientTarget struct {
 	source  string // e.g. "~/.claude.json (mcpServers.cogos-kernel)"
 	url     string
 	headers map[string]string // header name -> value (redacted at print time, never stored redacted so the real value is still usable for the auth probe)
+
+	// credRef/credSource/unresolved describe a credential that came from a
+	// ${env:VAR} reference (Hermes api_key): the reference text, where the
+	// value was resolved from, and any variables that could not be resolved.
+	// A target with unresolved variables is never probed (sending the literal
+	// reference text would 401 and read as a false FAIL).
+	credRef    string
+	credSource string
+	unresolved []string
+	credNote   string
+	profile    string // config path, for the fix pointer
+	// shellOnly is true when the credential came only from the doctor
+	// process's environment, so a bad verdict describes this shell, not the
+	// profile (a service-managed Hermes does not inherit the shell).
+	shellOnly bool
 }
 
 func doctorExternalClientsToKernel(g *DoctorGroup, root string, opts DoctorOptions) {
@@ -590,7 +604,8 @@ func doctorExternalClientsToKernelWithHome(g *DoctorGroup, root string, opts Doc
 	var targets []externalClientTarget
 	targets = append(targets, collectClaudeJSONTargets(home)...)
 	targets = append(targets, collectCodexTOMLTargets(home)...)
-	targets = append(targets, collectHermesProfileTargets(home)...)
+	targets = append(targets, collectHermesProfileTargetsWith(home, opts.hermesCache())...)
+	ledger := loadGrantLedger(root)
 
 	if len(targets) == 0 {
 		g.add("external clients -> kernel", StatusUnknown, "no external client config found (~/.claude.json, ~/.codex/config.toml, ~/.hermes/profiles/*/config.yaml)")
@@ -608,6 +623,13 @@ func doctorExternalClientsToKernelWithHome(g *DoctorGroup, root string, opts Doc
 		}
 		localCount++
 		checkName := "external client: " + t.source
+
+		if len(t.unresolved) > 0 {
+			g.add(checkName, StatusUnknown, fmt.Sprintf(
+				"credential %s not resolvable (no value for %s%s); not probed. Detail: secrets.command and providers.cogos in %s",
+				t.credRef, strings.Join(t.unresolved, ", "), helperClause(t.credNote), t.profile))
+			continue
+		}
 
 		if opts.SkipNetwork {
 			g.add(checkName, StatusUnknown, "skipped (--skip-network)")
@@ -663,8 +685,13 @@ func doctorExternalClientsToKernelWithHome(g *DoctorGroup, root string, opts Doc
 
 		if resp.StatusCode == http.StatusUnauthorized {
 			errType := grantErrorType(respBody)
-			g.add(checkName, StatusFail,
-				fmt.Sprintf("kernel auth: %s: HTTP 401 (%s), credential(s) sent: %s", redactMCPTarget(t.url), errType, strings.Join(credDesc, ", ")))
+			st := StatusFail
+			if t.shellOnly {
+				st = StatusWarn // verdict is about this shell's env var, not the client profile
+			}
+			g.add(checkName, st,
+				fmt.Sprintf("kernel auth: %s: HTTP 401 (%s), credential(s) sent: %s%s%s",
+					redactMCPTarget(t.url), errType, strings.Join(credDesc, ", "), grantProvenanceClause(t, ledger), shellOnlyClause(t)))
 			continue
 		}
 		g.add(checkName, StatusOK,
@@ -934,25 +961,17 @@ func codexTargetName(source string) string {
 // scope. Sibling provider entries (local-lms, remote-lms, etc.) are out
 // of scope for this check — it targets client->kernel auth specifically.
 func collectHermesProfileTargets(home string) []externalClientTarget {
-	pattern := filepath.Join(home, ".hermes", "profiles", "*", "config.yaml")
-	matches := globQuiet(pattern)
+	return collectHermesProfileTargetsWith(home, newHermesProfileCache())
+}
 
+// collectHermesProfileTargetsWith resolves each profile's api_key the way
+// Hermes does (${env:VAR}: process env, else the profile's secrets.command
+// helper) before it is used as a credential, so a reference is never sent
+// verbatim as a bearer token.
+func collectHermesProfileTargetsWith(home string, cache *hermesProfileCache) []externalClientTarget {
 	var out []externalClientTarget
-	for _, path := range matches {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var doc struct {
-			Providers map[string]struct {
-				BaseURL string `yaml:"base_url"`
-				APIKey  string `yaml:"api_key"`
-			} `yaml:"providers"`
-		}
-		if err := yaml.Unmarshal(data, &doc); err != nil {
-			continue
-		}
-		cogos, ok := doc.Providers["cogos"]
+	for _, prof := range loadHermesProfiles(home) {
+		cogos, ok := prof.Providers["cogos"]
 		if !ok || cogos.BaseURL == "" {
 			continue
 		}
@@ -965,17 +984,89 @@ func collectHermesProfileTargets(home string) []externalClientTarget {
 		}
 		u.Path = "/mcp"
 		u.RawQuery = ""
+		tgt := externalClientTarget{
+			source:  fmt.Sprintf("%s (providers.cogos)", hermesProfileLabel(prof.Path)),
+			url:     u.String(),
+			profile: prof.Path,
+		}
 		headers := map[string]string{}
 		if cogos.APIKey != "" {
-			headers["Authorization"] = "Bearer " + cogos.APIKey
+			val, how, unresolved, note, shadowed := cache.resolveX(prof, cogos.APIKey, false)
+			if how == "process env" && shadowed {
+				// The shell shadows a different helper value; probe with the
+				// helper's, as the hygiene check does (the shell is warned about there).
+				if hv, _, hun, hnote, _ := cache.resolveX(prof, cogos.APIKey, true); len(hun) == 0 {
+					val, how, unresolved, note = hv, "secrets.command helper (shell env ignored)", hun, hnote
+				}
+			}
+			tgt.shellOnly = how == "process env"
+			if how != "literal" {
+				tgt.credRef, tgt.credSource, tgt.credNote = redactKeyRef(cogos.APIKey), how, note
+			}
+			tgt.unresolved = unresolved
+			if len(unresolved) == 0 {
+				headers["Authorization"] = "Bearer " + val
+			}
 		}
-		out = append(out, externalClientTarget{
-			source:  fmt.Sprintf("%s (providers.cogos)", hermesProfileLabel(path)),
-			url:     u.String(),
-			headers: headers,
-		})
+		tgt.headers = headers
+		out = append(out, tgt)
 	}
 	return out
+}
+
+// helperClause renders a helper failure note as a trailing clause.
+func helperClause(note string) string {
+	if note == "" {
+		return " in the environment, the profile's .env or a secrets.command helper"
+	}
+	return "; " + note
+}
+
+// shellOnlyClause scopes a verdict to this shell when the credential came only
+// from the doctor process's environment.
+func shellOnlyClause(t externalClientTarget) string {
+	if !t.shellOnly {
+		return ""
+	}
+	return "; this verdict is about the value exported in THIS shell (the profile has no other source); a service-managed Hermes does not inherit it"
+}
+
+// grantProvenanceClause classifies the credential a target sent against the
+// kernel's grant ledger, by fingerprint only, and names the fix.
+func grantProvenanceClause(t externalClientTarget, ledger *grantLedgerView) string {
+	tok := ""
+	for _, hk := range []string{"Authorization", "X-Cogos-Grant"} {
+		if v := t.headers[hk]; v != "" {
+			tok = strings.TrimSpace(strings.TrimPrefix(v, "Bearer "))
+			break
+		}
+	}
+	if tok == "" {
+		return ""
+	}
+	c := ledger.classify(tok)
+	src := ""
+	if t.credSource != "" {
+		src = fmt.Sprintf(" (resolved from %s via %s)", t.credRef, t.credSource)
+	}
+	clause := fmt.Sprintf("; %s%s", c.describe(), src)
+	switch c.Kind {
+	case grantForeign:
+		where := t.profile
+		if where == "" {
+			where = t.source
+		}
+		surface := "this client"
+		if t.profile != "" {
+			surface = "the hermes surface"
+		}
+		clause += fmt.Sprintf(". Fix: point the credential source at a grant issued by this kernel for %s in %s; Detail: %s", surface, where, ledger.path)
+	case grantStale:
+		clause += fmt.Sprintf(". Fix: refresh the credential from the vault and restart the client (a parent process may hold the old value); Detail: %s", ledger.path)
+	case grantLive:
+		clause += ". The grant is live here, so the 401 comes from elsewhere (wrong kernel port or header scheme)"
+	}
+	return clause
 }
 
 func hermesProfileLabel(configPath string) string {

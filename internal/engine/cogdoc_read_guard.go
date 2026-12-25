@@ -34,7 +34,14 @@
 // content-addressed blob; .cog/state/assets: the asset index over it) is a
 // third: GET /v1/blobs and /v1/blocks need blocks:read for it, and so do the
 // raw readers. A path can be in both (.cog/run/x/.cog/blobs/y) and then
-// needs both scopes.
+// needs both scopes. The kernel's own config and logs (cogdocAdminClass:
+// .cog/config/kernel.yaml and the files beside it under that name,
+// .cog/run/kernel.log.jsonl and its rotations) are a fourth: GET /v1/config?include_raw_yaml
+// and GET /v1/kernel-log need admin for them, so the raw readers ask for
+// admin too. Admin is what such a path needs: it stands in for ledger:read
+// there, as GET /v1/kernel-log takes admin alone. Every class is decided on
+// the file as opened, so cog:conf/, cog:config/, cog:kernel/config/,
+// cog:canonical/ and a symlink to the file all land on the same rule.
 //
 // The check is made on what was OPENED, not on a path checked beforehand
 // (openGuardedContent): the file is opened through os.Root at the workspace
@@ -90,6 +97,10 @@ const contentReadLedgerMessage = "this path holds ledger-class content (.cog/led
 // caller without blocks:read.
 const contentReadBlocksMessage = "this path holds the block store (.cog/blobs, .cog/state/assets); reading it needs a grant with " + ScopeBlocksRead
 
+// contentReadAdminMessage is what a read of the kernel's own config or logs
+// answers to a caller without admin.
+const contentReadAdminMessage = "this path holds the kernel's own config or log (kernel.yaml, kernel.log.jsonl); reading it needs a grant with " + ScopeAdmin
+
 // contentReadMaxBytes caps a whole-file guarded read (cog_read_cogdoc,
 // GET /v1/cogdoc/read, GET /memory/read, cog_memory_toc, cog_memory_index).
 // The largest cogdoc or memory file in the repository is about 157 KB
@@ -101,14 +112,16 @@ const contentReadMaxBytes = 8 << 20
 const contentReadTooLargeMessage = "file is larger than the 8 MiB content read cap"
 
 // contentReadAuth is what a raw content read may reach beyond ordinary
-// workspace files: ledger-class content (ledger:read) and the block store
-// (blocks:read). Its zero value reaches neither.
-type contentReadAuth struct{ Ledger, Blocks bool }
+// workspace files: ledger-class content (ledger:read), the block store
+// (blocks:read) and the kernel's own config and logs (admin). Its zero value
+// reaches none of them.
+type contentReadAuth struct{ Ledger, Blocks, Admin bool }
 
 var (
 	errContentReadRefused     = errors.New(cogdocReadRefusedMessage)
 	errContentReadNeedsLedger = errors.New(contentReadLedgerMessage)
 	errContentReadNeedsBlocks = errors.New(contentReadBlocksMessage)
+	errContentReadNeedsAdmin  = errors.New(contentReadAdminMessage)
 	errContentReadNotRegular  = errors.New("not a regular file")
 	errContentReadTooLarge    = errors.New(contentReadTooLargeMessage)
 )
@@ -123,6 +136,8 @@ func contentReadRefusal(err error) (string, bool) {
 		return contentReadLedgerMessage, true
 	case errors.Is(err, errContentReadNeedsBlocks):
 		return contentReadBlocksMessage, true
+	case errors.Is(err, errContentReadNeedsAdmin):
+		return contentReadAdminMessage, true
 	}
 	return "", false
 }
@@ -166,6 +181,7 @@ const (
 	contentLedger   contentClass = 1 << iota
 	contentBlocks
 	contentSecret
+	contentAdmin
 )
 
 // contentRoot is one workspace root in both its given and its real form.
@@ -300,7 +316,8 @@ func rootsContain(roots []contentRoot, p string) bool {
 // judgeContentPath turns a classification into the refusal it calls for:
 // p must sit inside one of set.contain, and is judged against every root in
 // set.judge. A path needing both ledger:read and blocks:read is refused for
-// whichever the caller lacks.
+// whichever the caller lacks. A path of the kernel's own config or logs
+// (contentAdmin) needs admin, which stands in for ledger:read there.
 func judgeContentPath(set contentRootSet, p string, isDir bool, auth contentReadAuth) error {
 	if !rootsContain(set.contain, p) {
 		return errContentReadRefused
@@ -309,7 +326,9 @@ func judgeContentPath(set contentRootSet, p string, isDir bool, auth contentRead
 	switch {
 	case !found || classes&contentSecret != 0:
 		return errContentReadRefused
-	case classes&contentLedger != 0 && !auth.Ledger:
+	case classes&contentAdmin != 0 && !auth.Admin:
+		return errContentReadNeedsAdmin
+	case classes&contentLedger != 0 && !auth.Ledger && classes&contentAdmin == 0:
 		return errContentReadNeedsLedger
 	case classes&contentBlocks != 0 && !auth.Blocks:
 		return errContentReadNeedsBlocks
@@ -689,6 +708,32 @@ var cogdocLedgerCogSeqs = [][]string{
 // cog_assets_list serves behind blocks:read.
 var cogdocBlocksCogSeqs = [][]string{{"blobs"}, {"state", "assets"}}
 
+// cogdocAdminClass reports whether rest, the (folded) components below a
+// .cog/ directory, names the kernel's own config or logs, which
+// GET /v1/config?include_raw_yaml and GET /v1/kernel-log serve behind admin:
+//
+//   - config/kernel.yaml, and the files written beside it under that name
+//     (kernel.yaml.bak-<timestamp> from a config rollback, candidates);
+//   - run/kernel.log.jsonl, the kernel's slog sink at its default path
+//     (log_capture.go), and its rotations (kernel.log.jsonl.1 ...).
+//
+// Both are files, so a directory (isDir, a search root) never matches; a
+// search judges each file it opens. The rest of .cog/run and .cog/var keeps
+// its ledger class (ledger:read), as before.
+func cogdocAdminClass(rest []string, isDir bool) bool {
+	if isDir || len(rest) != 2 {
+		return false
+	}
+	name := rest[1]
+	switch rest[0] {
+	case "config":
+		return name == "kernel.yaml" || strings.HasPrefix(name, "kernel.yaml.")
+	case "run":
+		return name == "kernel.log.jsonl" || strings.HasPrefix(name, "kernel.log.jsonl.")
+	}
+	return false
+}
+
 // cogdocSecretFileNames are file names that carry a secret wherever they sit.
 var cogdocSecretFileNames = map[string]bool{
 	nodeRootVaultFileName: true, ".env": true, ".envrc": true, ".netrc": true, ".npmrc": true,
@@ -835,6 +880,9 @@ func contentPathClass(rel string, isDir bool) contentClass {
 			if i+len(seq) <= len(parts) && componentsMatch(parts[i:i+len(seq)], seq) {
 				class |= contentBlocks
 			}
+		}
+		if cogdocAdminClass(parts[i:], isDir) {
+			class |= contentAdmin
 		}
 	}
 	if file != "" {

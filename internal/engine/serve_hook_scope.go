@@ -94,13 +94,10 @@ import (
 	"unicode/utf8"
 )
 
-// hookGrantSurface and hookGrantScope identify the hook grant. Both must
-// match: a grant on another surface that carries "hook", or a hook-surface
-// grant without it, gets no allowance.
-const (
-	hookGrantSurface = "hook"
-	hookGrantScope   = "hook"
-)
+// hookGrantSurface and ScopeHook (serve_grant_auth.go) identify the hook
+// grant. Both must match: a grant on another surface that carries "hook", or
+// a hook-surface grant without it, gets no allowance.
+const hookGrantSurface = "hook"
 
 const (
 	// hookCallMaxBody bounds the body read here. The hooks' bodies are a few
@@ -190,7 +187,7 @@ func isHookGrant(g *IdentityGrant) bool {
 		return false
 	}
 	for _, sc := range g.Scope {
-		if sc == hookGrantScope {
+		if sc == ScopeHook {
 			return true
 		}
 	}

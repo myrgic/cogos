@@ -240,11 +240,23 @@ type DoctorOptions struct {
 	// always-loaded context file (context-construction group). Defaults to
 	// 64.
 	ContextBudgetKB int
+	// RunHelpers lets doctor run each Hermes profile's own secrets.command, the
+	// shell command that profile uses to fetch its keys. Off by default: a
+	// diagnostic should not run configured commands or contact a vault unless
+	// asked. SkipNetwork wins over it.
+	RunHelpers bool
+	// Live enables the opt-in model probe (inference surface group): one
+	// max_tokens=1 request per distinct configured model through the local
+	// kernel. Off by default because it spends provider quota.
+	Live bool
 
-	// host and kernelEndpoint are test seams (zero value = production
-	// behavior): a fake /proc + OS, and a kernel base URL override.
+	// host, kernelEndpoint, grantPath and hermes are test seams (zero value =
+	// production behavior): a fake /proc + OS, a kernel base URL override, the
+	// node-root grant file, and the shared Hermes helper cache.
 	host           *doctorHost
 	kernelEndpoint string
+	grantPath      string
+	hermes         *hermesProfileCache
 }
 
 func (o *DoctorOptions) normalize() {
@@ -273,6 +285,8 @@ func runDoctorCmd(args []string, defaultWorkspace string) {
 	staleDays := fs.Int("stale-days", 30, "Days since last write before a SQLite store is flagged DEAD")
 	skipNetwork := fs.Bool("skip-network", false, "Skip the published-tag network lookup (report UNKNOWN instead)")
 	releaseRepo := fs.String("release-repo", "myrgic/cogos", "owner/repo GitHub slug used for the published-tag check")
+	live := fs.Bool("live", false, "Send a max_tokens=1 probe through the local kernel for each distinct configured model (spends provider quota; default run reports UNKNOWN)")
+	runHelpers := fs.Bool("run-helpers", false, "Run each Hermes profile's own secrets.command helper to check the key it supplies (may contact a vault; without it those keys report UNKNOWN)")
 	deep := fs.Bool("deep", false, "Run PRAGMA quick_check against every discovered SQLite store (FAIL on corruption). Off by default: a full page scan is not free against a large store.")
 	contextBudgetKB := fs.Int("context-budget-kb", 64, "WARN threshold, in KB, for a single always-loaded context file")
 	lint := fs.Bool("lint", false, "Lint mode: exit by --severity-min threshold instead of the default any-FAIL contract (see the full exit contract above)")
@@ -350,6 +364,8 @@ func runDoctorCmd(args []string, defaultWorkspace string) {
 		SkipNetwork:      *skipNetwork,
 		ReleaseRepo:      *releaseRepo,
 		Deep:             *deep,
+		RunHelpers:       *runHelpers,
+		Live:             *live,
 		ContextBudgetKB:  *contextBudgetKB,
 	}
 
@@ -436,6 +452,9 @@ func doctorExtraLines(s string) []string {
 // checks to UNKNOWN or FAIL as appropriate, per the output contract.
 func RunDoctor(root string, opts DoctorOptions) *DoctorReport {
 	opts.normalize()
+	if opts.hermes == nil {
+		opts.hermes = newHermesProfileCache()
+	}
 
 	report := &DoctorReport{
 		Workspace:   root,
