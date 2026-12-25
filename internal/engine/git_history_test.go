@@ -1,0 +1,298 @@
+package engine
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+)
+
+const historyWindow = 3650 // days; covers every commit these tests make
+
+func gitCLI(t testing.TB, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@cogos.test",
+		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@cogos.test")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// commitDoc writes a memory document and commits it.
+func commitDoc(t testing.TB, root, name, body string) {
+	t.Helper()
+	p := filepath.Join(root, ".cog", "mem", name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCLI(t, root, "add", "-A")
+	gitCLI(t, root, "commit", "-q", "-m", name)
+}
+
+// historyRepo has commits commits, each rewriting one of three documents.
+func historyRepo(t testing.TB, commits int) string {
+	t.Helper()
+	root := t.TempDir()
+	gitCLI(t, root, "init", "-q", "-b", "main")
+	for i := range commits {
+		commitDoc(t, root, fmt.Sprintf("d%d.cog.md", i%3), fmt.Sprint("version ", i))
+	}
+	return root
+}
+
+func docScope(root string) map[string]string {
+	scope := map[string]string{}
+	for i := range 3 {
+		rel := fmt.Sprintf(".cog/mem/d%d.cog.md", i)
+		scope[rel] = filepath.Join(root, filepath.FromSlash(rel))
+	}
+	return scope
+}
+
+func walkHistory(t testing.TB, root string, seen *changedPathsCache) map[string]*fileAccum {
+	t.Helper()
+	repo, closeRepo, err := openRepoForWalk(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRepo()
+	stats, err := batchCollectStats(repo, docScope(root), historyWindow, seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stats
+}
+
+func deleteObject(t *testing.T, root, hash string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(root, ".git", "objects", hash[:2], hash[2:])); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Before the cache, every walk diffed every commit in the window.
+func TestHistoryWalk_DiffsOnlyNewCommits(t *testing.T) {
+	const commits = 40
+	root := historyRepo(t, commits)
+	seen := &changedPathsCache{}
+
+	for _, step := range []struct {
+		name      string
+		newCommit bool
+		wantDiffs int
+	}{
+		{"first walk", false, commits},
+		{"nothing new", false, 0},
+		{"one new commit", true, 1},
+	} {
+		if step.newCommit {
+			commitDoc(t, root, "d1.cog.md", "newest")
+		}
+		before := seen.diffs
+		got := walkHistory(t, root, seen)
+		if diffs := seen.diffs - before; diffs != step.wantDiffs {
+			t.Errorf("%s: %d diffs, want %d", step.name, diffs, step.wantDiffs)
+		}
+		if want := walkHistory(t, root, nil); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: cached walk = %+v, uncached = %+v", step.name, got, want)
+		}
+	}
+}
+
+func TestHistoryWalk_FieldKeepsDiffsBetweenUpdates(t *testing.T) {
+	const commits = 10
+	root := historyRepo(t, commits)
+	f := NewAttentionalField(makeConfig(t, root))
+	if err := f.Update(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.changedPaths.diffs; got != commits {
+		t.Fatalf("full scan computed %d diffs, want %d", got, commits)
+	}
+	commitDoc(t, root, "d0.cog.md", "newest")
+	if err := f.Update(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.changedPaths.diffs; got != commits+1 {
+		t.Fatalf("%d diffs after a one-commit delta, want %d", got, commits+1)
+	}
+}
+
+func TestHistoryWalk_ForgetsUnreachableCommits(t *testing.T) {
+	root := historyRepo(t, 6)
+	seen := &changedPathsCache{}
+	walkHistory(t, root, seen)
+	gitCLI(t, root, "reset", "-q", "--hard", "HEAD~4")
+	walkHistory(t, root, seen)
+	if got := len(seen.paths); got != 2 {
+		t.Fatalf("cache holds %d commits, want the 2 still reachable", got)
+	}
+}
+
+// A diff computed with an object missing is wrong, and may be right next time.
+func TestHistoryWalk_DoesNotRememberIncompleteDiffs(t *testing.T) {
+	root := historyRepo(t, 3)
+	head := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD"))
+	parent := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD~1"))
+	rootCommit := plumbing.NewHash(gitCLI(t, root, "rev-parse", "HEAD~2"))
+	deleteObject(t, root, gitCLI(t, root, "rev-parse", "HEAD~1^{tree}"))
+
+	seen := &changedPathsCache{}
+	walkHistory(t, root, seen)
+	if _, ok := seen.paths[rootCommit]; !ok {
+		t.Error("root commit was not remembered")
+	}
+	if _, ok := seen.paths[parent]; ok {
+		t.Error("remembered a commit whose own tree is unreadable")
+	}
+	if _, ok := seen.paths[head]; ok {
+		t.Error("remembered a commit whose parent tree is unreadable")
+	}
+}
+
+func TestHistoryWalk_ConcurrentWalksShareCache(t *testing.T) {
+	root := historyRepo(t, 12)
+	want := walkHistory(t, root, nil)
+	seen := &changedPathsCache{}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 3 {
+				repo, closeRepo, err := openRepoForWalk(root)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				got, err := batchCollectStats(repo, docScope(root), historyWindow, seen)
+				closeRepo()
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Errorf("walk = %+v, %v; want %+v", got, err, want)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// openPacks lists the pack files under root this process holds open.
+func openPacks(t *testing.T, root string) []string {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var packs []string
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+		if err == nil && strings.HasPrefix(target, root) && strings.HasSuffix(target, ".pack") {
+			packs = append(packs, target)
+		}
+	}
+	return packs
+}
+
+func TestOpenRepoForWalk_KeepsPacksOpenUntilClosed(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc/self/fd")
+	}
+	root := historyRepo(t, 5)
+	gitCLI(t, root, "repack", "-adq")
+
+	plain, err := git.PlainOpen(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := batchCollectStats(plain, docScope(root), historyWindow, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := openPacks(t, root); len(got) != 0 {
+		t.Fatalf("PlainOpen kept %v open; openRepoForWalk may no longer be needed", got)
+	}
+
+	repo, closeRepo, err := openRepoForWalk(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := batchCollectStats(repo, docScope(root), historyWindow, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := openPacks(t, root); len(got) != 1 {
+		t.Fatalf("open packs during the walk = %v, want exactly one", got)
+	}
+	closeRepo()
+	if got := openPacks(t, root); len(got) != 0 {
+		t.Fatalf("packs still open after close: %v", got)
+	}
+}
+
+func TestOpenRepoForWalk_LinkedWorktree(t *testing.T) {
+	root := historyRepo(t, 4)
+	linked := filepath.Join(t.TempDir(), "linked")
+	gitCLI(t, root, "worktree", "add", "-q", "-b", "side", linked)
+	commitDoc(t, linked, "d0.cog.md", "only on the side branch")
+	gitCLI(t, root, "repack", "-adq")
+
+	seen := &changedPathsCache{}
+	got := walkHistory(t, linked, seen)
+	if len(seen.paths) != 5 {
+		t.Fatalf("walked %d commits from the linked worktree, want 5", len(seen.paths))
+	}
+	if n := got[".cog/mem/d0.cog.md"].commitCount; n != 3 {
+		t.Fatalf("d0 has %d commits, want 3 (2 shared, 1 on the side branch)", n)
+	}
+
+	scores, err := RankFilesBySalience(linked, filepath.Join(linked, ".cog", "mem"), 0, historyWindow, DefaultSalienceConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scores) != 3 || slices.ContainsFunc(scores, func(s FileScore) bool { return s.Score <= 0 }) {
+		t.Fatalf("scores from the linked worktree = %+v, want three above zero", scores)
+	}
+}
+
+// BenchmarkHistoryWalk compares a walk that diffs every commit through a plain
+// repository handle, as before, with the two steps that make it cheaper.
+func BenchmarkHistoryWalk(b *testing.B) {
+	root := historyRepo(b, 300)
+	gitCLI(b, root, "repack", "-adq")
+	b.Run("plain", func(b *testing.B) {
+		for b.Loop() {
+			repo, err := git.PlainOpen(root)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := batchCollectStats(repo, docScope(root), historyWindow, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("packs held open", func(b *testing.B) {
+		for b.Loop() {
+			walkHistory(b, root, nil)
+		}
+	})
+	b.Run("packs held open, commits seen", func(b *testing.B) {
+		seen := &changedPathsCache{}
+		walkHistory(b, root, seen)
+		for b.Loop() {
+			walkHistory(b, root, seen)
+		}
+	})
+}

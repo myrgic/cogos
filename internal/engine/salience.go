@@ -9,6 +9,7 @@ package engine
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 )
@@ -142,7 +144,7 @@ func computeFileSalienceWithRepo(repo *git.Repository, repoPath, filePath string
 	}
 	relPath = filepath.ToSlash(relPath)
 
-	stats, err := batchCollectStats(repo, map[string]string{relPath: filePath}, daysWindow)
+	stats, err := batchCollectStats(repo, map[string]string{relPath: filePath}, daysWindow, nil)
 	if err != nil {
 		return nil, fmt.Errorf("iterate commits: %w", err)
 	}
@@ -203,6 +205,10 @@ type fileAccum struct {
 // scope-files each commit touched. This is O(commits × files_per_commit) instead
 // of the old O(files × commits) approach that ran a filtered log per file.
 func RankFilesBySalience(repoPath, scope string, limit, daysWindow int, cfg *SalienceConfig) ([]FileScore, error) {
+	return rankFilesBySalience(repoPath, scope, limit, daysWindow, cfg, nil)
+}
+
+func rankFilesBySalience(repoPath, scope string, limit, daysWindow int, cfg *SalienceConfig, seen *changedPathsCache) ([]FileScore, error) {
 	// Collect file paths and build a lookup set of relative paths we care about.
 	relToAbs := make(map[string]string) // slash-relative → absolute
 	err := filepath.Walk(scope, func(path string, info os.FileInfo, err error) error {
@@ -226,12 +232,13 @@ func RankFilesBySalience(repoPath, scope string, limit, daysWindow int, cfg *Sal
 		return nil, nil
 	}
 
-	repo, err := git.PlainOpen(repoPath)
+	repo, closeRepo, err := openRepoForWalk(repoPath)
 	if err != nil {
 		return nil, fmt.Errorf("open repo: %w", err)
 	}
+	defer closeRepo()
 
-	stats, err := batchCollectStats(repo, relToAbs, daysWindow)
+	stats, err := batchCollectStats(repo, relToAbs, daysWindow, seen)
 	if err != nil {
 		return nil, fmt.Errorf("batch stats: %w", err)
 	}
@@ -256,10 +263,17 @@ func RankFilesBySalience(repoPath, scope string, limit, daysWindow int, cfg *Sal
 // When salienceChurnEnabled() is true, also accumulates per-file line churn
 // via one c.Stats() call per commit in the window, shared across every file
 // in scope — one patch computation per commit total, not one per file.
-func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWindow int) (map[string]*fileAccum, error) {
+//
+// seen may be nil. Otherwise commits it knows are not diffed again.
+func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWindow int, seen *changedPathsCache) (map[string]*fileAccum, error) {
 	cutoff := time.Now().AddDate(0, 0, -daysWindow)
 	stats := make(map[string]*fileAccum)
 	enableChurn := salienceChurnEnabled()
+
+	start := time.Now()
+	known := seen.load()
+	visited := make(map[plumbing.Hash][]string, len(known))
+	commits, diffs := 0, 0
 
 	iter, err := repo.Log(&git.LogOptions{
 		Order: git.LogOrderCommitterTime,
@@ -275,7 +289,15 @@ func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWin
 		}
 
 		// Get files changed in this commit by diffing against first parent.
-		changed := commitChangedFiles(c)
+		commits++
+		changed, ok := known[c.Hash]
+		if !ok {
+			diffs++
+			changed, ok = commitChangedFiles(c)
+		}
+		if ok {
+			visited[c.Hash] = changed
+		}
 		author := c.Author.Email
 		when := c.Author.When
 
@@ -309,9 +331,12 @@ func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWin
 		}
 		return nil
 	})
+	slog.Info("salience: history walk", "commits", commits, "diffed", diffs,
+		"files_in_scope", len(relToAbs), "duration", time.Since(start), "complete", err == nil)
 	if err != nil {
 		return nil, fmt.Errorf("iterate commits: %w", err)
 	}
+	seen.store(visited, diffs)
 
 	return stats, nil
 }
@@ -319,26 +344,31 @@ func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWin
 // commitChangedFiles returns the list of file paths changed by a commit
 // (relative to its first parent, or all files for root commits).
 // Uses tree diffing which is cheaper than c.Stats() (no line counting).
-func commitChangedFiles(c *object.Commit) []string {
+//
+// ok is false when an object could not be read. The paths are then a best
+// effort for this walk and must not be remembered.
+func commitChangedFiles(c *object.Commit) (paths []string, ok bool) {
 	commitTree, err := c.Tree()
 	if err != nil {
-		return nil
+		return nil, false
 	}
 
+	ok = true
 	var parentTree *object.Tree
 	if c.NumParents() > 0 {
 		parent, err := c.Parent(0)
 		if err == nil {
-			parentTree, _ = parent.Tree()
+			parentTree, err = parent.Tree()
 		}
+		ok = err == nil
 	}
 
 	changes, err := object.DiffTree(parentTree, commitTree)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 
-	paths := make([]string, 0, len(changes))
+	paths = make([]string, 0, len(changes))
 	for _, change := range changes {
 		name := change.To.Name
 		if name == "" {
@@ -348,7 +378,7 @@ func commitChangedFiles(c *object.Commit) []string {
 			paths = append(paths, name)
 		}
 	}
-	return paths
+	return paths, ok
 }
 
 // batchComputeScores converts accumulated stats into scored FileScore entries.
