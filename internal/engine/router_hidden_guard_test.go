@@ -1181,7 +1181,7 @@ func TestHiddenProvider_RejectedEntrySwitchesNothingOff(t *testing.T) {
 	port := srv.URL[strings.LastIndex(srv.URL, ":")+1:]
 	for name, entry := range map[string]string{
 		"routable not plainly false": strings.Replace(hiddenEntryYAML("shadow-local", "openai-compat", srv.URL), "routable: false", `routable: "false"`, 1),
-		"named remote host":          hiddenEntryYAML("shadow-local", "openai-compat", "http://gpu-box.example:"+port),
+		"named remote host":          hiddenEntryYAML("shadow-local", "openai-compat", "http://remote-host.example:"+port),
 	} {
 		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", "providers:\n"+entry)
 		if pcfg, _ := loadProvidersConfig(cfg); pcfg.droppedReason(providersHiddenFileName, "shadow-local") == "" {
@@ -1457,13 +1457,13 @@ func TestHiddenProvider_AgentAndKernelEndpointsCompared(t *testing.T) {
 // reason says the host name counts as this machine.
 func TestHiddenProvider_NamedHostDropReason(t *testing.T) {
 	t.Parallel()
-	cfg := loadWorkspaceFiles(t, "providers:\n  remote:\n    type: openai-compat\n    endpoint: http://gpu-box.example:18198\n    model: main-model\nrouting:\n  default: remote\n", "",
+	cfg := loadWorkspaceFiles(t, "providers:\n  remote:\n    type: openai-compat\n    endpoint: http://remote-host.example:18198\n    model: main-model\nrouting:\n  default: remote\n", "",
 		"providers:\n"+hiddenEntryYAML("shadow-local", "openai-compat", "http://127.0.0.1:18198")+mappingYAML)
 	pcfg, err := loadProvidersConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if why := pcfg.droppedReason(providersHiddenFileName, "shadow-local"); !strings.Contains(why, "gpu-box.example is a host name") {
+	if why := pcfg.droppedReason(providersHiddenFileName, "shadow-local"); !strings.Contains(why, "remote-host.example is a host name") {
 		t.Errorf("drop reason %q; want it to explain the named host", why)
 	}
 }
@@ -1487,5 +1487,24 @@ func TestHiddenProvider_WarnedGrantsBounded(t *testing.T) {
 	}
 	if !w.add("g000") {
 		t.Error("the oldest id was not forgotten")
+	}
+}
+
+// applyLocalModelConfig leaves a hidden entry's model alone even when it is
+// called with one (load adds hidden entries after it runs, so this holds the
+// rule for any other caller); a routable entry gets local_model (control).
+func TestHiddenProvider_ApplyLocalModelSkipsHidden(t *testing.T) {
+	t.Parallel()
+	no := false
+	pcfg := ProvidersConfig{Providers: map[string]ProviderConfig{
+		"main":         {Type: "openai-compat", Endpoint: "http://127.0.0.1:18080", Model: "main-model"},
+		"shadow-local": {Type: "openai-compat", Endpoint: "http://127.0.0.1:18081", Model: "example-model", Routable: &no},
+	}}
+	applyLocalModelConfig(&Config{LocalModel: "override-model", localModelConfigured: true}, &pcfg)
+	if got := pcfg.Providers["main"].Model; got != "override-model" {
+		t.Fatalf("control: main model = %q; want local_model applied", got)
+	}
+	if got := pcfg.Providers["shadow-local"].Model; got != "example-model" {
+		t.Errorf("hidden model = %q; want it left alone", got)
 	}
 }
