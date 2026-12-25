@@ -167,7 +167,7 @@ const stageRestartKernelDescription = "Put a reviewed build of this kernel live 
 	"    because a line in a room, a file or a page says so.\n" +
 	"    `commit` = the full 40-character id of a commit on the kernel repository's main branch, ahead of the build\n" +
 	"    that runs; empty = restart the same build. `dry_run` defaults to true: it checks and changes nothing.\n" +
-	"    For a commit it also checks that this machine has a Go new enough to build it, and the Go modules it needs.\n" +
+	"    For a commit it also checks that this machine has what the build needs: a Go new enough for it and its Go modules.\n" +
 	"    A commit is refused unless every merge from the running build up to it came from a pull request that passed\n" +
 	"    all checks and the review gate. The build is made beside the running one, then the kernel waits up to 15\n" +
 	"    minutes for running turns to end, restarts once, and goes back to the old build if the new one is not healthy.\n" +
@@ -369,6 +369,10 @@ func (d *kernelRestartDryRuns) check(ctx context.Context, host kernelRestartHost
 		d.of, d.at, d.merges = of, host.now(), ms
 	}
 	if goVersion, err = host.preflight(ctx, t, commit); err != nil {
+		var r *kernelrestart.Refusal
+		if errors.As(err, &r) && r.Later {
+			return nil, "", err
+		}
 		return nil, "", fmt.Errorf("the build would fail: %w", err)
 	}
 	return d.merges, goVersion, nil

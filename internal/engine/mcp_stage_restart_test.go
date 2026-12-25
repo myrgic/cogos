@@ -244,13 +244,17 @@ func TestRestartKernel_DryRun(t *testing.T) {
 	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: the build would fail: "+f.buildErr.Error() || got["retryable"] != false || f.review.calls != 1 {
 		t.Errorf("no Go for it = %v after %d reads", got, f.review.calls)
 	}
+	f.buildErr = &kernelrestart.Refusal{Msg: "the commit could not be fetched", Later: true}
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: the commit could not be fetched" || got["retryable"] != true {
+		t.Errorf("sources out of reach = %v", got)
+	}
 	f.buildErr = nil
-	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["go"] != "go1.25.0" || f.builds != 4 || f.review.calls != 1 {
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["go"] != "go1.25.0" || f.builds != 5 || f.review.calls != 1 {
 		t.Errorf("with a Go for it = %v after %d preflights, %d reads", got, f.builds, f.review.calls)
 	}
 	f.now = f.now.Add(kernelRestartDryRunKept)
 	f.review.err = &kernelrestart.Refusal{Msg: "PR 7 has no approval"}
-	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 has no approval" || got["retryable"] != false || f.builds != 4 {
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 has no approval" || got["retryable"] != false || f.builds != 5 {
 		t.Errorf("refused dry run = %v", got)
 	}
 	f.review.err = &kernelrestart.Refusal{Msg: "tests still run", Later: true}

@@ -140,8 +140,16 @@ func (h Host) Preflight(ctx context.Context, commit string) (goVersion string, e
 	return preflightFrom(ctx, RepoURL, commit, h.Target.Root)
 }
 
+// checkingPrefix keeps the directories of the kernel's own checks apart from the
+// updater's, which clears away what an earlier updater left.
+const checkingPrefix = ".checking-"
+
 func preflightFrom(ctx context.Context, repo, commit, root string) (string, error) {
-	s, err := newSource(ctx, repo, commit, root)
+	left, _ := filepath.Glob(filepath.Join(root, checkingPrefix+"*")) // of a kernel that died: checks run one at a time
+	for _, p := range left {
+		_ = os.RemoveAll(p)
+	}
+	s, err := newSource(ctx, repo, commit, root, checkingPrefix)
 	if err != nil {
 		return "", err
 	}
@@ -150,7 +158,7 @@ func preflightFrom(ctx context.Context, repo, commit, root string) (string, erro
 }
 
 func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
-	s, err := newSource(ctx, repo, commit, filepath.Dir(dir))
+	s, err := newSource(ctx, repo, commit, filepath.Dir(dir), ".source-")
 	if err != nil {
 		return err
 	}
@@ -189,13 +197,16 @@ func (s *source) run(ctx context.Context, dir, name string, args ...string) (str
 	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, s.env, 5*time.Second
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
+	killWithChildren(cmd)
 	err := cmd.Run()
 	return out.String(), err
 }
 
 // newSource makes a source in a new directory under root. The caller removes it.
-func newSource(ctx context.Context, repo, commit, root string) (_ *source, err error) {
-	work, err := os.MkdirTemp(root, ".source-")
+// What may pass on a second try, a lack of time or of GitHub, is a Refusal that
+// says so.
+func newSource(ctx context.Context, repo, commit, root, prefix string) (_ *source, err error) {
+	work, err := os.MkdirTemp(root, prefix)
 	if err != nil {
 		return nil, errors.New("the builds directory cannot be written")
 	}
@@ -203,6 +214,9 @@ func newSource(ctx context.Context, repo, commit, root string) (_ *source, err e
 	defer func() {
 		if err != nil {
 			s.remove()
+			if ctx.Err() != nil { // then what the killed command left says nothing
+				err = &Refusal{Msg: "there was not enough time to fetch and check the sources", Later: true}
+			}
 		}
 	}()
 	for _, d := range []string{s.src, s.tmp} {
@@ -222,6 +236,9 @@ func newSource(ctx context.Context, repo, commit, root string) (_ *source, err e
 	if err != nil {
 		return nil, err
 	}
+	if err := s.findTools(ctx, goBin); err != nil {
+		return nil, err
+	}
 	if out, err := s.run(ctx, s.src, goBin, "list", "-deps", "-tags", "fts5", "./cmd/cogos"); err != nil {
 		if strings.Contains(out, "GOPROXY=off") {
 			return nil, errNoModule
@@ -239,7 +256,7 @@ func (s *source) fetch(ctx context.Context, repo, commit string) error {
 		return errors.New("git could not start")
 	}
 	if out, err := git("fetch", "--quiet", "--depth=1", "--no-tags", repo, commit); err != nil {
-		return fmt.Errorf("the commit could not be fetched (%s)", clip(tail(out), 200))
+		return &Refusal{Msg: "the commit could not be fetched (" + clip(tail(out), 200) + ")", Later: true}
 	}
 	if out, err := git("checkout", "--quiet", "--detach", commit); err != nil {
 		return fmt.Errorf("the commit could not be checked out (%s)", clip(tail(out), 200))
@@ -273,7 +290,7 @@ func (s *source) findGo(ctx context.Context, home string) (string, error) {
 		// Not in the checkout, where a Go that is too old only complains.
 		out, err := s.run(ctx, s.tmp, bin, "env", "GOVERSION")
 		if ctx.Err() != nil {
-			return "", errors.New("there was no time to look for a Go toolchain")
+			return "", ctx.Err()
 		}
 		f := strings.Fields(out)
 		if err != nil || len(f) == 0 || !version.IsValid(f[0]) {
@@ -292,6 +309,20 @@ func (s *source) findGo(ctx context.Context, home string) (string, error) {
 		return "", fmt.Errorf("there is no Go toolchain on this machine, and it needs %s; installing one is not done from here", need)
 	}
 	return "", fmt.Errorf("it needs %s, and the newest Go on this machine is %s; installing one is not done from here", need, newest)
+}
+
+// findTools looks for what else a build starts.
+func (s *source) findTools(ctx context.Context, goBin string) error {
+	cc := "gcc"
+	if out, err := s.run(ctx, s.src, goBin, "env", "CC"); err == nil && len(strings.Fields(out)) > 0 {
+		cc = strings.Fields(out)[0]
+	}
+	for _, name := range []string{"make", cc} {
+		if _, err := exec.LookPath(name); err != nil {
+			return fmt.Errorf("it needs %s, which is not on this machine, and installing it is not done from here", name)
+		}
+	}
+	return nil
 }
 
 var goLine = regexp.MustCompile(`(?m)^go[ \t]+([0-9][^\s/]*)`)

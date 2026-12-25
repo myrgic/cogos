@@ -4,6 +4,7 @@ package kernelrestart
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -104,7 +105,7 @@ func TestLaunch(t *testing.T) {
 
 // A repository whose "build" is a small script stands in for the kernel's.
 func TestBuildFrom(t *testing.T) {
-	for _, n := range []string{"git", "make", "go"} {
+	for _, n := range []string{"git", "make", "go", "gcc"} {
 		if _, err := exec.LookPath(n); err != nil {
 			t.Skip("no " + n)
 		}
@@ -135,14 +136,14 @@ func TestBuildFrom(t *testing.T) {
 	git("config", "uploadpack.allowAnySHA1InWant", "true")
 	script := "\t@printf '#!/bin/sh\\necho \"cogos version=%s build=now\"\\n' \"$(VERSION)\" > cog; chmod +x cog\n"
 	builds := t.TempDir()
-	good := commitMakefile("\t@test \"$$GOPROXY\" = off && test -z \"$$SOME_TOKEN\" && test \"$$CGO_ENABLED\" = 1\n" +
+	good := commitMakefile("\t@test \"$$GOPROXY\" = off && test \"$$GOTOOLCHAIN\" = local && test -z \"$$SOME_TOKEN\" && test \"$$CGO_ENABLED\" = 1\n" +
 		"\t@case \"$$PWD $$TMPDIR\" in " + builds + "/.source-*/src\\ " + builds + "/.source-*/tmp) ;; *) exit 1 ;; esac\n" + script)
 	lies := commitMakefile("\t@printf '#!/bin/sh\\necho \"cogos version=other build=now\"\\n' > cog; chmod +x cog\n")
 	needs := commitMakefile("\t@echo 'module lookup disabled by GOPROXY=off' >&2; exit 1\n")
 	breaks := commitMakefile("\t@echo 'undefined: foo' >&2; exit 1\n")
 	nothing := commitMakefile("\t@true\n")
 	// These two never get as far as make.
-	write(t, repo, "cmd/cogos/main.go", "package main\n\nimport _ \"example.invalid/missing\"\n\nfunc main() {}\n")
+	write(t, repo, "cmd/cogos/index.go", "//go:build fts5\n\npackage main\n\nimport _ \"example.invalid/missing\"\n")
 	write(t, repo, "go.mod", "module example.invalid/app\n\ngo 1.21\n\nrequire example.invalid/missing v1.0.0\n")
 	write(t, repo, "go.sum", "example.invalid/missing v1.0.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\nexample.invalid/missing v1.0.0/go.mod h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n")
 	missing := commitMakefile("\t@echo 'make ran' >&2; exit 1\n")
@@ -182,8 +183,55 @@ func TestBuildFrom(t *testing.T) {
 			t.Errorf("preflight of %s = %q, %v, want %q", c[:7], v, err, want)
 		}
 	}
-	if left, err := os.ReadDir(root); err != nil || len(left) != 0 {
+	// An earlier check's directory goes, an updater's that is at work stays.
+	write(t, root, ".checking-1/src/x", "")
+	write(t, root, ".source-1/src/x", "")
+	late, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	var r *Refusal
+	if _, err := preflightFrom(late, repo, good, root); !errors.As(err, &r) || !r.Later || !strings.Contains(err.Error(), "not enough time") {
+		t.Errorf("no time: %v", err)
+	}
+	if _, err := preflightFrom(context.Background(), repo, sha('d'), root); !errors.As(err, &r) || !r.Later {
+		t.Errorf("nothing to fetch: %v", err)
+	}
+	if left, err := os.ReadDir(root); err != nil || len(left) != 1 || left[0].Name() != ".source-1" {
 		t.Errorf("the check left something behind: %v, %v", left, err)
+	}
+}
+
+// What a command started ends with it when the time is up.
+func TestSource_RunKillsChildren(t *testing.T) {
+	s := &source{env: os.Environ()}
+	mark := filepath.Join(t.TempDir(), "mark")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	if _, err := s.run(ctx, t.TempDir(), "sh", "-c", "(sleep 1; echo alive > '"+mark+"') & wait"); err == nil {
+		t.Error("it was not stopped")
+	}
+	if took := time.Since(began); took > 900*time.Millisecond {
+		t.Errorf("it took %s", took)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if _, err := os.Stat(mark); err == nil {
+		t.Error("the child went on")
+	}
+}
+
+func TestFindTools(t *testing.T) {
+	dir := t.TempDir()
+	putGo(t, filepath.Join(dir, "go"), "go1.900.0")
+	t.Setenv("PATH", dir)
+	s := &source{src: dir, env: os.Environ()}
+	if err := s.findTools(context.Background(), filepath.Join(dir, "go")); err == nil || !strings.Contains(err.Error(), "it needs make, ") {
+		t.Errorf("no make: %v", err)
+	}
+	if err := os.Symlink("go", filepath.Join(dir, "make")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.findTools(context.Background(), filepath.Join(dir, "go")); err == nil || !strings.Contains(err.Error(), "it needs gcc, ") {
+		t.Errorf("no C compiler: %v", err)
 	}
 }
 
@@ -263,7 +311,7 @@ func TestFindGo(t *testing.T) {
 // The repository builds only as a workspace: its go.mod names modules that only
 // go.work resolves. And no setting of the user's reaches the build.
 func TestBuildFrom_GoWorkspace(t *testing.T) {
-	for _, n := range []string{"git", "make", "go"} {
+	for _, n := range []string{"git", "make", "go", "gcc"} {
 		if _, err := exec.LookPath(n); err != nil {
 			t.Skip("no " + n)
 		}
