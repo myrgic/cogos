@@ -254,6 +254,8 @@ type stageWiring struct {
 	// logs is append_log's rate cap, per seat.
 	logs *stagePostLimiter
 	runs *stageFrontRuns
+	// shown is what await_run told each binding of (mcp_stage_approval_card.go).
+	shown stageShownApprovals
 	// obsCursors seals observatory_read's next_before.
 	obsCursors cipher.AEAD
 	now        func() time.Time
@@ -949,19 +951,20 @@ func (m *MCPServer) stageAwaitRunText(ctx context.Context, in stageAwaitIn) stri
 	mid, ok := w.runs.message(binding.RoomID, in.RunID)
 	if !ok {
 		if _, ok := w.b.Work.run(binding.RoomID, in.RunID); ok {
-			return w.awaitWork(ctx, binding.RoomID, in.RunID, deadline)
+			return w.awaitWork(ctx, in.BindingID, binding.RoomID, in.RunID, deadline)
 		}
 		return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
 	}
+	watch := w.stageWatchApprovals(ctx, in.BindingID, binding.RoomID)
 	for {
 		// A run exists only because a turner took its turn, so Turner is set.
 		st, ok := w.runs.state(binding.RoomID, in.RunID, w.b.Turner.FrontTurnPending)
 		if !ok {
 			return stageErr(fmt.Sprintf("unknown run %s", pyRepr(in.RunID)), false)
 		}
-		left := time.Until(deadline)
+		left := watch.left(deadline)
 		if st != "running" || left <= 0 {
-			return pyJSON(pyObj{{"run_id", in.RunID}, {"state", st}, {"cursor", w.cursorAt(binding.RoomID, mid, false)}})
+			return watch.with(pyObj{{"run_id", in.RunID}, {"state", st}, {"cursor", w.cursorAt(binding.RoomID, mid, false)}})
 		}
 		t := time.NewTimer(min(stageAwaitRunPoll, left))
 		select {

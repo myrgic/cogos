@@ -384,6 +384,11 @@ type Config struct {
 	// ApprovalYOLONever (approval.yolo_never) adds fragments no standing
 	// grant answers for (serve_approval_autonomy.go).
 	ApprovalYOLONever []string
+	// ApprovalProjectionClients (approval.projection_clients) is the model
+	// seats that may SEE a waiting approval as a read-only card, by exact client
+	// id (mcp_stage_approval_card.go). Default empty: none. It never lets a
+	// seat answer one.
+	ApprovalProjectionClients []string
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.
