@@ -22,14 +22,15 @@
 //     writes carry Python's shape (id "m-xxxxxxxx", kind, text, ts).
 //   - The board is the folded board in insertion order (stageBoardItems, the
 //     same decode the board.json route serves).
-//   - Turn state (acp_session, primed, caps, ...) is held IN MEMORY, the
-//     choice #784 made for the front-run table: a restart forgets it, so each
-//     room's first turn after a restart opens a fresh front session and
-//     re-sends the onboarding notes. A persistent store is its own reviewed
-//     change before cutover step 6.
+//   - Turn state (acp_session, primed, caps, the context mark) is kept on disk
+//     (stage_front_state.go), so a room's first turn after a kernel restart
+//     loads the same front session and carries on with its conversation. It
+//     was held in memory at first, and every restart cost Cog each room's
+//     earlier talk.
 //   - An imported room's acp_session is NOT read: it lives in the room
 //     metadata legacy bag, which has no readers by rule
-//     (TestRoomMeta_LegacyBagHasNoReaders_Static).
+//     (TestRoomMeta_LegacyBagHasNoReaders_Static). Its first turn opens a
+//     fresh session told the room's last lines (stageFrontSeed).
 //   - Every room reads as private: the kernel mirrors nothing to Discord, so
 //     Python's "mirrored to Discord" preamble line would be false here.
 //   - The front session runs on Hermes profile "cog", stage-python's default
@@ -42,7 +43,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"sync"
 	"time"
 )
 
@@ -142,28 +142,6 @@ func (r *stageFrontRoomSource) AppendFrontSys(_ context.Context, roomID, text st
 	return r.appendKind(roomID, "sys", text)
 }
 
-// stageFrontMemState is the in-memory StageFrontStateStore.
-type stageFrontMemState struct {
-	mu sync.Mutex
-	m  map[string]StageFrontTurnState
-}
-
-func (s *stageFrontMemState) LoadFrontState(roomID string) (StageFrontTurnState, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.m[roomID], nil
-}
-
-func (s *stageFrontMemState) SaveFrontState(roomID string, st StageFrontTurnState) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.m == nil {
-		s.m = map[string]StageFrontTurnState{}
-	}
-	s.m[roomID] = st
-	return nil
-}
-
 // stageFrontHere is stage-python's HERE as the front's notes name it: the
 // checkout <workspace>/apps/stage links to, or that path when it is no link.
 func stageFrontHere(workspace string) string {
@@ -192,7 +170,7 @@ func (s *Server) stageFrontTurnerFor() *KernelStageFrontTurner {
 	t, err := NewKernelStageFrontTurner(StageFrontTurnerConfig{
 		Driver:    s.managedSessions,
 		Rooms:     &stageFrontRoomSource{rooms: s.roomBoard, now: time.Now},
-		State:     &stageFrontMemState{},
+		State:     newStageFrontFileState(ws),
 		Here:      stageFrontHere(ws),
 		Workspace: ws,
 		Profile:   stageFrontProfile,

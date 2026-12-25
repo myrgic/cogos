@@ -369,9 +369,14 @@ func TestStageFrontSettledTurns(t *testing.T) {
 			if st.Primed != c.wantPrimed || st.Caps != c.wantCaps {
 				t.Errorf("primed/caps = %v/%d, want %v/%d", st.Primed, st.Caps, c.wantPrimed, c.wantCaps)
 			}
-			// The context mark advances to the trigger even when the turn errors.
-			if st.CtxLastMID != "m-00000001" {
-				t.Errorf("ctx mark = %q, want m-00000001 (advanced even on error)", st.CtxLastMID)
+			// The context mark advances to the trigger once the session saw the
+			// turn, even when it then errors, and not before.
+			wantMark := ""
+			if c.wantPrimed {
+				wantMark = "m-00000001"
+			}
+			if st.CtxLastMID != wantMark {
+				t.Errorf("ctx mark = %q, want %q", st.CtxLastMID, wantMark)
 			}
 			if st.ACPSession != "sess-1" {
 				t.Errorf("acp session = %q", st.ACPSession)
