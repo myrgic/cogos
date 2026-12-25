@@ -28,6 +28,7 @@ type restartFrontSessions struct {
 	mu       sync.Mutex
 	known    map[string]bool
 	loadErrs []error // errors for the next loads, then normal
+	freshErr error   // every new session fails with this
 	fresh    int
 	loads    []string
 	prompts  []string
@@ -49,6 +50,9 @@ func (f *restartFrontSessions) Create(_ context.Context, opts HermesACPOpts) (st
 			return nil, errors.New("no such session")
 		}
 	} else {
+		if f.freshErr != nil {
+			return nil, f.freshErr
+		}
 		f.fresh++
 		id = fmt.Sprintf("sess-%d", f.fresh)
 		f.known[id] = true
@@ -415,6 +419,53 @@ func TestStageFrontState_LoadedSessionThatRefuses(t *testing.T) {
 	k.ask("m-4", "no")
 	if st := k.state(); st.ACPSession != "sess-2" || len(k.rooms.sys) != 1 {
 		t.Errorf("state = %+v, sys = %q", st, k.rooms.sys)
+	}
+}
+
+// When the second try cannot open a session either, the turn ends like any
+// failed one: not busy, and with nothing counted as told.
+func TestStageFrontState_SecondTryFails(t *testing.T) {
+	k := newFrontKernel(t)
+	k.ask("m-1", "the plan is oak")
+	k.restart()
+	k.sessions.freshErr = errors.New("no agent")
+	k.sessions.onPrompt = func(s *fakeFrontSession, _ string) (string, error) {
+		s.endWith("", "refusal", "")
+		return "", nil
+	}
+	k.ask("m-2", "which wood?")
+	if k.tr.FrontBusy(frontRoom) || len(k.rooms.sys) != 1 {
+		t.Errorf("busy = %v, sys = %q", k.tr.FrontBusy(frontRoom), k.rooms.sys)
+	}
+	k.sessions.freshErr, k.sessions.onPrompt = nil, nil
+	mustHave(t, k.ask("m-3", "hello?"), stageFrontPreamble, seedMark, "the plan is oak", "- [Chaz] which wood?")
+}
+
+// A loaded session that only errors is kept, since the error may pass; /reset
+// is the way out when it does not.
+func TestStageFrontState_ResetReplacesASessionThatOnlyErrors(t *testing.T) {
+	k := newFrontKernel(t)
+	k.ask("m-1", "the plan is oak")
+	k.restart()
+	k.sessions.onPrompt = func(s *fakeFrontSession, _ string) (string, error) {
+		if s.id == "sess-1" {
+			s.end("", "session not found")
+		} else {
+			s.say("ok")
+			s.end("", "")
+		}
+		return "", nil
+	}
+	k.ask("m-2", "which wood?")
+	if st := k.state(); st.ACPSession != "sess-1" {
+		t.Fatalf("an error replaced the session: %+v", st)
+	}
+	k.ask("m-3", "/reset")
+	got := k.ask("m-4", "hello")
+	mustHave(t, got, stageFrontPreamble)
+	mustLack(t, got, "oak", "which wood?")
+	if st := k.state(); st.ACPSession != "sess-2" {
+		t.Errorf("state = %+v", st)
 	}
 }
 

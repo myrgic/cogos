@@ -469,10 +469,12 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 		if accepted {
 			q.unproven = false
 		}
-		if q.unproven && turnErr == nil && res.early == "refusal" {
+		if q.unproven && ctx.Err() == nil && (bp.Reset || turnErr == nil && res.early == "refusal") {
 			// The loaded session is one the agent no longer has. Kept, it would
 			// refuse every turn from now on, so the turn goes to a new session.
-			slog.Warn("stage front turner: the loaded session refused its first turn, starting fresh", "room", roomID, "session", st.ACPSession)
+			// An error alone does not say that (it may be a rate limit), so a
+			// session that only errors is kept until a reset asks for a new start.
+			slog.Warn("stage front turner: the loaded session took no turn, starting fresh", "room", roomID, "session", st.ACPSession, "err", turnErr)
 			q.live, st.ACPSession = nil, ""
 			continue
 		}
