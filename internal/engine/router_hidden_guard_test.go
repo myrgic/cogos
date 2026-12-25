@@ -26,7 +26,24 @@ import (
 	"time"
 
 	"github.com/myrgic/cogos/pkg/substrate/reconcile"
+	"gopkg.in/yaml.v3"
 )
+
+// linearLimit is the time budget for loading or recovering body: ten times
+// what it takes to parse body into yaml.Node (a linear pass), and at least
+// a quarter second. A bounded load takes a few such passes; a walk that is
+// quadratic in the input takes tens of them. A slow or busy machine
+// stretches both alike, so the check holds on a loaded CI runner too.
+func linearLimit(t *testing.T, body string) time.Duration {
+	t.Helper()
+	start := time.Now()
+	var n yaml.Node
+	_ = yaml.Unmarshal([]byte(body), &n)
+	if limit := 10 * time.Since(start); limit > 250*time.Millisecond {
+		return limit
+	}
+	return 250 * time.Millisecond
+}
 
 // countingServer answers 200 to every request with a model list and counts
 // them.
@@ -563,17 +580,18 @@ func repeatedKeysYAML(n int) string {
 // once per mapping (read in full), a long anchored list merged many times
 // (directly or from many merged mappings) is charged per item, so it costs
 // one budget and not merges*length, and past maxYAMLMergePairs pairs or
-// maxYAMLMergeNodes merge targets the rest is lost. Each case returns well
-// within a second, and the cases of the first table load through
+// maxYAMLMergeNodes merge targets the rest is lost. Each case returns within
+// linearLimit, and the cases of the first table load through
 // loadProvidersConfig as a broken file whose surface is held.
 func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 	isolateAgentConfig(t)
-	timed := func(name string, f func()) {
+	timed := func(name, body string, f func()) {
 		t.Helper()
+		limit := linearLimit(t, body)
 		start := time.Now()
 		f()
-		if d := time.Since(start); d > time.Second {
-			t.Errorf("%s took %v; want well under a second", name, d)
+		if d := time.Since(start); d > limit {
+			t.Errorf("%s took %v; want within %v (linear in the input)", name, d, limit)
 		}
 	}
 	for _, c := range []struct {
@@ -593,7 +611,7 @@ func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 		writeHiddenFile(t, cfg.WorkspaceRoot, c.body)
 		var pcfg ProvidersConfig
 		var err error
-		timed(c.name, func() { pcfg, err = loadProvidersConfig(cfg) })
+		timed(c.name, c.body, func() { pcfg, err = loadProvidersConfig(cfg) })
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -639,7 +657,7 @@ func TestHiddenProvider_MergeRecoveryBounded(t *testing.T) {
 	} {
 		var surfaces []string
 		var lost bool
-		timed(c.name, func() { surfaces, lost = recoverHiddenSurfaces([]byte(c.body)) })
+		timed(c.name, c.body, func() { surfaces, lost = recoverHiddenSurfaces([]byte(c.body)) })
 		if lost != c.lost || len(surfaces) == 0 {
 			t.Errorf("%s: recovered %d surfaces (lost %v); want some (lost %v)", c.name, len(surfaces), lost, c.lost)
 		}
@@ -1809,10 +1827,11 @@ func TestHiddenProvider_HiddenFileShapeBounded(t *testing.T) {
 		{"too many nodes through aliases", options("{a: &x [" + strings.Repeat("0,", 199) + "0], b: [" + strings.Join(refs, ", ") + "]}"), "YAML nodes"},
 	} {
 		cfg := loadWorkspaceFiles(t, "providers: {}\nrouting: {}\n", "", c.body)
+		limit := linearLimit(t, c.body)
 		start := time.Now()
 		pcfg, err := loadProvidersConfig(cfg)
-		if d := time.Since(start); d > time.Second {
-			t.Errorf("%s: load took %v; want well under a second", c.name, d)
+		if d := time.Since(start); d > limit {
+			t.Errorf("%s: load took %v; want within %v (linear in the input)", c.name, d, limit)
 		}
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
