@@ -264,7 +264,9 @@ func rankFilesBySalience(repoPath, scope string, limit, daysWindow int, cfg *Sal
 // via one c.Stats() call per commit in the window, shared across every file
 // in scope — one patch computation per commit total, not one per file.
 //
-// seen may be nil. Otherwise commits it knows are not diffed again.
+// seen may be nil. Otherwise it supplies the changed paths of commits it knows,
+// so only the others are diffed. Churn is not remembered: when enabled it still
+// costs one patch per commit on every walk.
 func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWindow int, seen *changedPathsCache) (map[string]*fileAccum, error) {
 	cutoff := time.Now().AddDate(0, 0, -daysWindow)
 	stats := make(map[string]*fileAccum)
@@ -332,7 +334,7 @@ func batchCollectStats(repo *git.Repository, relToAbs map[string]string, daysWin
 		return nil
 	})
 	slog.Info("salience: history walk", "commits", commits, "diffed", diffs,
-		"files_in_scope", len(relToAbs), "duration", time.Since(start), "complete", err == nil)
+		"churn", enableChurn, "files_in_scope", len(relToAbs), "duration", time.Since(start), "complete", err == nil)
 	if err != nil {
 		return nil, fmt.Errorf("iterate commits: %w", err)
 	}

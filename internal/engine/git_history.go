@@ -3,7 +3,6 @@ package engine
 
 import (
 	"fmt"
-	"log/slog"
 	"sync"
 
 	"github.com/go-git/go-git/v5"
@@ -28,9 +27,7 @@ func openRepoForWalk(root string) (*git.Repository, func(), error) {
 	// filesystem it resolved.
 	resolved, ok := repo.Storer.(*filesystem.Storage)
 	if !ok {
-		slog.Warn("salience: cannot keep git packs open, history walks will be slower",
-			"storer", fmt.Sprintf("%T", repo.Storer))
-		return repo, func() {}, nil
+		return nil, nil, fmt.Errorf("unexpected git storage %T", repo.Storer)
 	}
 	storage := filesystem.NewStorageWithOptions(resolved.Filesystem(), cache.NewObjectLRUDefault(),
 		filesystem.Options{KeepDescriptors: true})

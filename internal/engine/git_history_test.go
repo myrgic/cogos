@@ -135,6 +135,28 @@ func TestHistoryWalk_FieldKeepsDiffsBetweenUpdates(t *testing.T) {
 	}
 }
 
+// Deltas over different files share one cache, so it must hold every path a
+// commit changed and not only those the walk that diffed it was asked about.
+func TestHistoryWalk_DeltasOverDifferentFiles(t *testing.T) {
+	root := historyRepo(t, 9)
+	cfg := makeConfig(t, root)
+	f := NewAttentionalField(cfg)
+	for _, name := range []string{"", "d0.cog.md", "d1.cog.md", "d2.cog.md"} {
+		if name != "" {
+			commitDoc(t, root, name, "newest "+name)
+		}
+		f.changedPaths = &changedPathsCache{} // only this update's walk fills it
+		if err := f.Update(); err != nil {
+			t.Fatal(err)
+		}
+		// A delta may only have walked for one file. Its cache must still serve
+		// a walk over all of them.
+		if got, want := walkHistory(t, root, f.changedPaths), walkHistory(t, root, nil); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after %q: cached walk = %+v, uncached = %+v", name, got, want)
+		}
+	}
+}
+
 func TestHistoryWalk_ForgetsUnreachableCommits(t *testing.T) {
 	root := historyRepo(t, 6)
 	seen := &changedPathsCache{}
@@ -264,6 +286,19 @@ func TestOpenRepoForWalk_LinkedWorktree(t *testing.T) {
 	}
 	if len(scores) != 3 || slices.ContainsFunc(scores, func(s FileScore) bool { return s.Score <= 0 }) {
 		t.Fatalf("scores from the linked worktree = %+v, want three above zero", scores)
+	}
+
+	f := NewAttentionalField(makeConfig(t, linked))
+	for range 2 {
+		if err := f.Update(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if head := gitCLI(t, linked, "rev-parse", "HEAD"); f.lastHEAD != head {
+		t.Fatalf("lastHEAD = %q, want %q", f.lastHEAD, head)
+	}
+	if f.changedPaths.diffs != 5 {
+		t.Fatalf("%d diffs over two updates, want 5", f.changedPaths.diffs)
 	}
 }
 

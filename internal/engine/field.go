@@ -309,7 +309,8 @@ func filesChangedBetweenWithRepo(repo *git.Repository, oldHash, newHash string) 
 
 // resolveHEAD returns the current HEAD commit hash, or "" on error.
 func resolveHEAD(workspaceRoot string) string {
-	repo, err := git.PlainOpen(workspaceRoot)
+	// A linked worktree keeps its branches in the main repository.
+	repo, err := git.PlainOpenWithOptions(workspaceRoot, &git.PlainOpenOptions{EnableDotGitCommonDir: true})
 	if err != nil {
 		return ""
 	}
