@@ -31,11 +31,15 @@ type record struct {
 	order      []string
 	pulls      []obj
 	checks     map[string][]obj
+	runs       []obj
+	jobs       []obj // of the last CI run
 	reviews    map[int][]obj
 	files      map[string][]obj // what a merge changed on main
 	fail       map[string]int   // path fragment -> status code
 	calls      []string
-	moreChecks int // listed in total_count only
+	moreChecks int // these are listed in total_count only
+	moreRuns   int
+	moreJobs   int
 }
 
 func check(id int, name, headSHA, conclusion string) obj {
@@ -47,6 +51,17 @@ func allChecks(headSHA string) (out []obj) {
 		out = append(out, check(100+i, n, headSHA, "success"))
 	}
 	return out
+}
+
+const ciRun = 7001
+
+func ghRun(id int, path, headSHA, conclusion string) obj {
+	return obj{"id": id, "path": path, "event": "push", "head_branch": "main", "head_sha": headSHA, "status": "completed",
+		"conclusion": conclusion, "run_attempt": 1, "head_repository": obj{"full_name": repoSlug}}
+}
+
+func job(name, conclusion string) obj {
+	return obj{"run_id": ciRun, "run_attempt": 1, "head_sha": shaM2, "name": name, "status": "completed", "conclusion": conclusion}
 }
 
 func review(login, typ, state, commit string) obj {
@@ -74,7 +89,9 @@ func goodRecord() *record {
 		commits: map[string]obj{shaH1: commit(shaH1, shaLive), shaM1: commit(shaM1, shaLive, shaH1), shaM2: commit(shaM2, shaM1)},
 		order:   []string{shaH1, shaM1, shaM2},
 		pulls:   []obj{pull(2, shaM2, shaH2), pull(1, shaM1, shaH1)},
-		checks:  map[string][]obj{shaH1: allChecks(shaH1), shaH2: allChecks(shaH2), shaM2: allChecks(shaM2)},
+		checks:  map[string][]obj{shaH1: allChecks(shaH1), shaH2: allChecks(shaH2)},
+		runs:    []obj{ghRun(7002, ".github/workflows/doctor.yml", shaM2, "success"), ghRun(ciRun, ciWorkflow, shaM2, "success")},
+		jobs:    []obj{job("lint", "success"), job("build", "success"), job("test", "success"), job("e2e", "success"), job("changelog", "skipped")},
 		reviews: map[int][]obj{1: {approval(shaH1)}, 2: {approval(shaH2)}},
 		files:   map[string][]obj{shaM1: {{"filename": "a.go"}}, shaM2: {{"filename": "docs/b.md"}}},
 		fail:    map[string]int{},
@@ -113,6 +130,10 @@ func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		page, _ := strconv.Atoi(req.URL.Query().Get("page"))
 		rs := r.reviews[n]
 		out = append([]obj{}, rs[min(len(rs), 100*(page-1)):min(len(rs), 100*page)]...)
+	case path == "/actions/runs" && req.URL.RawQuery == "event=push&branch=main&per_page=100&head_sha="+shaM2:
+		out = obj{"total_count": len(r.runs) + r.moreRuns, "workflow_runs": r.runs}
+	case path == fmt.Sprintf("/actions/runs/%d/jobs", ciRun) && req.URL.RawQuery == "filter=latest&per_page=100":
+		out = obj{"total_count": len(r.jobs) + r.moreJobs, "jobs": r.jobs}
 	case strings.HasSuffix(path, "/check-runs"):
 		s = path[len("/commits/") : len("/commits/")+40]
 		out = obj{"total_count": len(r.checks[s]) + r.moreChecks, "check_runs": r.checks[s]}
@@ -149,7 +170,7 @@ func TestVerify_AcceptsReviewedMerges(t *testing.T) {
 	if len(got) != 2 || got[0] != (Merge{1, shaM1}) || got[1] != (Merge{2, shaM2}) {
 		t.Errorf("merges = %v", got)
 	}
-	if want := 4 + 3*2; len(r.calls) != want {
+	if want := 5 + 3*2; len(r.calls) != want {
 		t.Errorf("%d reads, want %d: the hourly limit is 60", len(r.calls), want)
 	}
 }
@@ -201,25 +222,48 @@ func TestVerify_Refuses(t *testing.T) {
 				r.files[shaM1] = append(r.files[shaM1], obj{"filename": "a.go"})
 			}
 		}, "PR 1 changes too many files", false},
-		"main failed":                    {func(r *record) { r.checks[shaM2][2]["conclusion"] = "failure" }, "did not pass the test check", false},
-		"main still testing":             {func(r *record) { r.checks[shaM2][2]["status"] = "in_progress"; r.checks[shaM2][2]["conclusion"] = nil }, "has not finished", true},
-		"PR merged at an older commit":   {func(r *record) { r.commits[shaM1] = commit(shaM1, shaLive, shaH2) }, "PR 1 was not merged at its last commit", false},
-		"pushed to main without a PR":    {func(r *record) { r.pulls = r.pulls[1:] }, "has no merged pull request", false},
-		"PR into another branch":         {func(r *record) { r.pulls[0]["base"].(obj)["ref"] = "dev" }, "has no merged pull request", false},
-		"PR closed, not merged":          {func(r *record) { r.pulls[0]["merged_at"] = nil }, "has no merged pull request", false},
-		"merged outside GitHub":          {func(r *record) { r.commits[shaM1]["committer"] = obj{"login": "someone"} }, "not merged by GitHub", false},
-		"unsigned merge":                 {func(r *record) { r.commits[shaM1]["commit"] = obj{"verification": obj{"verified": false}} }, "not merged by GitHub", false},
-		"not on main":                    {func(r *record) { r.onMain = "diverged" }, "is not on main", false},
-		"older than live":                {func(r *record) { r.status = "behind" }, "only goes forward", false},
-		"same as live":                   {func(r *record) { r.status = "identical" }, "only goes forward", false},
-		"live is on a side branch":       {func(r *record) { delete(r.commits, shaM1); r.order = []string{shaH1, shaM2} }, "not on the line of merges", false},
-		"a loop in the answer":           {func(r *record) { r.commits[shaM1] = commit(shaM1, shaM2) }, "not on the line of merges", false},
-		"checks left out of the answer":  {func(r *record) { r.moreChecks = 1 }, "too many check results", false},
-		"commits left out of the answer": {func(r *record) { r.total = 1 }, "too many commits", false},
-		"GitHub down":                    {func(r *record) { r.fail["/reviews"] = 502 }, "GitHub answered 502", true},
-		"limit used up":                  {func(r *record) { r.fail["/check-runs"] = 403 }, "hourly limit", true},
-		"sent elsewhere":                 {func(r *record) { r.fail["/pulls"] = 302 }, "GitHub answered 302", true},
-		"unknown commit":                 {func(r *record) { r.fail["/compare"] = 404 }, "does not know this commit", false},
+		"checks posted on main, but CI never ran": {func(r *record) {
+			r.checks[shaM2] = allChecks(shaM2)
+			r.runs = nil
+		}, "CI never ran on main", false},
+		"another workflow ran the tests":   {func(r *record) { r.runs[1]["path"] = ".github/workflows/ci.yaml" }, "CI never ran on main", false},
+		"CI ran, but not for a push":       {func(r *record) { r.runs[1]["event"] = "workflow_dispatch" }, "CI never ran on main", false},
+		"CI ran on another branch":         {func(r *record) { r.runs[1]["head_branch"] = "main2" }, "CI never ran on main", false},
+		"CI ran on another commit":         {func(r *record) { r.runs[1]["head_sha"] = shaH2 }, "CI never ran on main", false},
+		"CI ran in a fork":                 {func(r *record) { r.runs[1]["head_repository"] = obj{"full_name": "someone/cogos"} }, "CI never ran on main", false},
+		"CI failed":                        {func(r *record) { r.runs[1]["conclusion"] = "failure" }, "CI did not pass on main", false},
+		"CI cancelled":                     {func(r *record) { r.runs[1]["conclusion"] = "cancelled" }, "CI did not pass on main", false},
+		"CI still running":                 {func(r *record) { r.runs[1]["status"] = "in_progress"; r.runs[1]["conclusion"] = nil }, "CI on main at ccccccc has not finished", true},
+		"CI ran again and failed":          {func(r *record) { r.runs = append(r.runs, ghRun(ciRun+9, ciWorkflow, shaM2, "failure")) }, "CI did not pass on main", false},
+		"CI passed, one job failed":        {func(r *record) { r.jobs[2]["conclusion"] = "failure" }, "did not pass the test job", false},
+		"CI passed, one job skipped":       {func(r *record) { r.jobs[2]["conclusion"] = "skipped" }, "did not pass the test job", false},
+		"CI passed, one job still running": {func(r *record) { r.jobs[2]["status"] = "in_progress" }, "did not pass the test job", false},
+		"CI passed, one job missing":       {func(r *record) { r.jobs = r.jobs[1:] }, "did not run the lint job exactly once", false},
+		"CI passed, one job there twice":   {func(r *record) { r.jobs = append(r.jobs, job("e2e", "success")) }, "did not run the e2e job exactly once", false},
+		"a job of another run":             {func(r *record) { r.jobs[1]["run_id"] = 7002 }, "did not run the build job exactly once", false},
+		"a job of an earlier attempt":      {func(r *record) { r.runs[1]["run_attempt"] = 2 }, "did not run the lint job exactly once", false},
+		"a job of another commit":          {func(r *record) { r.jobs[1]["head_sha"] = shaH2 }, "did not run the build job exactly once", false},
+		"runs left out of the answer":      {func(r *record) { r.moreRuns = 1 }, "too many CI runs", false},
+		"jobs left out of the answer":      {func(r *record) { r.moreJobs = 1 }, "too many jobs", false},
+		"runs cannot be read":              {func(r *record) { r.fail["/actions/runs"] = 500 }, "GitHub answered 500", true},
+		"jobs cannot be read":              {func(r *record) { r.fail["/jobs"] = 500 }, "GitHub answered 500", true},
+		"PR merged at an older commit":     {func(r *record) { r.commits[shaM1] = commit(shaM1, shaLive, shaH2) }, "PR 1 was not merged at its last commit", false},
+		"pushed to main without a PR":      {func(r *record) { r.pulls = r.pulls[1:] }, "has no merged pull request", false},
+		"PR into another branch":           {func(r *record) { r.pulls[0]["base"].(obj)["ref"] = "dev" }, "has no merged pull request", false},
+		"PR closed, not merged":            {func(r *record) { r.pulls[0]["merged_at"] = nil }, "has no merged pull request", false},
+		"merged outside GitHub":            {func(r *record) { r.commits[shaM1]["committer"] = obj{"login": "someone"} }, "not merged by GitHub", false},
+		"unsigned merge":                   {func(r *record) { r.commits[shaM1]["commit"] = obj{"verification": obj{"verified": false}} }, "not merged by GitHub", false},
+		"not on main":                      {func(r *record) { r.onMain = "diverged" }, "is not on main", false},
+		"older than live":                  {func(r *record) { r.status = "behind" }, "only goes forward", false},
+		"same as live":                     {func(r *record) { r.status = "identical" }, "only goes forward", false},
+		"live is on a side branch":         {func(r *record) { delete(r.commits, shaM1); r.order = []string{shaH1, shaM2} }, "not on the line of merges", false},
+		"a loop in the answer":             {func(r *record) { r.commits[shaM1] = commit(shaM1, shaM2) }, "not on the line of merges", false},
+		"checks left out of the answer":    {func(r *record) { r.moreChecks = 1 }, "too many check results", false},
+		"commits left out of the answer":   {func(r *record) { r.total = 1 }, "too many commits", false},
+		"GitHub down":                      {func(r *record) { r.fail["/reviews"] = 502 }, "GitHub answered 502", true},
+		"limit used up":                    {func(r *record) { r.fail["/check-runs"] = 403 }, "hourly limit", true},
+		"sent elsewhere":                   {func(r *record) { r.fail["/pulls"] = 302 }, "GitHub answered 302", true},
+		"unknown commit":                   {func(r *record) { r.fail["/compare"] = 404 }, "does not know this commit", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := goodRecord()
@@ -247,6 +291,41 @@ func TestVerify_ReviewCheckRerunAfterDraft(t *testing.T) {
 	r.reviews[2] = append(r.reviews[2], review(reviewBotLogin, "Bot", "COMMENTED", shaH2))
 	if _, err := r.verify(t, shaM2); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVerify_CIPassedOnARerun(t *testing.T) {
+	r := goodRecord()
+	// An older run failed; the newest was run again, all jobs with it.
+	r.runs = append(r.runs, ghRun(ciRun-1, ciWorkflow, shaM2, "failure"))
+	r.runs[1]["run_attempt"] = 2
+	for _, j := range r.jobs {
+		j["run_attempt"] = 2
+	}
+	// What anyone posted on the commit itself is not asked for.
+	r.checks[shaM2] = []obj{check(9, "test", shaM2, "failure")}
+	if _, err := r.verify(t, shaM2); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A dry run and a real run of the most merges have to fit in one hour's reads.
+func TestVerify_ReadsFitTheHourlyLimit(t *testing.T) {
+	if n := 2 * (5 + 3*maxMerges); n > 60 {
+		t.Errorf("%d reads in one hour, GitHub allows 60", n)
+	}
+}
+
+// What testsRan asks for has to be what CI is called there.
+func TestCIJobsAreInTheWorkflow(t *testing.T) {
+	b, err := os.ReadFile("../../" + ciWorkflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range ciJobs {
+		if !strings.Contains(string(b), "\n  "+name+":\n") {
+			t.Errorf("%s has no %s job", ciWorkflow, name)
+		}
 	}
 }
 
