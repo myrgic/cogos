@@ -352,7 +352,7 @@ func TestRestartKernel_NoLedgerNoRestart(t *testing.T) {
 	if err := os.WriteFile(dir, []byte("in the way"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.call(restartReal(restartNew)); !strings.Contains(fmt.Sprint(got["error"]), "could not be recorded") {
+	if got := f.call(restartReal(restartNew)); !strings.Contains(fmt.Sprint(got["error"]), "could not be read or written; nothing was changed") {
 		t.Errorf("= %v", got)
 	}
 	f.untouched()
@@ -377,13 +377,15 @@ func TestRestartKernel_LaunchFails(t *testing.T) {
 }
 
 // systemd can report an error for an updater that did start. The caller then
-// gets the id to follow, not word that nothing happened.
+// gets the id to follow, not word that nothing started, and the record keeps
+// what the updater itself wrote. This one stops at its first look, because the
+// fixture has no live link.
 func TestRestartKernel_LaunchFailsButRuns(t *testing.T) {
 	f := newRestartFixture(t)
 	f.launchErr = errors.New("timed out")
 	inner := f.m.kernelRestart.launch
 	f.m.kernelRestart.launch = func(ctx context.Context, exe, workspace, id string) error {
-		up := &kernelrestart.Updater{Root: f.install, Store: f.store(), Review: &fakeReviewer{err: &kernelrestart.Refusal{Msg: "no"}},
+		up := &kernelrestart.Updater{Root: f.install, Store: f.store(), Review: &f.review,
 			Now: func() time.Time { return f.now }, Event: func(kernelrestart.Record) error { return nil }}
 		if _, err := up.Run(ctx, id); err != nil {
 			t.Error(err)
@@ -394,7 +396,7 @@ func TestRestartKernel_LaunchFailsButRuns(t *testing.T) {
 	if got["restart_id"] == nil {
 		t.Fatalf("= %v", got)
 	}
-	if got := f.status(""); got["state"] != "refused" {
+	if got := f.status(""); got["state"] != "failed" || !strings.Contains(fmt.Sprint(got["for_duet"]), "the link to the live build could not be read") {
 		t.Errorf("status = %v", got)
 	}
 }
