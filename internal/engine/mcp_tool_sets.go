@@ -78,12 +78,16 @@ func defaultMCPToolSetAllow() map[MCPToolSet]map[string]bool {
 	for _, name := range stageToolNames {
 		stage[name] = true
 	}
+	irc := make(map[string]bool, len(stageIRCToolNames))
+	for _, name := range stageIRCToolNames {
+		irc[name] = true
+	}
 	app := maps.Clone(stage)
 	app[stageAppTool] = true // registered only when a page is served
 	return map[MCPToolSet]map[string]bool{
 		MCPToolSetStage:    stage,
 		MCPToolSetStageApp: app,
-		MCPToolSetIRC:      {"irc_sync": true, "irc_send": true},
+		MCPToolSetIRC:      irc,
 	}
 }
 
@@ -267,6 +271,7 @@ func (m *MCPServer) scopedLocked(set MCPToolSet) (*mcp.Server, http.Handler) {
 	if !known {
 		if sc.none == nil {
 			sc.noneSrv = mcp.NewServer(&mcp.Implementation{Name: "cogos", Version: BuildTime}, m.scopedServerOptions())
+			sc.noneSrv.AddReceivingMiddleware(stageKeyToolGate)
 			sc.none = m.newScopedHandler(sc.noneSrv)
 		}
 		slog.Debug("mcp: unrecognised tool set; serving no tools", "tool_set", string(set))
@@ -276,6 +281,10 @@ func (m *MCPServer) scopedLocked(set MCPToolSet) (*mcp.Server, http.Handler) {
 		return srv, sc.handlers[set]
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "cogos", Version: BuildTime}, m.scopedServerOptions())
+	// A share-key caller is refused every tool it may not run before the
+	// tool's handler sees the call (stage_key_scope.go). It is a no-op for
+	// every other caller.
+	srv.AddReceivingMiddleware(stageKeyToolGate)
 	for name := range allow {
 		if reg, ok := sc.scoped[name]; ok {
 			reg(srv)
@@ -297,6 +306,9 @@ func (m *MCPServer) scopedLocked(set MCPToolSet) (*mcp.Server, http.Handler) {
 // set is an operator's and goes to the operator handler; a request that
 // names any set, whatever the name, goes to that set's scoped handler.
 func (m *MCPServer) serveByToolSet(w http.ResponseWriter, r *http.Request) {
+	// The tools see the call's headers, not its context: carry the verified
+	// grant's scopes there (mcp_read_authority.go).
+	r = stampMCPCallerScopes(r)
 	set, named := MCPToolSetFromContext(r.Context())
 	if !named {
 		m.operatorHandler.ServeHTTP(w, r)

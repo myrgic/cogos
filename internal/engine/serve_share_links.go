@@ -9,8 +9,9 @@
 // Why separate from IdentityGrantRegistry:
 //
 //   - A grant is a kernel API credential. requiredScopeForRequest returns ""
-//     for most POST routes, and "" passes any live grant, so a share link
-//     stored as a grant would pass every unscoped POST on the kernel API.
+//     for most reads and for the few writes listed in anyLiveGrantWriteRoutes,
+//     and "" passes any live grant, so a share link stored as a grant would
+//     pass every unscoped route on the kernel API.
 //   - The grant registry holds one live record per surface and caps at
 //     maxLiveGrantSurfaces (256). A deployment has hundreds of keys; they must
 //     not compete with surface grants for slots.
@@ -80,7 +81,8 @@ const shareLinkTokenBytes = pairingTokenBytes
 
 // Link kinds. "share" is a room/home key, "device" a trusted-device cookie,
 // "connector" the credential of a connector door that opens no web page: a
-// guest connector key (surface stage/guest/<person>). Amendment 1 §6 to
+// guest connector key (surface stage/guest/<person>) or an IRC seat key
+// (surface stage/irc/<account>, mcp_stage_irc_links.go). Amendment 1 §6 to
 // rfc-stage-into-the-kernel. Enroll tokens are deliberately NOT a connector
 // surface (§6 draft 6: they are dead in Python, single-use is not
 // expressible here, and a link imported without ttl_hours never expires).
@@ -90,7 +92,8 @@ const shareLinkTokenBytes = pairingTokenBytes
 // OAuth approver check admits only "device"; a pairing approver must be
 // "share" or "device". So a connector key resolves only where a caller asks
 // for it by kind (ResolveConnector), and a share or device key never resolves
-// there. Surfaces enforce the same split: a connector link lives only under
+// there. The one exception is the IRC seat key, which /mcp-connector/<key>
+// serves with the two IRC tools and nothing else. Surfaces enforce the same split: a connector link lives only under
 // connectorLinkSurfacePrefixes, and nothing else may.
 const (
 	ShareLinkKindShare     = "share"
@@ -100,7 +103,7 @@ const (
 
 // connectorLinkSurfacePrefixes are the only surfaces a connector link may
 // hold, and no other kind may hold them.
-var connectorLinkSurfacePrefixes = []string{"stage/guest/"}
+var connectorLinkSurfacePrefixes = []string{"stage/guest/", stageIRCSurfacePrefix}
 
 func isConnectorLinkSurface(surface string) bool {
 	for _, p := range connectorLinkSurfacePrefixes {
@@ -429,6 +432,29 @@ func (st *ShareLinkStore) LiveOnSurface(surface string) (*ShareLink, bool) {
 		return nil, false
 	}
 	return l, true
+}
+
+// LiveRoomsOf is the set of Python room ids for which actor holds a live
+// "share" room key: an owner or member key on stage/room/<room>/..., with
+// that room as its Room. It is the room part of a home key's scope on the
+// native key door (stage_key_scope.go). An empty or invalid actor holds none.
+func (st *ShareLinkStore) LiveRoomsOf(actor string) map[string]bool {
+	out := map[string]bool{}
+	if st == nil || !validActorID(actor) {
+		return out
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, l := range st.byID {
+		if l.Actor != actor || l.Kind != ShareLinkKindShare || l.Room == "" || l.expired(now) {
+			continue
+		}
+		if strings.HasPrefix(l.Surface, stageRoomSurfacePrefix+l.Room+"/") {
+			out[l.Room] = true
+		}
+	}
+	return out
 }
 
 // LiveByAttempt counts the live (unexpired) links tagged with attempt. The

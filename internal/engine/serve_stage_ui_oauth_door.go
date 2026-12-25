@@ -44,7 +44,7 @@
 // all (it is refused before the MCP handler, and scopedLocked would give an
 // unknown set zero tools anyway). Attribution follows mcp_connector._attribution:
 // the legacy claude.ai client is claude-web; a seat (cog-dot, cog-duet,
-// cog-codex, stage-web) is recorded as the seat under the principal, owner-attributed with
+// cog-codex, stage-web, stage-android) is recorded as the seat under the principal, owner-attributed with
 // the client as a non-authoritative origin tag. The client never grants
 // authority.
 //
@@ -71,15 +71,17 @@ const (
 	stageOAuthDuetClient     = "https://stage.myrgic.com/oauth/clients/cog-duet"
 	stageOAuthCodexClient    = "https://stage.myrgic.com/oauth/clients/cog-codex"
 	stageOAuthStageWebClient = "https://stage.myrgic.com/oauth/clients/stage-web"
+	stageOAuthAndroidClient  = "https://stage.myrgic.com/oauth/clients/stage-android"
 )
 
 // stageOAuthSeats is connector_seats.SEATS plus the kernel-only stage-web
-// seat: client_id -> the seat's actor id.
+// and stage-android seats: client_id -> the seat's actor id.
 var stageOAuthSeats = map[string]string{
 	stageOAuthDotClient:      "cog-dot",
 	stageOAuthDuetClient:     "cog-duet",
 	stageOAuthCodexClient:    "cog-codex",
 	stageOAuthStageWebClient: "stage-web",
+	stageOAuthAndroidClient:  "stage-android",
 }
 
 // stageOAuthRegistered reports whether clientID is a registered connector
@@ -124,7 +126,8 @@ func stageOAuthToolSetFor(p stageOAuthPrincipal, ok bool) (MCPToolSet, bool) {
 // stageOAuthAttribution is mcp_connector._attribution for an OAuth principal.
 func stageOAuthAttribution(p stageOAuthPrincipal) StageAttribution {
 	if p.ClientID == stageOAuthClaudeAIClient {
-		return StageAttribution{Legacy: true, Who: stageClaudeWeb, By: stageClaudeWeb, Source: stageClaudeWeb}
+		return StageAttribution{Legacy: true, Who: stageClaudeWeb, By: stageClaudeWeb, Source: stageClaudeWeb,
+			Principal: p.Actor, SignIn: stageSignIn(p.GrantID)}
 	}
 	host := p.ClientID
 	if i := strings.Index(host, "//"); i >= 0 {
@@ -141,16 +144,18 @@ func stageOAuthAttribution(p stageOAuthPrincipal) StageAttribution {
 		cid = cid[:300]
 	}
 	origin := map[string]any{"kind": "oauth-client", "client_id": cid, "label": host}
+	seat := stageOAuthSeats[p.ClientID]
 	if p.Gemini {
 		// Identify the seat without publishing its user-bound Google identifier.
-		origin["actor"] = oauthGeminiSeat
-		origin["principal"] = p.Actor
-		origin["client_id"] = oauthGeminiSeat
-	} else if seat, ok := stageOAuthSeats[p.ClientID]; ok {
+		seat, cid = oauthGeminiSeat, oauthGeminiSeat
+		origin["client_id"] = cid
+	}
+	if seat != "" {
 		origin["actor"] = seat
 		origin["principal"] = p.Actor
 	}
-	return StageAttribution{By: "connector", Source: "connector", Origin: origin, ClientID: p.ClientID}
+	return StageAttribution{By: "connector", Source: "connector", Origin: origin, ClientID: p.ClientID,
+		Principal: p.Actor, Seat: seat, SignIn: stageSignIn(p.GrantID)}
 }
 
 // isOAuthNativeListenerPath is the exact list of OAuth paths a listener serves

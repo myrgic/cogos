@@ -38,6 +38,7 @@ type LedgerQuery struct {
 	Actor          string // match the event data's "actor" field (board events)
 	Limit          int    // default 100, capped at 1000
 	VerifyChain    bool   // recompute hashes + validate prior_hash links
+	StreamContent  bool   // include log stream content (serve_ledger_stream.go); only for callers holding ScopeLedgerRead
 }
 
 // LedgerEvent is the public JSON shape for a returned event. It flattens the
@@ -210,7 +211,11 @@ readLoop:
 				}
 			}
 
-			result.Events = append(result.Events, envelopeToLedgerEvent(&env))
+			ev := envelopeToLedgerEvent(&env)
+			if !q.StreamContent {
+				ev.Data = withholdStreamContent(ev.Type, ev.Data)
+			}
+			result.Events = append(result.Events, ev)
 			if len(result.Events) >= limit {
 				result.Truncated = true
 				f.Close()
@@ -275,6 +280,11 @@ func verifyEventAgainstChain(env *EventEnvelope, lastHash, hashAlg string) error
 	}
 	if computed != env.Metadata.Hash {
 		return fmt.Errorf("hash mismatch: computed=%s stored=%s", computed, env.Metadata.Hash)
+	}
+	// A bucket's first event links to another bucket's last one
+	// (GetLastGlobalEvent), which this reader does not have.
+	if lastHash == "" && env.Metadata.Seq == 1 {
+		return nil
 	}
 	if env.HashedPayload.PriorHash != lastHash {
 		return fmt.Errorf("prior_hash mismatch: stored=%s expected=%s",

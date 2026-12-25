@@ -51,6 +51,8 @@ func TestStageSetListsExactlyTheNativeStageTools(t *testing.T) {
 	}
 }
 
+// The entry is FastMCP's but for the description, which says what the kernel's
+// search does and returns.
 func TestStageMemorySearchToolListMatchesPython(t *testing.T) {
 	m, _ := newToolSetTestServer(t)
 	srv := serveWithToolSets(t, m)
@@ -68,6 +70,12 @@ func TestStageMemorySearchToolListMatchesPython(t *testing.T) {
 	if err := json.Unmarshal([]byte(pythonMemorySearchTool), &want); err != nil {
 		t.Fatal(err)
 	}
+	for _, say := range []string{"kind", "match", "readable", "excerpt", "read_cogdoc"} {
+		if !strings.Contains(tool.Description, say) {
+			t.Errorf("description does not mention %s: %s", say, tool.Description)
+		}
+	}
+	want.(map[string]any)["description"] = tool.Description
 	gotJSON, _ := json.Marshal(tool)
 	wantJSON, _ := json.Marshal(want)
 	if got := asJSONValue(t, tool); string(stageCanonJSON(t, got)) != string(wantJSON) {
@@ -136,7 +144,7 @@ func TestStageMemorySearchCallShape(t *testing.T) {
 				}
 			}
 		})
-		if !slices.Equal(keys, []string{"path", "score", "title", "uri"}) {
+		if !slices.Equal(keys, []string{"kind", "match", "path", "readable", "score", "title", "uri"}) {
 			t.Errorf("result keys = %v", keys)
 		}
 		if !strings.HasPrefix(r["uri"].(string), "cog:mem/semantic/") {

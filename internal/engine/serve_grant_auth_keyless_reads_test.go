@@ -322,13 +322,15 @@ func TestCogdocRead_OrdinaryDocsAndInWorkspaceLinksStillRead(t *testing.T) {
 	write := mintScopedTestGrant(t, srv, "ordinary-write", ScopeWrite)
 	// A link that stays inside the workspace and away from secrets is fine.
 	mustSymlink(t, filepath.Join(cog, "mem", "semantic", "probe.cog.md"), filepath.Join(cog, "mem", "semantic", "alias.cog.md"))
-	writeProbeFile(t, filepath.Join(cog, "config", "kernel.yaml"), "port: 6931\n")
+	// kernel.yaml itself needs admin (cogdoc_read_guard_admin_test.go); the
+	// other config files are ordinary.
+	writeProbeFile(t, filepath.Join(cog, "config", "providers.yaml"), "port: 6931\n")
 	for uri, want := range map[string]string{
 		"cog:mem/semantic/probe":               stateReadsProbeBody,
 		"cog:mem/semantic/probe.cog.md":        stateReadsProbeBody,
 		"cog:mem/semantic/alias.cog.md":        stateReadsProbeBody,
 		"cog:kernel/mem/semantic/probe.cog.md": stateReadsProbeBody,
-		"cog:conf/kernel.yaml":                 "port: 6931",
+		"cog:conf/providers.yaml":              "port: 6931",
 	} {
 		got, body := doStateRead(t, ts, http.MethodGet, "/v1/cogdoc/read?uri="+url.QueryEscape(uri), write, "", "")
 		if got != http.StatusOK || !strings.Contains(body, want) {
@@ -339,33 +341,32 @@ func TestCogdocRead_OrdinaryDocsAndInWorkspaceLinksStillRead(t *testing.T) {
 
 func TestCogdocReadRefused_Rules(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
-	for rel, want := range map[string]bool{
-		".cog/mem/semantic/a.cog.md":        false,
-		".cog/config/kernel.yaml":           false,
-		".cog/config/providers.yaml":        false,
-		".cog/nodes/x.yaml":                 false,
-		".cog/mem/semantic/keys/k.cog.md":   false, // "keys" is secret only directly under .cog/
-		".cog/vault/node-root-grant":        true,
-		".cog/Vault/x":                      true,
-		".cog/mem/vault/x.cog.md":           true,
-		".cog/keys/public.pem":              true,
-		".cog/etc/cert.pem":                 true,
-		".cog/node/node_id":                 true,
-		".cog/config/secrets.yaml":          true,
-		".cog/config/providers.local.yaml":  true,
-		".cog/config/a.env":                 true,
-		".cog/mem/x/.env.local":             true,
-		".cog/mem/x/id_ed25519":             true,
-		".cog/mem/x/server.key":             true,
-		".claude/skills/s/credentials.json": true,
-		"architecture/rfcs/node-root-grant": true,
+	for rel, want := range map[string]contentClass{
+		".cog/mem/semantic/a.cog.md":        contentOrdinary,
+		".cog/config/kernel.yaml":           contentAdmin, // the raw kernel config needs admin
+		".cog/config/providers.yaml":        contentOrdinary,
+		".cog/nodes/x.yaml":                 contentOrdinary,
+		".cog/mem/semantic/keys/k.cog.md":   contentOrdinary, // "keys" is secret only directly under .cog/
+		".cog/vault/node-root-grant":        contentSecret,
+		".cog/Vault/x":                      contentSecret,
+		".cog/mem/vault/x.cog.md":           contentSecret,
+		".cog/keys/public.pem":              contentSecret,
+		".cog/etc/cert.pem":                 contentSecret,
+		".cog/node/node_id":                 contentSecret,
+		".cog/config/secrets.yaml":          contentSecret,
+		".cog/config/providers.local.yaml":  contentSecret,
+		".cog/config/a.env":                 contentSecret,
+		".cog/mem/x/.env.local":             contentSecret,
+		".cog/mem/x/id_ed25519":             contentSecret,
+		".cog/mem/x/server.key":             contentSecret,
+		".claude/skills/s/credentials.json": contentSecret,
+		"architecture/rfcs/node-root-grant": contentSecret,
 	} {
-		if got := cogdocReadRefused(root, filepath.Join(root, filepath.FromSlash(rel))); got != want {
-			t.Errorf("%s: refused = %v, want %v", rel, got, want)
+		if got := contentPathClass(rel, false); got != want {
+			t.Errorf("%s: class = %v, want %v", rel, got, want)
 		}
 	}
-	if !cogdocReadRefused(root, "") {
+	if _, err := openGuardedContent(t.TempDir(), "", contentReadAuth{Ledger: true}); err == nil {
 		t.Error("empty path: not refused")
 	}
 }

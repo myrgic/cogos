@@ -182,6 +182,8 @@ type RunStage struct {
 	Source  string         `json:"source,omitempty"`
 	Origin  map[string]any `json:"origin,omitempty"`
 	Session string         `json:"session,omitempty"`
+	// Stamp is stageStamp's record at the start, for the card and the line.
+	Stamp map[string]any `json:"stamp,omitempty"`
 }
 
 // Run is the folded view of one run item.

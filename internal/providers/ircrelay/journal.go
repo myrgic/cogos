@@ -88,6 +88,13 @@ func sameAttempt(a, b Entry) bool {
 		a.Seat == b.Seat && a.RequestID == b.RequestID
 }
 
+// settled reports whether e is a whole receipt: a message ID exactly when the
+// send was observed.
+func (e Entry) settled() bool {
+	return (e.State == Observed) == (e.IRCMessageID != "") &&
+		(e.State == Observed || e.State == Uncertain || e.State == Refused)
+}
+
 func (j LocalJournal) Claim(ctx context.Context, e Entry) (Entry, bool, error) {
 	if err := j.check(ctx); err != nil {
 		return Entry{}, false, err
@@ -111,9 +118,7 @@ func (j LocalJournal) Claim(ctx context.Context, e Entry) (Entry, bool, error) {
 		return Entry{}, false, errors.New("invalid IRC claim; not retried")
 	}
 	if receipt, err := readEntry(j.path(e, "receipt")); err == nil &&
-		sameAttempt(receipt, prior) && receipt.Text == prior.Text &&
-		((receipt.State == Observed && receipt.IRCMessageID != "") ||
-			(receipt.State == Uncertain && receipt.IRCMessageID == "")) {
+		sameAttempt(receipt, prior) && receipt.Text == prior.Text && receipt.Action == prior.Action && receipt.settled() {
 		return receipt, false, nil
 	}
 	return prior, false, nil
@@ -123,15 +128,14 @@ func (j LocalJournal) Observe(ctx context.Context, e Entry) error {
 	if err := j.check(ctx); err != nil {
 		return err
 	}
-	if !((e.State == Observed && e.IRCMessageID != "") ||
-		(e.State == Uncertain && e.IRCMessageID == "")) {
+	if !e.settled() {
 		return ErrInvalid
 	}
 	claim, err := readEntry(j.path(e, "claim"))
 	if err != nil {
 		return err
 	}
-	if !sameAttempt(claim, e) || claim.Text != e.Text || claim.State != Pending {
+	if !sameAttempt(claim, e) || claim.Text != e.Text || claim.Action != e.Action || claim.State != Pending {
 		return ErrConflict
 	}
 	return j.create(j.path(e, "receipt"), e)

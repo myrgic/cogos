@@ -47,6 +47,10 @@ type managedSessionRecord struct {
 	// room by being reaped and resumed). Records written before this field
 	// have none and keep the old behaviour.
 	Room string `json:"room,omitempty"`
+	// Actor is the person from the creating grant. A resume keeps it, and a
+	// caller without write may resume only its own actor's session
+	// (actorMayTake). Records written before this field have none.
+	Actor string `json:"actor,omitempty"`
 }
 
 // managedSessionRecordPath addresses a record by a hash of the id: the id is
@@ -102,7 +106,7 @@ func (s *HermesACPSession) sessionRecord() managedSessionRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return managedSessionRecord{SessionID: s.id, Class: s.class, CreatedAt: s.createdAt,
-		Profile: s.profile, Cwd: s.cwd, Mode: s.mode, Model: s.model, Room: s.room}
+		Profile: s.profile, Cwd: s.cwd, Mode: s.mode, Model: s.model, Room: s.room, Actor: s.actor}
 }
 
 // persistSettings rewrites a live session's record after a client changed its

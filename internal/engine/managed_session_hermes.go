@@ -35,6 +35,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -89,6 +90,57 @@ type HermesACPOpts struct {
 	// resume of a resident session they replace the held lease.
 	Owner        string `json:"owner,omitempty"`
 	LeaseTTLSecs int    `json:"lease_ttl_secs,omitempty"`
+	// Restricted is set by the HTTP layer when the caller's grant holds
+	// neither write nor node-root (json:"-": a body can never supply it).
+	// A restricted caller may not choose a default-class (class-less)
+	// session's MCP servers, profile or working directory: it gets the
+	// default profile, no request servers and a cwd under the driver's
+	// CwdRoots. A runtime class's own policy (cwdPolicy, mcpServers)
+	// decides for a classed session, whoever the caller is.
+	Restricted bool `json:"-"`
+	// requested holds what the caller itself sent, captured by Create before
+	// a session record fills any gaps, so the Restricted checks look only at
+	// the caller's own choices.
+	requested requestedSessionShape
+}
+
+// requestedSessionShape is the part of a create or resume request a
+// restricted caller may not choose.
+type requestedSessionShape struct {
+	profile, cwd string
+	mcp          bool
+}
+
+// actorMayTake reports whether the caller in opts may fork or resume a
+// session whose actor is owner. A caller with write (not Restricted) may; a
+// caller without it may take only its own actor's sessions. A session with
+// no actor (made with the gate off, by a legacy surface grant, or recorded
+// before records kept the actor) is not bound to one, as before.
+func actorMayTake(opts HermesACPOpts, owner string) bool {
+	return !opts.Restricted || owner == "" || owner == opts.Actor
+}
+
+// classForkCwd is the cwd a fork of the classed parent runs in, held to the
+// parent class's policy the way a create is (RuntimeClassRegistry.Resolve):
+// the class owns the profile, so the request may not send one; a cwd other
+// than the parent's is resolved through the class, and cwdPolicy fixed
+// refuses it. MCP servers are refused for every fork before this is asked.
+func (d *HermesACPDriver) classForkCwd(parent *HermesACPSession, req requestedSessionShape) (string, error) {
+	if req.profile != "" {
+		return "", fmt.Errorf("%w: profile comes from the forked session's runtime class and may not be sent", ErrInvalidManagedSession)
+	}
+	if req.cwd == "" || req.cwd == parent.cwd {
+		return parent.cwd, nil
+	}
+	base := d.cfg.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	class, err := d.cfg.Classes.Resolve(parent.class, base, req.cwd)
+	if err != nil {
+		return "", err
+	}
+	return class.Cwd, nil
 }
 
 // roomIDPattern bounds a managed session's room name. 64 characters at
@@ -144,6 +196,10 @@ type HermesACPDriverConfig struct {
 	// (internal/testkernel boots two; ADR-101's isolation discipline). "" = the
 	// standalone fallback in DefaultSessionJournalDir.
 	JournalDir string
+	// CwdRoots are the directories a restricted caller (HermesACPOpts.
+	// Restricted) may name as a default-class session's cwd, the path or
+	// anything below it. Empty: such a caller may name no cwd at all.
+	CwdRoots []string
 	// RingSize bounds each session's replay buffer.
 	RingSize int
 	// Approvals is the typed approval broker (serve_approval_native.go). When
@@ -1507,6 +1563,7 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 	if opts.LeaseTTLSecs < 0 {
 		return nil, fmt.Errorf("%w: lease_ttl_secs must not be negative", ErrInvalidManagedSession)
 	}
+	opts.requested = requestedSessionShape{profile: opts.Profile, cwd: opts.Cwd, mcp: len(opts.McpServers) > 0}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -1544,6 +1601,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			if opts.AllowClass != nil && !opts.AllowClass(existing.class) {
 				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 			}
+			if !actorMayTake(opts, existing.actor) {
+				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+			}
 			// Every resume path (live, crashed, cold, shared load) refuses a
 			// request that names a class other than the session's own.
 			if opts.Class != "" && opts.Class != existing.class {
@@ -1564,6 +1624,13 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 		if opts.AllowClass != nil && !opts.AllowClass(existing.class) {
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+		}
+		if !actorMayTake(opts, existing.actor) {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+		}
+		if existing.actor != "" {
+			opts.Actor = existing.actor // the actor is the creator's, kept across a resume
 		}
 		if opts.Class != "" && opts.Class != existing.class {
 			d.mu.Unlock()
@@ -1601,6 +1668,15 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 		}
+		// Records written before the actor was kept carry none, and any
+		// caller with authority over the class may resume them, as before.
+		if !actorMayTake(opts, rec.Actor) {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+		}
+		if rec.Actor != "" {
+			opts.Actor = rec.Actor
+		}
 		if opts.Class != "" && opts.Class != rec.Class {
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
@@ -1635,6 +1711,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 		case <-claim.done:
 			// Every caller needs authority over the class the load resolved to.
 			if claim.sess != nil && opts.AllowClass != nil && !opts.AllowClass(claim.sess.class) {
+				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+			}
+			if claim.sess != nil && !actorMayTake(opts, claim.sess.actor) {
 				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 			}
 			// Same rule as the resident and cold paths: a resume cannot
@@ -1695,6 +1774,9 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		if opts.AllowClass != nil && !opts.AllowClass(parent.class) {
 			return nil, fmt.Errorf("%w: caller may not fork this session", ErrManagedSessionForbidden)
 		}
+		if !actorMayTake(opts, parent.actor) {
+			return nil, fmt.Errorf("%w: caller may not fork this session", ErrManagedSessionForbidden)
+		}
 		if opts.Room != "" && opts.Room != parent.room {
 			return nil, fmt.Errorf("%w: cross-room fork is not supported", ErrManagedSessionForbidden)
 		}
@@ -1718,6 +1800,21 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		if len(opts.McpServers) > 0 {
 			return nil, fmt.Errorf("%w: mcp_servers come from the forked session's parent and may not be sent", ErrInvalidManagedSession)
 		}
+		// A restricted caller forks a default-class parent into the
+		// parent's own profile and cwd. A classed parent's fork is held to
+		// the class's policy, whoever the caller, as a create is: the class
+		// owns the profile, and a cwd other than the parent's is resolved
+		// through the class (cwdPolicy fixed refuses it).
+		if parent.class != "" {
+			cwd, err := d.classForkCwd(parent, opts.requested)
+			if err != nil {
+				return nil, err
+			}
+			opts.Cwd = cwd
+		} else if opts.Restricted && ((opts.requested.cwd != "" && opts.requested.cwd != parent.cwd) ||
+			(opts.requested.profile != "" && opts.requested.profile != parent.profile)) {
+			return nil, fmt.Errorf("%w: choosing a fork's profile or cwd needs the write scope", ErrManagedSessionForbidden)
+		}
 		receipt = parent.receipt
 		if opts.AllowClass != nil && !opts.AllowClass(opts.Class) {
 			return nil, fmt.Errorf("%w: caller may not fork this session", ErrManagedSessionForbidden)
@@ -1726,6 +1823,15 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		var class *ResolvedRuntimeClass
 		if opts.AllowClass != nil && !opts.AllowClass(opts.Class) {
 			return nil, fmt.Errorf("%w: caller may not create runtime class %q", ErrManagedSessionForbidden, opts.Class)
+		}
+		if opts.Class == "" && opts.Restricted {
+			resolved, err := d.checkDefaultClassRequest(opts.requested, resume)
+			if err != nil {
+				return nil, err
+			}
+			if resolved != "" {
+				opts.Cwd = resolved
+			}
 		}
 		if opts.Class != "" {
 			base := d.cfg.Env
@@ -2276,4 +2382,76 @@ func (d *HermesACPDriver) Close() {
 		}(id)
 	}
 	wg.Wait()
+}
+
+// checkDefaultClassRequest holds a restricted caller's request for the
+// default class (no runtime class) to the default shape: no request MCP
+// servers, the default profile (or the one the resumed session already
+// records), and an existing cwd under one of the driver's CwdRoots. It
+// returns the cwd with every symlink resolved ("" when the request sent
+// none), which is what the session must be launched in: the path that was
+// checked, not the one the caller spelled.
+func (d *HermesACPDriver) checkDefaultClassRequest(req requestedSessionShape, resume *managedSessionRecord) (string, error) {
+	if req.mcp {
+		return "", fmt.Errorf("%w: sending mcp_servers needs the write scope", ErrManagedSessionForbidden)
+	}
+	if req.profile != "" && (resume == nil || req.profile != resume.Profile) {
+		return "", fmt.Errorf("%w: a profile other than the default needs the write scope", ErrManagedSessionForbidden)
+	}
+	if req.cwd == "" {
+		return "", nil
+	}
+	resolved, ok := pathUnderRoots(req.cwd, d.cfg.CwdRoots)
+	if !ok {
+		return "", fmt.Errorf("%w: a cwd outside the allowed roots needs the write scope", ErrManagedSessionForbidden)
+	}
+	return resolved, nil
+}
+
+// CheckRestrictedRequest applies, before anything is started, the checks
+// Create applies to a restricted caller's new default-class session
+// (checkDefaultClassRequest): POST /v1/runs uses it so a refusal leaves no
+// run on the board. Requests that are not restricted, or that name a
+// runtime class (whose own policy decides), pass.
+func (d *HermesACPDriver) CheckRestrictedRequest(opts HermesACPOpts) error {
+	if d == nil || !opts.Restricted || opts.Class != "" {
+		return nil
+	}
+	_, err := d.checkDefaultClassRequest(requestedSessionShape{profile: opts.Profile, cwd: opts.Cwd, mcp: len(opts.McpServers) > 0}, nil)
+	return err
+}
+
+// pathUnderRoots reports whether p is an existing absolute path
+// equal to or below one of roots, and returns p with its symlinks resolved.
+// A ".." segment anywhere in p is refused outright, before any cleaning, so
+// "root/link/.." cannot climb out through a link; p itself is resolved as
+// spelled (filepath.EvalSymlinks), and so is each root, and the comparison
+// is between the resolved forms. A path that does not exist, or a root that
+// does not, matches nothing.
+func pathUnderRoots(p string, roots []string) (string, bool) {
+	if !filepath.IsAbs(p) {
+		return "", false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", false
+	}
+	for _, root := range roots {
+		if root == "" || !filepath.IsAbs(root) {
+			continue
+		}
+		r, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		if resolved == r || r == string(filepath.Separator) || strings.HasPrefix(resolved, r+string(filepath.Separator)) {
+			return resolved, true
+		}
+	}
+	return "", false
 }

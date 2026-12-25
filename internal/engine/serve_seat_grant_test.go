@@ -9,6 +9,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -283,8 +284,8 @@ func TestSeatGrant_ListingBroadGrantChangesNothing(t *testing.T) {
 		t.Errorf("listing a write grant changed GET /v1/identity/grants from %d to %d", before, after)
 	}
 	st, _ := srv.seatGrantStatus()
-	if st.Live != 1 || st.InferenceOnly != 0 {
-		t.Errorf("status = %+v; want live 1, inference_only 0", st)
+	if st.Live != 1 || st.Seats != 0 || st.InferenceOnly != 0 {
+		t.Errorf("status = %+v; want live 1, seats 0, inference_only 0", st)
 	}
 }
 
@@ -327,8 +328,8 @@ func TestSeatGrant_HealthCountsOnly(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if resp.SeatGrants != (SeatGrantStatus{Listed: 2, Live: 1, InferenceOnly: 1}) {
-		t.Errorf("seat_grants = %+v; want listed 2, live 1, inference_only 1", resp.SeatGrants)
+	if resp.SeatGrants != (SeatGrantStatus{Listed: 2, Live: 1, Seats: 1, InferenceOnly: 1}) {
+		t.Errorf("seat_grants = %+v; want listed 2, live 1, seats 1, inference_only 1", resp.SeatGrants)
 	}
 }
 
@@ -375,5 +376,93 @@ func TestLoadConfig_SeatGrantIDs(t *testing.T) {
 	}
 	if len(cfg.SeatGrantIDs) != 1 || cfg.SeatGrantIDs[0] != "grant-aaaaaaaaaaaa" {
 		t.Errorf("SeatGrantIDs = %v; want [grant-aaaaaaaaaaaa]", cfg.SeatGrantIDs)
+	}
+}
+
+// F3: a listed seat grant that mixes inference with a non-write scope keeps
+// today's seat behaviour: unlisted it is refused the CLI model (it is pure
+// on the model routes), listed it reaches the CLI with its tools and is
+// offered the full model list.
+func TestSeatGrant_MixedListedSeat(t *testing.T) {
+	t.Parallel()
+	srv, cli, _ := seatServer(t)
+	g, err := srv.identityGrants.MintOrReuse("seat-mixed", []string{ScopeInference, ScopeRelaySend}, time.Hour)
+	if err != nil {
+		t.Fatalf("mint mixed seat grant: %v", err)
+	}
+	if inferenceOnlyGrant(g) || kernelAuthorityGrant(g) {
+		t.Fatal("mixed grant is inference-only or has kernel authority; the test no longer models a mixed seat")
+	}
+
+	if w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", g.Token, seatChatBody); w.Code != http.StatusForbidden || cli.lastRequest != nil {
+		t.Fatalf("unlisted mixed seat: status = %d, CLI called = %v; want 403 and no call", w.Code, cli.lastRequest != nil)
+	}
+
+	srv.cfg.SeatGrantIDs = []string{g.GrantID}
+	w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", g.Token, seatChatBody)
+	if w.Code != http.StatusOK || cli.lastRequest == nil {
+		t.Fatalf("listed mixed seat: status = %d, CLI called = %v; want 200 via the CLI; body=%s", w.Code, cli.lastRequest != nil, w.Body.String())
+	}
+	if cli.lastRequest.PureInference {
+		t.Error("listed mixed seat: request marked PureInference")
+	}
+	if len(cli.lastRequest.Tools) == 0 && len(cli.lastRequest.ExternalTools) == 0 {
+		t.Error("listed mixed seat: client tools were dropped")
+	}
+	root, err := srv.identityGrants.MintOrReuse(nodeRootSurface, []string{nodeRootScope}, time.Hour)
+	if err != nil {
+		t.Fatalf("mint node-root grant: %v", err)
+	}
+	if got, full := modelIDs(t, srv, g.Token), modelIDs(t, srv, root.Token); strings.Join(got, ",") != strings.Join(full, ",") {
+		t.Errorf("listed mixed seat /v1/models = %v; want the full list %v", got, full)
+	}
+
+	st, _ := srv.seatGrantStatus()
+	if st != (SeatGrantStatus{Listed: 1, Live: 1, Seats: 1, InferenceOnly: 0}) { // node-root is not listed
+		t.Errorf("status = %+v; want listed 1, live 1, seats 1, inference_only 0", st)
+	}
+	var buf bytes.Buffer
+	srv.warnSeatGrantsTo(slog.New(slog.NewTextHandler(&buf, nil)))
+	if strings.Contains(buf.String(), "changes nothing") {
+		t.Errorf("a listed mixed seat was warned as changing nothing: %s", buf.String())
+	}
+}
+
+// A listed write or node-root grant is not marked as a seat: it was never
+// pure, it still gets the kernel (CLI with tools), and the boot warning
+// counts it as a listing that changes nothing.
+func TestSeatGrant_ListedWriteAndRootNotMarked(t *testing.T) {
+	t.Parallel()
+	srv, cli, _ := seatServer(t)
+	write, err := srv.identityGrants.MintOrReuse("seat-write", []string{ScopeInference, ScopeWrite}, time.Hour)
+	if err != nil {
+		t.Fatalf("mint write grant: %v", err)
+	}
+	root, err := srv.identityGrants.MintOrReuse(nodeRootSurface, []string{nodeRootScope}, time.Hour)
+	if err != nil {
+		t.Fatalf("mint node-root grant: %v", err)
+	}
+	srv.cfg.SeatGrantIDs = []string{write.GrantID, root.GrantID}
+
+	for name, g := range map[string]*IdentityGrant{"write": write, "node-root": root} {
+		if seatGrantFromContext(srv.withVerifiedGrant(context.Background(), g)) {
+			t.Errorf("%s: listed grant marked as a seat", name)
+		}
+		cli.lastRequest = nil
+		w := sendWithGrant(srv, http.MethodPost, "/v1/chat/completions", g.Token, seatChatBody)
+		if w.Code != http.StatusOK || cli.lastRequest == nil || cli.lastRequest.PureInference {
+			t.Errorf("%s: status = %d, CLI called = %v; want 200 via the CLI, not pure (unchanged); body=%s",
+				name, w.Code, cli.lastRequest != nil, w.Body.String())
+		}
+	}
+
+	st, _ := srv.seatGrantStatus()
+	if st != (SeatGrantStatus{Listed: 2, Live: 2, Seats: 0, InferenceOnly: 0}) {
+		t.Errorf("status = %+v; want listed 2, live 2, seats 0, inference_only 0", st)
+	}
+	var buf bytes.Buffer
+	srv.warnSeatGrantsTo(slog.New(slog.NewTextHandler(&buf, nil)))
+	if out := buf.String(); !strings.Contains(out, "hold write or node-root authority; listing them changes nothing") || !strings.Contains(out, "count=2") {
+		t.Errorf("boot warning = %s; want the write/node-root warning with count=2", out)
 	}
 }

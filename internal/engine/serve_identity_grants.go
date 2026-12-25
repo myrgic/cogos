@@ -126,6 +126,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -146,6 +147,10 @@ const identityGrantsLedgerSession = "identity-grants"
 // OPEN GATE, design §5.4) — 30 days is a reasonable default that outlives any
 // single chat-server.py boot without being "forever."
 const defaultGrantTTL = 30 * 24 * time.Hour
+
+// maxGrantMintTTL caps ttl_hours on POST /v1/identity/grants: three times
+// defaultGrantTTL. A larger (or non-finite) ttl_hours is refused with 400.
+const maxGrantMintTTL = 3 * defaultGrantTTL
 
 // IdentityGrant is the kernel's record of a surface-scoped credential.
 // IntegrityHash (sha256 hex of the raw token) is the durable, ledger-backed
@@ -364,6 +369,22 @@ func (r *IdentityGrantRegistry) MintOrReuse(surface string, scope []string, ttl 
 // wrong person. The registry is still keyed by surface (one live grant per
 // surface), so two actors on one surface need distinct surface names.
 func (r *IdentityGrantRegistry) MintOrReuseActor(surface, actor string, scope []string, ttl time.Duration) (*IdentityGrant, error) {
+	return r.mintOrReuseActorBounded(surface, actor, scope, ttl, time.Time{}, "")
+}
+
+// ErrPresentedGrantSuperseded is returned by a bounded re-mint when the grant
+// that authorised it is no longer the live grant on its surface: it was
+// revoked or replaced between the gate and the mint.
+var ErrPresentedGrantSuperseded = errors.New("the presented grant is no longer the live grant on its surface")
+
+// mintOrReuseActorBounded is MintOrReuseActor with an upper bound on the new
+// grant's expiry: a non-zero notAfter clamps ExpiresAt to it. presentedID,
+// when set, names the grant that authorised the call; the call then goes on
+// only while that grant is still the live grant on the surface, checked under
+// the registry lock. That keeps a caller holding a revoked or replaced grant
+// from receiving (or knocking out) its replacement, and means a reused grant
+// is the presented one, whose expiry is already notAfter.
+func (r *IdentityGrantRegistry) mintOrReuseActorBounded(surface, actor string, scope []string, ttl time.Duration, notAfter time.Time, presentedID string) (*IdentityGrant, error) {
 	if surface == "" {
 		return nil, fmt.Errorf("surface is required")
 	}
@@ -379,6 +400,9 @@ func (r *IdentityGrantRegistry) MintOrReuseActor(surface, actor string, scope []
 	defer r.mu.Unlock()
 
 	existing, tracked := r.bySurface[surface]
+	if presentedID != "" && (!tracked || existing.GrantID != presentedID || existing.expired(now)) {
+		return nil, ErrPresentedGrantSuperseded
+	}
 	if tracked && !existing.expired(now) && existing.Token != "" && existing.Actor == actor && scopeSetEqual(existing.Scope, scope) {
 		return existing, nil
 	}
@@ -406,6 +430,9 @@ func (r *IdentityGrantRegistry) MintOrReuseActor(surface, actor string, scope []
 		IntegrityHash: sha256Hex(token),
 		IssuedAt:      now,
 		ExpiresAt:     now.Add(ttl),
+	}
+	if !notAfter.IsZero() && grant.ExpiresAt.After(notAfter) {
+		grant.ExpiresAt = notAfter.UTC()
 	}
 
 	if tracked {
@@ -1246,12 +1273,29 @@ func (s *Server) handleIdentityGrantMint(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	if math.IsNaN(req.TTLHours) || math.IsInf(req.TTLHours, 0) || req.TTLHours < 0 || req.TTLHours > maxGrantMintTTL.Hours() {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("ttl_hours must be a number from 0 to %g (0 or absent means the default)", maxGrantMintTTL.Hours()))
+		return
+	}
 	ttl := time.Duration(0)
 	if req.TTLHours > 0 {
 		ttl = time.Duration(req.TTLHours * float64(time.Hour))
 	}
-	grant, err := s.identityGrants.MintOrReuseActor(req.Surface, req.Actor, req.Scope, ttl)
+	// A grant other than node-root re-mints only within its own lifetime:
+	// the new grant expires no later than the presented one.
+	var notAfter time.Time
+	var presentedID string
+	if presented, ok := grantFromContext(r.Context()); ok && !s.grantAuthDisabled() && presented.Surface != nodeRootSurface {
+		notAfter = presented.ExpiresAt
+		presentedID = presented.GrantID
+	}
+	grant, err := s.identityGrants.mintOrReuseActorBounded(req.Surface, req.Actor, req.Scope, ttl, notAfter, presentedID)
 	if err != nil {
+		if errors.Is(err, ErrPresentedGrantSuperseded) {
+			writeJSONError(w, http.StatusUnauthorized, "grant_superseded", err.Error())
+			return
+		}
 		if errors.Is(err, ErrGrantStoreAtCapacity) {
 			writeJSONError(w, http.StatusTooManyRequests, "capacity_exceeded", err.Error())
 			return
@@ -1319,6 +1363,11 @@ func (s *Server) handleIdentityGrantList(w http.ResponseWriter, r *http.Request)
 // Surface may arrive as a `surface` query param (unchanged from the GET
 // shape, so callers only change the verb) or as {"surface": "..."} in a JSON
 // body. Query param wins when both are present.
+//
+// A caller reads only its own surface's grant (the presented grant's surface
+// must be the one asked for), unless it presents the node-root grant: 403
+// surface_mismatch otherwise, before the registry is consulted, so the answer
+// says nothing about whether another surface has a live grant.
 func (s *Server) handleIdentityGrantCurrent(w http.ResponseWriter, r *http.Request) {
 	surface := r.URL.Query().Get("surface")
 	if surface == "" && r.Body != nil {
@@ -1332,6 +1381,21 @@ func (s *Server) handleIdentityGrantCurrent(w http.ResponseWriter, r *http.Reque
 	if surface == "" {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "surface query param is required")
 		return
+	}
+	// Own surface only, unless the caller is node-root. ScopeAdmin (the gate's
+	// requirement here) is the authority to mint and attenuate, and the mint
+	// route already holds a non-root caller to its own surface; it was never
+	// meant to hand one surface another surface's raw token. Before this
+	// check an ["inference","admin"] grant could read node-root's token
+	// here and act with root authority. Same surface rule, and the same
+	// gate-disabled exception, as handleIdentityGrantMint.
+	if !s.grantAuthDisabled() {
+		presented, ok := grantFromContext(r.Context())
+		if !ok || (presented.Surface != nodeRootSurface && presented.Surface != surface) {
+			writeJSONError(w, http.StatusForbidden, "surface_mismatch",
+				"the presented grant may read only its own surface's grant")
+			return
+		}
 	}
 	grant, ok := s.identityGrants.Current(surface)
 	if !ok {

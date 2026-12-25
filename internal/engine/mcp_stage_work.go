@@ -338,7 +338,8 @@ func (m *MCPServer) stageDelegateTaskText(ctx context.Context, in stageDelegateT
 		Executor: RunExecutor{Kind: RunExecutorHermesFork},
 		Model:    stageWorkModelPrefix + intentAliases[tier].ModelOverride,
 		Origin:   RunOrigin{By: a.By},
-		Stage:    &RunStage{Seat: seat, Who: a.Who, By: a.By, Source: a.Source, Origin: a.Origin, Session: binding.Session},
+		Stage: &RunStage{Seat: seat, Who: a.Who, By: a.By, Source: a.Source, Origin: a.Origin, Session: binding.Session,
+			Stamp: a.stageStamp(binding.Session, b.callsigns())},
 	}
 	if requestID != "" {
 		open.Stage.Request = sha256Hex(seat + "\x00" + binding.RoomID + "\x00" + requestID)
@@ -596,14 +597,14 @@ func (k *stageWork) stop(id, reason, actor string) error {
 }
 
 // awaitWork is await_run's wait for a worker run: it is over once the run has
-// ended and its line is in the room, so the cursor returned covers the line.
+// ended and its line is in the room; the cursor returned is just before that line.
 // A run that did not finish its task is "failed", whatever ended it.
 func (w *stageWiring) awaitWork(ctx context.Context, bindingID, roomID, id string, deadline time.Time) string {
 	watch := w.stageWatchApprovals(ctx, bindingID, roomID)
 	for {
-		state := "running"
+		state, line := "running", ""
 		if r, ok := w.b.Work.run(roomID, id); ok && r.End != nil && r.Delivered != nil {
-			state = "failed"
+			state, line = "failed", "m-"+stageWorkKey(r)
 			if r.End.Outcome == RunOutcomeOK {
 				state = "done"
 			}
@@ -618,6 +619,6 @@ func (w *stageWiring) awaitWork(ctx context.Context, bindingID, roomID, id strin
 				t.Stop()
 			}
 		}
-		return watch.with(pyObj{{"run_id", id}, {"state", state}, {"cursor", w.cursor(roomID)}})
+		return watch.with(pyObj{{"run_id", id}, {"state", state}, {"cursor", w.cursorAt(roomID, line, true)}})
 	}
 }

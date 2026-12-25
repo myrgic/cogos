@@ -13,14 +13,32 @@
 //	                           by the same rule the edge check uses
 //	                           (serve_stage_ui_connector.go): a live "share" link on
 //	                           a stage/ surface whose actor is the listener's
-//	                           connector_actor. A key that does not is refused
-//	                           with the Stage's own 403 body, and nothing else
-//	                           about the request is looked at. A resolved key is
-//	                           handed to the kernel MCP handler marked with the
-//	                           stage tool set, chosen here from the resolved
-//	                           principal and from nothing the caller sent
-//	                           (WithMCPToolSet). Reads only: every write is fenced
-//	                           while group:stage-writes is python.
+//	                           connector_actor. With no connector_actor set (or one
+//	                           that is not an actor id, or one that names the
+//	                           owner: oauthActor or stageRelayPerson) the door
+//	                           admits no key at all: there is no default here, and
+//	                           a share key never acts as the owner. The link must also
+//	                           carry a scope, a room key's room or a home key's
+//	                           home (stage_key_scope.go). A key that fails any of
+//	                           this is refused with the Stage's own 403 body, and
+//	                           nothing else about the request is looked at. A
+//	                           resolved key is handed to the kernel MCP handler
+//	                           marked with the stage tool set, chosen here from
+//	                           the resolved principal and from nothing the caller
+//	                           sent (WithMCPToolSet), and attributed to its own
+//	                           link and scope: it sees only its scope's rooms, and
+//	                           every tool a share key is refused (run-starting,
+//	                           owner-only, node-wide reads, unclassified) is left
+//	                           out of its tools/list and refused on tools/call
+//	                           before the handler runs (stageKeyToolGate). Every
+//	                           line it writes carries its link id in origin.link.
+//	                           An IRC seat key (a "connector" link on
+//	                           stage/irc/<account>, any actor but the owner)
+//	                           opens here too, with the IRC tool set only, and
+//	                           whatever connector_actor is: its own switch is
+//	                           link_seats in the IRC configuration.
+//	                           Every write is fenced while group:stage-writes is
+//	                           python.
 //	/mcp                       SERVED: the OAuth sign-in door
 //	                           (serve_stage_ui_oauth_door.go). A bearer access
 //	                           token this kernel's authorization server issued,
@@ -53,6 +71,7 @@
 package engine
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -93,21 +112,45 @@ func newStageNativeDoors(c StageUIConfig, tally *stageUITally) *stageNativeDoors
 		tally:    tally,
 		sessions: newStageSessionTable(stageDoorSessionCap),
 	}
-	if d.actor == "" {
-		d.actor = DefaultStageConnectorActor
+	switch {
+	case stageConnectorActorIsOwner(d.actor):
+		// A share key never acts as the owner: a connector_actor that names
+		// the owner admits no key (fail closed).
+		slog.Error("stage-ui: the native key door admits no key: stage_ui.connector_actor names the owner, and a share key never acts as the owner")
+		d.actor = ""
+	case !validActorID(d.actor):
+		// No default: an unset, empty or malformed connector_actor admits no
+		// key, rather than a whole class of them.
+		if c.NativeDoors {
+			slog.Warn("stage-ui: the native key door admits no key: stage_ui.connector_actor is not set to an actor id")
+		}
+		d.actor = ""
 	}
-	d.challenge = newConnectorAuth(StageUIConnectorAuthEnforce, d.actor, links, c.oauth, c.oauthResource)
+	d.challenge = newConnectorAuth(StageUIConnectorAuthEnforce, d.actor, true, links, c.oauth, c.oauthResource)
 	if stageNativeDoorsTestHook != nil {
 		stageNativeDoorsTestHook(d)
 	}
 	return d
 }
 
+// stageConnectorActorIsOwner reports whether actor names the owner: the OAuth
+// door's actor (oauthActor) or the person the Python Stage relays for
+// (stageRelayPerson). A connector_actor that does is refused by the native key
+// door, the edge check and the stage_ui_listeners builder, so a share key is
+// never attributed as the owner.
+func stageConnectorActorIsOwner(actor string) bool {
+	a := strings.TrimSpace(actor)
+	return a != "" && (strings.EqualFold(a, oauthActor) || strings.EqualFold(a, stageRelayPerson))
+}
+
 // stageNativeToolSetFor is the one place a door's principal becomes a tool
 // set. The set is chosen by the kernel from a link it resolved itself: never
 // from a header, query parameter or body the caller controls.
 func stageNativeToolSetFor(l *ShareLink, actor string) (MCPToolSet, bool) {
-	if l == nil || l.Kind != ShareLinkKindShare || !strings.HasPrefix(l.Surface, stageSurfacePrefix) || l.Actor != actor {
+	if isStageIRCLink(l) {
+		return MCPToolSetIRC, true
+	}
+	if !validActorID(actor) || l == nil || l.Kind != ShareLinkKindShare || !strings.HasPrefix(l.Surface, stageSurfacePrefix) || l.Actor != actor {
 		return "", false
 	}
 	return MCPToolSetStage, true
@@ -179,6 +222,12 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 		gone()
 		return true
 	}
+	// A link with no room or home scope opens nothing (fail closed).
+	scope, scoped := stageKeyScopeOf(l, st)
+	if !scoped {
+		gone()
+		return true
+	}
 	if sid != "" {
 		switch d.sessions.checkLinkID(sid, l.IntegrityHash, l.LinkID) {
 		case stageSessionMismatch:
@@ -200,11 +249,9 @@ func (d *stageNativeDoors) serve(w http.ResponseWriter, r *http.Request, clean s
 	}
 	d.tally.noteKernel("/mcp-connector/{key}")
 	ctx := WithMCPToolSet(r.Context(), set)
-	// The key door's principal is the claude-web surface, as on the Stage
-	// (mcp_connector.py _attribution: no origin means legacy claude-web).
-	ctx = withStageAttribution(ctx, StageAttribution{
-		Legacy: true, Who: stageClaudeWeb, By: stageClaudeWeb, Source: stageClaudeWeb,
-	})
+	// The caller is attributed to the link that admitted it: its id, actor
+	// and scope (stage_key_scope.go), not a surface name every key shares.
+	ctx = withStageAttribution(ctx, stageKeyAttribution(scope))
 	// The link that admitted this request. The SDK runs a session's tool
 	// handlers with the context of the request that carried initialize, so the
 	// value a backend reads from a tool call is the link the session was OPENED

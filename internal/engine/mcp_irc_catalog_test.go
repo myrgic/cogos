@@ -19,7 +19,7 @@ func TestMCPIrcOnlyCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := sortedToolNames(listed.Tools); !slices.Equal(got, []string{"irc_send", "irc_sync"}) || listed.NextCursor != "" {
+	if got := sortedToolNames(listed.Tools); !slices.Equal(got, slices.Sorted(slices.Values(stageIRCToolNames))) || listed.NextCursor != "" {
 		t.Fatalf("IRC catalog: names=%v next=%q", got, listed.NextCursor)
 	}
 	caps := session.InitializeResult().Capabilities
@@ -33,15 +33,25 @@ func TestMCPIrcOnlyCatalog(t *testing.T) {
 		}
 	}
 	// Catalog access alone is neither channel access nor permission to send.
-	for _, name := range []string{"irc_sync", "irc_send"} {
-		args := map[string]any{"channel": stageIRCChannel}
-		if name == "irc_send" {
-			args["request_id"] = "synthetic-request-id"
-			args["text"] = "fixture"
-		}
-		got, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
+	for _, name := range stageIRCToolNames {
+		got, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: ircToolArgs(name)})
 		if err != nil || !got.IsError || probeResultText(got) != ircrelay.ErrDenied.Error() {
 			t.Fatalf("%s without grant: %v, %v", name, got, err)
 		}
 	}
+}
+
+// ircToolArgs is a valid call of one IRC tool.
+func ircToolArgs(name string) map[string]any {
+	switch name {
+	case "irc_status", "irc_channels", "irc_away":
+		return map[string]any{}
+	case "irc_whois":
+		return map[string]any{"nick": "Rook"}
+	case "irc_send":
+		return map[string]any{"channel": stageIRCChannel, "request_id": "synthetic-request-id", "text": "fixture"}
+	case "irc_topic":
+		return map[string]any{"channel": stageIRCChannel, "topic": "fixture"}
+	}
+	return map[string]any{"channel": stageIRCChannel}
 }

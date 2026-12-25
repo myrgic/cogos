@@ -227,6 +227,10 @@ func TestStageWork_EndToEnd(t *testing.T) {
 	if o := okObj(t, "await_run", got); o["state"] != "done" || len(o) != 3 {
 		t.Fatalf("await_run = %s, want done", got)
 	}
+	// Its cursor stands just before the report line.
+	if in := decodeSync(t, f.sync(f.a, map[string]any{"binding_id": f.ab, "cursor": okObj(t, "await_run", got)["cursor"]})).Inbox; len(in) != 1 || in[0]["from"] != "work" {
+		t.Errorf("stage_sync from await_run's cursor = %v, want the report line alone", in)
+	}
 	// await_run said done, so everything is there now.
 	r, _ = f.runs.Get(r.ID)
 	line := f.wantResult("after await_run", r, "done", "Worker report: run "+r.ID+" (count the lines) done.\n")

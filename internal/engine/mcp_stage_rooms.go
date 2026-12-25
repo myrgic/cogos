@@ -60,7 +60,8 @@ const stageListRoomsDescription = "List the stage rooms this connector may attac
 	"    start again from offset 0.\n" +
 	"    Output JSON: {count, total, truncated, offset, more, rooms: [{id, title, archived, bound, last_activity_ts}, ...]}.\n" +
 	"    `id` is what attach_room(room=...) takes; `bound` is true when this connector already holds a live binding\n" +
-	"    the kernel minted for it on the room (reuse it rather than attaching again); `last_activity_ts` is the newest\n" +
+	"    the kernel minted for it on the room. The binding may be another chat's on the same sign-in and its id is not\n" +
+	"    given here, so without an id of your own, attach_room: a second binding is fine. `last_activity_ts` is the newest\n" +
 	"    line's time in Unix seconds, null when the room has none. `total` counts every room listed before `limit`\n" +
 	"    and `offset`; `truncated` is true when this page is not all of them."
 
@@ -113,7 +114,7 @@ func (r *stageMappedBindings) ListStageRooms(ctx context.Context, includeArchive
 		}
 		check := acc
 		check.Archived = false
-		if !stageRoomVisible(ctx, check, known) {
+		if !stageRoomVisible(ctx, py, check, known) {
 			continue
 		}
 		spec, ok := r.rooms.Spec(k)

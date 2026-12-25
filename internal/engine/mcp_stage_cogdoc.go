@@ -285,9 +285,25 @@ func stageCogdocSlug(s string) string {
 	}, s), " ")
 }
 
+// stageCogdocAnchor is an explicit anchor at the end of a heading: {#name}.
+var stageCogdocAnchor = regexp.MustCompile(`[\t ]*\{#([^{}\t ]+)\}[\t ]*$`)
+
+// stageCogdocHeadingIs reports whether a heading's text is the section asked
+// for: by its title, by its anchor, or by the two together.
+func stageCogdocHeadingIs(heading, want string) bool {
+	if stageCogdocNormal(heading) == want {
+		return true
+	}
+	a := stageCogdocAnchor.FindStringSubmatchIndex(heading)
+	return a != nil && (stageCogdocNormal(heading[:a[0]]) == want || stageCogdocNormal(heading[a[2]:a[3]]) == want)
+}
+
+func stageCogdocNormal(s string) string {
+	return strings.Join(strings.Fields(stageCogdocSlug(s)), "-")
+}
+
 func stageCogdocSection(content, section string) (string, bool) {
-	normal := func(s string) string { return strings.Join(strings.Fields(stageCogdocSlug(s)), "-") }
-	want := normal(section)
+	want := stageCogdocNormal(section)
 	lines := strings.Split(content, "\n")
 	start, level := -1, 0
 	for i, line := range lines {
@@ -296,7 +312,7 @@ func stageCogdocSection(content, section string) (string, bool) {
 			continue
 		}
 		if start < 0 {
-			if normal(h[2]) == want {
+			if stageCogdocHeadingIs(h[2], want) {
 				start, level = i, len(h[1])
 			}
 		} else if len(h[1]) <= level {

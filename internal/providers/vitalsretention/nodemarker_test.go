@@ -119,3 +119,40 @@ func TestExtractMetrics_ProcessVitals(t *testing.T) {
 		}
 	}
 }
+
+// A hostname change inside one 5m bucket leaves an aggregate for the same
+// bucket in two directories. Window must merge them (counts add, mean is
+// count-weighted, min/max span both), not keep the first and drop the rest.
+// Found by the post-merge blind review of #739.
+func TestWindow_MergesSameBucketAggregatesAcrossAliasDirs(t *testing.T) {
+	const self = "3e264177-983d-4c2c-8775-72dd6d6813d7"
+	root := withWorkspace(t, self)
+	base := vitalsBaseDir(root)
+	bucket := time.Now().UTC().Add(-time.Hour).Truncate(5 * time.Minute)
+
+	plantRow(t, base, "Mac", "", metricLoad1, bucket.Add(1*time.Minute), 10)
+	plantRow(t, base, "Mac.localdomain", "", metricLoad1, bucket.Add(3*time.Minute), 30)
+	plantRow(t, base, "Mac.localdomain", "", metricLoad1, bucket.Add(4*time.Minute), 50)
+	day := bucket.Truncate(24 * time.Hour)
+	for _, dir := range []string{"Mac", "Mac.localdomain"} {
+		if err := downsampleOneDay(base, dir, metricLoad1, tierRaw, tier5m, day); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pts, err := Window(metricLoad1, bucket.Add(-time.Minute), tier5m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pts) != 1 {
+		t.Fatalf("points = %+v; want one merged bucket", pts)
+	}
+	p := pts[0]
+	if !p.Ts.Equal(bucket) || p.Count != 3 || p.Value != 30 {
+		t.Fatalf("bucket = ts %s value %v count %d; want ts %s value 30 count 3",
+			p.Ts, p.Value, p.Count, bucket)
+	}
+	if p.Min == nil || p.Max == nil || *p.Min != 10 || *p.Max != 50 {
+		t.Fatalf("min/max = %v/%v; want 10/50", p.Min, p.Max)
+	}
+}

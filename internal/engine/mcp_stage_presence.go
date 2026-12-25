@@ -54,9 +54,10 @@ const stageReadPresenceDescription = "Who is in the bound room: its members, and
 	"    page is not listed for that (the page's own connector seat, `stage-web`, is, when it attaches), nor are Cog's\n" +
 	"    own turns, or bindings carried over from the old Stage, so an empty list does not prove that nobody is there.\n" +
 	"    A seat that may no longer open the room, or whose sign-in was revoked, is left out.\n" +
-	"    Output JSON: {room_id, members: [{id, type, role}, ...], attached: [{seat, last_active_ts?}, ...]}.\n" +
+	"    Output JSON: {room_id, members: [{id, type, role}, ...], attached: [{seat, callsigns?, last_active_ts?}, ...]}.\n" +
 	"    `members` are the people and agents the room's own signed record names. `seat` is the connector's name as its\n" +
-	"    messages show it (`from`, or `origin.actor`), once however many chats it has here. `last_active_ts` is when it\n" +
+	"    messages show it (`from`, or `origin.actor`), once however many chats it has here; `callsigns` are this node's\n" +
+	"    names for those of its chats that have one. `last_active_ts` is when it\n" +
 	"    last attached, synced, posted, wrote the board or awaited a run in this room, in Unix seconds; read-only tools\n" +
 	"    such as this one do not count, and it can be up to 5 minutes early after a kernel restart. It is left out when\n" +
 	"    the kernel is not recording it."
@@ -66,6 +67,9 @@ type StageAttachedSeat struct {
 	Name string
 	// LastActive is zero when uses of the room's bindings are not recorded.
 	LastActive time.Time
+	// Sessions are what its bindings were attached with, for their callsigns.
+	// They are not shown.
+	Sessions []string
 }
 
 // StageSeatLister is the optional half of a StageBindingResolver that lists
@@ -83,20 +87,22 @@ func (r *stageMappedBindings) AttachedStageSeats(b StageBinding) []StageAttached
 	if r.liveSeats != nil {
 		live = r.liveSeats()
 	}
-	last := map[string]time.Time{}
+	last, sessions := map[string]time.Time{}, map[string][]string{}
+	attachedAs := r.table().LiveMintedSessions(b.PythonRoom)
 	for seat, at := range r.table().LiveMintedSeats(b.PythonRoom) {
 		name, ok := stageSeatName(seat)
-		if !ok || !stageRoomVisible(stageSeatContext(seat), acc, known) || (r.liveSeats != nil && !live[seat]) {
+		if !ok || !stageRoomVisible(stageSeatContext(seat), b.PythonRoom, acc, known) || (r.liveSeats != nil && !live[seat]) {
 			continue
 		}
 		if cur, seen := last[name]; !seen || at.After(cur) {
 			last[name] = at
 		}
+		sessions[name] = append(sessions[name], attachedAs[seat]...)
 	}
 	recorded := r.writesAdmitted(b.PythonRoom)
 	out := make([]StageAttachedSeat, 0, len(last))
 	for name, at := range last {
-		s := StageAttachedSeat{Name: name}
+		s := StageAttachedSeat{Name: name, Sessions: sessions[name]}
 		if recorded {
 			s.LastActive = at
 		}
@@ -201,8 +207,19 @@ func (m *MCPServer) stageReadPresenceText(ctx context.Context, bindingID string)
 		return stageErr("the room's members cannot be read right now", true)
 	}
 	attached := []pyObj{}
+	list := w.b.callsigns()
 	for _, s := range seats.AttachedStageSeats(binding) {
 		o := pyObj{{"seat", s.Name}}
+		var names []string
+		for _, session := range s.Sessions {
+			if name := list.name(s.Name, session); name != "" {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 0 {
+			slices.Sort(names)
+			o = append(o, pyKV{"callsigns", names})
+		}
 		if !s.LastActive.IsZero() {
 			o = append(o, pyKV{"last_active_ts", s.LastActive.Unix()})
 		}

@@ -74,9 +74,26 @@ func TestInferenceOnlyGrant(t *testing.T) {
 }
 
 // 1. kernel-agent / ollama (kernel tool injection) are refused; root keeps
-// the injection.
+// the injection. The one exception is "ollama" when that is the local
+// provider's own name: it is then served as plain inference, with no tools
+// (as /v1/models lists it).
 func TestPureInference_KernelToolAliasesRefused(t *testing.T) {
 	t.Parallel()
+	// "ollama" as an alias for a local provider with another name.
+	{
+		srv := newTestServer(t)
+		stub := NewStubProvider("lmstudio", "ack")
+		router := NewSimpleRouter(RoutingConfig{Default: "lmstudio"})
+		router.RegisterProvider(stub)
+		srv.SetRouter(router)
+		w := httptest.NewRecorder()
+		srv.handleChat(w, grantRequest("/v1/chat/completions",
+			`{"model":"ollama","messages":[{"role":"user","content":"hi"}],"stream":false}`, fakeInferenceGrant()))
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "inference_only_grant") || stub.lastRequest != nil {
+			t.Fatalf("ollama alias pure: status = %d called = %v; want 403 inference_only_grant, provider not called; body=%s",
+				w.Code, stub.lastRequest != nil, w.Body.String())
+		}
+	}
 	for _, model := range []string{"kernel-agent", "ollama"} {
 		srv := newTestServer(t)
 		stub := NewStubProvider("ollama", "ack")
@@ -87,14 +104,22 @@ func TestPureInference_KernelToolAliasesRefused(t *testing.T) {
 		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":false}`
 		w := httptest.NewRecorder()
 		srv.handleChat(w, grantRequest("/v1/chat/completions", body, fakeInferenceGrant()))
-		if w.Code != http.StatusForbidden {
+		if model == "ollama" {
+			// The local provider's own name: served, no kernel tools.
+			if w.Code != http.StatusOK || stub.lastRequest == nil || len(stub.lastRequest.Tools) != 0 || !stub.lastRequest.PureInference {
+				t.Fatalf("ollama (local provider's name) pure: status = %d; want 200, pure, no tools; body=%s", w.Code, w.Body.String())
+			}
+			stub.lastRequest = nil
+		} else if w.Code != http.StatusForbidden {
 			t.Fatalf("%s pure: status = %d; want 403; body=%s", model, w.Code, w.Body.String())
 		}
-		if !strings.Contains(w.Body.String(), "inference_only_grant") {
-			t.Errorf("%s pure: body = %s; want inference_only_grant error", model, w.Body.String())
-		}
-		if stub.lastRequest != nil {
-			t.Errorf("%s pure: provider was called", model)
+		if model != "ollama" {
+			if !strings.Contains(w.Body.String(), "inference_only_grant") {
+				t.Errorf("%s pure: body = %s; want inference_only_grant error", model, w.Body.String())
+			}
+			if stub.lastRequest != nil {
+				t.Errorf("%s pure: provider was called", model)
+			}
 		}
 
 		for _, g := range []*IdentityGrant{fakeRootGrant(), fakeBroadGrant(), nil} {

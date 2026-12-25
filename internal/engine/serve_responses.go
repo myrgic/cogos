@@ -587,9 +587,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 
 	store := s.responsesState()
 	owner := responsesOwner(r.Context())
+	// An inference-only grant continues only chains stored for inference-only
+	// requests (serve_pure_inference.go, responseLog.history).
+	pure := isPureInferenceRequest(r)
 	var history []oaiMessage
 	if req.PreviousResponseID != "" {
-		items, err := store.history(owner, req.PreviousResponseID)
+		items, err := store.history(owner, req.PreviousResponseID, pure)
 		if err != nil {
 			var ce *chainError
 			missing := req.PreviousResponseID
@@ -660,7 +663,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	shell := newResponsesShell(&req)
-	if isPureInferenceRequest(r) {
+	if pure {
 		// The chat handler drops every tool for an inference-only grant
 		// (serve_pure_inference.go); the response object says so rather
 		// than echoing the client's tools back.
@@ -679,7 +682,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		if !shell.Store || obj.Status == "failed" {
 			return obj
 		}
-		rec, err := store.record(owner, req.PreviousResponseID, obj, newItems)
+		rec, err := store.record(owner, req.PreviousResponseID, obj, newItems, pure)
 		if err != nil {
 			slog.Warn("responses: could not store response", "id", obj.ID, "err", err)
 			return obj
@@ -725,10 +728,13 @@ func writeResponseNotFound(w http.ResponseWriter, id string) {
 	})
 }
 
-// handleGetResponse is GET /v1/responses/{id}.
+// handleGetResponse is GET /v1/responses/{id}. A request without kernel
+// authority (isPureInferenceRequest) finds only responses stored for such a
+// request, the same rule previous_response_id follows: 404 for any other,
+// even one with the same owner.
 func (s *Server) handleGetResponse(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	obj, err := s.responsesState().object(responsesOwner(r.Context()), id)
+	obj, err := s.responsesState().object(responsesOwner(r.Context()), id, isPureInferenceRequest(r))
 	if err != nil {
 		if !errors.Is(err, errResponseNotFound) {
 			slog.Warn("responses: stored response unreadable", "id", id, "err", err)
@@ -741,10 +747,12 @@ func (s *Server) handleGetResponse(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleDeleteResponse is DELETE /v1/responses/{id}. The ledger is
-// append-only, so this appends a tombstone; the items stay addressable.
+// append-only, so this appends a tombstone; the items stay addressable. A
+// request without kernel authority (isPureInferenceRequest) may delete only
+// a response stored for such a request: any other is 404 and stays live.
 func (s *Server) handleDeleteResponse(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.responsesState().delete(responsesOwner(r.Context()), id); err != nil {
+	if err := s.responsesState().delete(responsesOwner(r.Context()), id, isPureInferenceRequest(r)); err != nil {
 		if !errors.Is(err, errResponseNotFound) {
 			slog.Warn("responses: delete failed", "id", id, "err", err)
 			writeResponsesRequestError(w, &responsesRequestError{

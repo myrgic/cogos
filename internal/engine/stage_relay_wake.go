@@ -21,10 +21,12 @@ const stagePostToMax = 8
 
 // stagePostToDescription is the kernel's own addition to post_message's
 // Python description.
-const stagePostToDescription = "\n    to=[\"seat\", ...] addresses the line to seats by name (at most 8) and, for each seat this node declares for this\n" +
-	"    room, sends it one nudge holding only the room id and message_id. It never wakes Cog: that is turn's job, so use\n" +
-	"    turn=\"none\" with it to reach only the named seats. Name the seat in the text too. The output then also has\n" +
-	"    wakes: {seat: state}, where \"queued\" means the nudge is on its way, not that anyone has read the line."
+const stagePostToDescription = "\n    to=[\"seat\", ...] addresses the line to seats by name (at most 8). The names are the ones this node declares for\n" +
+	"    waking: not a person, and not always the origin.actor on that seat's lines. The line stays visible to the whole\n" +
+	"    room, and each seat declared for this room gets one nudge holding only the room id and message_id. It never\n" +
+	"    wakes Cog: that is turn's job, so use turn=\"none\" with it to reach only the named seats. Name the seat in the\n" +
+	"    text too. The output then also has wakes: {seat: state}, where \"" + relaywake.StateNotDeclared + "\" means this node wakes no seat of\n" +
+	"    that name, and \"queued\" means the nudge is on its way, not that anyone has read the line."
 
 // StageSeatWaker nudges the named seats about one recorded entry of a room
 // (its Python id). It must not block on the calls it makes.

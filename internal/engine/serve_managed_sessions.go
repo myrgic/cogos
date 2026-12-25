@@ -243,6 +243,7 @@ func (s *Server) handleManagedSessionCreate(w http.ResponseWriter, r *http.Reque
 	}
 	req.Actor = actorFromRequest(r)
 	req.AllowClass = managedSessionClassAuthority(r)
+	req.Restricted = managedSessionRestricted(r)
 	// The session outlives this request: only the handshake is bounded by it.
 	sess, err := s.managedSessions.Create(r.Context(), req.HermesACPOpts)
 	if err != nil {
@@ -250,6 +251,18 @@ func (s *Server) handleManagedSessionCreate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSONResp(w, http.StatusCreated, sess.Info())
+}
+
+// managedSessionRestricted reports whether the caller may not choose a
+// session's MCP servers, profile or cwd (HermesACPOpts.Restricted): its
+// verified grant holds neither write nor node-root. No grant in the context
+// means the grant gate is disabled, which is unrestricted as before.
+func managedSessionRestricted(r *http.Request) bool {
+	g, ok := grantFromContext(r.Context())
+	if !ok {
+		return false
+	}
+	return !grantHasScope(g, ScopeWrite)
 }
 
 // actorFromRequest is the authenticated grant's actor, "" when the request
@@ -273,6 +286,7 @@ func (s *Server) handleManagedSessionResume(w http.ResponseWriter, r *http.Reque
 	}
 	req.Actor = actorFromRequest(r)
 	req.AllowClass = managedSessionClassAuthority(r)
+	req.Restricted = managedSessionRestricted(r)
 	sess, err := s.managedSessions.Create(r.Context(), req)
 	if err != nil {
 		writeManagedSessionError(w, err)

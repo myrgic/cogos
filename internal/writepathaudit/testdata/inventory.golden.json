@@ -702,6 +702,16 @@
       "raw": "rcFile"
     },
     {
+      "file": "internal/engine/cli_maintenance.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "recordMaintenance",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/maintenance/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "maintenanceLedgerSession"
+    },
+    {
       "file": "internal/engine/cli_selfupdate_unix.go",
       "primitive": "os.MkdirAll",
       "func": "(*selfUpdater).lockPath",
@@ -1124,9 +1134,9 @@
     {
       "file": "internal/engine/mcp_stubs.go",
       "primitive": "sql.Open(sqlite3)",
-      "func": "searchMemoryFTS",
-      "pattern": "{dbPath}?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
-      "category": "unanchored",
+      "func": "searchMemoryFTSDriftRepair",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "cog",
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
@@ -1134,9 +1144,9 @@
     {
       "file": "internal/engine/mcp_stubs.go",
       "primitive": "sql.Open(sqlite3)",
-      "func": "searchMemoryFTSDriftRepair",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
-      "category": "cog",
+      "func": "searchMemoryFTSOpts",
+      "pattern": "{dbPath}?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
@@ -1612,6 +1622,16 @@
       "raw": "bucket"
     },
     {
+      "file": "internal/engine/serve_ledger_stream.go",
+      "primitive": "os.OpenFile",
+      "func": "syncLedgerBucket",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:ledgerStreamBucket\u003e/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "ledgerBucketFile(workspaceRoot, bucket)"
+    },
+    {
       "file": "internal/engine/serve_oauth_store.go",
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*OAuthStore).appendLocked",
@@ -2002,6 +2022,26 @@
       "raw": "path"
     },
     {
+      "file": "internal/maintenance/maintenance.go",
+      "primitive": "os.MkdirAll",
+      "func": "Declare",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/config/maintenance",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:maintenance",
+      "raw": "Dir(workspaceRoot)"
+    },
+    {
+      "file": "internal/maintenance/maintenance.go",
+      "primitive": "os.OpenFile",
+      "func": "Declare",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/config/maintenance/{w.Name}.yaml",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:maintenance",
+      "raw": "path(workspaceRoot, w.Name)"
+    },
+    {
       "file": "internal/providers/assets/assets.go",
       "primitive": "os.CreateTemp",
       "func": "writeProjection",
@@ -2375,11 +2415,21 @@
       "file": "internal/reviewshadow/runner/reviewer.go",
       "primitive": "os.MkdirTemp",
       "func": "(CLIReviewer).newReviewDirs",
-      "pattern": "{rc.Workdir}",
+      "pattern": "{base}",
       "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:reviewshadow",
-      "raw": "c.Workdir"
+      "raw": "base"
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "primitive": "os.WriteFile",
+      "func": "(CLIReviewer).runCanary",
+      "pattern": "{d.root}/mention-canary.txt",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:reviewshadow",
+      "raw": "mentionPath"
     },
     {
       "file": "internal/reviewshadow/runner/reviewer.go",
@@ -3033,23 +3083,23 @@
     }
   ],
   "summary": {
-    "total": 303,
-    "cog": 126,
+    "total": 308,
+    "cog": 130,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 114,
+    "unanchored": 115,
     "dynamic": 49,
     "by_primitive": {
-      "engine.AppendEvent(bucket)": 14,
+      "engine.AppendEvent(bucket)": 15,
       "io.Copy": 7,
       "os.Create": 6,
       "os.CreateTemp": 14,
-      "os.MkdirAll": 94,
+      "os.MkdirAll": 95,
       "os.MkdirTemp": 4,
-      "os.OpenFile": 37,
+      "os.OpenFile": 39,
       "os.Rename": 46,
       "os.Symlink": 1,
-      "os.WriteFile": 71,
+      "os.WriteFile": 72,
       "sql.Open(sqlite3)": 9
     }
   },
@@ -3135,10 +3185,50 @@
       "dir_known": false
     },
     {
+      "file": "internal/engine/cli_doctor_claudecode.go",
+      "func": "doctorClaudeCode",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(vctx, kernelHit, \"--version\")",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_hermesprofile.go",
+      "func": "runHermesSecretsHelper",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(ctx, \"/bin/sh\", \"-c\", command)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/engine/cli_doctor_inference.go",
-      "func": "checkArgvContracts",
+      "func": "checkArgvContractsOnPath",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binPath, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "discoverKernelPATHDarwin",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"plutil\", \"-convert\", \"xml1\", \"-o\", \"-\", f)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "func literal",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"launchctl\", \"list\", label)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "func literal",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"ps\", \"-o\", \"lstart=\", \"-p\", string(m[1]))",
       "dir": "",
       "dir_known": false
     },
@@ -3330,7 +3420,7 @@
       "file": "internal/engine/mcp_server.go",
       "func": "(*MCPServer).toolGrepFiles",
       "subsystem": "internal:engine",
-      "raw": "exec.CommandContext(ctx, rgPath, args...)",
+      "raw": "exec.CommandContext(rgCtx, rgPath, \"--no-config\", \"--files-with-matches\", \"--null\", \"--color=never\", \"-e\", input.Pattern, \"--\", realSearch)",
       "dir": "",
       "dir_known": false
     },
@@ -3730,7 +3820,7 @@
       "file": "internal/reviewshadow/runner/reviewer.go",
       "func": "(CLIReviewer).runOnce",
       "subsystem": "internal:reviewshadow",
-      "raw": "exec.CommandContext(ctx, c.Command[0], args...)",
+      "raw": "exec.CommandContext(ctx, prog, args...)",
       "dir": "{d.work}",
       "dir_known": true
     },

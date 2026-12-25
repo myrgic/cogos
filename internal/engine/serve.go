@@ -184,6 +184,7 @@ type Server struct {
 	// responses is the /v1/responses conversation index over the
 	// content-addressed log (serve_responses_store.go), built on first use.
 	responses     *responseLog
+	ledgerStreams ledgerStreamStore
 	responsesOnce sync.Once
 
 	// oauth is the ledger-backed OAuth grant/token store (serve_oauth_store.go),
@@ -239,6 +240,12 @@ type Server struct {
 	// serve_grant_auth.go). Always non-nil after NewServer.
 	grantMintLimiter *grantMintLimiter
 
+	// hookAttention and hookBusSends bound the hook grant's POST
+	// /v1/attention signals and POST /v1/bus/send lines, each in its own
+	// bucket (serve_hook_scope.go). The zero values are ready.
+	hookAttention hookRateLimiter
+	hookBusSends  hookRateLimiter
+
 	// mod3Client is the HTTP client used to forward channel-session calls
 	// to mod3. Nil in production (falls back to the package-level
 	// mod3HTTPClient); tests set this to an httptest-backed client.
@@ -249,6 +256,11 @@ type Server struct {
 	// slice. Populated at startup only — reads are lock-free because the
 	// slice is frozen by the time Start returns.
 	httpRoutes []routeMeta
+
+	// mux is the route table NewServer builds, before the gate and CORS
+	// wrap it; kept so tests can ask which pattern a request reaches
+	// (mux.Handler).
+	mux *http.ServeMux
 
 	// spanEmitter is wired to busSessions at startup so that withSpan
 	// closures can emit KernelHandlerSpan events to bus_traces. Nil-safe:
@@ -419,11 +431,13 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	}
 	idleTimeout, reapInterval := cfg.ManagedSessions.reaperSettings()
 	s.managedSessions = NewHermesACPDriver(HermesACPDriverConfig{Classes: classes, RecordDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "managed-sessions"), JournalDir: filepath.Join(cfg.WorkspaceRoot, ".cog", "run", "sessions"),
+		CwdRoots:    cfg.ManagedSessions.cwdRoots(cfg.WorkspaceRoot),
 		IdleTimeout: idleTimeout, ReapInterval: reapInterval, Retention: cfg.ManagedSessions.retention(),
 		Approvals: s.ApprovalBroker(), PermissionTimeout: s.approvalWait(), OnHeld: s.approvalOnHeld,
 		WaitFromHold: true})
 
 	mux := http.NewServeMux()
+	s.mux = mux
 	s.routeH(mux, "GET /", dashboard.Handler())
 	s.routeH(mux, "GET /canvas", canvas.Handler())
 	// Workspace-hosted UI artifacts (see serve_ui_artifacts.go). Unlike the
@@ -450,6 +464,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	s.route(mux, "GET /v1/ledger", s.handleLedger)
 	s.route(mux, "POST /v1/ledger/append", s.handleLedgerAppend)
 	s.route(mux, "GET /v1/ledger/entry", s.handleLedgerEntry)
+	s.route(mux, "GET /v1/ledger/entries", s.handleLedgerEntries)
 	s.route(mux, "GET /v1/traces", s.handleTraces)
 	s.route(mux, "GET /v1/lightcone", s.handleLightCone)
 	s.route(mux, "POST /v1/context/foveated", s.handleFoveatedContext)
@@ -513,6 +528,7 @@ func NewServer(cfg *Config, nucleus *Nucleus, process *Process) *Server {
 	// backed + revocable as of chunk 2; see serve_identity_grants.go.
 	s.registerIdentityGrantRoutes(mux)
 	s.registerShareLinkRoutes(mux)
+	s.registerStageIRCKeyRoutes(mux)
 	s.registerRunRoutes(mux)
 	s.registerRoomRoutes(mux)
 	s.registerStageUIRoutes(mux)
@@ -1074,7 +1090,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Seat grants (seat_grant_ids): counts only, never ids or tokens. A
 	// listed count above the live count means a seat grant was revoked,
 	// expired or re-minted under a new id, and that seat is refused
-	// off-device models until kernel.yaml lists the new id.
+	// off-device models until kernel.yaml lists the new id. seats counts
+	// the live listed grants without kernel authority (the ones a listing
+	// changes); a live count above it means some listed grants hold write
+	// or node-root, where listing changes nothing.
 	if s.cfg != nil && len(s.cfg.SeatGrantIDs) > 0 {
 		st, _ := s.seatGrantStatus()
 		resp["seat_grants"] = st
@@ -1162,16 +1181,23 @@ func (s *Server) handleCogDocRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Secret-bearing paths (a vault, key files, env files) and symlinks that
-	// leave the workspace are refused before any read (cogdoc_read_guard.go).
-	if cogdocReadRefused(s.cfg.WorkspaceRoot, res.Path) {
+	// Secret-bearing paths (a vault, key files, env files), anything whose
+	// bytes live outside every registered workspace, and ledger-class content
+	// without ledger:read are refused, judged on the file as opened
+	// (cogdoc_read_guard.go).
+	content, readErr := readGuardedURIContent(s.cfg.WorkspaceRoot, res.Path, s.httpContentReadAuth(r))
+	if msg, refused := contentReadRefusal(readErr); refused {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": cogdocReadRefusedMessage})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 		return
 	}
-
-	content, readErr := os.ReadFile(res.Path)
+	if errors.Is(readErr, errContentReadTooLarge) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": contentReadTooLargeMessage})
+		return
+	}
 	exists := readErr == nil
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1576,6 +1602,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		dropToolsForPureInference(creq)
 	}
 
+	// An inference-only grant may name only the node's local provider
+	// ("local", "", that provider or a model it lists;
+	// pureInferenceModelOverride): every other model string is refused here,
+	// before any alias, provider name or model id is resolved, so none of the
+	// resolution below can steer it to a CLI, a remote provider or a tool
+	// harness.
+	pureOverride := ""
+	if pure {
+		var ok bool
+		if pureOverride, ok = pureInferenceModelOverride(r.Context(), s.router, req.Model); !ok {
+			writePureInferenceRefusal(w, http.StatusForbidden, false, pureInferenceModelNameMessage)
+			return
+		}
+	}
+
 	// Map client model names to provider routing via the shared resolver.
 	// ResolveModelRequest centralises all alias + router-probe logic so that
 	// the gateway and dispatch tool share a single source of truth. The
@@ -1617,7 +1658,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// this guard an unknown id (e.g. "gpt-4") falls through to the default
 		// provider, which POSTs the bogus id upstream and surfaces an opaque
 		// 500-wrapped 404. "" (default routing) and all known ids pass through.
-		if !IsKnownModel(s.router, req.Model) {
+		//
+		// Not for a PureInference request: pureInferenceModelOverride above
+		// has already decided which model strings it may send, and admitted
+		// this one. A model the local provider lists only in ModelsAvailable
+		// is served (as on /v1/messages), and the menu, which names CLI,
+		// remote and cloud models the grant may not use, is never shown.
+		if !pure && !IsKnownModel(s.router, req.Model) {
 			menu := AvailableModelIDs(s.router)
 			slog.Warn("chat: rejected unknown model id at kernel boundary",
 				"request_id", creq.Metadata.RequestID,
@@ -1674,18 +1721,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 		creq.Metadata.PreferProvider = mres.PreferProvider
 		creq.ModelOverride = mres.ModelOverride
-		if pure && mres.InjectKernelTools {
-			writePureInferenceRefusal(w, http.StatusForbidden, false, fmt.Sprintf(pureInferenceKernelToolsMessage, req.Model))
-			return
-		}
-		// "local" names the node's local provider. For an inference-only
-		// grant the router picks it without the first-by-name guess
-		// (SimpleRouter.pureLocalProvider), unless a provider is literally
-		// registered as "local".
-		if pure && req.Model == "local" {
-			if _, named := s.router.ProviderForName("local"); !named {
-				creq.Metadata.PreferProvider = ""
-			}
+		// For an inference-only grant the router alone picks the provider
+		// (SimpleRouter.pureLocalProvider), without the first-by-name guess,
+		// so the request carries no provider choice of its own, only the
+		// model override pureInferenceModelOverride admitted. The alias
+		// table's kernel tool injection is not applied either: a name that
+		// reaches here was admitted as the local provider's own (for
+		// example a local provider registered as "ollama"), and is served as
+		// plain inference with no tools, like every other admitted name.
+		// "kernel-agent" and "ollama" as aliases for anything else were
+		// already refused by pureInferenceModelOverride.
+		if pure {
+			creq.Metadata.PreferProvider = ""
+			creq.ModelOverride = pureOverride
+			mres.InjectKernelTools = false
 		}
 		// kernel-agent / ollama: auto-inject the kernel's MCP tool registry when
 		// the client did not supply tools of its own. Closes myrgic/cogos#89.
@@ -3020,6 +3069,7 @@ func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
 		SessionID:      q.Get("session_id"),
 		EventType:      q.Get("event_type"),
 		SinceTimestamp: q.Get("since_timestamp"),
+		StreamContent:  true, // the route takes ScopeLedgerRead
 	}
 	if v := q.Get("after_seq"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
