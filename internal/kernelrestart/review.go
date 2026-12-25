@@ -170,6 +170,7 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	if onMain.BaseCommit.SHA != target || (onMain.Status != "ahead" && onMain.Status != "identical") {
 		return nil, refuse("commit %s is not on main", target[:7])
 	}
+	// Without a page asked for, GitHub lists up to 250 commits here, not 30.
 	var cmp ghCompare
 	if err := g.get(ctx, "/compare/"+live+"..."+target, &cmp); err != nil {
 		return nil, err

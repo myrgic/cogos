@@ -775,6 +775,9 @@ func TestWithin(t *testing.T) {
 	if err := Within(time.Minute, func() error { return no }); err != no {
 		t.Errorf("= %v", err)
 	}
+	if err := Within(time.Minute, func() error { panic("no") }); err == nil {
+		t.Error("a panic was taken for done")
+	}
 	stop := make(chan struct{})
 	defer close(stop)
 	if err := Within(time.Millisecond, func() error { <-stop; return nil }); err == nil {

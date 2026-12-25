@@ -244,7 +244,8 @@ func (r *run) build(ctx context.Context) error {
 	if fi, err := os.Lstat(filepath.Join(staging, "cogos")); err != nil || !fi.Mode().IsRegular() {
 		return errors.New("the build left no kernel")
 	}
-	if live, err := filepath.EvalSymlinks(r.dir("current")); err != nil || live == dest {
+	live, err := filepath.EvalSymlinks(r.dir("current"))
+	if there, terr := filepath.EvalSymlinks(dest); err != nil || (terr == nil && there == live) {
 		return errors.New("the link to the live build moved during the build")
 	}
 	if _, err := os.Lstat(dest); err == nil {
@@ -442,10 +443,18 @@ func (r *run) finish(s State, sentence string) (*Record, error) {
 }
 
 // Within runs f and gives up on it after d. Whoever can write to the workspace
-// can make a write to the ledger hang, and a run must not hang with it.
+// can make a write to the ledger hang, and a run must not hang with it. The write
+// may still land later: an entry then stands for a run that was not carried out.
 func Within(d time.Duration, f func() error) error {
 	done := make(chan error, 1)
-	go func() { done <- f() }()
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				done <- fmt.Errorf("it failed (%v)", p)
+			}
+		}()
+		done <- f()
+	}()
 	select {
 	case err := <-done:
 		return err
