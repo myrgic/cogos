@@ -44,16 +44,9 @@ const (
 	memWatcherDirEntryCap = 256
 
 	// memWatcherPollInterval is how often skipped (oversized) directories are
-	// re-listed and diffed.
+	// checked for changes. See polled_dir.go for what one check costs.
 	memWatcherPollInterval = 30 * time.Second
 )
-
-// polledFile is the (mtime, size) fingerprint used to diff a polled directory.
-type polledFile struct {
-	mtime time.Time
-	size  int64
-	dir   bool
-}
 
 // MemWatcher watches .cog/mem/ for new subdirectories and .cog.md writes,
 // forwarding index updates to the wired ConstellationIndexer.
@@ -64,9 +57,9 @@ type MemWatcher struct {
 
 	// pollInterval is the re-scan period for oversized directories.
 	pollInterval time.Duration
-	// polled maps each oversized directory to its last-seen listing.  Owned by
+	// polled maps each oversized directory to its last-seen state.  Owned by
 	// the event-loop goroutine once Start has returned.
-	polled map[string]map[string]polledFile
+	polled map[string]*polledDir
 
 	mu      sync.Mutex
 	running bool
@@ -81,7 +74,7 @@ func NewMemWatcher(memDir string, indexer ConstellationIndexer) *MemWatcher {
 		stopCh:  make(chan struct{}),
 
 		pollInterval: memWatcherPollInterval,
-		polled:       make(map[string]map[string]polledFile),
+		polled:       make(map[string]*polledDir),
 	}
 }
 
@@ -220,9 +213,11 @@ func (w *MemWatcher) loop(fsw *fsnotify.Watcher) {
 func (w *MemWatcher) watchDir(fsw *fsnotify.Watcher, path string) {
 	if dirOverCap(path, memWatcherDirEntryCap) {
 		if _, ok := w.polled[path]; !ok {
-			w.polled[path] = w.listDir(path)
+			d := newPolledDir(path, time.Now())
+			w.polled[path] = d
 			slog.Warn("mem_watcher: directory too large for fsnotify, polling instead",
-				"path", path, "cap", memWatcherDirEntryCap, "interval", w.pollInterval)
+				"path", path, "cap", memWatcherDirEntryCap, "interval", w.pollInterval,
+				"in_place_interval", d.sweep)
 		}
 		return
 	}
@@ -247,9 +242,11 @@ func (w *MemWatcher) demoteOversized(fsw *fsnotify.Watcher) {
 			slog.Debug("mem_watcher: could not remove watch", "path", dir, "err", err)
 			continue
 		}
-		w.polled[dir] = w.listDir(dir)
+		d := newPolledDir(dir, time.Now())
+		w.polled[dir] = d
 		slog.Warn("mem_watcher: directory grew past fsnotify cap, polling instead",
-			"path", dir, "cap", memWatcherDirEntryCap, "interval", w.pollInterval)
+			"path", dir, "cap", memWatcherDirEntryCap, "interval", w.pollInterval,
+			"in_place_interval", d.sweep)
 	}
 }
 
@@ -265,48 +262,21 @@ func dirOverCap(dir string, limit int) bool {
 	return len(names) > limit
 }
 
-// listDir snapshots dir as name → fingerprint.
-func (w *MemWatcher) listDir(dir string) map[string]polledFile {
-	out := make(map[string]polledFile)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return out
-	}
-	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		out[e.Name()] = polledFile{mtime: info.ModTime(), size: info.Size(), dir: e.IsDir()}
-	}
-	return out
-}
-
-// pollOversized re-lists every polled directory and emits the same events the
+// pollOversized checks every polled directory and emits the same events the
 // fsnotify path would: new/changed *.cog.md files are scheduled for indexing
 // and new subdirectories are routed through watchDir.
 func (w *MemWatcher) pollOversized(fsw *fsnotify.Watcher, debounce map[string]*time.Timer, mu *sync.Mutex) {
-	for dir, prev := range w.polled {
-		cur := w.listDir(dir)
-		if len(cur) == 0 {
-			if _, err := os.Stat(dir); err != nil {
-				delete(w.polled, dir)
-				continue
-			}
+	for dir, d := range w.polled {
+		changed, ok := d.scan(time.Now())
+		if !ok {
+			delete(w.polled, dir)
+			continue
 		}
-		w.polled[dir] = cur
-		for name, fp := range cur {
-			old, seen := prev[name]
-			if seen && old == fp {
-				continue
-			}
-			full := filepath.Join(dir, name)
-			switch {
-			case fp.dir:
-				if !seen {
-					w.watchDir(fsw, full)
-				}
-			case strings.HasSuffix(name, ".cog.md"):
+		for _, e := range changed {
+			full := filepath.Join(dir, e.name)
+			if e.dir {
+				w.watchDir(fsw, full)
+			} else {
 				w.scheduleIndex(full, debounce, mu)
 			}
 		}

@@ -158,8 +158,8 @@ func TestMemWatcher_GrowingDirIsDemotedToPolling(t *testing.T) {
 	if _, ok := w.polled[grow]; !ok {
 		t.Fatal("dir past the cap was not registered for polling")
 	}
-	if len(w.polled[grow]) != memWatcherDirEntryCap+1 {
-		t.Fatalf("polled seed has %d entries, want %d", len(w.polled[grow]), memWatcherDirEntryCap+1)
+	if len(w.polled[grow].entries) != memWatcherDirEntryCap+1 {
+		t.Fatalf("polled seed has %d entries, want %d", len(w.polled[grow].entries), memWatcherDirEntryCap+1)
 	}
 	if !watchedRoot(fsw, mem) {
 		t.Fatal("root watch must survive demotion")
