@@ -214,3 +214,51 @@ func TestHiddenProvider_PlacementBracketedStageEnvAsOnMain(t *testing.T) {
 		t.Fatalf("placement checks:\n%s\nwant one OK line, as on main: %s", allDetail(g), want)
 	}
 }
+
+// An agent-config file that exists but cannot be read gives no address and
+// one warning, naming the file and the fixed reason "unreadable" and never
+// the error text; a missing file is skipped silently. Root ignores mode
+// bits, so this runs only as another user.
+func TestHiddenProvider_AgentConfigUnreadableWarned(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file whatever its mode bits")
+	}
+	home := isolateAgentConfig(t)
+	path := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, path, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:20001"}}`)
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	hiddenLogged.Range(func(k, _ any) bool { hiddenLogged.Delete(k); return true })
+	logs := captureSlog(t)
+	cfg := loadWorkspaceFiles(t, hermesTestMainYAML, "", scanTestHidden)
+	for i := 0; i < 2; i++ {
+		if _, err := loadProvidersConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var warned int
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if !strings.Contains(line, "agent config skipped") {
+			continue
+		}
+		if !strings.Contains(line, path) {
+			t.Errorf("a missing or other file was warned about: %.300s", line)
+			continue
+		}
+		warned++
+		if !strings.Contains(line, "unreadable") {
+			t.Errorf("the warning does not give the reason \"unreadable\": %.300s", line)
+		}
+		if strings.Contains(line, "permission") || strings.Contains(line, "denied") {
+			t.Errorf("the warning holds error text: %.300s", line)
+		}
+	}
+	if warned != 1 {
+		t.Errorf("%d warnings for the unreadable %s over two loads; want one", warned, path)
+	}
+}

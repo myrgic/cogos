@@ -1147,10 +1147,10 @@ const maxAgentConfigBytes = 1 << 20
 
 // maxAgentConfigTotalBytes caps the bytes one agent-config scan reads over
 // every file together (agentScan), maxAgentAuthorityBytes the length of the
-// server part of a value it parses as an endpoint (agentSettingAuthority),
-// and maxAgentStageEnvFiles how many stage.env files it reads
-// (planAgentScan). Real agent config is a few kilobytes in all, and no
-// server part is a kilobyte long.
+// server part (host and port, without any user info) of a value it parses
+// as an endpoint (agentSettingAuthority), and maxAgentStageEnvFiles how many
+// stage.env files it reads (planAgentScan). Real agent config is a few
+// kilobytes in all, and no dialable host and port is a kilobyte long.
 const (
 	maxAgentConfigTotalBytes = 4 << 20
 	maxAgentAuthorityBytes   = 1 << 10
@@ -1173,14 +1173,20 @@ func readAgentConfig(path string) ([]byte, error) {
 // when it grew after the stat) is skipped (with a warning, once per path
 // and reason) instead of hanging or exhausting memory. A file over limit
 // but not over maxAgentConfigBytes is skipped as not fitting the scan's
-// budget (agentScan). A skipped file is an unknown, read as giving no
-// address, like a missing one. read is the number of bytes taken from the
-// file, kept or not: never more than limit+1.
+// budget (agentScan). A file that exists but cannot be read (permission
+// denied, say) is skipped with a warning too, naming the path and the fixed
+// reason "unreadable" (never the error text); a missing file is skipped
+// silently. A skipped file is an unknown, read as giving no address, like a
+// missing one. read is the number of bytes taken from the file, kept or
+// not: never more than limit+1.
 func readAgentConfigUpTo(path string, limit int64) (data []byte, read int64, err error) {
 	r, err := readRegularFileLimit(path, limit)
 	var why string
 	switch {
 	case err != nil:
+		if !errors.Is(err, os.ErrNotExist) {
+			warnAgentConfigSkipped(path, "unreadable")
+		}
 		return nil, r.read, err
 	case r.notRegular:
 		why = "not a regular file"
@@ -1660,11 +1666,11 @@ func (p agentScanPlan) scan() []probeAddr {
 // agentEndpointsOf turns the values the scan read into the endpoints to
 // compare (settingEndpoint), in order. Each value is first reduced, in one
 // pass, to what settingEndpoint reads of it (agentSettingAuthority), so a
-// long path, query or padding costs one scan of the value and never hides
-// its server; a server part longer than maxAgentAuthorityBytes gives no
-// address, with one warning naming the file (never the value). A reduced
-// value met before is not parsed or listed again: the first source that
-// gives it is the one a drop reason names.
+// long path, query, padding or user info costs one scan of the value and
+// does not hide its server; a server part (host and port) longer than
+// maxAgentAuthorityBytes gives no address, with one warning naming the file
+// (never the value). A reduced value met before is not parsed or listed
+// again: the first source that gives it is the one a drop reason names.
 // A value with no scheme is a bare host:port, whose host may be any word of
 // the file (a stage.env value, say), so it is shown as bareShown shows a
 // bare host:port of the Codex text. A URL is shown as its server
@@ -1702,9 +1708,10 @@ func agentEndpointsOf(vals []configValue) []probeAddr {
 //   - it is trimmed as settingEndpoint trims it (space, then quotes, then
 //     space);
 //   - a value with "://" in it keeps its scheme and the authority after it,
-//     up to the first /, ? or # (where url.Parse ends the authority): a
-//     scheme other than http or https gives "" (settingEndpoint reads no
-//     address from it);
+//     up to the first /, ? or # (where url.Parse ends the authority), then
+//     a "/", so trimming the reduced value again (settingEndpoint trims
+//     quotes) never takes a character of the authority: a scheme other than
+//     http or https gives "" (settingEndpoint reads no address from it);
 //   - a bare IPv6 value ([addr]:port) is cut at the first /, ? or #, where
 //     bracketedSettingHost cuts it;
 //   - any other bare value is cut at its first /, the one place a bare
@@ -1716,13 +1723,17 @@ func agentEndpointsOf(vals []configValue) []probeAddr {
 //
 // Past the server part nothing is parsed, so a path, query or fragment
 // that url.Parse refuses (a bad escape, a control byte) no longer hides
-// the server: the reduction errs toward more addresses, never fewer.
+// the server: for a value whose server part is within the cap, the
+// reduction gives an address wherever the whole value does (and may give
+// one where the whole value gives none).
 //
-// over is true, with "", when the authority (or, for a bare value, the
-// part before the cut) is longer than maxAgentAuthorityBytes and could name
-// a server (it has a colon, or the value a scheme): no server part is that
-// long, and parsing one, hostOfSetting's regex in particular, costs time in
-// its length.
+// over is true, with "", when the server part is longer than
+// maxAgentAuthorityBytes and could name a server (it has a colon, or the
+// value a scheme). For a URL the server part is the authority after its
+// last @, the host and port url.Parse reads, so a long user info (a token
+// used as a password) is still compared; for a bare value it is the part
+// before the cut. No dialable host and port is that long, and parsing one,
+// hostOfSetting's regex in particular, costs time in its length.
 func agentSettingAuthority(raw string) (reduced string, over bool) {
 	v := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
 	if i := strings.Index(v, "://"); i >= 0 {
@@ -1734,10 +1745,10 @@ func agentSettingAuthority(raw string) (reduced string, over bool) {
 		if j := strings.IndexAny(auth, "/?#"); j >= 0 {
 			auth = auth[:j]
 		}
-		if len(auth) > maxAgentAuthorityBytes {
+		if len(auth[strings.LastIndexByte(auth, '@')+1:]) > maxAgentAuthorityBytes {
 			return "", true
 		}
-		return scheme + "://" + auth, false
+		return scheme + "://" + auth + "/", false
 	}
 	if strings.HasPrefix(v, "[") {
 		auth := v
