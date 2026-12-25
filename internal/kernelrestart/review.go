@@ -20,8 +20,14 @@ const (
 	reviewBotLogin = "github-actions[bot]"
 	actionsAppID   = 15368 // GitHub Actions, the app that runs the checks
 
+	// ciWorkflow is the workflow whose run on main says that a build's tests
+	// passed.
+	ciWorkflow = ".github/workflows/ci.yml"
+
 	// maxMerges bounds one deploy. Unauthenticated reads are capped at 60 an
-	// hour, a dry run and a real run both check, and each merge costs three.
+	// hour, a dry run and a real run both check, and each check costs five and
+	// three more for each merge. An old pull request or one with over a hundred
+	// reviews costs a read more, so a check that needs those may have to wait.
 	maxMerges = 8
 
 	// maxFiles is where GitHub starts to cut a commit's list of files.
@@ -47,8 +53,8 @@ var blockedCommits = map[string]bool{
 func Blocked(commit string) bool { return blockedCommits[commit] }
 
 var (
-	mainChecks = []string{"lint", "build", "test", "e2e"}
-	prChecks   = []string{"lint", "build", "test", "e2e", gateCheck}
+	ciJobs   = []string{"lint", "build", "test", "e2e"}
+	prChecks = []string{"lint", "build", "test", "e2e", gateCheck}
 )
 
 const gateCheck = "cog-review"
@@ -131,6 +137,36 @@ type ghChecks struct {
 	} `json:"check_runs"`
 }
 
+type ghRuns struct {
+	TotalCount   int `json:"total_count"`
+	WorkflowRuns []struct {
+		ID             int64  `json:"id"`
+		Path           string `json:"path"`
+		Event          string `json:"event"`
+		HeadBranch     string `json:"head_branch"`
+		HeadSHA        string `json:"head_sha"`
+		Status         string `json:"status"`
+		Conclusion     string `json:"conclusion"`
+		RunAttempt     int    `json:"run_attempt"`
+		HeadRepository struct {
+			FullName string `json:"full_name"`
+		} `json:"head_repository"`
+	} `json:"workflow_runs"`
+}
+
+type ghJobs struct {
+	TotalCount int `json:"total_count"`
+	Jobs       []struct {
+		RunID      int64  `json:"run_id"`
+		RunAttempt int    `json:"run_attempt"`
+		RunnerID   int64  `json:"runner_id"` // none on a posted check
+		HeadSHA    string `json:"head_sha"`
+		Name       string `json:"name"`
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+	} `json:"jobs"`
+}
+
 type ghReview struct {
 	User struct {
 		Login string `json:"login"`
@@ -144,7 +180,7 @@ type ghReview struct {
 // possibly short). It needs all of:
 //
 //   - target is on main, ahead of live, and not blocked
-//   - main's tests passed on target itself
+//   - main's CI ran on target itself, and its tests passed in that run
 //   - every merge from live to target was made by GitHub from a pull request
 //     into main whose last commit passed every required check, and whose
 //     newest verdict from the review gate, on that same commit, is an approval
@@ -152,10 +188,11 @@ type ghReview struct {
 //
 // Anything it cannot read is a refusal.
 //
-// It is as good as the record. GitHub gives every workflow in the repository
-// the same identity, so whoever may push a workflow file to any branch can
-// write the gate's approval and checks onto a commit. Only the repository's
-// settings can close that; branch protection rests on the same record.
+// The approval and the checks on a pull request are as good as the record.
+// GitHub gives every workflow in the repository the same identity, so whoever
+// may push a workflow file to any branch can write them onto a commit. Only the
+// repository's settings can close that; branch protection rests on the same
+// record. That main's tests ran is read from the runs instead, see testsRan.
 func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, error) {
 	if !ValidCommit(target) {
 		return nil, refuse("the commit must be the full 40-character id")
@@ -201,7 +238,7 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 		}
 		sha = c.Parents[0].SHA
 	}
-	if err := g.checksPassed(ctx, target, mainChecks, "main at "+target[:7]); err != nil {
+	if err := g.testsRan(ctx, target); err != nil {
 		return nil, err
 	}
 	var recent []ghPull
@@ -290,6 +327,78 @@ func mergedPull(ps []ghPull, sha string) *ghPull {
 	for i, p := range ps {
 		if p.MergeCommitSHA == sha && p.MergedAt != nil && p.Base.Ref == "main" && p.Base.Repo.FullName == repoSlug {
 			return &ps[i]
+		}
+	}
+	return nil
+}
+
+// testsRan wants main's own CI to have run on target, with each of ciJobs passed
+// in that run. It does not look at the checks on target, since any workflow can
+// post a check of any name on any commit. GitHub alone writes down which
+// workflow file ran, for which event, and how the run ended. For a push it runs
+// the file as it is in the pushed commit, and leavesTheGateAlone keeps changes
+// to that file out of what goes live.
+//
+// GitHub gives a push of a tag called main the same event and branch as a push
+// to main. A rerun keeps its run, so main has one run for each commit, and a
+// second one is a refusal, not a second chance. What is left: a workflow on any
+// branch can ask for the right to delete runs, so whoever may push can remove
+// main's run and leave only the tag's. That is the same workflow on the same
+// commit, but with a cache that the tag may have filled before.
+func (g *GitHub) testsRan(ctx context.Context, target string) error {
+	what := "main at " + target[:7]
+	var runs ghRuns
+	if err := g.get(ctx, "/actions/runs?event=push&branch=main&per_page=100&head_sha="+target, &runs); err != nil {
+		return err
+	}
+	if runs.TotalCount > len(runs.WorkflowRuns) {
+		return refuse("%s has too many CI runs to read", what)
+	}
+	found, at := 0, 0
+	for i, r := range runs.WorkflowRuns {
+		if r.Path == ciWorkflow && r.Event == "push" && r.HeadBranch == "main" && r.HeadSHA == target && r.HeadRepository.FullName == repoSlug {
+			found, at = found+1, i
+		}
+	}
+	switch {
+	case found == 0: // it starts some seconds after the merge
+		return &Refusal{Msg: "there is no CI run on " + what + " yet", Later: true}
+	case found > 1:
+		return refuse("there is more than one CI run on %s, so main's own cannot be told", what)
+	}
+	run := runs.WorkflowRuns[at]
+	switch {
+	case run.Status != "completed":
+		return &Refusal{Msg: "CI on " + what + " has not finished", Later: true}
+	case run.Conclusion != "success":
+		return refuse("CI did not pass on %s", what)
+	}
+	var got ghJobs
+	// All attempts: of two jobs with one name, "latest" shows only the newer,
+	// which can be a posted check.
+	if err := g.get(ctx, fmt.Sprintf("/actions/runs/%d/jobs?filter=all&per_page=100", run.ID), &got); err != nil {
+		return err
+	}
+	if got.TotalCount > len(got.Jobs) {
+		return refuse("CI on %s has too many jobs to read", what)
+	}
+	for _, name := range ciJobs {
+		seen, passed := 0, true
+		for _, j := range got.Jobs {
+			// GitHub lists checks that a workflow posted among the jobs. Only
+			// a job that ran has a runner.
+			if j.Name != name || j.RunnerID == 0 || j.RunID != run.ID || j.RunAttempt != run.RunAttempt || j.HeadSHA != target {
+				continue
+			}
+			seen++
+			// A run counts as passed when it skipped a job, so ask each one.
+			passed = passed && j.Status == "completed" && j.Conclusion == "success"
+		}
+		switch {
+		case seen != 1:
+			return refuse("CI on %s did not run the %s job exactly once", what, name)
+		case !passed:
+			return refuse("CI on %s did not pass the %s job", what, name)
 		}
 	}
 	return nil
