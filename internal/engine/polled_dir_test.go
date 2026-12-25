@@ -324,6 +324,26 @@ func TestPolledDir_RecreatedDirectory(t *testing.T) {
 	}
 }
 
+// An entry that cannot be read is kept as it was and tried again.
+func TestPolledDir_UnreadableEntries(t *testing.T) {
+	f := newPolledFixture(t, 300, testMonth)
+	if err := os.Chmod(f.dir, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(f.dir, 0o755) })
+	if _, err := os.Lstat(filepath.Join(f.dir, "f000000.cog.md")); err == nil {
+		t.Skip("permissions do not stop this user from reading the entries")
+	}
+	for range 4 { // past the interval
+		f.wantChanged()
+	}
+	if err := os.Chmod(f.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("f000007.cog.md", "edited", f.now)
+	f.wantChanged("f000007.cog.md")
+}
+
 func TestPolledDir_Intervals(t *testing.T) {
 	for _, tc := range []struct {
 		n      int

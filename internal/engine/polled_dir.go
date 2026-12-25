@@ -9,8 +9,8 @@
 //  2. The last listing is older than the re-list interval. This catches what
 //     the directory mtime does not show: an in-place write to a file that was
 //     idle, or a tool that restored the directory mtime after adding files
-//     (tar, rsync -t). It bounds how late any change is noticed to one
-//     interval plus one tick.
+//     (tar, rsync -t). It bounds how late a change of size, mtime or inode is
+//     noticed to one interval plus one tick.
 //
 // Between listings, only files modified within polledHotWindow are lstat'd, so
 // that repeated in-place writes to a file in use are noticed on the next tick.
@@ -34,8 +34,9 @@ const (
 	// granule as the listing would otherwise leave the mtime looking unmoved.
 	polledSettle = 2 * time.Second
 
-	// polledFastRelist and polledSlowRelist are the longest a listing is
-	// trusted while the directory mtime stands still.
+	// polledFastRelist and polledSlowRelist are how old a listing may get
+	// while the directory mtime stands still. The first tick past that age
+	// re-lists.
 	polledFastRelist = time.Minute
 	polledSlowRelist = 10 * time.Minute
 
@@ -43,7 +44,8 @@ const (
 	// polledFastRelist. Up to polledFastMaxEntries they use it while something
 	// in them changed within polledActiveWindow. Larger ones use
 	// polledSlowRelist: there the cost of a listing outweighs earlier notice
-	// of an in-place write.
+	// of an in-place write. The cap sits below the largest corpus directory in
+	// use when it was chosen (about 28,000 files).
 	polledSmallEntries   = 1024
 	polledFastMaxEntries = 24000
 	polledActiveWindow   = 7 * 24 * time.Hour
@@ -53,8 +55,9 @@ const (
 type polledFile struct {
 	mtime time.Time
 	size  int64
-	// ino catches a replacement that kept size and mtime (cp -p, rsync -t).
-	// Zero where the platform does not expose it.
+	// ino catches a replacement that kept size and mtime (rsync -t, or mv of a
+	// cp -p copy). Zero where the platform does not expose it. A filesystem
+	// that renumbers inodes would have its files re-indexed on every listing.
 	ino uint64
 	dir bool
 }
