@@ -313,6 +313,127 @@ func TestStageFrontState_ResetStaysReset(t *testing.T) {
 	mustLack(t, got, "oak", "/reset")
 }
 
+// What was said quietly before a reset stays behind it too, whether or not the
+// kernel restarts, and what is said quietly after it still arrives.
+func TestStageFrontState_ResetLeavesQuietLinesBehind(t *testing.T) {
+	for _, c := range []struct{ restart, lost bool }{{false, false}, {true, false}, {true, true}} {
+		k := newFrontKernel(t)
+		k.ask("m-1", "hi")
+		k.line("m-2", "me", "a secret aside")
+		k.ask("m-3", "/reset")
+		if c.restart {
+			k.restart()
+		}
+		if c.lost {
+			k.sessions.known = map[string]bool{}
+		}
+		k.line("m-4", "me", "a later aside")
+		got := k.ask("m-5", "hello")
+		mustHave(t, got, stageFrontPreamble, "- [Chaz] a later aside")
+		mustLack(t, got, "secret", "/reset")
+	}
+}
+
+// A turn cut short before it said anything was not seen: nothing it carried is
+// counted as told. One that ended cleanly was, even with no words.
+func TestStageFrontState_SilentEnds(t *testing.T) {
+	for stop, seen := range map[string]bool{"end_turn": true, "refusal": false, "cancelled": false} {
+		t.Run(stop, func(t *testing.T) {
+			k := newFrontKernel(t)
+			k.line("m-1", "me", "the plan is oak")
+			k.sessions.onPrompt = func(s *fakeFrontSession, _ string) (string, error) {
+				s.endWith("", stop, "")
+				return "", nil
+			}
+			k.ask("m-2", "which wood?")
+			k.sessions.onPrompt = nil
+			k.line("m-3", "me", "a quiet aside")
+			got := k.ask("m-4", "hello?")
+			mustHave(t, got, "a quiet aside") // never lost
+			if seen {
+				mustLack(t, got, stageFrontPreamble, seedMark, "which wood?")
+			} else {
+				mustHave(t, got, stageFrontPreamble, seedMark, "the plan is oak", "which wood?")
+			}
+			if k.sessions.fresh != 1 {
+				t.Errorf("fresh sessions = %d: a new session's refusal is no reason to replace it", k.sessions.fresh)
+			}
+		})
+	}
+}
+
+// Updates about the session itself, which an agent may send just after it opens
+// one, do not make a failed turn a seen one.
+func TestStageFrontState_SessionUpdatesAreNotTheTurn(t *testing.T) {
+	k := newFrontKernel(t)
+	k.line("m-1", "me", "the plan is oak")
+	k.sessions.onPrompt = func(s *fakeFrontSession, _ string) (string, error) {
+		s.ring.Append(MSEventSessionUpdate, map[string]any{"sessionUpdate": "available_commands_update"})
+		s.end("", "rate limited")
+		return "", nil
+	}
+	k.ask("m-2", "which wood?")
+	k.sessions.onPrompt = nil
+	mustHave(t, k.ask("m-3", "hello?"), stageFrontPreamble, seedMark, "the plan is oak", "which wood?")
+}
+
+// An agent that answers the load of a session it no longer has as if it worked,
+// and then refuses every prompt to it, must not strand the room: the same turn
+// goes to a new session.
+func TestStageFrontState_LoadedSessionThatRefuses(t *testing.T) {
+	k := newFrontKernel(t)
+	k.ask("m-1", "the plan is oak")
+	k.restart()
+	k.sessions.onPrompt = func(s *fakeFrontSession, _ string) (string, error) {
+		if s.id == "sess-1" {
+			s.endWith("", "refusal", "")
+		} else {
+			s.say("ok")
+			s.end("", "")
+		}
+		return "", nil
+	}
+	mustHave(t, k.ask("m-2", "which wood?"), stageFrontPreamble, seedMark, "the plan is oak", "[from Chaz] which wood?")
+	if n := len(k.sessions.prompts); n != 3 {
+		t.Errorf("prompts = %d, want 3 (one, the refused one, and its second try)", n)
+	}
+	if len(k.rooms.sys) != 0 || len(k.rooms.replies) != 2 {
+		t.Errorf("sys = %q, replies = %q", k.rooms.sys, k.rooms.replies)
+	}
+	if st := k.state(); st.ACPSession != "sess-2" || st.CtxLastMID != "m-2" || k.tr.FrontBusy(frontRoom) {
+		t.Errorf("state = %+v, busy = %v", st, k.tr.FrontBusy(frontRoom))
+	}
+
+	// A loaded session that has answered since is kept, whatever it refuses.
+	k.restart()
+	k.sessions.onPrompt = nil
+	k.ask("m-3", "fine")
+	k.sessions.onPrompt = func(s *fakeFrontSession, _ string) (string, error) {
+		s.endWith("", "refusal", "")
+		return "", nil
+	}
+	k.ask("m-4", "no")
+	if st := k.state(); st.ACPSession != "sess-2" || len(k.rooms.sys) != 1 {
+		t.Errorf("state = %+v, sys = %q", st, k.rooms.sys)
+	}
+}
+
+// A new session gets every note, the bubble note too, however often the one
+// before it was told.
+func TestStageFrontState_NewSessionGetsEveryNote(t *testing.T) {
+	k := newFrontKernel(t)
+	k.tr.Close()
+	old := StageFrontTurnState{ACPSession: "gone", Primed: true, Caps: stageFrontCaps, BubbleUsed: true, BubbleNoteTurns: stageFrontBubbleNoteMax}
+	if err := newStageFrontFileState(k.ws).SaveFrontState(frontRoom, old); err != nil {
+		t.Fatal(err)
+	}
+	k.boot()
+	k.ask("m-1", "hi")
+	if st := k.state(); st.BubbleNoteTurns != 1 {
+		t.Errorf("state = %+v, want the bubble note counted once", st)
+	}
+}
+
 // A slash command goes to the session as it is, so the seed waits for the next
 // real turn.
 func TestStageFrontState_SeedWaitsForASlashCommand(t *testing.T) {

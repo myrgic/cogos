@@ -20,7 +20,8 @@
 // Settling (#284, carried exactly): a turn the session ACCEPTED carries its
 // notes into the session's history, so primed/caps advance. "Accepted" is
 // Python's _turn_accepted: the session sent at least one session/update for
-// this turn. A turn that fails AFTER it was accepted is still settled
+// this turn (not one about the session itself: stageFrontIsTurnUpdate), or
+// ended it cleanly. A turn that fails AFTER it was accepted is still settled
 // (_settle_turn(accepted=self._turn_accepted) in run()'s except); a turn that
 // failed before any update is not, and the next turn re-sends the notes. The
 // context mark follows the same rule: a turn the session never accepted leaves
@@ -220,6 +221,10 @@ type stageFrontRoomQ struct {
 	// live is the room's open front session (Python's self.acp while its
 	// process runs). Only the room's own loop goroutine touches it.
 	live stageFrontSession
+	// unproven: live was loaded and has not accepted a turn since. An agent
+	// may answer the load of a session it no longer has with a null result,
+	// which reads as a success, and then refuse every prompt to it.
+	unproven bool
 }
 
 var _ StageFrontTurner = (*KernelStageFrontTurner)(nil)
@@ -383,14 +388,21 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 		// finally: advance the context mark to the trigger, even on error,
 		// when the trigger is in the history and the session saw it. A turn it
 		// never accepted keeps the old mark: those lines are still unseen.
-		if trigger != "" && accepted {
-			if hist, herr := t.cfg.Rooms.FrontHistory(roomID); herr == nil && stageFrontLineIndex(hist, trigger) >= 0 {
-				st.CtxLastMID = trigger
+		// An accepted reset has no trigger, and moves the mark to its own line:
+		// what was said before it is what it asked the session to forget.
+		seen := trigger
+		if bp.Reset {
+			seen = item.MessageID
+		}
+		if seen != "" && accepted {
+			if hist, herr := t.cfg.Rooms.FrontHistory(roomID); herr == nil && stageFrontLineIndex(hist, seen) >= 0 {
+				st.CtxLastMID = seen
 			}
 		}
 		save()
 	}()
 	fail := func(err error) {
+		t.setBusy(q, false)
 		// except: settle on what the session accepted (#284), then say so.
 		stageFrontSettle(&st, accepted, bp.Slash, bp.Reset)
 		slog.Warn("stage front turner: turn failed", "room", roomID, "err", err, "accepted", accepted)
@@ -399,71 +411,89 @@ func (t *KernelStageFrontTurner) runTurn(roomID string, q *stageFrontRoomQ, item
 		}
 	}
 
-	opened := st
-	sess, err := t.ensure(ctx, roomID, q, &st)
-	if err != nil {
-		fail(err)
-		return
-	}
-	if st != opened {
-		save() // a kernel that dies mid-turn still knows which session it opened
-	}
-	hist, err := t.cfg.Rooms.FrontHistory(roomID)
-	if err != nil {
-		fail(err)
-		return
-	}
-	board, err := t.cfg.Rooms.FrontBoard(roomID)
-	if err != nil {
-		fail(err)
-		return
-	}
-	in := stageFrontPromptIn{
-		RoomID: roomID, Item: item, History: hist, Board: board, Private: t.cfg.Rooms.FrontPrivate(roomID),
-		Here: t.cfg.Here, Workspace: t.cfg.Workspace, People: t.cfg.People,
-	}
-	seeding := st.Unseeded && !stageFrontIsSlash(item.Text)
-	if seeding {
-		st.RotationSeed = stageFrontSeed(in, st.CtxLastMID)
-	}
-	bp = stageFrontPrompt(in, &st)
-	trigger = bp.Trigger
-	blocks, _ := json.Marshal([]map[string]any{{"type": "text", "text": bp.Text}})
+	var hist []StageFrontLine
+	var seeding bool
+	var res stageFrontTurnResult
+	var turnErr error
+	for {
+		opened := st
+		sess, err := t.ensure(ctx, roomID, q, &st)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if st != opened {
+			save() // a kernel that dies mid-turn still knows which session it opened
+		}
+		if hist, err = t.cfg.Rooms.FrontHistory(roomID); err != nil {
+			fail(err)
+			return
+		}
+		board, err := t.cfg.Rooms.FrontBoard(roomID)
+		if err != nil {
+			fail(err)
+			return
+		}
+		in := stageFrontPromptIn{
+			RoomID: roomID, Item: item, History: hist, Board: board, Private: t.cfg.Rooms.FrontPrivate(roomID),
+			Here: t.cfg.Here, Workspace: t.cfg.Workspace, People: t.cfg.People,
+		}
+		seeding = st.Unseeded && !stageFrontIsSlash(item.Text)
+		if seeding {
+			st.RotationSeed = stageFrontSeed(in, st.CtxLastMID)
+		}
+		bp = stageFrontPrompt(in, &st)
+		trigger = bp.Trigger
+		blocks, _ := json.Marshal([]map[string]any{{"type": "text", "text": bp.Text}})
 
-	t.setBusy(q, true) // front_turn_begin: just before the prompt goes out
-	var approvals stageFrontApprovals
-	say := func(line string) {
-		if aerr := t.cfg.Rooms.AppendFrontSys(ctx, roomID, line); aerr != nil {
-			slog.Warn("stage front turner: append sys", "room", roomID, "err", aerr)
+		t.setBusy(q, true) // front_turn_begin: just before the prompt goes out
+		var approvals stageFrontApprovals
+		say := func(line string) {
+			if aerr := t.cfg.Rooms.AppendFrontSys(ctx, roomID, line); aerr != nil {
+				slog.Warn("stage front turner: append sys", "room", roomID, "err", aerr)
+			}
 		}
-	}
-	res, err := stageFrontPromptAndWait(ctx, sess, blocks, func(ev ManagedSessionEvent) {
-		if line := approvals.observe(ev); line != "" {
-			say(line)
+		res, turnErr = stageFrontPromptAndWait(ctx, sess, blocks, func(ev ManagedSessionEvent) {
+			if line := approvals.observe(ev); line != "" {
+				say(line)
+			}
+		})
+		if ctx.Err() == nil { // else the wait ended, not the turn
+			for _, line := range approvals.turnEnded() {
+				say(line)
+			}
 		}
-	})
-	if ctx.Err() == nil { // else the wait ended, not the turn
-		for _, line := range approvals.turnEnded() {
-			say(line)
+		// A turn that ended cleanly was seen, even one with nothing to show for
+		// it. One cut short before any update of its own was not.
+		accepted = res.accepted || turnErr == nil && res.early == ""
+		if accepted {
+			q.unproven = false
 		}
+		if q.unproven && turnErr == nil && res.early == "refusal" {
+			// The loaded session is one the agent no longer has. Kept, it would
+			// refuse every turn from now on, so the turn goes to a new session.
+			slog.Warn("stage front turner: the loaded session refused its first turn, starting fresh", "room", roomID, "session", st.ACPSession)
+			q.live, st.ACPSession = nil, ""
+			continue
+		}
+		break
 	}
 	t.setBusy(q, false) // front_turn_end: when it returns or raises
-	accepted = res.accepted
 	if accepted && seeding && trigger == "" && stageFrontLineIndex(hist, st.CtxLastMID) < 0 && len(hist) > 0 {
 		// A machine turn has no line of its own to mark. With no mark either,
 		// the seed took the session up to the newest line: count on from there.
 		st.CtxLastMID = hist[len(hist)-1].ID
 	}
-	if errors.Is(err, errStageFrontSessionEnded) || errors.Is(err, ErrManagedSessionNotFound) || errors.Is(err, ErrSessionNotLive) {
+	if errors.Is(turnErr, errStageFrontSessionEnded) || errors.Is(turnErr, ErrManagedSessionNotFound) || errors.Is(turnErr, ErrSessionNotLive) {
 		// The process is gone, or the session was reaped/detached under us:
 		// the next turn re-ensures instead of reusing a dead session forever.
 		q.live = nil
 	}
-	if err != nil {
-		fail(err)
+	if turnErr != nil {
+		fail(turnErr)
 		return
 	}
-	stageFrontSettle(&st, true, bp.Slash, bp.Reset)
+	stageFrontSettle(&st, accepted, bp.Slash, bp.Reset)
 	reply := stageFrontPyStrip(stageFrontMediaSub(res.text))
 	if reply != "" {
 		if err := t.cfg.Rooms.AppendFrontReply(ctx, roomID, reply, trigger); err != nil {
@@ -521,7 +551,7 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 		}
 		if err == nil {
 			st.ACPSession = s.ID()
-			q.live = s
+			q.live, q.unproven = s, true
 			t.noteFront(roomID, s.ID())
 			return s, nil
 		}
@@ -533,7 +563,8 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 	}
 	// A new session has heard nothing: every note, and the room so far.
 	st.ACPSession, st.Primed, st.Caps, st.Unseeded = s.ID(), false, 0, true
-	q.live = s
+	st.BubbleUsed, st.BubbleNoteTurns = false, 0
+	q.live, q.unproven = s, false
 	t.noteFront(roomID, s.ID())
 	return s, nil
 }
@@ -591,7 +622,7 @@ func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {
 }
 
 // stageFrontPromptAndWait sends the prompt and waits for its turn_end. It
-// reports accepted once any session/update arrived for the turn. A turn_end
+// reports accepted once any session/update of the turn's own arrived. A turn_end
 // carrying an error, a refused Prompt, a session that ended without a
 // turn_end, or ctx done is an error. see gets each of the turn's events once,
 // in order.
@@ -614,7 +645,7 @@ func stageFrontPromptAndWait(ctx context.Context, sess stageFrontSession, blocks
 		seq = ev.Seq
 		see(ev)
 		if ev.Kind == MSEventSessionUpdate {
-			res.accepted = true
+			res.accepted = res.accepted || stageFrontIsTurnUpdate(ev.Data)
 			text.WriteString(agentMessageText(ev.Data))
 		}
 		if isRunTurnEnd(ev, turnID) {
@@ -672,6 +703,23 @@ func stageFrontPromptAndWait(ctx context.Context, sess stageFrontSession, blocks
 		ring.Unsubscribe(sub)
 		sub = ring.Subscribe(seq, stageFrontEventBuffer)
 	}
+}
+
+// stageFrontIsTurnUpdate is false for the updates an agent sends about the
+// session itself. Some arrive just after a session opens, so one of them can
+// land after the prompt went out and says nothing about it.
+func stageFrontIsTurnUpdate(data json.RawMessage) bool {
+	var u struct {
+		Kind string `json:"sessionUpdate"`
+	}
+	if json.Unmarshal(data, &u) != nil {
+		return true
+	}
+	switch u.Kind {
+	case "available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update":
+		return false
+	}
+	return true
 }
 
 // ---------------------------------------------------------------- prompt
