@@ -81,6 +81,9 @@ type AttentionalField struct {
 
 	// salCfg holds the salience computation parameters.
 	salCfg *SalienceConfig
+
+	// changedPaths carries commit diffs from one update to the next.
+	changedPaths *changedPathsCache
 }
 
 // NewAttentionalField constructs an empty field. Call Update() to populate it.
@@ -90,6 +93,8 @@ func NewAttentionalField(cfg *Config) *AttentionalField {
 		observer: make(map[string]float64),
 		cfg:      cfg,
 		salCfg:   DefaultSalienceConfig(),
+
+		changedPaths: &changedPathsCache{},
 	}
 }
 
@@ -126,12 +131,13 @@ func (f *AttentionalField) Update() error {
 	// Mode 3: full scan.
 	slog.Info("field: full scan starting")
 	memDir := fmt.Sprintf("%s/.cog/mem", f.cfg.WorkspaceRoot)
-	ranked, err := RankFilesBySalience(
+	ranked, err := rankFilesBySalience(
 		f.cfg.WorkspaceRoot,
 		memDir,
 		0,
 		f.cfg.SalienceDaysWindow,
 		f.salCfg,
+		f.changedPaths,
 	)
 	if err != nil {
 		return fmt.Errorf("rank files: %w", err)
@@ -160,7 +166,8 @@ func (f *AttentionalField) Update() error {
 
 // deltaUpdate rescores only files changed between oldHEAD and newHEAD.
 // Opens the repo exactly once and reuses the handle for both diffing and scoring.
-// Returns the number of files updated.
+// Returns the number of files updated. It fails if any object could not be read,
+// leaving Update to run a full scan on a repository opened afresh.
 //
 // #563: this used to call computeFileSalienceWithRepo once per changed file,
 // each call running its own independent commit-graph walk — O(changed_files
@@ -171,10 +178,11 @@ func (f *AttentionalField) Update() error {
 // the same walk RankFilesBySalience's full scan already uses), so a delta
 // touching N files costs one walk of the commits-in-window, not N.
 func (f *AttentionalField) deltaUpdate(oldHEAD, newHEAD string) (int, error) {
-	repo, err := git.PlainOpen(f.cfg.WorkspaceRoot)
+	repo, closeRepo, err := openRepoForWalk(f.cfg.WorkspaceRoot)
 	if err != nil {
 		return 0, fmt.Errorf("open repo: %w", err)
 	}
+	defer closeRepo()
 
 	changed, err := filesChangedBetweenWithRepo(repo, oldHEAD, newHEAD)
 	if err != nil {
@@ -212,9 +220,12 @@ func (f *AttentionalField) deltaUpdate(oldHEAD, newHEAD string) (int, error) {
 	}
 
 	if len(relToAbs) > 0 {
-		stats, err := batchCollectStats(repo, relToAbs, f.cfg.SalienceDaysWindow)
+		stats, err := batchCollectStats(repo, relToAbs, f.cfg.SalienceDaysWindow, f.changedPaths)
 		if err != nil {
 			return 0, fmt.Errorf("delta batch stats: %w", err)
+		}
+		if n := failedReads(repo); n > 0 {
+			return 0, fmt.Errorf("delta batch stats: %d object reads failed", n)
 		}
 		scores := batchComputeScores(stats, relToAbs, f.salCfg)
 
@@ -282,6 +293,9 @@ func filesChangedBetweenWithRepo(repo *git.Repository, oldHash, newHash string) 
 	if err != nil {
 		return nil, err
 	}
+	if n := failedReads(repo); n > 0 {
+		return nil, fmt.Errorf("diff %s..%s: %d object reads failed", oldHash, newHash, n)
+	}
 
 	seen := make(map[string]bool)
 	for _, c := range changes {
@@ -302,7 +316,8 @@ func filesChangedBetweenWithRepo(repo *git.Repository, oldHash, newHash string) 
 
 // resolveHEAD returns the current HEAD commit hash, or "" on error.
 func resolveHEAD(workspaceRoot string) string {
-	repo, err := git.PlainOpen(workspaceRoot)
+	// A linked worktree keeps its branches in the main repository.
+	repo, err := git.PlainOpenWithOptions(workspaceRoot, &git.PlainOpenOptions{EnableDotGitCommonDir: true})
 	if err != nil {
 		return ""
 	}
