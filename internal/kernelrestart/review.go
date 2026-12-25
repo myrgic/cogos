@@ -41,6 +41,13 @@ const (
 // same), which makes an approval on one a sign of just that.
 var gatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$)`)
 
+// ledgerGatePaths is what a record in the review ledger cannot vouch for: all of
+// gatePaths, and the code that keeps the ledger, writes it, carries and issues
+// the scope it is written under, and decides a restart. A merge that changes
+// any of it has to go live by hand when the ledger is its only proof.
+var ledgerGatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$|internal/kernelrestart/|` +
+	`internal/engine/(mcp_stage_restart|mcp_stage_review|serve_stage_ui_oauth_door|serve_oauth_store|serve_oauth_authorize)[^/]*\.go$)`)
+
 // blockedCommits must never be a deploy's target. They stay in main's history,
 // so this is about building them, not about descending from them.
 var blockedCommits = map[string]bool{
@@ -55,6 +62,9 @@ func Blocked(commit string) bool { return blockedCommits[commit] }
 var (
 	ciJobs   = []string{"lint", "build", "test", "e2e"}
 	prChecks = []string{"lint", "build", "test", "e2e", gateCheck}
+	// ledgerChecks are the checks a pull request's head needs under the
+	// ledger's proof: CI's, without the review gate.
+	ledgerChecks = []string{"lint", "build", "test", "e2e"}
 )
 
 const gateCheck = "cog-review"
@@ -76,6 +86,9 @@ func refuse(format string, a ...any) error { return &Refusal{Msg: fmt.Sprintf(fo
 type GitHub struct {
 	BaseURL string // default https://api.github.com
 	Client  *http.Client
+	// Ledger is the kernel's own review ledger, the second proof of review;
+	// nil accepts only the review gate's.
+	Ledger *ReviewLedger
 }
 
 type ghCommit struct {
@@ -182,11 +195,19 @@ type ghReview struct {
 //   - target is on main, ahead of live, and not blocked
 //   - main's CI ran on target itself, and its tests passed in that run
 //   - every merge from live to target was made by GitHub from a pull request
-//     into main whose last commit passed every required check, and whose
-//     newest verdict from the review gate, on that same commit, is an approval
-//   - no such merge changed the review gate or CI
+//     into main, and is proven reviewed in one of two ways:
+//     (a) its last commit passed every required check, its newest verdict from
+//     the review gate, on that same commit, is an approval, and the merge did
+//     not change the review gate or CI; or
+//     (b) the review ledger holds an approval of exactly this repository, pull
+//     request and last commit, the merge is a merge commit whose second parent
+//     is that commit, the commit passed CI's checks, and the merge did not
+//     change the review gate, CI, the ledger or the restart code
+//     (ledgerGatePaths)
 //
-// Anything it cannot read is a refusal.
+// Anything it cannot read is a refusal, a review ledger that does not read
+// back whole included. The ledger's own trust, and how far one seat can vouch
+// for itself there, is in ledger.go.
 //
 // The approval and the checks on a pull request are as good as the record.
 // GitHub gives every workflow in the repository the same identity, so whoever
@@ -241,13 +262,20 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	if err := g.testsRan(ctx, target); err != nil {
 		return nil, err
 	}
+	var reviews []ReviewRecord
+	if g.Ledger != nil {
+		var err error
+		if reviews, err = g.Ledger.Records(); err != nil {
+			return nil, refuse("no review can be checked: %v", err)
+		}
+	}
 	var recent []ghPull
 	if err := g.get(ctx, "/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100", &recent); err != nil {
 		return nil, err
 	}
 	merges := make([]Merge, 0, len(line))
 	for i := len(line) - 1; i >= 0; i-- {
-		pr, err := g.reviewedMerge(ctx, line[i], recent)
+		pr, err := g.reviewedMerge(ctx, line[i], recent, reviews)
 		if err != nil {
 			return nil, err
 		}
@@ -257,7 +285,7 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 }
 
 // reviewedMerge returns the pull request c merged, once it is proven reviewed.
-func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull) (int, error) {
+func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull, reviews []ReviewRecord) (int, error) {
 	short := c.SHA[:7]
 	// GitHub signs the merges it makes itself. A merge made elsewhere and
 	// pushed could hold changes that no pull request showed.
@@ -278,14 +306,39 @@ func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull)
 	if !ValidCommit(head) || len(c.Parents) > 2 || (len(c.Parents) == 2 && c.Parents[1].SHA != head) {
 		return 0, refuse("PR %d was not merged at its last commit", pr.Number)
 	}
-	if err := g.checksPassed(ctx, head, prChecks, fmt.Sprintf("PR %d", pr.Number)); err != nil {
-		return 0, err
+	if rec := approvalFor(reviews, repoSlug, pr.Number, head); rec != nil {
+		err := g.ledgerProof(ctx, c, pr.Number, rec)
+		if err == nil || g.gateProof(ctx, c.SHA, pr.Number, head) == nil {
+			return pr.Number, nil
+		}
+		return 0, err // the ledger's reason, since a record was there
+	}
+	return pr.Number, g.gateProof(ctx, c.SHA, pr.Number, head)
+}
+
+// ledgerProof is proof (b) of Verify for merge c of pull request pr.
+func (g *GitHub) ledgerProof(ctx context.Context, c ghCommit, pr int, rec *ReviewRecord) error {
+	// A squash or a rebase makes a new commit that no review saw.
+	if len(c.Parents) != 2 || c.Parents[1].SHA != rec.HeadSHA {
+		return refuse("PR %d was not merged with a merge commit, so its reviewed head cannot be tied to main; merge with merge_method=merge", pr)
+	}
+	if err := g.checksPassed(ctx, rec.HeadSHA, ledgerChecks, fmt.Sprintf("PR %d", pr)); err != nil {
+		return err
+	}
+	return g.leavesTheGateAlone(ctx, c.SHA, pr, ledgerGatePaths, "the review gate, CI or the restart code")
+}
+
+// gateProof is proof (a) of Verify: the review gate's, as it was before the
+// ledger.
+func (g *GitHub) gateProof(ctx context.Context, merge string, pr int, head string) error {
+	if err := g.checksPassed(ctx, head, prChecks, fmt.Sprintf("PR %d", pr)); err != nil {
+		return err
 	}
 	verdict := ""
 	for page := 1; ; page++ {
 		var rs []ghReview
-		if err := g.get(ctx, fmt.Sprintf("/pulls/%d/reviews?per_page=100&page=%d", pr.Number, page), &rs); err != nil {
-			return 0, err
+		if err := g.get(ctx, fmt.Sprintf("/pulls/%d/reviews?per_page=100&page=%d", pr, page), &rs); err != nil {
+			return err
 		}
 		for _, r := range rs { // oldest first
 			if r.User.Login == reviewBotLogin && r.User.Type == "Bot" && r.CommitID == head && r.State != "COMMENTED" {
@@ -296,18 +349,18 @@ func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull)
 			break
 		}
 		if page == 5 {
-			return 0, refuse("PR %d has too many reviews to read", pr.Number)
+			return refuse("PR %d has too many reviews to read", pr)
 		}
 	}
 	if verdict != "APPROVED" {
-		return 0, refuse("PR %d has no approval from the review gate on its last commit", pr.Number)
+		return refuse("PR %d has no approval from the review gate on its last commit", pr)
 	}
-	return pr.Number, g.leavesTheGateAlone(ctx, c.SHA, pr.Number)
+	return g.leavesTheGateAlone(ctx, merge, pr, gatePaths, "the review gate or CI")
 }
 
 // leavesTheGateAlone looks at what merge changed on main, not at what the pull
 // request says it changed.
-func (g *GitHub) leavesTheGateAlone(ctx context.Context, merge string, pr int) error {
+func (g *GitHub) leavesTheGateAlone(ctx context.Context, merge string, pr int, paths *regexp.Regexp, what string) error {
 	var got ghFiles
 	if err := g.get(ctx, "/commits/"+merge, &got); err != nil {
 		return err
@@ -316,8 +369,8 @@ func (g *GitHub) leavesTheGateAlone(ctx context.Context, merge string, pr int) e
 		return refuse("PR %d changes too many files to check", pr)
 	}
 	for _, f := range got.Files {
-		if gatePaths.MatchString(f.Filename) || gatePaths.MatchString(f.PreviousFilename) {
-			return refuse("PR %d changes the review gate or CI itself, so its review does not count here; it has to go live by hand", pr)
+		if paths.MatchString(f.Filename) || paths.MatchString(f.PreviousFilename) {
+			return refuse("PR %d changes %s itself, so its review does not count here; it has to go live by hand", pr, what)
 		}
 	}
 	return nil

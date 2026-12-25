@@ -100,13 +100,22 @@ func (m *MCPServer) kernelRestartHost() kernelRestartHost {
 			_, root, err := kernelInstallRoot()
 			return root, err
 		},
-		review: &kernelrestart.GitHub{},
+		review: &kernelrestart.GitHub{Ledger: kernelReviewLedger()},
 		preflight: func(ctx context.Context, t kernelrestart.Target, commit string) (string, error) {
 			return kernelrestart.Host{Target: t}.Preflight(ctx, commit)
 		},
 		launch: kernelrestart.Launch,
 		now:    time.Now,
 	}
+}
+
+// kernelReviewLedger is the review ledger of this kernel's installation, or nil
+// where it does not run from one.
+func kernelReviewLedger() *kernelrestart.ReviewLedger {
+	if _, root, err := kernelInstallRoot(); err == nil {
+		return kernelrestart.NewReviewLedger(root)
+	}
+	return nil
 }
 
 // locateKernelInstall recognizes <root>/<version>/cogos with <root>/current
@@ -170,7 +179,8 @@ const stageRestartKernelDescription = "Put a reviewed build of this kernel live 
 	"    For a commit it also checks that this machine has what the build needs: a Go new enough for it, its Go modules,\n" +
 	"    make and a C compiler.\n" +
 	"    A commit is refused unless every merge from the running build up to it came from a pull request that passed\n" +
-	"    all checks and the review gate. The build is made beside the running one, then the kernel waits up to 15\n" +
+	"    all checks and the review gate, or CI's checks as a merge commit of a head that record_review recorded as\n" +
+	"    approved. The build is made beside the running one, then the kernel waits up to 15\n" +
 	"    minutes for running turns to end, restarts once, and goes back to the old build if the new one is not healthy.\n" +
 	"    Restarts are at least 10 minutes apart, and a commit that was rolled back is not taken again.\n" +
 	"    A real call answers at once with {restart_id, state}. The restart cuts this connection for a few minutes:\n" +
@@ -476,7 +486,7 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		return 1
 	}
 	up := &kernelrestart.Updater{
-		Root: root, Store: store, Review: &kernelrestart.GitHub{}, System: kernelrestart.Host{Target: rec.Target},
+		Root: root, Store: store, Review: &kernelrestart.GitHub{Ledger: kernelrestart.NewReviewLedger(root)}, System: kernelrestart.Host{Target: rec.Target},
 		Timing: kernelrestart.DefaultTiming, Now: time.Now,
 		Sleep: func(ctx context.Context, d time.Duration) {
 			select {

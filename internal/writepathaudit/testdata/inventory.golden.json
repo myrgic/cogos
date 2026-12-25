@@ -2012,6 +2012,26 @@
       "raw": "root"
     },
     {
+      "file": "internal/kernelrestart/ledger.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*ReviewLedger).Append",
+      "pattern": "{root}/.restarts",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "l.dir"
+    },
+    {
+      "file": "internal/kernelrestart/ledger.go",
+      "primitive": "os.OpenFile",
+      "func": "openLedger",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "path"
+    },
+    {
       "file": "internal/kernelrestart/record.go",
       "primitive": "os.MkdirAll",
       "func": "(*Store).lock",
@@ -3193,20 +3213,20 @@
     }
   ],
   "summary": {
-    "total": 319,
+    "total": 321,
     "cog": 130,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 123,
+    "unanchored": 125,
     "dynamic": 52,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 15,
       "io.Copy": 8,
       "os.Create": 6,
       "os.CreateTemp": 15,
-      "os.MkdirAll": 96,
+      "os.MkdirAll": 97,
       "os.MkdirTemp": 6,
-      "os.OpenFile": 40,
+      "os.OpenFile": 41,
       "os.Rename": 50,
       "os.Symlink": 2,
       "os.WriteFile": 72,

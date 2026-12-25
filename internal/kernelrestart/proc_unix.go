@@ -21,3 +21,6 @@ func killWithChildren(cmd *exec.Cmd) {
 		return err
 	}
 }
+
+// noFollow makes opening the review ledger fail on a symbolic link.
+const noFollow = syscall.O_NOFOLLOW
