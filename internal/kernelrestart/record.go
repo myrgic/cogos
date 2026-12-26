@@ -55,6 +55,9 @@ type Step struct {
 type Merge struct {
 	PR     int    `json:"pr"`
 	Commit string `json:"commit"`
+	// Ledger is set when the review ledger's record is what proves it
+	// reviewed; the build then checks what it changes (Checkout.CheckMerges).
+	Ledger bool `json:"ledger,omitempty"`
 }
 
 // Record is one run: what was asked, and what came of it.

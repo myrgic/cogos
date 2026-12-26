@@ -105,6 +105,10 @@ func writeLedger(t *testing.T, s string) *ReviewLedger {
 	if err := os.WriteFile(l.path(), []byte(s), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// As the first write there would have set it.
+	if err := os.WriteFile(filepath.Join(l.dir, reviewProofName), []byte(ProofBoth+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return l
 }
 

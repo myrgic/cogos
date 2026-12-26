@@ -24,16 +24,35 @@ const (
 )
 
 type fakeReviewer struct {
-	calls int
-	err   error
+	calls  int
+	err    error
+	ledger bool // the merge is the ledger's
 }
 
 func (f *fakeReviewer) Verify(_ context.Context, live, target string) ([]kernelrestart.Merge, error) {
 	f.calls++
-	if live != "aaaaaaa" || target != restartNew {
+	if live != restartLive || target != restartNew {
 		return nil, fmt.Errorf("asked about %s...%s", live, target)
 	}
-	return []kernelrestart.Merge{{PR: 7, Commit: restartNew}}, f.err
+	return []kernelrestart.Merge{{PR: 7, Commit: restartNew, Ledger: f.ledger}}, f.err
+}
+
+// fakeCheckout is the fetched sources of restartNew.
+type fakeCheckout struct {
+	err     error // of the content check
+	checked []kernelrestart.Merge
+}
+
+func (c *fakeCheckout) FullCommit(_ context.Context, short string) (string, error) {
+	if !strings.HasPrefix(restartLive, short) {
+		return "", &kernelrestart.Refusal{Msg: "not in the history"}
+	}
+	return restartLive, nil
+}
+
+func (c *fakeCheckout) CheckMerges(_ context.Context, ms []kernelrestart.Merge) error {
+	c.checked = ms
+	return c.err
 }
 
 type restartFixture struct {
@@ -44,6 +63,9 @@ type restartFixture struct {
 	now       time.Time
 	review    fakeReviewer
 	builds    int // preflights
+	checkout  fakeCheckout
+	unchecked bool // preflight does not hand its sources to check
+	deaf      bool // preflight goes on past what the check said
 	buildErr  error
 	launched  []string
 	launchErr error
@@ -62,9 +84,20 @@ func newRestartFixture(t *testing.T) *restartFixture {
 		},
 		root:   func() (string, error) { return f.install, f.locateErr },
 		review: &f.review,
-		preflight: func(_ context.Context, target kernelrestart.Target, commit string) (string, error) {
+		ledger: kernelrestart.NewReviewLedger(f.install),
+		preflight: func(ctx context.Context, target kernelrestart.Target, commit string, check kernelrestart.SourceCheck) (string, error) {
 			if f.builds++; target.Root != f.install || commit != restartNew {
 				t.Errorf("preflight(%q, %q)", target.Root, commit)
+			}
+			var r *kernelrestart.Refusal
+			if errors.As(f.buildErr, &r) && r.Later {
+				return "", f.buildErr // the fetch
+			}
+			if f.unchecked {
+				return "go1.25.0", nil
+			}
+			if err := check(ctx, &f.checkout); err != nil && !f.deaf {
+				return "", err
 			}
 			return "go1.25.0", f.buildErr
 		},
@@ -225,6 +258,29 @@ func TestRestartKernel_Config(t *testing.T) {
 	}
 }
 
+// What a dry run keeps does not hide a change to the review ledger, and what
+// only the ledger vouched for is not kept.
+func TestRestartKernel_DryRunKeepsNoLedgerChange(t *testing.T) {
+	f := newRestartFixture(t)
+	dry := func(want int) {
+		t.Helper()
+		if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["dry_run"] != true || f.review.calls != want {
+			t.Errorf("dry run = %v after %d reads, want %d", got, f.review.calls, want)
+		}
+	}
+	dry(1)
+	dry(1)
+	if err := kernelrestart.NewReviewLedger(f.install).SetProof(kernelrestart.ProofGitHub); err != nil {
+		t.Fatal(err)
+	}
+	dry(2)
+	dry(2)
+	f.review.ledger = true
+	f.now = f.now.Add(kernelRestartDryRunKept)
+	dry(3)
+	dry(4)
+}
+
 // A dry run, the default, checks the commit and leaves nothing behind.
 func TestRestartKernel_DryRun(t *testing.T) {
 	f := newRestartFixture(t)
@@ -254,7 +310,7 @@ func TestRestartKernel_DryRun(t *testing.T) {
 	}
 	f.now = f.now.Add(kernelRestartDryRunKept)
 	f.review.err = &kernelrestart.Refusal{Msg: "PR 7 has no approval"}
-	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 has no approval" || got["retryable"] != false || f.builds != 5 {
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 has no approval" || got["retryable"] != false || f.builds != 6 {
 		t.Errorf("refused dry run = %v", got)
 	}
 	f.review.err = &kernelrestart.Refusal{Msg: "tests still run", Later: true}
@@ -572,4 +628,27 @@ func TestKernelRestartCmd_Refuses(t *testing.T) {
 	if code := runKernelRestartCmd([]string{"run", "--id", id}, "", new(bytes.Buffer), new(bytes.Buffer)); code == 0 {
 		t.Error("ran without a workspace")
 	}
+}
+
+// The dry run runs the content check on its checkout, as the restart does,
+// and says what it refused as a refusal, not as a failed build.
+func TestRestartKernel_DryRunChecksTheSources(t *testing.T) {
+	f := newRestartFixture(t)
+	f.call(fmt.Sprintf(`{"commit": %q}`, restartNew))
+	if len(f.checkout.checked) != 1 || f.checkout.checked[0].PR != 7 {
+		t.Errorf("checked %v", f.checkout.checked)
+	}
+	f.checkout.err = &kernelrestart.Refusal{Msg: "PR 7 adds a //go:linkname directive to x.go"}
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 adds a //go:linkname directive to x.go" || got["retryable"] != false {
+		t.Errorf("content refused = %v", got)
+	}
+	f.deaf = true
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 adds a //go:linkname directive to x.go" {
+		t.Errorf("a preflight past the refusal = %v", got)
+	}
+	f.checkout.err, f.unchecked, f.deaf = nil, true, false
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: the sources were not checked" {
+		t.Errorf("unchecked = %v", got)
+	}
+	f.untouched()
 }

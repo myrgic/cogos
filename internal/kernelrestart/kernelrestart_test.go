@@ -36,6 +36,9 @@ type machine struct {
 	restartErr  error
 	restarts    []string
 	buildErr    error
+	checkout    fakeCheckout
+	unchecked   bool // Build does not hand its sources to check
+	deafToCheck bool // Build goes on past what the check said
 	built       []string
 	onRestart   func()
 	onBuild     func()
@@ -134,15 +137,41 @@ func (m *machine) Restart(context.Context) error {
 	return m.restartLate
 }
 
-func (m *machine) Build(_ context.Context, commit, version, dir string) error {
+func (m *machine) Build(ctx context.Context, commit, version, dir string, check SourceCheck) error {
 	if m.buildErr != nil {
 		return m.buildErr
+	}
+	if m.unchecked {
+		check = func(context.Context, Checkout) error { return nil }
+	}
+	if err := check(ctx, &m.checkout); err != nil && !m.deafToCheck {
+		return err
 	}
 	m.built = append(m.built, commit+" "+version)
 	if m.onBuild != nil {
 		m.onBuild()
 	}
 	return os.WriteFile(filepath.Join(dir, "cogos"), []byte("built from "+commit), 0o755)
+}
+
+// fakeCheckout has oldCommit in its history, unless notLive, and its content
+// check refuses with err.
+type fakeCheckout struct {
+	err     error
+	notLive bool
+	checked []Merge
+}
+
+func (f *fakeCheckout) FullCommit(_ context.Context, short string) (string, error) {
+	if f.notLive || !strings.HasPrefix(oldCommit, short) {
+		return "", refuse("the live build's commit %s is not in the history", short)
+	}
+	return oldCommit, nil
+}
+
+func (f *fakeCheckout) CheckMerges(_ context.Context, ms []Merge) error {
+	f.checked = ms
+	return f.err
 }
 
 type reviewer struct {
@@ -229,8 +258,11 @@ func TestRun_PutsAReviewedBuildLive(t *testing.T) {
 	if r.State != StateLive || g.current() != newV || g.running != newV || len(g.restarts) != 1 {
 		t.Fatalf("%s %q: link %s, running %s, restarts %v", r.State, r.ForDuet, g.current(), g.running, g.restarts)
 	}
-	if g.review.live != "aaaaaaa" {
-		t.Errorf("reviewed against %q, want the live build's commit", g.review.live)
+	if g.review.live != oldCommit {
+		t.Errorf("reviewed against %q, want the live build's full commit", g.review.live)
+	}
+	if len(g.checkout.checked) != 1 || g.checkout.checked[0].PR != 7 {
+		t.Errorf("the content check saw %v", g.checkout.checked)
 	}
 	if len(r.Merges) != 1 || r.Merges[0].PR != 7 {
 		t.Errorf("merges = %v", r.Merges)
@@ -319,6 +351,46 @@ func TestRun_RefusesWhatWasNotReviewed(t *testing.T) {
 	}
 	if !strings.Contains(r.ForDuet, "PR 9") {
 		t.Errorf("the reason is missing: %s", r.ForDuet)
+	}
+}
+
+// What the sources show refuses the run, before anything is built.
+func TestRun_RefusesWhatTheSourcesShow(t *testing.T) {
+	g := newRig(t)
+	g.checkout.err = refuse("PR 9 adds a //go:linkname directive to x.go, so its record does not count here")
+	r := g.run(newCommit)
+	g.untouched(r, StateRefused)
+	if len(g.built) != 0 || !strings.Contains(r.ForDuet, "PR 9 adds a //go:linkname") {
+		t.Errorf("built %v: %s", g.built, r.ForDuet)
+	}
+	// A build that goes on past the check's refusal is not put in place.
+	g = newRig(t)
+	g.checkout.err = refuse("PR 9 adds a //go:linkname directive to x.go, so its record does not count here")
+	g.deafToCheck = true
+	r = g.run(newCommit)
+	g.untouched(r, StateRefused)
+	if _, err := os.Lstat(filepath.Join(g.root, r.Version)); len(g.built) != 1 || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("built %v, and in place: %v", g.built, err)
+	}
+	// A live build that the history of the sources does not hold is refused
+	// before the review is asked.
+	g = newRig(t)
+	g.checkout.notLive = true
+	r = g.run(newCommit)
+	g.untouched(r, StateRefused)
+	if g.review.live != "" || !strings.Contains(r.ForDuet, "is not in the history") {
+		t.Errorf("reviewed against %q: %s", g.review.live, r.ForDuet)
+	}
+	// A build that never checked its sources is not used.
+	g = newRig(t)
+	g.unchecked = true
+	r = g.run(newCommit)
+	g.untouched(r, StateRefused)
+	if !strings.Contains(r.ForDuet, "did not hand over its sources") {
+		t.Errorf("unchecked: %s", r.ForDuet)
+	}
+	if _, err := os.Lstat(filepath.Join(g.root, r.Version)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the unchecked build was put in place: %v", err)
 	}
 }
 

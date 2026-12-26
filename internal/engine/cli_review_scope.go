@@ -2,7 +2,7 @@
 // the review:record scope that record_review needs, for a limited time, or
 // takes it back; `cogos review-ledger withdraw`, which takes back one review
 // record; and `cogos review-proof`, which says which proofs of review a restart
-// is to take (no restart reads it yet). It is the only way to give that scope or set that. It runs on the kernel's
+// takes. It is the only way to give that scope or set that. It runs on the kernel's
 // host, from the installed kernel's own program, as the kernel's user, and
 // writes beside the builds (kernelrestart.ReviewScopes); no tool and no route
 // reaches it. The grant itself, and its mcp:connector scope, stay as they are.
@@ -286,7 +286,7 @@ func reviewScopeGrantSeat(workspace, id string) (client, seat string, err error)
 const reviewLedgerUsage = `usage:
   <root>/current/cogos review-ledger withdraw --id evt_...
 
-withdraw  takes back the review record ID, so that it no longer counts.
+withdraw  takes back the review record ID, so that a restart no longer takes it.
 
 Run it as the user who owns <root>, the kernel's, with the installed kernel's
 own program; as any other user it refuses.
@@ -334,9 +334,10 @@ const reviewProofUsage = `usage:
   <root>/current/cogos review-proof set both|ledger|github
   <root>/current/cogos review-proof show
 
-set   says which proofs of review a restart is to take: both, the review
-      ledger's alone, or the review gate's on GitHub alone. With none set, both
-      count. No restart reads it yet: a restart takes the review gate's proof.
+set   says which proofs of review a restart takes: both, the review ledger's
+      alone, or the review gate's on GitHub alone. Under both, either proof
+      suffices for a merge, and the review gate's is tried first. With none
+      set, both count.
 show  prints the setting.
 
 Run it as the user who owns <root>, the kernel's, with the installed kernel's
@@ -359,7 +360,7 @@ func reviewProofCmd(args []string, root string, stdout, stderr io.Writer) int {
 	case len(args) == 1 && args[0] == "show":
 		p, err := l.Proof()
 		if err != nil {
-			fmt.Fprintln(stderr, "review-proof: the setting cannot be read; set it again:", err)
+			fmt.Fprintln(stderr, "review-proof: every restart is refused until it is set again:", err)
 			return 1
 		}
 		fmt.Fprintln(stdout, p)
@@ -369,7 +370,7 @@ func reviewProofCmd(args []string, root string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "review-proof:", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "the proof of review is set to: %s\n", args[1])
+		fmt.Fprintf(stdout, "a restart now takes the proof: %s\n", args[1])
 		return 0
 	}
 	fmt.Fprint(stderr, reviewProofUsage)

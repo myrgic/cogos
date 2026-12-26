@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -204,7 +205,7 @@ func TestReviewProofCmd(t *testing.T) {
 	if code, out, _ := run("show"); code != 0 || out != "both\n" {
 		t.Errorf("show with none set = %d %q", code, out)
 	}
-	if code, out, errOut := run("set", "ledger"); code != 0 || out != "the proof of review is set to: ledger\n" || errOut != "" {
+	if code, out, errOut := run("set", "ledger"); code != 0 || out != "a restart now takes the proof: ledger\n" || errOut != "" {
 		t.Fatalf("set = %d %q %q", code, out, errOut)
 	}
 	if p, err := kernelrestart.NewReviewLedger(root).Proof(); p != kernelrestart.ProofLedger || err != nil {
@@ -390,5 +391,48 @@ func TestReviewScopeCmd_KernelsOwnStore(t *testing.T) {
 	}
 	if code, _ := run(func() (string, error) { return f.root, nil }, "grant", "--grant", f.grant, "--for", "7d", "--workspace", f.root+"/"); code != 0 {
 		t.Errorf("the kernel's own, named = %d", code)
+	}
+}
+
+// A restart takes a record only while its grant is live in the OAuth store.
+func TestKernelRestartReview_LiveGrant(t *testing.T) {
+	f := newScopeFixture(t)
+	live := kernelRestartReview(f.install, f.root).LiveGrant
+	if !live(f.grant) {
+		t.Fatal("a live grant is not live")
+	}
+	// A kernel that does not run from an installation has no review ledger to
+	// say which proofs count, so its dry run takes none.
+	h := (&MCPServer{cfg: &Config{WorkspaceRoot: f.root}}).kernelRestartHost()
+	if _, err := h.review.Verify(context.Background(), strings.Repeat("a", 40), strings.Repeat("b", 40)); err == nil ||
+		!strings.Contains(err.Error(), "this kernel cannot be restarted from here") || h.ledger != nil {
+		t.Errorf("no installation: %v, ledger %v", err, h.ledger)
+	}
+	st, err := RebuildOAuthStoreFromLedger(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Revoke(f.grant, "test", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if live(f.grant) {
+		t.Error("a revoked grant is live")
+	}
+}
+
+// The updater checks with the same review as the dry run: the installation's
+// ledger and the workspace's OAuth store.
+func TestKernelRestartUpdater_Review(t *testing.T) {
+	f := newScopeFixture(t)
+	up := kernelRestartUpdater(f.install, f.root, kernelrestart.NewStore(f.install), kernelrestart.Target{})
+	g, ok := up.Review.(*kernelrestart.GitHub)
+	if !ok || g.Ledger == nil || g.LiveGrant == nil || !g.LiveGrant(f.grant) {
+		t.Fatalf("%+v", up.Review)
+	}
+	if err := kernelrestart.NewReviewLedger(f.install).SetProof(kernelrestart.ProofGitHub); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := g.Ledger.Proof(); p != kernelrestart.ProofGitHub || err != nil {
+		t.Errorf("the ledger is not the installation's: %q, %v", p, err)
 	}
 }
