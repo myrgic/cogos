@@ -1,7 +1,8 @@
 // cli_review_scope.go — `cogos review-scope`: the owner gives one OAuth grant
 // the review:record scope that record_review needs, for a limited time, or
-// takes it back; and `cogos review-ledger withdraw`, which takes back one
-// review record. It is the only way to give that scope. It runs on the kernel's
+// takes it back; `cogos review-ledger withdraw`, which takes back one review
+// record; and `cogos review-proof`, which says which proofs of review a restart
+// takes. It is the only way to give that scope or set that. It runs on the kernel's
 // host, from the installed kernel's own program, as the kernel's user, and
 // writes beside the builds (kernelrestart.ReviewScopes); no tool and no route
 // reaches it. The grant itself, and its mcp:connector scope, stay as they are.
@@ -182,4 +183,48 @@ func reviewLedgerCmd(args []string, root string, now time.Time, stdout, stderr i
 	}
 	fmt.Fprintf(stdout, "withdrew review %s\n", *of)
 	return 0
+}
+
+const reviewProofUsage = `usage:
+  <root>/current/cogos review-proof set both|ledger|github
+  <root>/current/cogos review-proof show
+
+set   says which proofs of review a restart takes: both, the review ledger's
+      alone, or the review gate's on GitHub alone. With none set, both count.
+show  prints the setting.
+
+Run it as the kernel's user, with the installed kernel's own program.
+`
+
+// runReviewProofCmd is `cogos review-proof`.
+func runReviewProofCmd(args []string, stdout, stderr io.Writer) int {
+	_, root, err := kernelInstallRoot()
+	if err != nil {
+		fmt.Fprintln(stderr, "review-proof: run the installed kernel's own program, <root>/current/cogos:", err)
+		return 1
+	}
+	return reviewProofCmd(args, root, stdout, stderr)
+}
+
+func reviewProofCmd(args []string, root string, stdout, stderr io.Writer) int {
+	l := kernelrestart.NewReviewLedger(root)
+	switch {
+	case len(args) == 1 && args[0] == "show":
+		p, err := l.Proof()
+		if err != nil {
+			fmt.Fprintln(stderr, "review-proof: every restart is refused until it is set again:", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, p)
+		return 0
+	case len(args) == 2 && args[0] == "set" && kernelrestart.ValidProof(args[1]):
+		if err := l.SetProof(args[1]); err != nil {
+			fmt.Fprintln(stderr, "review-proof:", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "a restart now takes the proof: %s\n", args[1])
+		return 0
+	}
+	fmt.Fprint(stderr, reviewProofUsage)
+	return 2
 }

@@ -27,8 +27,9 @@ const (
 
 	// maxMerges bounds one deploy. Unauthenticated reads are capped at 60 an
 	// hour, a dry run and a real run both check, and each check costs five and
-	// three more for each merge under the review gate's proof, or two or three
-	// under the ledger's (three more when it falls back to the gate's). An old
+	// three more for each merge under the review gate's proof, or two under
+	// the ledger's, four when the review's base is not the merge's first parent
+	// (three more when it falls back to the gate's). An old
 	// pull request or one with over a hundred reviews costs a read more, so a
 	// check that needs those may have to wait.
 	maxMerges = 8
@@ -51,18 +52,18 @@ var gatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(do
 // by hand when the ledger is its only proof. It is a backstop, not the guard:
 // code anywhere in the kernel's process can reach the same state, which is
 // what the review is for (ledger.go).
-var ledgerGatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$|internal/kernelrestart/|pkg/filelock/|` +
-	`(go\.mod|go\.sum|go\.work|go\.work\.sum|Makefile)$|` +
+var ledgerGatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$|internal/kernelrestart/|pkg/filelock/|cmd/cogos/|` +
+	`(.*/)?(go\.mod|go\.sum|go\.work|go\.work\.sum|GNUmakefile|[Mm]akefile)$|` +
 	`internal/engine/(mcp_stage_restart|mcp_stage_review|cli_review_scope|serve_stage_ui_oauth_door|serve_oauth_store|serve_oauth_authorize|` +
-	`mcp_stage_keys|stage_key_scope|stage_empty_backend|mcp_tool_sets)[^/]*\.go$|internal/engine/(cli|config)(_test)?\.go$)`)
+	`mcp_stage_keys|stage_key_scope|stage_empty_backend|mcp_tool_sets|mcp_stage_post|mcp_stage_log)[^/]*\.go$|` +
+	`internal/engine/(cli|config)(_test)?\.go$)`)
 
-// What a merge may not add under the ledger's proof, wherever it is: a link to
-// another package's unexported names, or code that runs when package engine or
-// kernelrestart loads.
+// What the tripwire looks for (addsHiddenCode).
 var (
-	linknameRe = regexp.MustCompile(`^\+[ \t]*//go:linkname\b`)
-	initRe     = regexp.MustCompile(`\bfunc[ \t]+init[ \t]*\(`)
-	initPkgRe  = regexp.MustCompile(`^internal/(engine|kernelrestart)/[^/]+\.go$`)
+	initPkgRe = regexp.MustCompile(`^internal/(engine|kernelrestart)/[^/]+\.go$`)
+	// Files the Go build compiles that are not Go: assembly, cgo's C and the
+	// like, and object files.
+	nativeRe = regexp.MustCompile(`\.(s|S|sx|c|h|cc|cpp|cxx|hh|hpp|hxx|m|f|F|for|f90|F90|swig|swigcxx|syso)$`)
 )
 
 // blockedCommits must never be a deploy's target. They stay in main's history,
@@ -104,26 +105,14 @@ type GitHub struct {
 	BaseURL string // default https://api.github.com
 	Client  *http.Client
 	// Ledger is the kernel's own review ledger, the second proof of review;
-	// nil accepts only the review gate's.
+	// nil accepts only the review gate's. Its review-proof file says which
+	// proofs count (ReviewLedger.Proof).
 	Ledger *ReviewLedger
-	// Proof is which proofs count: ProofBoth (also ""), ProofLedger or
-	// ProofGitHub (kernel_restart.review_proof).
-	Proof string
-	// ProofErr is why Proof could not be read; set, every merge is refused.
-	ProofErr error
-	Now      func() time.Time // default time.Now
-}
-
-// The values of GitHub.Proof.
-const (
-	ProofBoth   = "both"
-	ProofLedger = "ledger"
-	ProofGitHub = "github"
-)
-
-// ValidProof reports whether p is a value of GitHub.Proof.
-func ValidProof(p string) bool {
-	return p == "" || p == ProofBoth || p == ProofLedger || p == ProofGitHub
+	// LiveGrant reports whether the OAuth grant id is live in the kernel's
+	// OAuth store, not revoked or expired; a record of any other grant does
+	// not count. Nil: none is live.
+	LiveGrant func(id string) bool
+	Now       func() time.Time // default time.Now
 }
 
 type ghCommit struct {
@@ -155,6 +144,7 @@ type ghFiles struct {
 type ghCompare struct {
 	Status       string     `json:"status"`
 	BaseCommit   ghCommit   `json:"base_commit"`
+	MergeBase    ghCommit   `json:"merge_base_commit"`
 	TotalCommits int        `json:"total_commits"`
 	Commits      []ghCommit `json:"commits"`
 }
@@ -238,14 +228,19 @@ type ghReview struct {
 //     the review gate, on that same commit, is an approval, and the merge did
 //     not change the review gate or CI; or
 //     (b) the review ledger holds an approval of exactly this repository, pull
-//     request and last commit, the merge is a merge commit whose second parent
-//     is that commit, the commit passed CI's checks, and the merge did not
-//     change the review gate, CI, the ledger or the restart code
-//     (ledgerGatePaths), nor add what addsHiddenCode looks for
+//     request and last commit, written under an OAuth grant that is still live
+//     (LiveGrant) and still holds the review:record scope; the merge is a
+//     merge commit whose second parent is that commit and whose first parent
+//     the commit parts from where it parts from the record's base_sha; the
+//     commit and main passed CI's checks; and the merge did not change the
+//     review gate, CI, the ledger or the restart code (ledgerGatePaths), nor
+//     add what the tripwire addsHiddenCode looks for.
 //
-// Proof says which of the two count. Anything it cannot read is a refusal, a review ledger that does not read
-// back whole included. The ledger's own trust, and how far one seat can vouch
-// for itself there, is in ledger.go.
+// The review-proof file beside the ledger (ReviewLedger.Proof, set with
+// `cogos review-proof`) says which of the two count; with none, both do.
+// Anything Verify cannot read is a refusal, that file and a review ledger that
+// does not read back whole included. The ledger's own trust, and how far one
+// seat can vouch for itself there, is in ledger.go.
 //
 // The approval and the checks on a pull request are as good as the record.
 // GitHub gives every workflow in the repository the same identity, so whoever
@@ -259,11 +254,14 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	if Blocked(target) {
 		return nil, refuse("commit %s is on the never-deploy list", target[:7])
 	}
-	if g.ProofErr != nil {
-		return nil, refuse("which proofs of review count cannot be told (%v), so nothing goes live until the config is fixed", g.ProofErr)
-	}
-	if !ValidProof(g.Proof) || (g.Proof == ProofLedger && g.Ledger == nil) {
-		return nil, refuse("kernel_restart.review_proof is %q, which this kernel cannot check; it must be both, ledger or github", g.Proof)
+	ledger := approvals{gate: true, live: g.LiveGrant}
+	proof := ProofBoth
+	if g.Ledger != nil {
+		var err error
+		if proof, err = g.Ledger.Proof(); err != nil {
+			return nil, refuse("which proofs of review count cannot be told (%v); nothing goes live until it is set again with review-proof", err)
+		}
+		ledger.gate = proof != ProofLedger
 	}
 	var onMain ghCompare
 	if err := g.get(ctx, "/compare/"+target+"...refs/heads/main?per_page=1", &onMain); err != nil {
@@ -306,8 +304,7 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	if err := g.testsRan(ctx, target); err != nil {
 		return nil, err
 	}
-	var ledger approvals
-	if g.Ledger != nil && g.Proof != ProofGitHub {
+	if g.Ledger != nil && proof != ProofGitHub {
 		var err error
 		if ledger.recs, err = g.Ledger.Records(); err == nil {
 			ledger.grants, err = (&ReviewScopes{dir: g.Ledger.dir}).read()
@@ -340,6 +337,8 @@ type approvals struct {
 	recs   []ReviewRecord
 	grants []ScopeGrant
 	now    time.Time
+	live   func(string) bool
+	gate   bool // the review gate's proof counts too
 }
 
 // reviewedMerge returns the pull request c merged, once it is proven reviewed.
@@ -364,8 +363,8 @@ func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull,
 	if !ValidCommit(head) || len(c.Parents) > 2 || (len(c.Parents) == 2 && c.Parents[1].SHA != head) {
 		return 0, refuse("PR %d was not merged at its last commit", pr.Number)
 	}
-	gate := g.Proof != ProofLedger
-	if rec := approvalFor(ledger.recs, ledger.grants, repoSlug, pr.Number, head, ledger.now); rec != nil {
+	gate := ledger.gate
+	if rec := approvalFor(ledger.recs, ledger.grants, ledger.live, repoSlug, pr.Number, head, ledger.now); rec != nil {
 		err := g.ledgerProof(ctx, c, pr.Number, rec)
 		if err == nil || (gate && g.gateProof(ctx, c.SHA, pr.Number, head) == nil) {
 			return pr.Number, nil
@@ -384,15 +383,24 @@ func (g *GitHub) ledgerProof(ctx context.Context, c ghCommit, pr int, rec *Revie
 	if len(c.Parents) != 2 || c.Parents[1].SHA != rec.HeadSHA {
 		return refuse("PR %d was not merged with a merge commit, so its reviewed head cannot be tied to main; merge with merge_method=merge", pr)
 	}
-	// The review saw the change from base_sha, so base_sha must be on main
-	// before the merge: what a stacked base held was never shown.
+	// The review saw the head's change from where it parts from base_sha. The
+	// merge lands its change from where it parts from main. Unless the two are
+	// the same commit, the review did not see what lands: a stacked base hides
+	// what it holds, and an old one hides what the head takes out again.
 	if p := c.Parents[0].SHA; rec.BaseSHA != p {
-		var cmp ghCompare
-		if err := g.get(ctx, "/compare/"+rec.BaseSHA+"..."+p+"?per_page=1", &cmp); err != nil {
-			return err
+		mbs := [2]string{}
+		for i, from := range []string{rec.BaseSHA, p} {
+			var cmp ghCompare
+			if err := g.get(ctx, "/compare/"+from+"..."+rec.HeadSHA+"?per_page=1", &cmp); err != nil {
+				return err
+			}
+			if cmp.BaseCommit.SHA != from || !ValidCommit(cmp.MergeBase.SHA) {
+				return refuse("GitHub did not tell where PR %d parts from %s", pr, from[:7])
+			}
+			mbs[i] = cmp.MergeBase.SHA
 		}
-		if cmp.BaseCommit.SHA != rec.BaseSHA || cmp.Status != "ahead" {
-			return refuse("PR %d was reviewed against %s, which is not on main before its merge", pr, rec.BaseSHA[:7])
+		if mbs[0] != mbs[1] {
+			return refuse("PR %d was reviewed against %s, which does not show what its merge lands", pr, rec.BaseSHA[:7])
 		}
 	}
 	// Not evidence that tests ran, since any workflow can post these; main's
@@ -457,38 +465,98 @@ func (g *GitHub) leavesTheGateAlone(ctx context.Context, merge string, pr int, p
 	return nil
 }
 
-// addsHiddenCode is a tripwire on one file of a merge: it names a //go:linkname
-// line added anywhere, a func init added to package engine or kernelrestart, a
-// Go file moved into one of them, and a change that GitHub does not show in
-// full, since that cannot be checked. It is a backstop for the review,
-// not a proof: Go has other ways to run code at load.
+// addsHiddenCode is a tripwire on one file of a merge, best effort: it names a
+// file of a compiled kind other than Go, a go:linkname directive added
+// anywhere, an added import "C", a func init added to package engine or
+// kernelrestart, a new Go file that does not read as Go source (such as a
+// symbolic link), a Go file moved into one of those packages, and a change that
+// GitHub does not show in full. Added lines are read without CRs, comments and
+// white space, and joined, so func and init on two lines are still found. It
+// is a backstop for the review and does not stand in for it: Go has other ways
+// to run code at load, such as a package variable's initializer, and other
+// files may call exported code.
 func addsHiddenCode(name, previous, status string, additions int, patch string) string {
-	if status == "renamed" && initPkgRe.MatchString(name) && path.Dir(previous) != path.Dir(name) {
+	switch {
+	case status == "removed":
+		return ""
+	case nativeRe.MatchString(name):
+		return "adds or changes " + name + ", which the Go build compiles"
+	case status == "renamed" && initPkgRe.MatchString(name) && path.Dir(previous) != path.Dir(name):
 		return "moves " + name + " into package engine or kernelrestart"
-	}
-	if patch == "" {
-		if status == "removed" || (status == "renamed" && additions == 0) {
+	case patch == "":
+		if status == "renamed" && additions == 0 {
 			return ""
 		}
 		return "changes " + name + " in a way that GitHub does not show"
 	}
-	n := 0
+	var added []string
 	for _, l := range strings.Split(patch, "\n") {
-		if !strings.HasPrefix(l, "+") {
-			continue
-		}
-		n++
-		switch {
-		case linknameRe.MatchString(l):
-			return "adds a //go:linkname line to " + name
-		case initPkgRe.MatchString(name) && initRe.MatchString(l):
-			return "adds a func init to " + name
+		if strings.HasPrefix(l, "+") {
+			added = append(added, l[1:])
 		}
 	}
-	if n != additions {
+	if len(added) != additions {
 		return "changes " + name + " more than GitHub shows"
 	}
+	if !strings.HasSuffix(name, ".go") {
+		return ""
+	}
+	raw := strings.ReplaceAll(strings.Join(added, "\n"), "\r", "")
+	if strings.Contains(raw, "go:linkname") {
+		return "adds a go:linkname line to " + name
+	}
+	// Two readings, so that a string or a comment opened in a line that the
+	// patch does not show cannot hide the rest from both.
+	code, bare := goTokens(raw, true), goTokens(raw, false)
+	switch {
+	case strings.Contains(code, `"C"`) || strings.Contains(bare, `"C"`):
+		return "adds import \"C\" to " + name
+	case initPkgRe.MatchString(name) && (strings.Contains(code, "funcinit(") || strings.Contains(bare, "funcinit(")):
+		return "adds a func init to " + name
+	case status == "added" && !strings.HasPrefix(code, "package"):
+		return "adds " + name + ", which does not read as Go source"
+	}
 	return ""
+}
+
+// goTokens is src without comments and white space. With strings set, string
+// and rune literals are kept whole and comment marks inside them count for
+// nothing; without it, only block comments are taken out and quotes are not
+// read at all.
+func goTokens(src string, strs bool) string {
+	var b strings.Builder
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		switch {
+		case c == '/' && i+1 < len(src) && src[i+1] == '*':
+			if end := strings.Index(src[i+2:], "*/"); end >= 0 {
+				i += end + 3
+			} else {
+				i = len(src)
+			}
+		case !strs:
+			if c != ' ' && c != '\t' && c != '\n' && c != '\f' && c != '\v' {
+				b.WriteByte(c)
+			}
+		case c == '/' && i+1 < len(src) && src[i+1] == '/':
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+		case c == '"' || c == '`' || c == '\'':
+			j := i + 1
+			for j < len(src) && src[j] != c {
+				if src[j] == '\\' && c != '`' {
+					j++
+				}
+				j++
+			}
+			b.WriteString(src[i:min(j+1, len(src))])
+			i = j
+		case c != ' ' && c != '\t' && c != '\n' && c != '\f' && c != '\v':
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func mergedPull(ps []ghPull, sha string) *ghPull {

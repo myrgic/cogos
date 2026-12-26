@@ -3,11 +3,15 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/myrgic/cogos/internal/kernelrestart"
 )
@@ -182,45 +186,83 @@ func TestWithdrawReview(t *testing.T) {
 	}
 }
 
-// review_proof is read for a restart strictly: a kernel.yaml that does not
-// parse refuses it, where LoadConfig would fall back to both.
-func TestKernelRestartReviewProofConfig(t *testing.T) {
+// Each schema names exactly what its tool's arguments take, and record_review's
+// requires exactly what a verdict cannot be recorded without.
+func TestStageReviewSchemas(t *testing.T) {
 	for name, tc := range map[string]struct {
-		file  string // "" writes none
-		proof string
-		bad   bool
+		schema *jsonschema.Schema
+		names  []string
 	}{
-		"no file":     {"", "", false},
-		"no key":      {"port: 6931\nkernel_restart:\n  clients: []\n", "", false},
-		"ledger":      {"kernel_restart:\n  review_proof: ledger\n", "ledger", false},
-		"v3 wins":     {"kernel_restart:\n  review_proof: ledger\nv3:\n  kernel_restart:\n    review_proof: github\n", "github", false},
-		"broken file": {"kernel_restart:\n  review_proof: [ledger\n", "", true},
-		"wrong type":  {"kernel_restart:\n  review_proof: {a: b}\n", "", true},
+		"record_review":       {stageRecordReviewSchema(), stageRecordReviewNames},
+		"withdraw_review":     {stageWithdrawReviewSchema(), stageWithdrawReviewNames},
+		"list_review_records": {stageListReviewsSchema(), stageListReviewsNames},
 	} {
-		t.Run(name, func(t *testing.T) {
-			ws := t.TempDir()
-			if tc.file != "" {
-				dir := filepath.Join(ws, ".cog", "config")
-				if err := os.MkdirAll(dir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(dir, "kernel.yaml"), []byte(tc.file), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			m := &MCPServer{cfg: &Config{WorkspaceRoot: ws}}
-			g, ok := m.kernelRestartHost().review.(*kernelrestart.GitHub)
-			if !ok || g.Proof != tc.proof || (g.ProofErr != nil) != tc.bad {
-				t.Fatalf("%+v", g)
-			}
-			if !tc.bad {
-				return
-			}
-			// The check refuses before it reads anything.
-			_, err := g.Verify(context.Background(), "abcdef1", strings.Repeat("a", 40))
-			if err == nil || !strings.Contains(err.Error(), "kernel.yaml does not parse") {
-				t.Errorf("verify: %v", err)
-			}
-		})
+		got := slices.Sorted(maps.Keys(tc.schema.Properties))
+		if want := slices.Sorted(slices.Values(tc.names)); !slices.Equal(got, want) {
+			t.Errorf("%s: properties %v, arguments %v", name, got, want)
+		}
+	}
+	full := map[string]any{"repo": "myrgic/cogos", "pr": 7, "head_sha": strings.Repeat("1", 40), "base_sha": strings.Repeat("a", 40),
+		"base": "main", "final": "approve", "reviewers": []string{"blind-r1"}, "review_sha256": []string{strings.Repeat("ab", 32)},
+		"runner": "local"}
+	valid := func(args map[string]any) error {
+		raw, _ := json.Marshal(args)
+		in, err := stageRecordReviewArgs(raw)
+		if err != nil {
+			return err
+		}
+		rec := in.record("oag-0123456789abcdef", "cog-duet", time.Now())
+		rec.ID, _ = kernelrestart.NewReviewID(rec.RecordedAt)
+		return rec.Validate()
+	}
+	if err := valid(full); err != nil {
+		t.Fatal(err)
+	}
+	var needed []string
+	for _, k := range stageRecordReviewNames {
+		args := maps.Clone(full)
+		delete(args, k)
+		if valid(args) != nil {
+			needed = append(needed, k)
+		}
+	}
+	if got := slices.Sorted(slices.Values(stageRecordReviewSchema().Required)); !slices.Equal(got, slices.Sorted(slices.Values(needed))) {
+		t.Errorf("required %v, Validate needs %v", got, needed)
+	}
+	if req := stageWithdrawReviewSchema().Required; !slices.Equal(req, []string{"id"}) {
+		t.Errorf("withdraw_review requires %v", req)
+	}
+}
+
+// Both the dry run and the restart itself check with kernelRestartReview: the
+// ledger of the installation, with its review-proof file, and records whose
+// grant is live in the workspace's OAuth store.
+func TestKernelRestartReview(t *testing.T) {
+	root := t.TempDir()
+	g := kernelRestartReview(root, t.TempDir())
+	if g.Ledger == nil || g.LiveGrant == nil {
+		t.Fatalf("%+v", g)
+	}
+	if err := kernelrestart.NewReviewLedger(root).SetProof(kernelrestart.ProofLedger); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := g.Ledger.Proof(); p != kernelrestart.ProofLedger || err != nil {
+		t.Errorf("the ledger is not the installation's: %q, %v", p, err)
+	}
+	if g.LiveGrant("oag-0123456789abcdef") {
+		t.Error("a grant the OAuth store does not hold is live")
+	}
+	if g := kernelRestartReview("", ""); g.Ledger != nil || g.LiveGrant("oag-0123456789abcdef") {
+		t.Errorf("no installation: %+v", g)
+	}
+	// A proof file that does not read refuses the check before it reads
+	// anything from GitHub.
+	if err := os.WriteFile(filepath.Join(root, ".restarts", "review-proof"), []byte("all\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.BaseURL = "http://127.0.0.1:1" // nothing listens
+	_, err := g.Verify(context.Background(), "abcdef1", strings.Repeat("a", 40))
+	if err == nil || !strings.Contains(err.Error(), "which proofs of review count cannot be told") {
+		t.Errorf("verify: %v", err)
 	}
 }

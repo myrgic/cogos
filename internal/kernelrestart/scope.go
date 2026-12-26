@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -86,7 +87,9 @@ func (s *ReviewScopes) Give(grantID string, d time.Duration, now time.Time) (Sco
 	case d <= 0 || d > MaxReviewScopeFor:
 		return ScopeGrant{}, fmt.Errorf("the scope is given for more than nothing and at most %d days", int(MaxReviewScopeFor.Hours()/24))
 	}
-	g := ScopeGrant{GrantID: grantID, Scope: ReviewScope, GrantedAt: now.UTC().Truncate(time.Second)}
+	// To the nanosecond: a scope taken back and given again must not bring back
+	// a record written under the entry before.
+	g := ScopeGrant{GrantID: grantID, Scope: ReviewScope, GrantedAt: now.UTC()}
 	g.ExpiresAt = g.GrantedAt.Add(d)
 	_, err := s.change(now, grantID, func(gs []ScopeGrant) ([]ScopeGrant, error) {
 		if gs = append(gs, g); len(gs) > maxReviewScopeGrants {
@@ -135,25 +138,80 @@ func (s *ReviewScopes) change(now time.Time, grantID string, f func([]ScopeGrant
 	if err != nil {
 		return false, err
 	}
-	tmp, err := os.CreateTemp(s.dir, ".review-scope-*")
+	return held, writeFile(s.dir, reviewScopeName, append(b, '\n'))
+}
+
+// writeFile puts b in dir/name through a synced temporary file and a rename,
+// and syncs dir after, so that a change lasts a crash. The caller holds the
+// ledger's lock.
+func writeFile(dir, name string, b []byte) error {
+	tmp, err := os.CreateTemp(dir, "."+name+"-*")
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer os.Remove(tmp.Name()) // a no-op once renamed
-	_, err = tmp.Write(append(b, '\n'))
+	_, err = tmp.Write(b)
 	if err == nil {
 		err = tmp.Sync()
 	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), filepath.Join(dir, name))
+	}
 	if err != nil {
-		return false, err
+		return err
 	}
-	if err := os.Rename(tmp.Name(), s.path()); err != nil {
-		return false, err
+	return syncDir(dir)
+}
+
+// The review proof setting, which of Verify's two proofs count, is kept beside
+// the ledger in reviewProofName and set with `cogos review-proof` on the host:
+// it is as hard to change as the ledger. No file means ProofBoth; a file that
+// is there but does not read back as one of the three values refuses every
+// restart.
+const reviewProofName = "review-proof"
+
+// The values of the review proof setting.
+const (
+	ProofBoth   = "both"
+	ProofLedger = "ledger"
+	ProofGitHub = "github"
+)
+
+// ValidProof reports whether p is a value of the review proof setting.
+func ValidProof(p string) bool { return p == ProofBoth || p == ProofLedger || p == ProofGitHub }
+
+// Proof is the review proof setting of the ledger's installation.
+func (l *ReviewLedger) Proof() (string, error) {
+	f, _, err := openLedger(filepath.Join(l.dir, reviewProofName), false)
+	switch {
+	case err != nil:
+		return "", err
+	case f == nil:
+		return ProofBoth, nil
 	}
-	return held, syncDir(s.dir) // so that a revoke lasts a crash
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 16))
+	if p, ok := strings.CutSuffix(string(b), "\n"); err == nil && ok && ValidProof(p) {
+		return p, nil
+	}
+	return "", errors.New("review-proof does not hold both, ledger or github")
+}
+
+// SetProof sets the review proof setting to p.
+func (l *ReviewLedger) SetProof(p string) error {
+	if !ValidProof(p) {
+		return errors.New("the review proof is both, ledger or github")
+	}
+	lk, err := lockDir(l.dir, true)
+	if err != nil {
+		return err
+	}
+	defer lk.Release()
+	// The rename replaces whatever was there, a damaged file or a link too.
+	return writeFile(l.dir, reviewProofName, []byte(p+"\n"))
 }
 
 func (s *ReviewScopes) read() ([]ScopeGrant, error) {

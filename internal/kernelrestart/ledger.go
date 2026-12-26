@@ -171,7 +171,7 @@ func ParseReviewRecord(b []byte) (ReviewRecord, error) {
 	if err := dec.Decode(&r); err != nil {
 		return r, errors.New("a record has a field of the wrong type")
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF {
 		return r, errors.New("a record has more after it")
 	}
 	return r, r.Validate()
@@ -463,7 +463,10 @@ func ledgerFileOK(fi os.FileInfo) error {
 // for MaxReviewAge after it was recorded, while it is not withdrawn, and while
 // the grant that wrote it still holds the scope it held then (heldAt), so that
 // a scope taken back or lapsed takes back what was recorded under it.
-func approvalFor(recs []ReviewRecord, grants []ScopeGrant, repo string, pr int, head string, now time.Time) *ReviewRecord {
+func approvalFor(recs []ReviewRecord, grants []ScopeGrant, live func(string) bool, repo string, pr int, head string, now time.Time) *ReviewRecord {
+	if live == nil {
+		return nil
+	}
 	withdrawn := map[string]bool{}
 	for _, r := range recs {
 		if r.Kind == WithdrawKind {
@@ -474,7 +477,7 @@ func approvalFor(recs []ReviewRecord, grants []ScopeGrant, repo string, pr int, 
 		r := &recs[i]
 		if r.Kind == ReviewKind && !withdrawn[r.ID] && strings.EqualFold(r.Repo, repo) && r.PR == pr && r.HeadSHA == head &&
 			r.Final == ReviewFinal && r.Base == ReviewBase && !r.RecordedAt.After(now) && now.Sub(r.RecordedAt) < MaxReviewAge &&
-			heldAt(grants, r.GrantID, r.RecordedAt, now) {
+			heldAt(grants, r.GrantID, r.RecordedAt, now) && live(r.GrantID) {
 			return r
 		}
 	}

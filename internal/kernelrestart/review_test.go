@@ -41,7 +41,7 @@ type record struct {
 	moreChecks int // these are listed in total_count only
 	moreRuns   int
 	moreJobs   int
-	older      map[string]bool // commits on main before shaLive
+	mergeBase  map[string]string // "X...Y" -> where Y parts from X; "echo" -> the base GitHub names
 }
 
 func check(id int, name, headSHA, conclusion string) obj {
@@ -133,8 +133,12 @@ func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case strings.HasSuffix(path, "...refs/heads/main"):
 		out = obj{"status": r.onMain, "base_commit": obj{"sha": path[len("/compare/") : len("/compare/")+40]}, "commits": []obj{}}
-	case strings.HasPrefix(path, "/compare/") && len(path) > 49 && r.older[path[9:49]]:
-		out = obj{"status": "ahead", "base_commit": obj{"sha": path[9:49]}}
+	case strings.HasPrefix(path, "/compare/") && r.mergeBase[path[9:]] != "":
+		echo := path[9:49]
+		if r.mergeBase["echo"] != "" {
+			echo = r.mergeBase["echo"]
+		}
+		out = obj{"status": "diverged", "base_commit": obj{"sha": echo}, "merge_base_commit": obj{"sha": r.mergeBase[path[9:]]}}
 	case strings.HasPrefix(path, "/compare/"):
 		cs := []obj{}
 		for _, c := range r.order {

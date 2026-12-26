@@ -77,24 +77,13 @@ const stageListReviewsDescription = "Read the kernel's review ledger, newest fir
 // list_review_records. Called
 // from registerStageTools.
 func (m *MCPServer) registerStageReviewTools() {
-	str := func(title string) *jsonschema.Schema { return &jsonschema.Schema{Type: "string", Title: title} }
-	list := func(title string) *jsonschema.Schema {
-		return &jsonschema.Schema{Type: "array", Title: title, Items: &jsonschema.Schema{Type: "string"}}
-	}
 	addScopedRawTool(m, &mcp.Tool{
 		Name:        "record_review",
 		Title:       "Record a review",
 		Description: stageRecordReviewDescription,
 		Annotations: &mcp.ToolAnnotations{Title: "Record a review", ReadOnlyHint: false,
 			DestructiveHint: stageBool(false), IdempotentHint: false, OpenWorldHint: stageBool(false)},
-		InputSchema: &jsonschema.Schema{
-			Type: "object", Title: "record_reviewArguments",
-			Properties: map[string]*jsonschema.Schema{
-				"repo": str("Repo"), "pr": {Type: "integer", Title: "Pr"}, "head_sha": str("Head Sha"), "base": str("Base"),
-				"final": str("Final"), "reviewers": list("Reviewers"), "review_sha256": list("Review Sha256"), "runner": str("Runner"),
-			},
-			Required: []string{"repo", "pr", "head_sha", "base", "final", "reviewers", "review_sha256"},
-		},
+		InputSchema:  stageRecordReviewSchema(),
 		OutputSchema: stageTextOutputSchema("record_review"),
 	}, stageRawText(stageRecordReviewArgs, m.stageRecordReviewText))
 	addScopedRawTool(m, &mcp.Tool{
@@ -103,10 +92,7 @@ func (m *MCPServer) registerStageReviewTools() {
 		Description: stageWithdrawReviewDescription,
 		Annotations: &mcp.ToolAnnotations{Title: "Withdraw a review record", ReadOnlyHint: false,
 			DestructiveHint: stageBool(false), IdempotentHint: false, OpenWorldHint: stageBool(false)},
-		InputSchema: &jsonschema.Schema{
-			Type: "object", Title: "withdraw_reviewArguments",
-			Properties: map[string]*jsonschema.Schema{"id": str("Id")}, Required: []string{"id"},
-		},
+		InputSchema:  stageWithdrawReviewSchema(),
 		OutputSchema: stageTextOutputSchema("withdraw_review"),
 	}, stageRawText(stageWithdrawReviewArgs, m.stageWithdrawReviewText))
 	addScopedRawTool(m, &mcp.Tool{
@@ -115,14 +101,47 @@ func (m *MCPServer) registerStageReviewTools() {
 		Description: stageListReviewsDescription,
 		Annotations: &mcp.ToolAnnotations{Title: "Read the review ledger", ReadOnlyHint: true, IdempotentHint: true,
 			OpenWorldHint: stageBool(false)},
-		InputSchema: &jsonschema.Schema{
-			Type: "object", Title: "list_review_recordsArguments",
-			Properties: map[string]*jsonschema.Schema{
-				"pr": {Type: "integer", Title: "Pr", Default: json.RawMessage("0")},
-			},
-		},
+		InputSchema:  stageListReviewsSchema(),
 		OutputSchema: stageTextOutputSchema("list_review_records"),
 	}, stageRawText(stageListReviewsArgs, m.stageListReviewsText))
+}
+
+func stageReviewStr(title string) *jsonschema.Schema {
+	return &jsonschema.Schema{Type: "string", Title: title}
+}
+
+func stageReviewList(title string) *jsonschema.Schema {
+	return &jsonschema.Schema{Type: "array", Title: title, Items: &jsonschema.Schema{Type: "string"}}
+}
+
+// The schemas name what each tool's arguments take (stageRecordReviewArgs and
+// the others), and require what Validate requires.
+func stageRecordReviewSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object", Title: "record_reviewArguments",
+		Properties: map[string]*jsonschema.Schema{
+			"repo": stageReviewStr("Repo"), "pr": {Type: "integer", Title: "Pr"}, "head_sha": stageReviewStr("Head Sha"),
+			"base_sha": stageReviewStr("Base Sha"), "base": stageReviewStr("Base"), "final": stageReviewStr("Final"),
+			"reviewers": stageReviewList("Reviewers"), "review_sha256": stageReviewList("Review Sha256"), "runner": stageReviewStr("Runner"),
+		},
+		Required: []string{"repo", "pr", "head_sha", "base_sha", "base", "final", "reviewers", "review_sha256"},
+	}
+}
+
+func stageWithdrawReviewSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object", Title: "withdraw_reviewArguments",
+		Properties: map[string]*jsonschema.Schema{"id": stageReviewStr("Id")}, Required: []string{"id"},
+	}
+}
+
+func stageListReviewsSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object", Title: "list_review_recordsArguments",
+		Properties: map[string]*jsonschema.Schema{
+			"pr": {Type: "integer", Title: "Pr", Default: json.RawMessage("0")},
+		},
+	}
 }
 
 // stageRecordReviewIn is what a caller may say. id, kind, recorded_by and
@@ -159,8 +178,14 @@ func stageReviewArgs[In any](raw json.RawMessage, names ...string) (in In, err e
 	return stageStrictArgs[In](raw)
 }
 
+var (
+	stageRecordReviewNames   = []string{"repo", "pr", "head_sha", "base_sha", "base", "final", "reviewers", "review_sha256", "runner"}
+	stageWithdrawReviewNames = []string{"id"}
+	stageListReviewsNames    = []string{"pr"}
+)
+
 func stageRecordReviewArgs(raw json.RawMessage) (stageRecordReviewIn, error) {
-	return stageReviewArgs[stageRecordReviewIn](raw, "repo", "pr", "head_sha", "base_sha", "base", "final", "reviewers", "review_sha256", "runner")
+	return stageReviewArgs[stageRecordReviewIn](raw, stageRecordReviewNames...)
 }
 
 type stageWithdrawReviewIn struct {
@@ -168,7 +193,7 @@ type stageWithdrawReviewIn struct {
 }
 
 func stageWithdrawReviewArgs(raw json.RawMessage) (stageWithdrawReviewIn, error) {
-	return stageReviewArgs[stageWithdrawReviewIn](raw, "id")
+	return stageReviewArgs[stageWithdrawReviewIn](raw, stageWithdrawReviewNames...)
 }
 
 type stageListReviewsIn struct {
@@ -176,7 +201,7 @@ type stageListReviewsIn struct {
 }
 
 func stageListReviewsArgs(raw json.RawMessage) (stageListReviewsIn, error) {
-	in, err := stageReviewArgs[stageListReviewsIn](raw, "pr")
+	in, err := stageReviewArgs[stageListReviewsIn](raw, stageListReviewsNames...)
 	if err == nil && in.PR < 0 {
 		err = errors.New("pr must not be negative")
 	}
@@ -251,9 +276,14 @@ func (m *MCPServer) stageRecordReviewText(ctx context.Context, in stageRecordRev
 	if refusal != "" {
 		return stageErr(refusal, false)
 	}
-	return stageReviewAppend(root, kernelrestart.ReviewRecord{Kind: kernelrestart.ReviewKind, Repo: in.Repo, PR: in.PR,
+	return stageReviewAppend(root, in.record(grant, seat, now))
+}
+
+// record is the verdict that in asks for, written by seat under grant at now.
+func (in stageRecordReviewIn) record(grant, seat string, now time.Time) kernelrestart.ReviewRecord {
+	return kernelrestart.ReviewRecord{Kind: kernelrestart.ReviewKind, Repo: in.Repo, PR: in.PR,
 		HeadSHA: in.HeadSHA, BaseSHA: in.BaseSHA, Base: in.Base, Final: in.Final, Reviewers: in.Reviewers,
-		ReviewSHA256: in.ReviewSHA256, Runner: in.Runner, GrantID: grant, RecordedBy: seat, RecordedAt: now})
+		ReviewSHA256: in.ReviewSHA256, Runner: in.Runner, GrantID: grant, RecordedBy: seat, RecordedAt: now}
 }
 
 // stageWithdrawReviewText is withdraw_review's body.

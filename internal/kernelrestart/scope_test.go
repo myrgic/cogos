@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-const scopeGrant = "oag-0123456789abcdef"
+const (
+	scopeGrant = "oag-0123456789abcdef"
+	otherGrant = "oag-fedcba9876543210"
+)
 
 // Giving, lapsing and taking back are tested through `cogos review-scope`
 // (internal/engine/cli_review_scope_test.go); this is the file and the bounds.

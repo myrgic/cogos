@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/myrgic/cogos/internal/kernelrestart"
 )
 
 // scopeFixture is a restart fixture with one live OAuth grant of an agent seat
@@ -178,5 +180,88 @@ func TestReviewLedgerCmd_Withdraw(t *testing.T) {
 		if code, _, _ := run(args...); code != 2 {
 			t.Errorf("%v: %d", args, code)
 		}
+	}
+}
+
+func TestReviewProofCmd(t *testing.T) {
+	root := t.TempDir()
+	run := func(args ...string) (int, string, string) {
+		var o, e bytes.Buffer
+		code := reviewProofCmd(args, root, &o, &e)
+		return code, o.String(), e.String()
+	}
+	if code, out, _ := run("show"); code != 0 || out != "both\n" {
+		t.Errorf("show with none set = %d %q", code, out)
+	}
+	if code, out, errOut := run("set", "ledger"); code != 0 || out != "a restart now takes the proof: ledger\n" || errOut != "" {
+		t.Fatalf("set = %d %q %q", code, out, errOut)
+	}
+	if p, err := kernelrestart.NewReviewLedger(root).Proof(); p != kernelrestart.ProofLedger || err != nil {
+		t.Errorf("proof = %q, %v", p, err)
+	}
+	if code, out, _ := run("show"); code != 0 || out != "ledger\n" {
+		t.Errorf("show = %d %q", code, out)
+	}
+	for _, args := range [][]string{{}, {"set"}, {"set", "all"}, {"set", "Ledger"}, {"set", "ledger", "github"}, {"show", "x"}, {"unset"}} {
+		if code, _, _ := run(args...); code != 2 {
+			t.Errorf("%v: %d", args, code)
+		}
+	}
+	if p, _ := kernelrestart.NewReviewLedger(root).Proof(); p != kernelrestart.ProofLedger {
+		t.Errorf("a refused set changed it: %q", p)
+	}
+	// A file that does not read is shown as an error, and set mends it.
+	if err := os.WriteFile(filepath.Join(root, ".restarts", "review-proof"), []byte("ledger\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(root, ".restarts", "review-proof"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := run("show"); code != 1 || out != "" {
+		t.Errorf("show of an open file = %d %q", code, out)
+	}
+	if code, _, _ := run("set", "github"); code != 0 {
+		t.Errorf("set over an open file = %d", code)
+	}
+	if code, out, _ := run("show"); code != 0 || out != "github\n" {
+		t.Errorf("show = %d %q", code, out)
+	}
+}
+
+// A restart takes a record only while its grant is live in the OAuth store.
+func TestKernelRestartReview_LiveGrant(t *testing.T) {
+	f := newScopeFixture(t)
+	live := kernelRestartReview(f.install, f.root).LiveGrant
+	// The dry run asks the store of the kernel's own workspace.
+	g, ok := (&MCPServer{cfg: &Config{WorkspaceRoot: f.root}}).kernelRestartHost().review.(*kernelrestart.GitHub)
+	if !ok || g.LiveGrant == nil || !live(f.grant) || !g.LiveGrant(f.grant) {
+		t.Fatal("a live grant is not live")
+	}
+	st, err := RebuildOAuthStoreFromLedger(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Revoke(f.grant, "test", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if live(f.grant) || g.LiveGrant(f.grant) {
+		t.Error("a revoked grant is live")
+	}
+}
+
+// The updater checks with the same review as the dry run: the installation's
+// ledger and the workspace's OAuth store.
+func TestKernelRestartUpdater_Review(t *testing.T) {
+	f := newScopeFixture(t)
+	up := kernelRestartUpdater(f.install, f.root, kernelrestart.NewStore(f.install), kernelrestart.Target{})
+	g, ok := up.Review.(*kernelrestart.GitHub)
+	if !ok || g.Ledger == nil || g.LiveGrant == nil || !g.LiveGrant(f.grant) {
+		t.Fatalf("%+v", up.Review)
+	}
+	if err := kernelrestart.NewReviewLedger(f.install).SetProof(kernelrestart.ProofGitHub); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := g.Ledger.Proof(); p != kernelrestart.ProofGitHub || err != nil {
+		t.Errorf("the ledger is not the installation's: %q, %v", p, err)
 	}
 }

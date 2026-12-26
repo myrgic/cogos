@@ -2025,7 +2025,7 @@
       "file": "internal/kernelrestart/ledger.go",
       "primitive": "os.OpenFile",
       "func": "openLedger",
-      "pattern": "{path}",
+      "pattern": "{root}/.restarts/review-proof",
       "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:kernelrestart",
@@ -2064,22 +2064,22 @@
     {
       "file": "internal/kernelrestart/scope.go",
       "primitive": "os.CreateTemp",
-      "func": "(*ReviewScopes).change",
-      "pattern": "{s.dir}",
+      "func": "writeFile",
+      "pattern": "{dir}",
       "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:kernelrestart",
-      "raw": "s.dir"
+      "raw": "dir"
     },
     {
       "file": "internal/kernelrestart/scope.go",
       "primitive": "os.Rename",
-      "func": "(*ReviewScopes).change",
-      "pattern": "\u003ccall:s.path\u003e",
-      "category": "dynamic",
-      "resolved": false,
+      "func": "writeFile",
+      "pattern": "{dir}/{name}",
+      "category": "unanchored",
+      "resolved": true,
       "subsystem": "internal:kernelrestart",
-      "raw": "s.path()"
+      "raw": "filepath.Join(dir, name)"
     },
     {
       "file": "internal/kernelrestart/updater.go",
@@ -3237,8 +3237,8 @@
     "cog": 130,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 126,
-    "dynamic": 53,
+    "unanchored": 127,
+    "dynamic": 52,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 15,
       "io.Copy": 8,

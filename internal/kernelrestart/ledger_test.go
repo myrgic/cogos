@@ -46,11 +46,32 @@ func (r *record) verifyWith(t *testing.T, l *ReviewLedger, target string) ([]Mer
 	return r.verifyAt(t, l, "", reviewAt.Add(time.Hour), target)
 }
 
+// verifyAt verifies with l's review-proof file set to proof first, unless proof
+// is "". Every grant is live in the OAuth store.
 func (r *record) verifyAt(t *testing.T, l *ReviewLedger, proof string, now time.Time, target string) ([]Merge, error) {
 	t.Helper()
+	if proof != "" {
+		setProofFile(t, l, proof)
+	}
+	return r.verifyLive(l, func(string) bool { return true }, now, target)
+}
+
+func (r *record) verifyLive(l *ReviewLedger, live func(string) bool, now time.Time, target string) ([]Merge, error) {
 	srv := httptest.NewServer(r)
 	defer srv.Close()
-	return (&GitHub{BaseURL: srv.URL, Ledger: l, Proof: proof, Now: func() time.Time { return now }}).Verify(context.Background(), shaLive[:7], target)
+	return (&GitHub{BaseURL: srv.URL, Ledger: l, LiveGrant: live, Now: func() time.Time { return now }}).Verify(context.Background(), shaLive[:7], target)
+}
+
+// setProofFile writes s to l's review-proof file as SetProof would, also when
+// s is not a value SetProof takes.
+func setProofFile(t *testing.T, l *ReviewLedger, s string) {
+	t.Helper()
+	if err := os.MkdirAll(l.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.dir, reviewProofName), []byte(s+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // ledgerRecord is goodRecord where PR 1 has no word from the review gate: no
@@ -117,7 +138,33 @@ func TestVerify_LedgerRefuses(t *testing.T) {
 		"touches the tool": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/mcp_stage_review.go")} }, 1, shaH1,
 			"PR 1 changes the review gate, CI or the restart code itself"},
 		"adds a linkname": {func(r *record) { r.files[shaM1] = []obj{changed("internal/other/x.go", "+", "+\t//go:linkname x y")} }, 1, shaH1,
-			"PR 1 adds a //go:linkname line to internal/other/x.go"},
+			"PR 1 adds a go:linkname line to internal/other/x.go"},
+		"a linkname after a CR": {func(r *record) { r.files[shaM1] = []obj{changed("internal/other/x.go", "+\r//go:linkname x y")} }, 1, shaH1,
+			"PR 1 adds a go:linkname line to internal/other/x.go"},
+		"an init on two lines": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+func", "+init() {}")} }, 1, shaH1,
+			"PR 1 adds a func init to internal/engine/zz.go"},
+		"an init after a CR": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+func\r", "+init() {}")} }, 1, shaH1,
+			"PR 1 adds a func init to internal/engine/zz.go"},
+		"an init behind a comment": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+func/**/init() {}")} }, 1, shaH1,
+			"PR 1 adds a func init to internal/engine/zz.go"},
+		"an init after an open string": {func(r *record) {
+			// The string opens in a line that the patch does not show.
+			r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+`; func init() {}")}
+		}, 1, shaH1, "PR 1 adds a func init to internal/engine/zz.go"},
+		"assembly": {func(r *record) { r.files[shaM1] = []obj{changed("internal/other/x_amd64.s", "+TEXT ·x(SB),0,$0")} }, 1, shaH1,
+			"PR 1 adds or changes internal/other/x_amd64.s, which the Go build compiles"},
+		"C": {func(r *record) { r.files[shaM1] = []obj{changed("internal/other/x.c", "+int x;")} }, 1, shaH1,
+			"PR 1 adds or changes internal/other/x.c, which the Go build compiles"},
+		"an object file": {func(r *record) { r.files[shaM1] = []obj{{"filename": "rsrc.syso", "status": "added"}} }, 1, shaH1,
+			"PR 1 adds or changes rsrc.syso, which the Go build compiles"},
+		"import C": {func(r *record) {
+			r.files[shaM1] = []obj{changed("internal/other/x.go", "+import (", "+\t\"C\" // cgo", "+)")}
+		}, 1, shaH1,
+			"PR 1 adds import \"C\" to internal/other/x.go"},
+		"a new Go file that is a link": {func(r *record) {
+			r.files[shaM1] = []obj{{"filename": "internal/other/y.go", "status": "added", "additions": 1,
+				"patch": "@@ -0,0 +1 @@\n+../../kernelrestart/review.go\n\\ No newline at end of file"}}
+		}, 1, shaH1, "PR 1 adds internal/other/y.go, which does not read as Go source"},
 		"adds an init": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+func init() {}")} }, 1, shaH1,
 			"PR 1 adds a func init to internal/engine/zz.go"},
 		"moves a file in": {func(r *record) {
@@ -126,7 +173,7 @@ func TestVerify_LedgerRefuses(t *testing.T) {
 		"no patch": {func(r *record) { r.files[shaM1] = []obj{{"filename": "a.go", "status": "added", "additions": 3}} }, 1, shaH1,
 			"PR 1 changes a.go in a way that GitHub does not show"},
 		"cut patch":        {func(r *record) { r.files[shaM1][0]["additions"] = 9 }, 1, shaH1, "PR 1 changes a.go more than GitHub shows"},
-		"base not on main": {func(r *record) {}, 1, shaH1, "PR 1 was reviewed against 9999999, which is not on main before its merge"},
+		"base not on main": {func(r *record) {}, 1, shaH1, "GitHub did not tell where PR 1 parts from 9999999"},
 		"moves the ledger away": {func(r *record) {
 			r.files[shaM1] = []obj{{"filename": "x.go", "previous_filename": "internal/kernelrestart/ledger.go"}}
 		}, 1, shaH1, "PR 1 changes the review gate, CI or the restart code itself"},
@@ -148,6 +195,33 @@ func TestVerify_LedgerRefuses(t *testing.T) {
 				t.Errorf("got %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// What the tripwire lets by: Go that adds none of what it looks for.
+func TestAddsHiddenCode_Passes(t *testing.T) {
+	newFile := "//go:build linux\n\n/* Header. */\n// Package x.\npackage x\n\nvar s = \"func init() // \\\"C\\\"\"[:0]\n"
+	lines := strings.Split(strings.TrimSuffix(newFile, "\n"), "\n")
+	for name, f := range map[string]struct {
+		name, status string
+		added        []string
+	}{
+		"a new Go file":                {"internal/other/x.go", "added", lines},
+		"an init outside the kernel":   {"internal/other/x.go", "modified", []string{"func init() {}"}},
+		"initial in engine":            {"internal/engine/x.go", "modified", []string{"func initial() {}"}},
+		"a removed assembly file":      {"internal/other/x_amd64.s", "removed", nil},
+		"a doc that names go:linkname": {"docs/x.md", "modified", []string{"go:linkname"}},
+	} {
+		patch := ""
+		for _, l := range f.added {
+			patch += "\n+" + l
+		}
+		if f.status != "removed" {
+			patch = "@@ -1 +1 @@" + patch
+		}
+		if why := addsHiddenCode(f.name, "", f.status, len(f.added), patch); why != "" {
+			t.Errorf("%s: %s", name, why)
+		}
 	}
 }
 
@@ -183,13 +257,16 @@ func TestLedgerGatePathsHoldTheGatePaths(t *testing.T) {
 		"internal/engine/cli_review_scope.go", "internal/kernelrestart/scope.go", "internal/engine/mcp_stage_keys.go",
 		"internal/engine/stage_key_scope_test.go", "internal/engine/stage_empty_backend.go", "internal/engine/mcp_tool_sets.go",
 		"internal/engine/cli.go", "internal/engine/cli_test.go", "internal/engine/config.go", "pkg/filelock/lock.go",
-		"go.mod", "go.sum", "go.work", "go.work.sum", "Makefile"} {
+		"internal/engine/mcp_stage_post.go", "internal/engine/mcp_stage_log_test.go", "cmd/cogos/main.go",
+		"go.mod", "go.sum", "go.work", "go.work.sum", "Makefile", "makefile", "GNUmakefile",
+		"envspec/go.mod", "tools/go.sum", "docs/Makefile", "a/b/go.work"} {
 		if !ledgerGatePaths.MatchString(p) {
 			t.Errorf("%s is not a gate path for the ledger", p)
 		}
 	}
 	for _, p := range []string{"internal/engine/mcp_stage_tools.go", "docs/stage-connector-contract.md", "a.go",
-		"internal/engine/cli_maintenance.go", "internal/engine/config_extra.go", "tools/go.mod", "docs/Makefile"} {
+		"internal/engine/cli_maintenance.go", "internal/engine/config_extra.go", "ago.mod", "docs/go.mod.md", "Makefile.md",
+		"cmd/other/main.go"} {
 		if ledgerGatePaths.MatchString(p) {
 			t.Errorf("%s is a gate path for the ledger", p)
 		}
@@ -279,6 +356,7 @@ func TestReviewLedger_RefusesBadFiles(t *testing.T) {
 		"partial line":     writeLedger(t, line),
 		"blank line":       writeLedger(t, line+"\n\n"),
 		"two objects":      writeLedger(t, line+line+"\n"),
+		"trailing bracket": writeLedger(t, line+"]\n"),
 		"invalid verdict":  writeLedger(t, strings.Replace(line, `"approve"`, `"escalate"`, 1)+"\n"),
 		"id twice":         writeLedger(t, line+"\n"+line+"\n"),
 		"a field twice":    writeLedger(t, strings.Replace(line, `"kind"`, `"pr":1,"kind"`, 1)+"\n"),
@@ -379,9 +457,22 @@ func TestVerify_LedgerRecordEndsWithItsScope(t *testing.T) {
 		"scope given again": {func(l *ReviewLedger) {
 			_, _ = (&ReviewScopes{dir: l.dir}).Give(scopeGrant, time.Hour, now.Add(-time.Minute))
 		}, now},
-		"scope lapsed":  {func(*ReviewLedger) {}, reviewAt.Add(7 * 24 * time.Hour)},
-		"made later":    {func(*ReviewLedger) {}, reviewAt.Add(-time.Minute)},
-		"another grant": {func(l *ReviewLedger) { _, _ = (&ReviewScopes{dir: l.dir}).Take(scopeGrant) }, now},
+		// Given again within the second the record was written in.
+		"scope given again soon": {func(l *ReviewLedger) {
+			_, _ = (&ReviewScopes{dir: l.dir}).Give(scopeGrant, 2*time.Hour, reviewAt.Add(500*time.Millisecond))
+		}, now},
+		"scope lapsed": {func(*ReviewLedger) {}, reviewAt.Add(7 * 24 * time.Hour)},
+		"made later":   {func(*ReviewLedger) {}, reviewAt.Add(-time.Minute)},
+		"another grant": {func(l *ReviewLedger) {
+			// Another grant holds the scope over the whole time; the record's
+			// own grant no longer does.
+			if _, err := (&ReviewScopes{dir: l.dir}).Give(otherGrant, 24*time.Hour, reviewAt.Add(-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			if held, err := (&ReviewScopes{dir: l.dir}).Take(scopeGrant); !held || err != nil {
+				t.Fatal("take", held, err)
+			}
+		}, now},
 		"withdrawn": {func(l *ReviewLedger) {
 			id, _ := NewReviewID(reviewAt)
 			if err := l.Append(ReviewRecord{ID: id, Kind: WithdrawKind, Withdraws: rec.ID, RecordedBy: "owner", RecordedAt: reviewAt}); err != nil {
@@ -391,11 +482,6 @@ func TestVerify_LedgerRecordEndsWithItsScope(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := ledgerWith(t, rec)
-			if name == "another grant" {
-				if _, err := (&ReviewScopes{dir: l.dir}).Give("oag-fedcba9876543210", time.Hour, reviewAt); err != nil {
-					t.Fatal(err)
-				}
-			}
 			tc.change(l)
 			_, err := ledgerRecord().verifyAt(t, l, "", tc.at, shaM2)
 			if err == nil || !strings.Contains(err.Error(), "PR 1 never ran the cog-review check") {
@@ -409,19 +495,81 @@ func TestVerify_LedgerRecordEndsWithItsScope(t *testing.T) {
 	if err := ledgerWith(t).Append(ReviewRecord{ID: rec.ID, Kind: WithdrawKind, Withdraws: sha256ID(), RecordedBy: "owner", RecordedAt: reviewAt}); err == nil {
 		t.Error("withdrew a review that is not there")
 	}
+	// On a ledger that holds records, the target must still be one of its
+	// verdicts: not an unknown id, and not a withdraw record.
+	full := ledgerWith(t, rec)
+	w := ReviewRecord{ID: sha256ID(), Kind: WithdrawKind, Withdraws: rec.ID, RecordedBy: "owner", RecordedAt: reviewAt}
+	if err := full.Append(w); err != nil {
+		t.Fatal(err)
+	}
+	for name, of := range map[string]string{"unknown": sha256ID(), "a withdraw": w.ID} {
+		err := full.Append(ReviewRecord{ID: sha256ID(), Kind: WithdrawKind, Withdraws: of, RecordedBy: "owner", RecordedAt: reviewAt})
+		if !errors.Is(err, ErrNoSuchReview) {
+			t.Errorf("withdrew %s: %v", name, err)
+		}
+	}
+}
+
+// A record counts only while its OAuth grant is live in the OAuth store.
+func TestVerify_LedgerNeedsALiveGrant(t *testing.T) {
+	l := ledgerWith(t, reviewRec(t, repoSlug, 1, shaH1))
+	now := reviewAt.Add(time.Hour)
+	var asked []string
+	for name, live := range map[string]func(string) bool{
+		"revoked":  func(id string) bool { asked = append(asked, id); return false },
+		"no store": nil,
+	} {
+		_, err := ledgerRecord().verifyLive(l, live, now, shaM2)
+		if err == nil || !strings.Contains(err.Error(), "PR 1 never ran the cog-review check") {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	if len(asked) == 0 || asked[0] != scopeGrant {
+		t.Errorf("asked about %v", asked)
+	}
+	if _, err := ledgerRecord().verifyLive(l, func(id string) bool { return id == scopeGrant }, now, shaM2); err != nil {
+		t.Errorf("live: %v", err)
+	}
 }
 
 func sha256ID() string { id, _ := NewReviewID(reviewAt); return id }
 
-// A base that main held before the merge counts, as one that is the merge's own
-// first parent does.
-func TestVerify_LedgerBaseOnMain(t *testing.T) {
-	r := ledgerRecord()
-	r.older = map[string]bool{sha('8'): true}
-	rec := reviewRec(t, repoSlug, 1, shaH1)
-	rec.BaseSHA = sha('8')
-	if _, err := r.verifyWith(t, ledgerWith(t, rec), shaM2); err != nil {
-		t.Error(err)
+// A base other than the merge's first parent counts only when the head parts
+// from it where it parts from that first parent, so that the change the review
+// saw is the change the merge lands.
+func TestVerify_LedgerBaseBinding(t *testing.T) {
+	old, fork, gone := sha('8'), sha('7'), sha('6')
+	for name, tc := range map[string]struct {
+		mb   map[string]string
+		want string // "" passes
+	}{
+		// The review saw shaH1 against an older main; shaH1 still parts from
+		// main at the same commit, so the change is the same.
+		"same fork": {map[string]string{old + "..." + shaH1: fork, shaLive + "..." + shaH1: fork}, ""},
+		// An old base: the head parts from main at another commit than from
+		// it, so what lies between the two, a removal say, is shown to the
+		// review differently from how the merge lands it.
+		"old base hides a removal": {map[string]string{old + "..." + shaH1: fork, shaLive + "..." + shaH1: gone},
+			"was reviewed against " + old[:7] + ", which does not show what its merge lands"},
+		// A stacked base: the head parts from main further down than from it.
+		"stacked base": {map[string]string{old + "..." + shaH1: old, shaLive + "..." + shaH1: fork},
+			"which does not show what its merge lands"},
+		"GitHub says nothing": {map[string]string{shaLive + "..." + shaH1: fork}, "GitHub did not tell where PR 1 parts from " + old[:7]},
+		"GitHub answers for another base": {map[string]string{old + "..." + shaH1: fork, shaLive + "..." + shaH1: fork, "echo": shaLive},
+			"GitHub did not tell where PR 1 parts from " + old[:7]},
+		"GitHub names no fork": {map[string]string{old + "..." + shaH1: "x", shaLive + "..." + shaH1: "x"},
+			"GitHub did not tell where PR 1 parts from " + old[:7]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := ledgerRecord()
+			r.mergeBase = tc.mb
+			rec := reviewRec(t, repoSlug, 1, shaH1)
+			rec.BaseSHA = old
+			_, err := r.verifyWith(t, ledgerWith(t, rec), shaM2)
+			if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("got %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -447,10 +595,10 @@ func TestVerify_ReviewProof(t *testing.T) {
 		"ledger, ledger":       {both, ledgerWith(t, reviewRec(t, repoSlug, 1, shaH1), rec2), ProofLedger, ""},
 		"ledger, gate":         {goodRecord(), ledgerWith(t), ProofLedger, "PR 1 has no review in the kernel's review ledger that counts now"},
 		"ledger, ledger fails": {func() *record { r := goodRecord(); r.checks[shaH1][1]["conclusion"] = "failure"; return r }(), withRec(), ProofLedger, "PR 1 did not pass the build check"},
-		"ledger, none":         {ledgerRecord(), nil, ProofLedger, "review_proof is \"ledger\""},
 		"github, ledger":       {ledgerRecord(), withRec(), ProofGitHub, "PR 1 never ran the cog-review check"},
 		"github, gate":         {goodRecord(), writeLedger(t, "{\n"), ProofGitHub, ""},
-		"something else":       {goodRecord(), ledgerWith(t), "ledger,github", "review_proof is \"ledger,github\""},
+		"something else":       {goodRecord(), ledgerWith(t), "ledger,github", "which proofs of review count cannot be told"},
+		"no file is both":      {ledgerRecord(), withRec(), "", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := tc.r.verifyAt(t, tc.l, tc.proof, now, shaM2)
@@ -482,5 +630,69 @@ func TestReviewLedger_RefusesAnOpenDirectory(t *testing.T) {
 		if _, err := (&ReviewScopes{dir: l.dir}).Holds(scopeGrant, reviewAt); err == nil {
 			t.Errorf("%s: scope read", name)
 		}
+	}
+}
+
+// The review-proof file: none is both; one that cannot be read refuses every
+// restart, the gate's proof too; set replaces whatever was there.
+func TestReviewLedger_ProofFile(t *testing.T) {
+	l := NewReviewLedger(t.TempDir())
+	if p, err := l.Proof(); p != ProofBoth || err != nil {
+		t.Errorf("no file: %q, %v", p, err)
+	}
+	for _, p := range []string{ProofLedger, ProofGitHub, ProofBoth} {
+		if err := l.SetProof(p); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := l.Proof(); got != p || err != nil {
+			t.Errorf("set %s: got %q, %v", p, got, err)
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(l.dir, reviewProofName)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v, %v", fi, err)
+	}
+	if err := l.SetProof("none"); err == nil {
+		t.Error("set none")
+	}
+	elsewhere := filepath.Join(t.TempDir(), "proof")
+	if err := os.WriteFile(elsewhere, []byte("github\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, make := range map[string]func(path string) error{
+		"garbage":     func(p string) error { return os.WriteFile(p, []byte("github\nledger\n"), 0o600) },
+		"no newline":  func(p string) error { return os.WriteFile(p, []byte("github"), 0o600) },
+		"in caps":     func(p string) error { return os.WriteFile(p, []byte("GitHub\n"), 0o600) },
+		"open":        func(p string) error { return os.WriteFile(p, []byte("github\n"), 0o644) },
+		"a link":      func(p string) error { return os.Symlink(elsewhere, p) },
+		"a directory": func(p string) error { return os.Mkdir(p, 0o700) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := NewReviewLedger(t.TempDir())
+			if err := os.MkdirAll(l.dir, 0o700); err != nil || make(filepath.Join(l.dir, reviewProofName)) != nil {
+				t.Fatal("setup")
+			}
+			if name == "open" {
+				_ = os.Chmod(filepath.Join(l.dir, reviewProofName), 0o644) // past the umask
+			}
+			if p, err := l.Proof(); err == nil {
+				t.Errorf("read %q", p)
+			}
+			_, err := goodRecord().verifyWith(t, l, shaM2)
+			if err == nil || !strings.Contains(err.Error(), "which proofs of review count cannot be told") {
+				t.Errorf("verify: %v", err)
+			}
+			if name == "a directory" {
+				return
+			}
+			if err := l.SetProof(ProofGitHub); err != nil {
+				t.Fatal(err)
+			}
+			if p, err := l.Proof(); p != ProofGitHub || err != nil {
+				t.Errorf("after set: %q, %v", p, err)
+			}
+		})
+	}
+	if b, err := os.ReadFile(elsewhere); err != nil || string(b) != "github\n" {
+		t.Errorf("set wrote through the link: %q, %v", b, err)
 	}
 }
