@@ -270,6 +270,11 @@ func (s *source) fetch(ctx context.Context, repo, commit string) error {
 	return nil
 }
 
+// noAttributes unsets every attribute that changes what a checkout writes, and
+// has git merge every file as text, so that the content check's merge-tree
+// sees a conflict that a committed merge=union or a merge driver would hide.
+const noAttributes = "* -text -eol -crlf -ident -filter -working-tree-encoding merge=text\n"
+
 // findGo puts the Go that builds the checkout first on env's PATH. The checkout
 // declares which one it needs, on the go line of its go.work. The first that is
 // new enough is taken: from PATH, from the usual places, and then the oldest of

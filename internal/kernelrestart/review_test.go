@@ -176,7 +176,7 @@ func TestVerify_AcceptsReviewedMerges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0] != (Merge{1, shaM1}) || got[1] != (Merge{2, shaM2}) {
+	if len(got) != 2 || got[0] != (Merge{PR: 1, Commit: shaM1}) || got[1] != (Merge{PR: 2, Commit: shaM2}) {
 		t.Errorf("merges = %v", got)
 	}
 	if want := 5 + 3*2; len(r.calls) != want {

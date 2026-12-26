@@ -41,6 +41,32 @@ const (
 // same), which makes an approval on one a sign of just that.
 var gatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$)`)
 
+// ledgerGatePaths is what a record in the review ledger cannot vouch for: all of
+// gatePaths, and the code that keeps the ledger, writes it, decides who may
+// write it, carries and issues the scope it is written under (the OAuth store,
+// its tokens, clients, consent and grants, the node's root grant), lists the
+// stage tools, issues seat keys (the IRC and stage UI ones), sets or checks
+// who a caller is at the stage UI's doors (native doors, connector, guard),
+// finds the workspace whose OAuth store a restart reads (cli_maintenance),
+// decides a restart, and builds the kernel, .gitattributes at any depth
+// included, since it changes what a checkout writes, and the providers'
+// registration that cmd/cogos's load calls (internal/providers/all), which
+// sets engine's hooks. mcp_server.go, which declares the restart hook that
+// mcp_stage_restart.go fills, is not in it: most changes to the server touch
+// it. It could fill the hook too, which
+// changes the dry run and who may ask for a restart, never what the updater
+// checks again. A merge that changes any of it has to go live by hand when the
+// ledger is its only proof, as GitHub lists its files and as the merge itself
+// shows them (content.go). It is a backstop, not the guard:
+// code anywhere in the kernel's process can reach the same state, which is
+// what the review is for (ledger.go).
+var ledgerGatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$|internal/kernelrestart/|pkg/filelock/|cmd/cogos/|internal/providers/all/|` +
+	`(.*/)?(go\.mod|go\.sum|go\.work|go\.work\.sum|GNUmakefile|[Mm]akefile|\.gitattributes)$|(.*/)?vendor/|` +
+	`internal/engine/(mcp_stage_restart|mcp_stage_review|cli_review_scope|serve_stage_ui_oauth_door|serve_oauth|serve_grant_auth|serve_identity_grants|` +
+	`mcp_stage_keys|stage_key_scope|stage_empty_backend|mcp_tool_sets|mcp_stage_post|mcp_stage_log|mcp_stage_tools|cli_maintenance|` +
+	`boot_node_root_grant|serve_stage_irc_keys|serve_stage_ui_keys|serve_stage_ui_native_doors|serve_stage_ui_connector|serve_stage_ui_guard)[^/]*\.go$|` +
+	`internal/engine/(cli|config)(_test)?\.go$)`)
+
 // blockedCommits must never be a deploy's target. They stay in main's history,
 // so this is about building them, not about descending from them.
 var blockedCommits = map[string]bool{
