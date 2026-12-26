@@ -1,0 +1,138 @@
+// cli_review_scope.go — `cogos review-scope`: the owner gives one OAuth grant
+// the review:record scope that record_review needs, for a limited time, or
+// takes it back. It is the only way to give that scope. It runs on the kernel's
+// host, from the installed kernel's own program, as the kernel's user, and
+// writes beside the builds (kernelrestart.ReviewScopes); no tool and no route
+// reaches it. The grant itself, and its mcp:connector scope, stay as they are.
+// It prints the grant id, the scope and the expiry, and never a token.
+package engine
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/myrgic/cogos/internal/kernelrestart"
+)
+
+const reviewScopeUsage = `usage:
+  <root>/current/cogos review-scope grant --grant ID --for DURATION [--workspace PATH]
+  <root>/current/cogos review-scope revoke --grant ID
+
+grant   gives the OAuth grant ID (oag-...) the review:record scope for DURATION,
+        such as 72h or 7d, at most 30d. The scope lapses then by itself. The
+        grant must be live, and an owner's agent seat.
+revoke  takes the scope back from grant ID at once.
+
+Run it as the kernel's user, with the installed kernel's own program.
+`
+
+// runReviewScopeCmd is `cogos review-scope`.
+func runReviewScopeCmd(args []string, workspace string, stdout, stderr io.Writer) int {
+	_, root, err := kernelInstallRoot()
+	if err != nil {
+		fmt.Fprintln(stderr, "review-scope: run the installed kernel's own program, <root>/current/cogos:", err)
+		return 1
+	}
+	return reviewScopeCmd(args, workspace, root, time.Now(), stdout, stderr)
+}
+
+func reviewScopeCmd(args []string, defaultWorkspace, root string, now time.Time, stdout, stderr io.Writer) int {
+	if len(args) == 0 || (args[0] != "grant" && args[0] != "revoke") {
+		fmt.Fprint(stderr, reviewScopeUsage)
+		return 2
+	}
+	verb := args[0]
+	fs := flag.NewFlagSet("review-scope "+verb, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	workspace := fs.String("workspace", defaultWorkspace, "Workspace root path (auto-detected from cwd if empty)")
+	grant := fs.String("grant", "", "the OAuth grant's id, oag-...")
+	until := fs.String("for", "", "how long the scope holds: 72h, 7d, at most 30d")
+	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 || (verb == "revoke" && *until != "") {
+		fmt.Fprint(stderr, reviewScopeUsage)
+		return 2
+	}
+	scopes := kernelrestart.NewReviewScopes(root)
+	if verb == "revoke" {
+		held, err := scopes.Take(*grant)
+		if err != nil {
+			fmt.Fprintln(stderr, "review-scope:", err)
+			return 1
+		}
+		if !held {
+			fmt.Fprintf(stdout, "grant %s held no %s scope\n", *grant, OAuthScopeReviewRecord)
+			return 0
+		}
+		fmt.Fprintf(stdout, "revoked %s from grant %s\n", OAuthScopeReviewRecord, *grant)
+		return 0
+	}
+	d, err := parseReviewScopeFor(*until)
+	if err == nil {
+		err = reviewScopeGrantOK(*workspace, *grant)
+	}
+	var g kernelrestart.ScopeGrant
+	if err == nil {
+		g, err = scopes.Give(*grant, d, now)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "review-scope:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "granted %s to grant %s until %s\n", g.Scope, g.GrantID, g.ExpiresAt.Format(time.RFC3339))
+	return 0
+}
+
+// parseReviewScopeFor reads 72h, 90m or 7d, more than nothing and at most 30d.
+func parseReviewScopeFor(s string) (time.Duration, error) {
+	var d time.Duration
+	var err error
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		var days int
+		if days, err = strconv.Atoi(n); err == nil {
+			d = time.Duration(days) * 24 * time.Hour
+		}
+	} else {
+		d, err = time.ParseDuration(s)
+	}
+	switch {
+	case s == "":
+		return 0, errors.New("--for is required: how long the scope holds, at most 30d")
+	case err != nil:
+		return 0, errors.New("--for must be a duration such as 72h or 7d")
+	case d <= 0 || d > kernelrestart.MaxReviewScopeFor:
+		return 0, errors.New("--for must be more than nothing and at most 30d")
+	}
+	return d, nil
+}
+
+// reviewScopeGrantOK wants a live grant of an owner's agent seat, as the OAuth
+// store's ledger has it. It only reads the ledger.
+func reviewScopeGrantOK(workspace, id string) error {
+	ws, err := maintenanceWorkspace(workspace)
+	if err != nil {
+		return err
+	}
+	st, err := RebuildOAuthStoreFromLedger(ws)
+	if err != nil {
+		return errors.New("the OAuth store could not be read")
+	}
+	g, ok := st.Grant(id)
+	if !ok {
+		return errors.New("there is no live OAuth grant with that id")
+	}
+	if _, seat := stageOAuthSeats[g.ClientID]; !seat || g.Actor != oauthActor ||
+		g.ClientID == stageOAuthStageWebClient || g.ClientID == stageOAuthAndroidClient {
+		return errors.New("that grant is not an owner's agent seat")
+	}
+	return nil
+}

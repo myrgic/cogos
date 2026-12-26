@@ -66,11 +66,10 @@ type stageOAuthGrantCtxKey struct{}
 type stageOAuthSession struct {
 	GrantID  string
 	ClientID string
-	Scope    []string // the grant's scopes when this request came in
 }
 
 func withStageOAuthGrant(ctx context.Context, p stageOAuthPrincipal) context.Context {
-	return context.WithValue(ctx, stageOAuthGrantCtxKey{}, stageOAuthSession{GrantID: p.GrantID, ClientID: p.ClientID, Scope: p.Scope})
+	return context.WithValue(ctx, stageOAuthGrantCtxKey{}, stageOAuthSession{GrantID: p.GrantID, ClientID: p.ClientID})
 }
 
 // stageOAuthGrantFromContext is the door's record, or false off the OAuth door.

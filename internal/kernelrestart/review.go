@@ -46,7 +46,7 @@ var gatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(do
 // the scope it is written under, and decides a restart. A merge that changes
 // any of it has to go live by hand when the ledger is its only proof.
 var ledgerGatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$|internal/kernelrestart/|` +
-	`internal/engine/(mcp_stage_restart|mcp_stage_review|serve_stage_ui_oauth_door|serve_oauth_store|serve_oauth_authorize)[^/]*\.go$)`)
+	`internal/engine/(mcp_stage_restart|mcp_stage_review|cli_review_scope|serve_stage_ui_oauth_door|serve_oauth_store|serve_oauth_authorize)[^/]*\.go$)`)
 
 // blockedCommits must never be a deploy's target. They stay in main's history,
 // so this is about building them, not about descending from them.

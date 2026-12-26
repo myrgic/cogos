@@ -154,7 +154,8 @@ func TestVerify_GateProofStands(t *testing.T) {
 func TestLedgerGatePathsHoldTheGatePaths(t *testing.T) {
 	for _, p := range []string{".github/workflows/ci.yml", "scripts/ci/x", ".cog/workflows/y", "CODEOWNERS", "docs/CODEOWNERS",
 		"internal/kernelrestart/review.go", "internal/engine/mcp_stage_restart.go", "internal/engine/mcp_stage_review_test.go",
-		"internal/engine/serve_stage_ui_oauth_door.go", "internal/engine/serve_oauth_store.go", "internal/engine/serve_oauth_authorize.go"} {
+		"internal/engine/serve_stage_ui_oauth_door.go", "internal/engine/serve_oauth_store.go", "internal/engine/serve_oauth_authorize.go",
+		"internal/engine/cli_review_scope.go", "internal/kernelrestart/scope.go"} {
 		if !ledgerGatePaths.MatchString(p) {
 			t.Errorf("%s is not a gate path for the ledger", p)
 		}
@@ -270,76 +271,53 @@ func TestReviewLedger_RefusesBadFiles(t *testing.T) {
 
 func TestReviewLedger_RefusesLinksAndOpenFiles(t *testing.T) {
 	good := ledgerWith(t, reviewRec(t, repoSlug, 1, shaH1))
-	link := NewReviewLedger(t.TempDir())
-	if err := os.MkdirAll(link.dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(good.path(), link.path()); err != nil {
-		t.Fatal(err)
-	}
-	dangling := NewReviewLedger(t.TempDir())
-	if err := os.MkdirAll(dangling.dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	elsewhere := filepath.Join(t.TempDir(), "made")
-	if err := os.Symlink(elsewhere, dangling.path()); err != nil {
-		t.Fatal(err)
-	}
-	dir := NewReviewLedger(t.TempDir())
-	if err := os.MkdirAll(dir.path(), 0o700); err != nil {
-		t.Fatal(err)
+	at := func(make func(path string) error) *ReviewLedger {
+		l := writeLedger(t, "")
+		if err := os.Remove(l.path()); err != nil || make(l.path()) != nil {
+			t.Fatal("setup")
+		}
+		return l
 	}
 	open := ledgerWith(t, reviewRec(t, repoSlug, 1, shaH1))
 	if err := os.Chmod(open.path(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for name, l := range map[string]*ReviewLedger{"link": link, "dangling link": dangling, "directory": dir, "readable by others": open} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := l.Records(); err == nil {
-				t.Error("read")
-			}
-			if err := l.Append(reviewRec(t, repoSlug, 2, shaH2)); err == nil {
-				t.Error("appended")
-			}
-		})
+	for name, l := range map[string]*ReviewLedger{
+		"link":               at(func(p string) error { return os.Symlink(good.path(), p) }),
+		"dangling link":      at(func(p string) error { return os.Symlink(elsewhere, p) }),
+		"directory":          at(func(p string) error { return os.Mkdir(p, 0o700) }),
+		"readable by others": open,
+	} {
+		if _, err := l.Records(); err == nil {
+			t.Errorf("%s: read", name)
+		}
+		if err := l.Append(reviewRec(t, repoSlug, 2, shaH2)); err == nil {
+			t.Errorf("%s: appended", name)
+		}
 	}
 	if _, err := os.Lstat(elsewhere); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a dangling link made a file: %v", err)
 	}
 }
 
+// Records fill the ledger up to its bound, and then one more is refused.
 func TestReviewLedger_Full(t *testing.T) {
-	l := ledgerWith(t, reviewRec(t, repoSlug, 1, shaH1))
-	var b strings.Builder
-	for {
-		line, err := json.Marshal(reviewRec(t, repoSlug, 1, shaH1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if b.Len()+2*(len(line)+1) > maxReviewsBytes-1000 {
-			break
-		}
-		b.Write(append(line, '\n'))
+	l := writeLedger(t, "")
+	var b []byte
+	for len(b) < maxReviewsBytes-8<<10 {
+		line, _ := json.Marshal(reviewRec(t, repoSlug, 1, shaH1))
+		b = append(append(b, line...), '\n')
 	}
-	f, err := os.OpenFile(l.path(), os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
+	if err := os.WriteFile(l.path(), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString(b.String()); err != nil {
-		t.Fatal(err)
+	var err error
+	for i := 0; i < 30 && err == nil; i++ {
+		err = l.Append(reviewRec(t, repoSlug, 2, shaH2))
 	}
-	_ = f.Close()
-	if _, err := l.Records(); err != nil {
-		t.Fatalf("a ledger under its bound: %v", err)
-	}
-	for i := 0; ; i++ {
-		err := l.Append(reviewRec(t, repoSlug, 2, shaH2))
-		if errors.Is(err, ErrLedgerFull) {
-			break
-		}
-		if err != nil || i > 10 {
-			t.Fatalf("append %d: %v", i, err)
-		}
+	if !errors.Is(err, ErrLedgerFull) {
+		t.Errorf("got %v, want ErrLedgerFull", err)
 	}
 	if _, err := l.Records(); err != nil {
 		t.Errorf("a full ledger still reads: %v", err)

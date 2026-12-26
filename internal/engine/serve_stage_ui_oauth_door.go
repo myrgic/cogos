@@ -96,11 +96,10 @@ func stageOAuthRegistered(clientID string) bool {
 
 // stageOAuthPrincipal is who an admitted token acts as (oauth_gate.principal_of).
 type stageOAuthPrincipal struct {
-	Actor    string   // the grant's actor (act.sub): always oauthActor
-	ClientID string   // the registered client the grant was issued to (origin tag)
-	GrantID  string   // the grant: what an MCP session is bound to
-	Gemini   bool     // exact currently configured client, verified at authorization
-	Scope    []string // the grant's scopes, as the store holds them
+	Actor    string // the grant's actor (act.sub): always oauthActor
+	ClientID string // the registered client the grant was issued to (origin tag)
+	GrantID  string // the grant: what an MCP session is bound to
+	Gemini   bool   // exact currently configured client, verified at authorization
 }
 
 // stageOAuthPrincipalOf is principal_of on a resolved grant: the principal, or
@@ -113,8 +112,7 @@ func stageOAuthPrincipalOf(g *OAuthGrant, pairs ...OAuthGeminiConfig) (stageOAut
 	if !gemini && !stageOAuthRegistered(g.ClientID) {
 		return stageOAuthPrincipal{}, false
 	}
-	return stageOAuthPrincipal{Actor: g.Actor, ClientID: g.ClientID, GrantID: g.GrantID, Gemini: gemini,
-		Scope: append([]string(nil), g.Scope...)}, true
+	return stageOAuthPrincipal{Actor: g.Actor, ClientID: g.ClientID, GrantID: g.GrantID, Gemini: gemini}, true
 }
 
 // stageOAuthToolSetFor is the one place an OAuth principal becomes a tool set.

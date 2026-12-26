@@ -1,0 +1,148 @@
+package engine
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// scopeFixture is a restart fixture with one live OAuth grant of an agent seat
+// in a temporary workspace's store.
+type scopeFixture struct {
+	*restartFixture
+	grant  string
+	ledger string // the OAuth store's ledger file
+}
+
+func newScopeFixture(t *testing.T) *scopeFixture {
+	t.Helper()
+	f := newRestartFixture(t)
+	st := NewOAuthStoreWithLedger(f.root)
+	g, err := st.CreateGrant(OAuthGrantInput{ClientID: stageOAuthDuetClient, Resource: doorResource, Scope: []string{OAuthScopeMCPConnector},
+		Actor: oauthActor, Delegate: oauthDelegate, Consent: OAuthConsent{RequestID: "req-scope", ApprovedVia: OAuthApprovedViaPairedDevice}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &scopeFixture{restartFixture: f, grant: g.GrantID,
+		ledger: filepath.Join(f.root, ".cog", "ledger", oauthLedgerSession, "events.jsonl")}
+}
+
+func (f *scopeFixture) run(args ...string) (code int, out, errOut string) {
+	var o, e bytes.Buffer
+	code = reviewScopeCmd(args, f.root, f.install, f.now, &o, &e)
+	return code, o.String(), e.String()
+}
+
+func TestReviewScopeCmd_GrantThenUse(t *testing.T) {
+	f := newScopeFixture(t)
+	before, err := os.ReadFile(f.ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := reviewSeat(stageOAuthDuetClient, f.grant)
+	if got := f.record(ctx, reviewArgs); got["error"] == nil {
+		t.Fatalf("recorded before the scope was given: %v", got)
+	}
+	code, out, errOut := f.run("grant", "--grant", f.grant, "--for", "7d")
+	want := "granted review:record to grant " + f.grant + " until " + f.now.Add(7*24*time.Hour).Format(time.RFC3339) + "\n"
+	if code != 0 || out != want || errOut != "" {
+		t.Fatalf("grant = %d %q %q, want %q", code, out, errOut, want)
+	}
+	if got := f.record(ctx, reviewArgs); got["error"] != nil {
+		t.Fatalf("not recorded with the scope: %v", got)
+	}
+	// The grant itself, and the OAuth store, are untouched: the door still sees
+	// mcp:connector alone.
+	after, _ := os.ReadFile(f.ledger)
+	st, err := RebuildOAuthStoreFromLedger(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, ok := st.Grant(f.grant)
+	if !bytes.Equal(before, after) || !ok || len(g.Scope) != 1 || !g.HasScope(OAuthScopeMCPConnector) || g.HasScope(OAuthScopeReviewRecord) {
+		t.Errorf("the OAuth store changed: %+v", g)
+	}
+}
+
+// The scope lapses at its expiry, and a revoke ends it at once.
+func TestReviewScopeCmd_LapsesAndRevokes(t *testing.T) {
+	f := newScopeFixture(t)
+	ctx := reviewSeat(stageOAuthDuetClient, f.grant)
+	if code, _, errOut := f.run("grant", "--grant", f.grant, "--for", "72h"); code != 0 {
+		t.Fatal(errOut)
+	}
+	start := f.now
+	f.now = start.Add(72*time.Hour - time.Second)
+	if got := f.record(ctx, reviewArgs); got["error"] != nil {
+		t.Fatalf("refused before the expiry: %v", got)
+	}
+	f.now = start.Add(72 * time.Hour)
+	if got := f.record(ctx, reviewArgs); got["error"] == nil {
+		t.Errorf("recorded at the expiry: %v", got)
+	}
+	f.now = start
+	if code, out, _ := f.run("revoke", "--grant", f.grant); code != 0 || out != "revoked review:record from grant "+f.grant+"\n" {
+		t.Fatalf("revoke = %d %q", code, out)
+	}
+	if got := f.record(ctx, reviewArgs); got["error"] == nil {
+		t.Errorf("recorded after the revoke: %v", got)
+	}
+	if code, out, _ := f.run("revoke", "--grant", f.grant); code != 0 || !strings.Contains(out, "held no review:record") {
+		t.Errorf("second revoke = %d %q", code, out)
+	}
+}
+
+func TestReviewScopeCmd_Refuses(t *testing.T) {
+	f := newScopeFixture(t)
+	for name, args := range map[string][]string{
+		"over 30 days":       {"grant", "--grant", f.grant, "--for", "31d"},
+		"over 30 days, in h": {"grant", "--grant", f.grant, "--for", "720h1s"},
+		"no expiry":          {"grant", "--grant", f.grant},
+		"no time":            {"grant", "--grant", f.grant, "--for", "0h"},
+		"negative":           {"grant", "--grant", f.grant, "--for", "-1d"},
+		"not a duration":     {"grant", "--grant", f.grant, "--for", "soon"},
+		"unknown grant":      {"grant", "--grant", "oag-0000000000000000", "--for", "1d"},
+		"malformed grant":    {"grant", "--grant", "../x", "--for", "1d"},
+		"no grant":           {"grant", "--for", "1d"},
+		"revoke with --for":  {"revoke", "--grant", f.grant, "--for", "1d"},
+		"another verb":       {"list"},
+		"extra argument":     {"grant", "--grant", f.grant, "--for", "1d", "more"},
+	} {
+		code, out, _ := f.run(args...)
+		if code == 0 || out != "" {
+			t.Errorf("%s: %d %q", name, code, out)
+		}
+	}
+	if got := f.record(reviewSeat(stageOAuthDuetClient, f.grant), reviewArgs); got["error"] == nil {
+		t.Errorf("a refused grant recorded: %v", got)
+	}
+	// Exactly 30 days is allowed.
+	if code, _, errOut := f.run("grant", "--grant", f.grant, "--for", "30d"); code != 0 {
+		t.Errorf("30d: %s", errOut)
+	}
+}
+
+// A grant of the Stage page, or one revoked in the OAuth store, gets no scope.
+func TestReviewScopeCmd_OnlyLiveSeatGrants(t *testing.T) {
+	f := newScopeFixture(t)
+	st, err := RebuildOAuthStoreFromLedger(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web, err := st.CreateGrant(OAuthGrantInput{ClientID: stageOAuthStageWebClient, Resource: doorResource, Scope: []string{OAuthScopeMCPConnector},
+		Actor: oauthActor, Delegate: oauthDelegate, Consent: OAuthConsent{RequestID: "req-web", ApprovedVia: OAuthApprovedViaPairedDevice}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Revoke(f.grant, "test", "test"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{web.GrantID, f.grant} {
+		if code, out, _ := f.run("grant", "--grant", id, "--for", "1d"); code == 0 {
+			t.Errorf("%s: %q", id, out)
+		}
+	}
+}

@@ -276,7 +276,7 @@ func (l *ReviewLedger) read() ([]ReviewRecord, int64, error) {
 	return recs, int64(len(b)), nil
 }
 
-// openLedger opens the ledger to read, or to append (creating it). It refuses a
+// openLedger opens a file of the ledger's, to read, or to append (creating it). It refuses a
 // link, anything but a regular file, and a file that anyone but its owner may
 // read or write. To read, a missing file is (nil, false, nil).
 func openLedger(path string, appendTo bool) (f *os.File, created bool, err error) {
@@ -288,7 +288,7 @@ func openLedger(path string, appendTo bool) (f *os.File, created bool, err error
 		}
 		before, created = nil, true
 	case err != nil:
-		return nil, false, errors.New("the review ledger could not be looked at")
+		return nil, false, fmt.Errorf("%s could not be looked at", filepath.Base(path))
 	default:
 		if err := ledgerFileOK(before); err != nil {
 			return nil, false, err
@@ -300,7 +300,7 @@ func openLedger(path string, appendTo bool) (f *os.File, created bool, err error
 		f, err = os.OpenFile(path, os.O_RDONLY|noFollow, 0)
 	}
 	if err != nil {
-		return nil, false, errors.New("the review ledger could not be opened")
+		return nil, false, fmt.Errorf("%s could not be opened", filepath.Base(path))
 	}
 	st, err := f.Stat()
 	if err == nil {
@@ -309,7 +309,7 @@ func openLedger(path string, appendTo bool) (f *os.File, created bool, err error
 	if err == nil {
 		// The name must still be this very file, not a link put there since.
 		if now, lerr := os.Lstat(path); lerr != nil || !os.SameFile(now, st) || (before != nil && !os.SameFile(before, st)) {
-			err = errors.New("the review ledger changed while it was opened")
+			err = fmt.Errorf("%s changed while it was opened", filepath.Base(path))
 		}
 	}
 	if err != nil {
@@ -322,9 +322,9 @@ func openLedger(path string, appendTo bool) (f *os.File, created bool, err error
 func ledgerFileOK(fi os.FileInfo) error {
 	switch {
 	case !fi.Mode().IsRegular():
-		return errors.New("the review ledger is not a regular file")
+		return fmt.Errorf("%s is not a regular file", fi.Name())
 	case fi.Mode().Perm()&0o077 != 0:
-		return errors.New("the review ledger may be read or written by others than the kernel's user")
+		return fmt.Errorf("%s may be read or written by others than the kernel's user", fi.Name())
 	}
 	return nil
 }

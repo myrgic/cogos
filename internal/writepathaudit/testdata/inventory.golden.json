@@ -2062,6 +2062,36 @@
       "raw": "s.path(r.ID)"
     },
     {
+      "file": "internal/kernelrestart/scope.go",
+      "primitive": "os.CreateTemp",
+      "func": "(*ReviewScopes).change",
+      "pattern": "{root}/.restarts",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "s.dir"
+    },
+    {
+      "file": "internal/kernelrestart/scope.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*ReviewScopes).change",
+      "pattern": "{root}/.restarts",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "s.dir"
+    },
+    {
+      "file": "internal/kernelrestart/scope.go",
+      "primitive": "os.Rename",
+      "func": "(*ReviewScopes).change",
+      "pattern": "\u003ccall:s.path\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:kernelrestart",
+      "raw": "s.path()"
+    },
+    {
       "file": "internal/kernelrestart/updater.go",
       "primitive": "os.MkdirTemp",
       "func": "(*run).build",
@@ -3213,21 +3243,21 @@
     }
   ],
   "summary": {
-    "total": 321,
+    "total": 324,
     "cog": 130,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 125,
-    "dynamic": 52,
+    "unanchored": 127,
+    "dynamic": 53,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 15,
       "io.Copy": 8,
       "os.Create": 6,
-      "os.CreateTemp": 15,
-      "os.MkdirAll": 97,
+      "os.CreateTemp": 16,
+      "os.MkdirAll": 98,
       "os.MkdirTemp": 6,
       "os.OpenFile": 41,
-      "os.Rename": 50,
+      "os.Rename": 51,
       "os.Symlink": 2,
       "os.WriteFile": 72,
       "sql.Open(sqlite3)": 9
