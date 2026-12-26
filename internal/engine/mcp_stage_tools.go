@@ -88,6 +88,9 @@ var stageToolNames = []string{
 	"revoke_keys",
 	"restart_kernel",
 	"kernel_restart_status",
+	"record_review",
+	"withdraw_review",
+	"list_review_records",
 	"append_log",
 	"read_log",
 }
@@ -160,6 +163,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStageIRCTools()
 	m.registerStageKeysTools()
 	m.registerStageRestartTools()
+	m.registerStageReviewTools()
 	m.registerStageLogTools()
 }
 

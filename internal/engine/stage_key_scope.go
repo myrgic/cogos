@@ -194,6 +194,9 @@ var stageToolPolicies = map[string]stageToolPolicy{
 	"restart_kernel":   {stageToolOwnerOnly, stageKeyClosed, "puts a reviewed kernel build live, for a listed seat"},
 
 	"kernel_restart_status": {stageToolOwnerOnly, stageKeyClosed, "reads what came of a kernel restart, for a listed seat"},
+	"record_review":         {stageToolOwnerOnly, stageKeyClosed, "writes the kernel's review ledger, for a grant with the review:record scope"},
+	"withdraw_review":       {stageToolOwnerOnly, stageKeyClosed, "withdraws a review record, for a grant with the review:record scope"},
+	"list_review_records":   {stageToolOwnerOnly, stageKeyClosed, "reads the kernel's review ledger, for the seats that write it or restart"},
 
 	stageAppTool: {stageToolRead, stageKeyOpen, "shows the configured page (stage-app set only, never the key door's)"},
 }

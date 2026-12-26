@@ -60,6 +60,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "  rates       Print the kernel clock-constant rate-ratio table\n")
 	fmt.Fprintf(w, "  maintenance Declare, list and clear org or constellation maintenance windows\n")
 	fmt.Fprintf(w, "  kernel-restart Carry out a restart that the restart_kernel tool queued\n")
+	fmt.Fprintf(w, "  review-scope Give an OAuth grant the review:record scope for a limited time, or take it back\n")
+	fmt.Fprintf(w, "  review-ledger Withdraw a review record from the kernel's review ledger\n")
+	fmt.Fprintf(w, "  review-proof Say which proofs of review a kernel restart takes\n")
 	fmt.Fprintf(w, "  reindex     Rebuild the FTS5 constellation index from scratch\n")
 	fmt.Fprintf(w, "  doctor      Diagnose install/config/index/store health (OK/WARN/FAIL/UNKNOWN)\n")
 	fmt.Fprintf(w, "  debug       Fetch a live pprof profile from the running daemon (heap, goroutines)\n")
@@ -165,6 +168,12 @@ func Main() {
 			os.Exit(runMaintenanceCmd(args[1:], *workspace, os.Stdout, os.Stderr))
 		case "kernel-restart":
 			os.Exit(runKernelRestartCmd(args[1:], *workspace, os.Stdout, os.Stderr))
+		case "review-ledger":
+			os.Exit(runReviewLedgerCmd(args[1:], os.Stdout, os.Stderr))
+		case "review-proof":
+			os.Exit(runReviewProofCmd(args[1:], os.Stdout, os.Stderr))
+		case "review-scope":
+			os.Exit(runReviewScopeCmd(args[1:], *workspace, os.Stdout, os.Stderr))
 		case "agents":
 			runAgentsCmd(args[1:], *workspace, *port)
 			return

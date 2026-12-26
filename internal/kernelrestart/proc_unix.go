@@ -21,3 +21,12 @@ func killWithChildren(cmd *exec.Cmd) {
 		return err
 	}
 }
+
+// noFollow makes opening the review ledger fail on a symbolic link.
+const noFollow = syscall.O_NOFOLLOW
+
+// ownedByMe reports whether fi belongs to the user the kernel runs as.
+func ownedByMe(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Geteuid()
+}
