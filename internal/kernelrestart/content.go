@@ -15,6 +15,9 @@ package kernelrestart
 //     and .gitattributes included;
 //   - a Go file that arrives by a rename or a copy from anything but a Go file
 //     in the same directory and of the same kind, test or not;
+//   - a change to a Go file, not a test, in a directory that ./... leaves out
+//     (testdata, or a name that starts with _ or .), which an import builds
+//     all the same;
 //   - in package engine or kernelrestart, or a package under either, a func
 //     init or a package variable whose initializer calls a function that M has
 //     and P did not have in that form. A call to one of loadSafe, the few
@@ -24,6 +27,11 @@ package kernelrestart
 //   - a changed Go file that uses cgo at P or at M: import "C", or a build
 //     constraint that names cgo;
 //   - a changed Go file that does not parse;
+//   - in package engine or kernelrestart, or a package under either, an
+//     import that a Go file of the kernel's build (not a test) gains, or
+//     whose name or path changes, a new file's included, and every import of
+//     a path taken out of the package, since an import runs the load of what
+//     it imports, a blank one too;
 //   - in package engine or kernelrestart, or a package under either, a change
 //     to what the module's load reaches in the package, or a declaration
 //     taken out that it still names (content_reach.go), and a changed Go file
@@ -275,6 +283,7 @@ type goFile struct {
 	builds    bool     // the kernel's build compiles it (linuxBuild)
 	in        string   // what decides which builds take it: name suffixes, package name and constraints
 	tags      []string // every tag its build constraints name
+	imports   []string // each import, with the name it gives where it gives one: _ "embed"
 }
 
 func (g gitCheckout) checkChanges(ctx context.Context, changes []change) error {
@@ -288,6 +297,9 @@ func (g gitCheckout) checkChanges(ctx context.Context, changes []change) error {
 		for _, name := range []string{c.src, c.dst} {
 			if name != "" && (nativeRe.MatchString(name) || buildFileRe.MatchString(name)) {
 				return fmt.Errorf("changes %s, which the Go build compiles or reads, and is not Go", name)
+			}
+			if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") && skippedDir(path.Dir(name)) {
+				return fmt.Errorf("changes %s, a Go file in a directory that ./... leaves out and an import builds all the same", name)
 			}
 		}
 		goSrc, goDst := strings.HasSuffix(c.src, ".go"), strings.HasSuffix(c.dst, ".go")
@@ -329,6 +341,13 @@ func (g gitCheckout) checkChanges(ctx context.Context, changes []change) error {
 			return fmt.Errorf("changes %s, which uses cgo", c.name())
 		case len(gained(was.linknames, is.linknames)) > 0:
 			return fmt.Errorf("adds a //go:linkname directive to %s", c.dst)
+		}
+		// A package that an import brings into the build runs its own
+		// load, which nothing here compares: a blank import is enough.
+		if goDst && is.builds && loadPkgRe.MatchString(c.dst) && !strings.HasSuffix(c.dst, "_test.go") {
+			if new := gained(was.imports, is.imports); len(new) > 0 {
+				return fmt.Errorf("adds or changes the import %s in %s", new[0], c.dst)
+			}
 		}
 		for _, t := range tags {
 			if !fixedTag(t) {
@@ -372,8 +391,10 @@ func parseGo(name string, src []byte) (goFile, error) {
 		}
 		if im.Name != nil {
 			imports[im.Name.Name] = p
+			gf.imports = append(gf.imports, im.Name.Name+" "+strconv.Quote(p))
 		} else {
 			imports[path.Base(p)] = p
+			gf.imports = append(gf.imports, strconv.Quote(p))
 		}
 	}
 	var in []string // the build constraints

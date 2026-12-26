@@ -3,6 +3,9 @@ package kernelrestart
 import (
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -260,11 +263,6 @@ func TestReviewLedger_RefusesAnOpenDirectory(t *testing.T) {
 	}
 }
 
-// The review-proof file: none is both; one that cannot be read refuses every
-// restart, the gate's proof too; set replaces whatever was there.
-// A setting of ledger never reads as both, while its directory is renamed
-// away and back as it is read: each name is looked up in the directory that
-// was taken, or the read fails.
 // What openDir and openIn look at may change before they open it, or after:
 // each change is seen, at the step where it can happen.
 func TestReviewLedger_OpenWhileChanged(t *testing.T) {
@@ -335,6 +333,41 @@ func TestReviewLedger_OpenWhileChanged(t *testing.T) {
 	}
 }
 
+// openRace is the tests' alone: no file of the build names it but its own
+// declaration and openStep, so there openStep checks nil and calls nothing.
+func TestOpenRace_SetOnlyByTests(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), e.Name(), nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "openStep" {
+				continue
+			}
+			ast.Inspect(d, func(n ast.Node) bool {
+				if vs, ok := n.(*ast.ValueSpec); ok && len(vs.Names) == 1 && vs.Names[0].Name == "openRace" && len(vs.Values) == 0 {
+					return false
+				}
+				if id, ok := n.(*ast.Ident); ok && id.Name == "openRace" {
+					t.Errorf("%s names openRace", e.Name())
+				}
+				return true
+			})
+		}
+	}
+}
+
+// A setting of ledger never reads as both, while its directory is renamed
+// away and back as it is read: each name is looked up in the directory that
+// was taken, or the read fails.
 func TestReviewLedger_ProofWhileRenamed(t *testing.T) {
 	l := NewReviewLedger(t.TempDir())
 	if err := l.SetProof(ProofLedger); err != nil {
@@ -440,6 +473,8 @@ func TestReviewLedger_ProofWhileRenamed(t *testing.T) {
 	}
 }
 
+// The review-proof file: none is both; one that cannot be read refuses every
+// restart, the gate's proof too; set replaces whatever was there.
 func TestReviewLedger_ProofFile(t *testing.T) {
 	l := NewReviewLedger(t.TempDir())
 	if p, err := l.Proof(); err == nil {

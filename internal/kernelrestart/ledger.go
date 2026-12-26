@@ -516,7 +516,8 @@ func openIn(d *os.Root, name string) (*os.File, error) {
 }
 
 // openRace, set only by tests, is called at each step of openDir and openIn
-// where what was looked at may change before it is opened or after.
+// where what was looked at may change before it is opened or after. No file
+// of the build sets it (TestOpenRace_SetOnlyByTests), so there it stays nil.
 var openRace func(step string)
 
 func openStep(step string) {

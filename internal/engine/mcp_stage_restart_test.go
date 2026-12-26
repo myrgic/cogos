@@ -64,8 +64,8 @@ type restartFixture struct {
 	review    fakeReviewer
 	builds    int // preflights
 	checkout  fakeCheckout
-	unchecked bool // preflight does not hand its sources to check
-	deaf      bool // preflight goes on past what the check said
+	unchecked bool   // preflight does not hand its sources to check
+	deaf      bool   // preflight goes on past what the check said
 	again     func() // preflight checks a second time, after this
 	buildErr  error
 	launched  []string
