@@ -64,12 +64,65 @@ func TestVerify_LedgerProof(t *testing.T) {
 	if len(got) != 2 || got[0] != (Merge{PR: 1, Commit: shaM1, Ledger: true}) || got[1] != (Merge{PR: 2, Commit: shaM2}) {
 		t.Errorf("merges = %v", got)
 	}
-	if want := 5 + 2 + 3; len(r.calls) != want {
+	// Merge 1: checks, the gate's reviews, files; merge 2: the gate's three.
+	if want := 5 + 3 + 3; len(r.calls) != want {
 		t.Errorf("%d reads, want %d", len(r.calls), want)
 	}
 	// The repository is matched without regard to case.
 	if _, err := ledgerRecord().verifyWith(t, ledgerWith(t, reviewRec(t, "Myrgic/CogOS", 1, shaH1)), shaM2); err != nil {
 		t.Errorf("owner/name in other case: %v", err)
+	}
+}
+
+// Where the gate's proof counts too, a record does not overrule changes that
+// the gate asked for on the head; an approval or a verdict on another commit
+// after them leaves the record to count.
+func TestVerify_LedgerUnderTheGatesRefusal(t *testing.T) {
+	asked := review(reviewBotLogin, "Bot", "CHANGES_REQUESTED", shaH1)
+	for name, tc := range map[string]struct {
+		reviews []obj
+		proof   string
+		want    string // "" passes
+	}{
+		"asked":                     {[]obj{asked}, ProofBoth, "PR 1 has changes asked for by the review gate on its last commit"},
+		"asked, then a comment":     {[]obj{asked, review(reviewBotLogin, "Bot", "COMMENTED", shaH1)}, ProofBoth, "has changes asked for"},
+		"asked, then dismissed":     {[]obj{asked, review(reviewBotLogin, "Bot", "DISMISSED", shaH1)}, ProofBoth, ""},
+		"asked of an older commit":  {[]obj{review(reviewBotLogin, "Bot", "CHANGES_REQUESTED", shaH2)}, ProofBoth, ""},
+		"asked by someone else":     {[]obj{review(reviewBotLogin, "User", "CHANGES_REQUESTED", shaH1)}, ProofBoth, ""},
+		"asked, the ledger's alone": {[]obj{asked}, ProofLedger, ""},
+		"approved, then asked":      {[]obj{approval(shaH1), asked}, ProofBoth, "has changes asked for"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := ledgerRecord()
+			r.reviews[1] = tc.reviews
+			l := ledgerWith(t, reviewRec(t, repoSlug, 1, shaH1))
+			if tc.proof == ProofLedger {
+				// Merge 2 too has to be the ledger's to carry.
+				r.commits[shaM2] = commit(shaM2, shaM1, shaH2)
+				r.reviews[2] = nil
+				r.checks[shaH2] = r.checks[shaH2][:4]
+				rec2 := reviewRec(t, repoSlug, 2, shaH2)
+				rec2.BaseSHA = shaM1
+				l = ledgerWith(t, reviewRec(t, repoSlug, 1, shaH1), rec2)
+			}
+			_, err := r.verifyAt(t, l, tc.proof, reviewAt.Add(time.Hour), shaM2)
+			if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("got %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// The gate's reviews are read once for both proofs, also where its checks
+// pass and its approval does not.
+func TestVerify_GateReviewsReadOnce(t *testing.T) {
+	r := ledgerRecord()
+	r.checks[shaH1] = goodRecord().checks[shaH1]
+	if _, err := r.verifyWith(t, ledgerWith(t, reviewRec(t, repoSlug, 1, shaH1)), shaM2); err != nil {
+		t.Fatal(err)
+	}
+	if want := 5 + 3 + 3; len(r.calls) != want {
+		t.Errorf("%d reads, want %d: %v", len(r.calls), want, r.calls)
 	}
 }
 
@@ -199,7 +252,7 @@ func TestLedgerGatePathsHoldTheGatePaths(t *testing.T) {
 		"internal/engine/cli_review_scope.go", "internal/kernelrestart/scope.go", "internal/engine/mcp_stage_keys.go",
 		"internal/engine/stage_key_scope_test.go", "internal/engine/stage_empty_backend.go", "internal/engine/mcp_tool_sets.go",
 		"internal/engine/cli.go", "internal/engine/cli_test.go", "internal/engine/config.go", "pkg/filelock/lock.go",
-		"internal/engine/mcp_stage_post.go", "internal/engine/mcp_stage_log_test.go", "cmd/cogos/main.go",
+		"internal/engine/mcp_stage_post.go", "internal/engine/mcp_stage_log_test.go", "cmd/cogos/main.go", "internal/providers/all/all.go",
 		"go.mod", "go.sum", "go.work", "go.work.sum", "Makefile", "makefile", "GNUmakefile",
 		"envspec/go.mod", "tools/go.sum", "docs/Makefile", "a/b/go.work", ".gitattributes", "a/b/.gitattributes",
 		"internal/engine/serve_oauth.go", "internal/engine/serve_oauth_token.go", "internal/engine/serve_oauth_grant.go",
@@ -215,7 +268,7 @@ func TestLedgerGatePathsHoldTheGatePaths(t *testing.T) {
 	}
 	for _, p := range []string{"internal/engine/mcp_server.go", "docs/stage-connector-contract.md", "a.go",
 		"internal/engine/serve_stage_ui.go", "internal/engine/config_extra.go", "ago.mod", "docs/go.mod.md", "Makefile.md",
-		"cmd/other/main.go", "gitattributes", ".gitattributes.md", "internal/engine/oauth.go"} {
+		"cmd/other/main.go", "internal/providers/room/room.go", "gitattributes", ".gitattributes.md", "internal/engine/oauth.go"} {
 		if ledgerGatePaths.MatchString(p) {
 			t.Errorf("%s is a gate path for the ledger", p)
 		}

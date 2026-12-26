@@ -401,6 +401,14 @@ func (d *kernelRestartDryRuns) check(ctx context.Context, host kernelRestartHost
 	var refused error
 	checked := false
 	check := func(ctx context.Context, co kernelrestart.Checkout) error {
+		if checked {
+			// What the first check found stands, as in the restart: a
+			// second one is not asked.
+			if refused == nil {
+				refused = &kernelrestart.Refusal{Msg: "the build asked for its sources to be checked more than once"}
+			}
+			return refused
+		}
 		checked = true
 		ms, refused = kernelrestart.VerifyCheckout(ctx, co, d.cached(host), live, commit)
 		return refused

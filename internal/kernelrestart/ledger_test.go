@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -264,6 +265,76 @@ func TestReviewLedger_RefusesAnOpenDirectory(t *testing.T) {
 // A setting of ledger never reads as both, while its directory is renamed
 // away and back as it is read: each name is looked up in the directory that
 // was taken, or the read fails.
+// What openDir and openIn look at may change before they open it, or after:
+// each change is seen, at the step where it can happen.
+func TestReviewLedger_OpenWhileChanged(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("modes")
+	}
+	t.Cleanup(func() { openRace = nil })
+	at := func(step string, do func()) {
+		openRace = func(s string) {
+			if s == step {
+				do()
+			}
+		}
+	}
+	setup := func(t *testing.T) (dir, name, other string) {
+		dir = filepath.Join(t.TempDir(), "d")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		name, other = filepath.Join(dir, "f"), filepath.Join(dir, "g")
+		for _, p := range []string{name, other} {
+			if err := os.WriteFile(p, []byte(p), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir, name, other
+	}
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(dir string) error {
+		d, err := openDir(dir)
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		f, err := openIn(d, "f")
+		if f != nil {
+			_ = f.Close()
+		}
+		return err
+	}
+	for name, tc := range map[string]struct {
+		step string
+		do   func(t *testing.T, dir, name, other string)
+	}{
+		"the directory opened to others":       {"dir", func(t *testing.T, dir, _, _ string) { must(t, os.Chmod(dir, 0o777)) }},
+		"the file swapped before it is opened": {"open", func(t *testing.T, _, name, other string) { must(t, os.Rename(other, name)) }},
+		"the file swapped after":               {"opened", func(t *testing.T, _, name, other string) { must(t, os.Rename(other, name)) }},
+		"the file opened to others":            {"open", func(t *testing.T, _, name, _ string) { must(t, os.Chmod(name, 0o644)) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, n, other := setup(t)
+			openRace = nil
+			if err := read(dir); err != nil {
+				t.Fatalf("unchanged: %v", err)
+			}
+			at(tc.step, func() { tc.do(t, dir, n, other) })
+			err := read(dir)
+			openRace = nil
+			if err == nil {
+				t.Fatal("a change while it was opened was not seen")
+			}
+		})
+	}
+}
+
 func TestReviewLedger_ProofWhileRenamed(t *testing.T) {
 	l := NewReviewLedger(t.TempDir())
 	if err := l.SetProof(ProofLedger); err != nil {

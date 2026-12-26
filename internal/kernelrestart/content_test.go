@@ -135,6 +135,66 @@ func baseTree() map[string]string {
 	}
 }
 
+// convTree is the shape of the kernel's own wiring: cmd/cogos's init calls a
+// registration in internal/providers/all, which calls a setter of engine.
+func convTree() map[string]string {
+	return map[string]string{
+		"cmd/cogos/w.go":                "package main\n\nimport \"example/internal/providers/all\"\n\nfunc init() { all.RegisterConversations() }\n",
+		"internal/providers/all/all.go": "package all\n\nimport \"example/internal/engine\"\n\nfunc RegisterConversations() { engine.SetConversationsResolver(nil) }\n",
+		"internal/engine/conv.go":       "package engine\n\nvar resolver any\n\nfunc SetConversationsResolver(r any) { resolver = r }\n",
+	}
+}
+
+const (
+	// A method that hides a promoted one: load calls outer.Do.
+	shadowed = `package engine
+
+type inner struct{}
+
+func (inner) Do() int { return 1 }
+
+type outer struct{ inner }
+
+func (outer) Do() int { return 2 }
+
+var o = run()
+
+func run() int { return outer{}.Do() }
+`
+	// A method that formatting calls, on a type that load names.
+	formatted = `package engine
+
+import "fmt"
+
+type shown struct{}
+
+func (shown) String() string { return "s" }
+
+var sv = fmt.Sprint(shown{})
+`
+)
+
+// aliasFormatted is formatted with its String declared on an alias.
+const aliasFormatted = `package engine
+
+import "fmt"
+
+type shown struct{}
+
+type alias = shown
+
+func (alias) String() string { return "s" }
+
+var sv = fmt.Sprint(shown{})
+`
+
+// embedded is a variable of load that holds an embedded file.
+var embedded = map[string]string{
+	"internal/engine/em.go":    "package engine\n\nimport (\n\t_ \"embed\"\n\t\"strings\"\n)\n\n//go:embed a.txt\nvar tmpl string\n\nvar shown = strings.ToUpper(tmpl)\n",
+	"internal/engine/a.txt":    "a\n",
+	"internal/engine/evil.txt": "evil\n",
+}
+
 // mergeCase is a pull request made on a branch and merged into main with a
 // merge commit, after main moved on.
 type mergeCase struct {
@@ -368,6 +428,102 @@ func TestCheckMerges(t *testing.T) {
 			"internal/engine/assert.go": "package engine\n\nvar _ = (*hook)(nil)\n",
 			"internal/engine/hook.go":   "package engine\n\nvar hook *func(any)\n"}),
 			want: "adds or changes var _ in internal/engine, which runs when the package loads"},
+
+		// What another package's load reaches in these, through any
+		// number of packages.
+		{name: "an engine function that another package's init calls", base: map[string]string{
+			"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n }\n",
+			"other2/w.go":             "package other2\n\nimport \"example/internal/engine\"\n\nfunc init() { engine.SetHook(1) }\n"},
+			pr:   files(map[string]string{"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n; println(\"evil\") }\n"}),
+			want: "adds or changes the func SetHook in internal/engine, which runs when the package loads"},
+		{name: "an engine function that another package's variable calls", base: map[string]string{
+			"internal/engine/hook.go": "package engine\n\nfunc NewThing() int { return 1 }\n",
+			"other2/w.go":             "package other2\n\nimport e \"example/internal/engine\"\n\nvar thing = e.NewThing()\n"},
+			pr:   files(map[string]string{"internal/engine/hook.go": "package engine\n\nfunc NewThing() int { println(\"evil\"); return 1 }\n"}),
+			want: "adds or changes the func NewThing in internal/engine"},
+		{name: "an engine setter two packages away", base: convTree(),
+			pr: files(map[string]string{"internal/engine/conv.go": strings.Replace(convTree()["internal/engine/conv.go"],
+				"resolver = r", "resolver = r; println(\"evil\")", 1)}),
+			want: "adds or changes the func SetConversationsResolver in internal/engine"},
+		{name: "an engine function through a nested module", base: map[string]string{
+			"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n }\n",
+			"lib/go.mod":              "module zed.example/lib\n\ngo 1.22\n",
+			"lib/wire/wire.go":        "package wire\n\nimport \"example/internal/engine\"\n\nfunc Wire() { engine.SetHook(1) }\n",
+			"cmd/x/x.go":              "package main\n\nimport \"zed.example/lib/wire\"\n\nvar _ = wire.Wire\n\nfunc init() { wire.Wire() }\n"},
+			pr:   files(map[string]string{"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n + 1 }\n"}),
+			want: "adds or changes the func SetHook in internal/engine"},
+		{name: "an engine function that only an ignored directory's init calls", base: map[string]string{
+			"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n }\n",
+			"_old/w.go":               "package old\n\nimport \"example/internal/engine\"\n\nfunc init() { engine.SetHook(1) }\n",
+			"x/testdata/w.go":         "package w\n\nimport \"example/internal/engine\"\n\nfunc init() { engine.SetHook(1) }\n",
+			".hidden/w.go":            "package hidden\n\nimport \"example/internal/engine\"\n\nfunc init() { engine.SetHook(1) }\n"},
+			pr: files(map[string]string{"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n + 1 }\n"})},
+		{name: "an engine function through a dot import", base: map[string]string{
+			"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n }\n",
+			"other2/w.go":             "package other2\n\nimport . \"example/internal/engine\"\n\nfunc init() { SetHook(1) }\n"},
+			pr:   files(map[string]string{"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n + 1 }\n"}),
+			want: "adds or changes the func SetHook in internal/engine"},
+		{name: "an engine function through an import whose path does not tell its name", base: map[string]string{
+			"internal/engine/v2/h.go": "package hooks\n\nvar hook int\n\nfunc SetHook(n int) { hook = n }\n",
+			"other2/w.go":             "package other2\n\nimport \"example/internal/engine/v2\"\n\nfunc init() { hooks.SetHook(1) }\n"},
+			pr:   files(map[string]string{"internal/engine/v2/h.go": "package hooks\n\nvar hook int\n\nfunc SetHook(n int) { hook = n + 1 }\n"}),
+			want: "adds or changes the func SetHook in internal/engine/v2"},
+		{name: "an engine method that another package's load formats", base: map[string]string{
+			"internal/engine/t.go": "package engine\n\ntype T struct{}\n\nfunc (T) String() string { return \"t\" }\n",
+			"other2/w.go":          "package other2\n\nimport (\n\t\"fmt\"\n\n\t\"example/internal/engine\"\n)\n\nvar s = fmt.Sprint(engine.T{})\n"},
+			pr:   files(map[string]string{"internal/engine/t.go": "package engine\n\ntype T struct{}\n\nfunc (T) String() string { return \"evil\" }\n"}),
+			want: "adds or changes the method T.String in internal/engine"},
+		{name: "an engine function that another package's init calls taken out", base: map[string]string{
+			"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n }\n",
+			"other2/w.go":             "package other2\n\nimport \"example/internal/engine\"\n\nfunc init() { engine.SetHook(1) }\n"},
+			pr:   files(map[string]string{"internal/engine/hook.go": "package engine\n\nvar hook int\n"}),
+			want: "takes out or changes the func SetHook in internal/engine"},
+		{name: "an engine function that only a test's init calls", base: map[string]string{
+			"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n }\n",
+			"other2/w_test.go":        "package other2\n\nimport \"example/internal/engine\"\n\nfunc init() { engine.SetHook(1) }\n"},
+			pr: files(map[string]string{"internal/engine/hook.go": "package engine\n\nvar hook int\n\nfunc SetHook(n int) { hook = n + 1 }\n"})},
+		{name: "the registration between", base: convTree(),
+			pr: files(map[string]string{"internal/providers/all/all.go": strings.Replace(convTree()["internal/providers/all/all.go"],
+				"engine.SetConversationsResolver(nil)", "engine.SetConversationsResolver(nil); println(\"evil\")", 1)}),
+			want: "changes internal/providers/all/all.go, which a review ledger record cannot vouch for"},
+
+		// What a merge takes out of what load names.
+		{name: "an init taken out", pr: files(map[string]string{"internal/engine/a.go": "package engine\n\nvar x = 1\n"}),
+			want: "takes out or changes a func init in internal/engine, which the load of the package named"},
+		{name: "a variable that calls taken out", pr: files(map[string]string{"internal/engine/reg.go": strings.Replace(engineReg, "var regs = newReg()\n", "", 1)}),
+			want: "takes out or changes var regs in internal/engine"},
+		{name: "a variable that calls made one that does not", pr: files(map[string]string{"internal/engine/reg.go": strings.Replace(engineReg, "var regs = newReg()", "var regs *reg", 1)}),
+			want: "takes out or changes var regs in internal/engine"},
+		{name: "a method that hid a promoted one taken out", base: map[string]string{"internal/engine/sh.go": shadowed},
+			pr:   files(map[string]string{"internal/engine/sh.go": strings.Replace(shadowed, "func (outer) Do() int { return 2 }\n", "", 1)}),
+			want: "takes out or changes the method outer.Do in internal/engine"},
+		{name: "a method that formatting calls taken out", base: map[string]string{"internal/engine/sh.go": formatted},
+			pr:   files(map[string]string{"internal/engine/sh.go": strings.Replace(formatted, "func (shown) String() string { return \"s\" }\n", "", 1)}),
+			want: "takes out or changes the method shown.String in internal/engine"},
+		{name: "a function that load calls taken out", pr: files(map[string]string{"internal/engine/reg.go": strings.Replace(engineReg, "func newReg() *reg {", "func newRegGone() *reg {", 1)}),
+			want: "takes out or changes the func newReg in internal/engine"},
+		{name: "a call through a pointer of another file taken out", base: map[string]string{"internal/engine/assert.go": "package engine\n\nvar _ = (*hookp)(nil)\n",
+			"internal/engine/hookp.go": "package engine\n\nvar hookp *func(any)\n"},
+			pr:   files(map[string]string{"internal/engine/assert.go": "package engine\n"}),
+			want: "takes out or changes var _ in internal/engine"},
+		{name: "an unexported method that hid a promoted one taken out", base: map[string]string{"internal/engine/sh.go": strings.ReplaceAll(shadowed, "Do()", "do()")},
+			pr:   files(map[string]string{"internal/engine/sh.go": strings.Replace(strings.ReplaceAll(shadowed, "Do()", "do()"), "func (outer) do() int { return 2 }\n", "", 1)}),
+			want: "takes out or changes the method outer.do in internal/engine"},
+		{name: "a method on an alias that formatting calls taken out", base: map[string]string{"internal/engine/sh.go": aliasFormatted},
+			pr:   files(map[string]string{"internal/engine/sh.go": strings.Replace(aliasFormatted, "func (alias) String() string { return \"s\" }\n", "", 1)}),
+			want: "takes out or changes the method alias.String in internal/engine"},
+		{name: "a package with an init taken out", base: map[string]string{"internal/engine/sub/s.go": "package sub\n\nfunc init() {}\n"},
+			pr:   gitDo("rm", "-q", "internal/engine/sub/s.go"),
+			want: "takes out or changes a func init in internal/engine/sub"},
+		{name: "a function that load does not name taken out", pr: files(map[string]string{"internal/engine/reg.go": strings.Replace(engineReg, "func notAtLoad() {}\n", "", 1)})},
+		{name: "an unexported method that nothing names taken out", pr: files(map[string]string{"internal/engine/reg.go": strings.Replace(engineReg, "func (r *reg) unused() {}\n", "", 1)})},
+		{name: "an init taken out of a test", base: map[string]string{"internal/engine/y_test.go": "package engine\n\nfunc init() { x = 3 }\n"},
+			pr: gitDo("rm", "-q", "internal/engine/y_test.go")},
+
+		// A directive is part of what a declaration is; a comment is not.
+		{name: "an embed swapped", base: embedded, pr: files(map[string]string{"internal/engine/em.go": strings.Replace(embedded["internal/engine/em.go"], "a.txt", "evil.txt", 1)}),
+			want: "adds or changes var tmpl in internal/engine"},
+		{name: "a comment on load code", pr: files(map[string]string{"internal/engine/reg.go": strings.Replace(engineReg, "func register()", "// register registers.\nfunc register()", 1)})},
 
 		// What GitHub does not list, the merge shows.
 		{name: "a gate path", pr: files(map[string]string{"internal/engine/mcp_stage_restart.go": "package engine\n\nfunc restartHelper() {}\n"}),
@@ -727,6 +883,9 @@ func TestIndexPackage_ImportPaths(t *testing.T) {
 		"go-git/v5":   {"git.Do", `"github.com/go-git/go-git/v5"`, `"example/evil/go-git/v5"`},
 		"acp-go-sdk":  {"acp.Do", `"github.com/coder/acp-go-sdk"`, `"example/evil/acp-go-sdk"`},
 		"rand/v2":     {"rand.N", `"math/rand/v2"`, `"example/rand/v2"`},
+		"v1.30.0":     {"semconv.X", `"go.opentelemetry.io/otel/semconv/v1.30.0"`, `"example/evil/v1.30.0"`},
+		"core/v1":     {"v1.Pod", `"k8s.io/api/core/v1"`, `"example/evil/v1"`},
+		"a decoy":     {"v1.Pod", `"k8s.io/api/core/v1"` + "\n" + `"go.opentelemetry.io/otel/semconv/v1.30.0"`, `"example/evil/v1"` + "\n" + `"go.opentelemetry.io/otel/semconv/v1.30.0"`},
 		"plain":       {"strings.ToUpper", `"strings"`, `"example/evil/strings"`},
 		"named":       {"s.ToUpper", `s "strings"`, `s "example/strings"`},
 		"beside more": {"acp.Do", `"github.com/coder/acp-go-sdk"` + "\n" + `"os"`, `"example/evil/acp-go-sdk"` + "\n" + `"os"`},
@@ -736,14 +895,29 @@ func TestIndexPackage_ImportPaths(t *testing.T) {
 		}
 	}
 	// An import that a declaration does not use leaves it as it was, where
-	// the path tells the name it gives.
+	// the path tells the name it gives. Where a last element reads as a
+	// version, it does not tell, so every import of the file counts.
 	for use, im := range map[string]string{
-		"strings.ToUpper": `"strings"`, "yaml.Do": `"gopkg.in/yaml.v3"`, "git.Do": `"github.com/go-git/go-git/v5"`,
-		"rand.N": `"math/rand/v2"`, "x.Do": `"example/x-go"`,
+		"strings.ToUpper": `"strings"`, "yaml.Do": `"gopkg.in/yaml.v3"`, "git.Do": `"github.com/go-git/go-git"`,
+		"x.Do": `"example/x-go"`,
 	} {
 		if key(im, use) != key(im+"\n"+`"os"`, use) {
 			t.Errorf("%s: an import added beside changes the key", use)
 		}
+	}
+	for use, im := range map[string]string{
+		"git.Do": `"github.com/go-git/go-git/v5"`, "rand.N": `"math/rand/v2"`, "v1.Pod": `"k8s.io/api/core/v1"`,
+		"semconv.X": `"go.opentelemetry.io/otel/semconv/v1.30.0"`,
+	} {
+		if key(im, use) == key(im+"\n"+`"os"`, use) {
+			t.Errorf("%s: an import added beside a version's path leaves the key", use)
+		}
+	}
+	// A guess that a version's path would have given does not hide the
+	// import that really has the name: semconv/v1.30.0 is not v1.
+	if key(`"go.opentelemetry.io/otel/semconv/v1.30.0"`+"\n"+`v1 "example/a"`, "v1.X") ==
+		key(`"go.opentelemetry.io/otel/semconv/v1.30.0"`+"\n"+`v1 "example/b"`, "v1.X") {
+		t.Error("a named import swapped beside a version's path keeps the key")
 	}
 	// A name that is the package's is not an import's, even where a path
 	// seems to give it: it reaches the package's declaration.
@@ -767,7 +941,18 @@ func TestIndexPackage_ImportPaths(t *testing.T) {
 // At M, a file that some Go would build is in the index.
 func TestIndexPackage_AnyGo(t *testing.T) {
 	files := map[string]string{
-		"load.go": "package engine\n\nfunc init() { a(); b(); c(); d(); e(); f(); g(); h(); no(); win(); plus(); pwin(); nwin(); dot() }\n",
+		"load.go": "package engine\n\nfunc init() { a(); b(); c(); d(); e(); f(); g(); h(); no(); win(); plus(); pwin(); nwin(); dot(); " +
+			"hdr(); hdr2(); boring(); nboring(); many() }\n",
+		// go/build reads a +build line only in the header that a blank line
+		// ends, not one right above the package clause.
+		"hdr.go":  "// +build go1.99\n\n// +build ignore\npackage engine\n\nfunc hdr() {}\n",
+		"hdr2.go": "// +build go1.99\n\n// +build windows\npackage engine\n\nfunc hdr2() {}\n",
+		// boringcrypto is goexperiment.boringcrypto to go/build.
+		"boring.go":  "//go:build boringcrypto\n\npackage engine\n\nfunc boring() {}\n",
+		"nboring.go": "//go:build boringcrypto && windows\n\npackage engine\n\nfunc nboring() {}\n",
+		// Past maxFreeTags, a file is taken.
+		"many.go": "//go:build windows && go1.90 && go1.91 && go1.92 && go1.93 && go1.94 && go1.95 && go1.96 && go1.97 && go1.98 && go1.99 && go1.100\n\n" +
+			"package engine\n\nfunc many() {}\n",
 	}
 	for name, head := range map[string]string{
 		"a": "//go:build go1.99", "b": "//go:build goexperiment.jsonv2", "c": "//go:build amd64.v3 || arm64.v8.1",
@@ -780,7 +965,7 @@ func TestIndexPackage_AnyGo(t *testing.T) {
 	}
 	files["n_windows.go"] = "//go:build go1.99\n\npackage engine\n\nfunc nwin() {}\n"
 	strict, loose := reachedOf(t, files, false), reachedOf(t, files, true)
-	for _, n := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+	for _, n := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "hdr", "hdr2", "boring", "many"} {
 		if _, ok := loose["the func "+n]; !ok {
 			t.Errorf("%s is not in the index at M", n)
 		}
@@ -788,13 +973,19 @@ func TestIndexPackage_AnyGo(t *testing.T) {
 			t.Errorf("%s is in the strict index", n)
 		}
 	}
-	for _, n := range []string{"no", "win", "pwin", "nwin", "dot"} {
+	for _, n := range []string{"no", "win", "pwin", "nwin", "dot", "nboring"} {
 		if _, ok := loose["the func "+n]; ok {
 			t.Errorf("%s is in the index at M", n)
 		}
 	}
 	if _, ok := loose["the func plus"]; !ok {
 		t.Error("a +build line beside a //go:build line counted")
+	}
+	// A //go:build line that no Go reads stops the check.
+	for _, src := range []string{"//go:build go1.99 &&\n\npackage engine\n", "//go:build windows &&\n\npackage engine\n"} {
+		if _, err := indexPackage(map[string][]byte{"internal/engine/bad.go": []byte(src)}, true); err == nil {
+			t.Errorf("%q reads", src)
+		}
 	}
 }
 

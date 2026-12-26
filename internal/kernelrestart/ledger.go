@@ -467,6 +467,7 @@ func openDir(dir string) (*os.Root, error) {
 	if err := dirInfoOK(fi); err != nil {
 		return nil, err
 	}
+	openStep("dir")
 	d, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("%s could not be opened", filepath.Base(dir))
@@ -492,6 +493,7 @@ func openIn(d *os.Root, name string) (*os.File, error) {
 	if err := ledgerFileOK(before); err != nil {
 		return nil, err
 	}
+	openStep("open")
 	f, err := d.Open(name)
 	if err != nil {
 		return nil, fmt.Errorf("%s could not be opened", name)
@@ -500,6 +502,7 @@ func openIn(d *os.Root, name string) (*os.File, error) {
 	if err == nil {
 		err = ledgerFileOK(st)
 	}
+	openStep("opened")
 	if err == nil {
 		if now, lerr := d.Lstat(name); lerr != nil || !os.SameFile(now, st) || !os.SameFile(before, st) {
 			err = fmt.Errorf("%s changed while it was opened", name)
@@ -510,6 +513,16 @@ func openIn(d *os.Root, name string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// openRace, set only by tests, is called at each step of openDir and openIn
+// where what was looked at may change before it is opened or after.
+var openRace func(step string)
+
+func openStep(step string) {
+	if openRace != nil {
+		openRace(step)
+	}
 }
 
 // syncDir makes a new name in dir last a crash.

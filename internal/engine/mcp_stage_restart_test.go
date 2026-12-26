@@ -66,6 +66,7 @@ type restartFixture struct {
 	checkout  fakeCheckout
 	unchecked bool // preflight does not hand its sources to check
 	deaf      bool // preflight goes on past what the check said
+	again     func() // preflight checks a second time, after this
 	buildErr  error
 	launched  []string
 	launchErr error
@@ -96,7 +97,12 @@ func newRestartFixture(t *testing.T) *restartFixture {
 			if f.unchecked {
 				return "go1.25.0", nil
 			}
-			if err := check(ctx, &f.checkout); err != nil && !f.deaf {
+			err := check(ctx, &f.checkout)
+			if f.again != nil {
+				f.again()
+				err = check(ctx, &f.checkout)
+			}
+			if err != nil && !f.deaf {
 				return "", err
 			}
 			return "go1.25.0", f.buildErr
@@ -650,5 +656,21 @@ func TestRestartKernel_DryRunChecksTheSources(t *testing.T) {
 	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: the sources were not checked" {
 		t.Errorf("unchecked = %v", got)
 	}
+	// A second check does not take the first one's answer back.
+	f.unchecked = false
+	f.checkout.err = &kernelrestart.Refusal{Msg: "PR 7 adds a //go:linkname directive to x.go"}
+	f.again = func() { f.checkout.err = nil }
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: PR 7 adds a //go:linkname directive to x.go" {
+		t.Errorf("refused, then passed = %v", got)
+	}
+	f.again = func() {}
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: the build asked for its sources to be checked more than once" {
+		t.Errorf("checked twice = %v", got)
+	}
+	f.deaf = true
+	if got := f.call(fmt.Sprintf(`{"commit": %q}`, restartNew)); got["error"] != "refused: the build asked for its sources to be checked more than once" {
+		t.Errorf("checked twice, past the answer = %v", got)
+	}
+	f.again, f.deaf = nil, false
 	f.untouched()
 }

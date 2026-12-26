@@ -30,12 +30,12 @@ const (
 	//   - under the review gate's proof, three: checks, reviews, files;
 	//   - under the ledger's, two: checks, files; five when the review's base
 	//     is not the merge's first parent (three compares). Where both proofs
-	//     count, a head that passed the review gate's check without its
-	//     approval costs the reviews read first, three or six;
+	//     count, a merge with a record has the gate's reviews read too,
+	//     three or six;
 	//   - a read more for a pull request that is not among the hundred last
 	//     closed, and one for each hundred reviews past the first.
 	// The files are read once for both proofs. So eight merges fit under the
-	// gate's proof (29), and three to five under the ledger's; a check that
+	// gate's proof (29), and three to eight under the ledger's; a check that
 	// would read more than maxReads stops, and is refused: pick an earlier
 	// commit first.
 	maxMerges = 8
@@ -60,16 +60,18 @@ var gatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(do
 // who a caller is at the stage UI's doors (native doors, connector, guard),
 // finds the workspace whose OAuth store a restart reads (cli_maintenance),
 // decides a restart, and builds the kernel, .gitattributes at any depth
-// included, since it changes what a checkout writes. mcp_server.go, which
-// declares the restart hook that mcp_stage_restart.go fills, is not in it:
-// most changes to the server touch it. It could fill the hook too, which
+// included, since it changes what a checkout writes, and the providers'
+// registration that cmd/cogos's load calls (internal/providers/all), which
+// sets engine's hooks. mcp_server.go, which declares the restart hook that
+// mcp_stage_restart.go fills, is not in it: most changes to the server touch
+// it. It could fill the hook too, which
 // changes the dry run and who may ask for a restart, never what the updater
 // checks again. A merge that changes any of it has to go live by hand when the
 // ledger is its only proof, as GitHub lists its files and as the merge itself
 // shows them (content.go). It is a backstop, not the guard:
 // code anywhere in the kernel's process can reach the same state, which is
 // what the review is for (ledger.go).
-var ledgerGatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$|internal/kernelrestart/|pkg/filelock/|cmd/cogos/|` +
+var ledgerGatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$|internal/kernelrestart/|pkg/filelock/|cmd/cogos/|internal/providers/all/|` +
 	`(.*/)?(go\.mod|go\.sum|go\.work|go\.work\.sum|GNUmakefile|[Mm]akefile|\.gitattributes)$|(.*/)?vendor/|` +
 	`internal/engine/(mcp_stage_restart|mcp_stage_review|cli_review_scope|serve_stage_ui_oauth_door|serve_oauth|serve_grant_auth|serve_identity_grants|` +
 	`mcp_stage_keys|stage_key_scope|stage_empty_backend|mcp_tool_sets|mcp_stage_post|mcp_stage_log|mcp_stage_tools|cli_maintenance|` +
@@ -245,7 +247,9 @@ type ghReview struct {
 //     set, and the build checks what it changes on its sources (content.go).
 //
 // The review-proof file beside the ledger (ReviewLedger.Proof, set with
-// `cogos review-proof`) says which of the two count; with none, both do.
+// `cogos review-proof`) says which of the two count; with none, both do. Where
+// both count, (b) does not carry a merge whose newest verdict from the review
+// gate on its last commit asks for changes.
 // Anything Verify cannot read is a refusal, that file and a review ledger that
 // does not read back whole included. The ledger's own trust, and how far one
 // seat can vouch for itself there, is in ledger.go.
@@ -396,18 +400,29 @@ func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull,
 	if err != nil {
 		return 0, false, err
 	}
-	files := &mergeFiles{sha: c.SHA}
+	files, gate := &mergeFiles{sha: c.SHA}, &gateVerdict{}
 	// The review gate's proof, where it counts, is taken as it always was, and
 	// then the ledger's content check is not run. The ledger's proof is for a
 	// merge that the gate does not vouch for.
 	var gateErr error
 	if ledger.gate {
-		if gateErr = g.gateProof(ctx, files, pr.Number, head, checks); gateErr == nil {
+		if gateErr = g.gateProof(ctx, files, gate, pr.Number, head, checks); gateErr == nil {
 			return pr.Number, false, nil
 		}
 	}
 	if rec == nil {
 		return 0, false, gateErr
+	}
+	// Where the gate's proof counts too, a record does not overrule it: its
+	// newest verdict on the head, if that asks for changes, stands.
+	if ledger.gate {
+		v, err := g.verdictOn(ctx, gate, pr.Number, head)
+		if err != nil {
+			return 0, false, err
+		}
+		if v == "CHANGES_REQUESTED" {
+			return 0, false, refuse("PR %d has changes asked for by the review gate on its last commit, which a review ledger record does not overrule", pr.Number)
+		}
 	}
 	if err := g.ledgerProof(ctx, c, files, pr.Number, rec, checks); err != nil {
 		return 0, false, err // the ledger's reason, since a record was there
@@ -458,15 +473,37 @@ func (g *GitHub) ledgerProof(ctx context.Context, c ghCommit, files *mergeFiles,
 
 // gateProof is proof (a) of Verify: the review gate's, as it was before the
 // ledger.
-func (g *GitHub) gateProof(ctx context.Context, files *mergeFiles, pr int, head string, checks ghChecks) error {
+func (g *GitHub) gateProof(ctx context.Context, files *mergeFiles, gate *gateVerdict, pr int, head string, checks ghChecks) error {
 	if err := checksIn(checks, head, prChecks, fmt.Sprintf("PR %d", pr)); err != nil {
 		return err
+	}
+	verdict, err := g.verdictOn(ctx, gate, pr, head)
+	if err != nil {
+		return err
+	}
+	if verdict != "APPROVED" {
+		return refuse("PR %d has no approval from the review gate on its last commit", pr)
+	}
+	return g.leavesTheGateAlone(ctx, files, pr, gatePaths, "the review gate or CI")
+}
+
+// gateVerdict is the review gate's newest verdict on a head, read once.
+type gateVerdict struct {
+	read  bool
+	state string // "" for none
+}
+
+// verdictOn is the state of the review gate's newest review of head on pr that
+// is not a comment.
+func (g *GitHub) verdictOn(ctx context.Context, v *gateVerdict, pr int, head string) (string, error) {
+	if v.read {
+		return v.state, nil
 	}
 	verdict := ""
 	for page := 1; ; page++ {
 		var rs []ghReview
 		if err := g.get(ctx, fmt.Sprintf("/pulls/%d/reviews?per_page=100&page=%d", pr, page), &rs); err != nil {
-			return err
+			return "", err
 		}
 		for _, r := range rs { // oldest first
 			if r.User.Login == reviewBotLogin && r.User.Type == "Bot" && r.CommitID == head && r.State != "COMMENTED" {
@@ -477,13 +514,11 @@ func (g *GitHub) gateProof(ctx context.Context, files *mergeFiles, pr int, head 
 			break
 		}
 		if page == 5 {
-			return refuse("PR %d has too many reviews to read", pr)
+			return "", refuse("PR %d has too many reviews to read", pr)
 		}
 	}
-	if verdict != "APPROVED" {
-		return refuse("PR %d has no approval from the review gate on its last commit", pr)
-	}
-	return g.leavesTheGateAlone(ctx, files, pr, gatePaths, "the review gate or CI")
+	v.read, v.state = true, verdict
+	return verdict, nil
 }
 
 // mergeFiles is what a merge changed on main, read once for both proofs.

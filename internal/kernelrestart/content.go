@@ -25,10 +25,11 @@ package kernelrestart
 //     constraint that names cgo;
 //   - a changed Go file that does not parse;
 //   - in package engine or kernelrestart, or a package under either, a change
-//     to what the package's load reaches (content_reach.go), and a changed Go
-//     file whose build constraints name a tag other than a GOOS, a GOARCH,
-//     unix or fts5, since the Go that builds decides some (go1.N,
-//     goexperiment.*, amd64.v3) and this check runs on another;
+//     to what the module's load reaches in the package, or a declaration
+//     taken out that it still names (content_reach.go), and a changed Go file
+//     whose build constraints name a tag other than a GOOS, a GOARCH, unix or
+//     fts5, since the Go that builds decides some (go1.N, goexperiment.*,
+//     amd64.v3) and this check runs on another;
 //   - a change to a path that a record cannot vouch for (ledgerGatePaths), as
 //     the merge itself shows it, not only as GitHub lists it.
 //
@@ -36,8 +37,8 @@ package kernelrestart
 // build (linuxBuild) leaves out at P, a file of package documentation, and a
 // file that a rename or a change of its build constraints or package clause
 // moves in or out of some build, counts as empty at P: what it holds is new to
-// the build, however long it lay there. What it does not cover: code that runs
-// at load in other packages and reaches these (content_reach.go), code that
+// the build, however long it lay there. What it does not cover: code of other
+// packages that runs at load (content_reach.go), code that
 // calls exported trust code from an ordinary function, and every other way
 // that code a review missed can do harm. The review is the guard; this is a
 // backstop.
@@ -58,6 +59,7 @@ import (
 	"path"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -498,77 +500,63 @@ func safeAtLoad(c *ast.CallExpr, imports map[string]string) bool {
 }
 
 // anyGoBuild reports whether the build of some Go could take the file name,
-// src: whether its name suits the kernel's build, and its constraint can be
-// true with each tag that the Go decides (goTag) taken either way and every
-// other tag as linuxBuild reads it. It may say yes where no Go would, never no
-// where one would.
+// src: whether go/build, reading it as the kernel's build does, takes it with
+// each tag that the Go decides (goTag) taken either way. It may say yes where
+// no Go would, never no where one would.
 func anyGoBuild(name string, src []byte) (bool, error) {
-	if ok, err := linuxBuild([]byte("package p\n")).MatchFile(path.Dir(name), path.Base(name)); err != nil || !ok {
-		return false, err
-	}
 	f, err := parser.ParseFile(token.NewFileSet(), name, src, parser.ParseComments|parser.PackageClauseOnly)
 	if err != nil {
 		return false, err
 	}
-	var goBuild, plus []constraint.Expr
+	// Every such tag that a constraint above the package clause names;
+	// go/build decides which of the lines count.
+	var free []string
 	for _, cg := range f.Comments {
 		for _, c := range cg.List {
-			if c.Pos() > f.Package {
+			if c.Pos() > f.Package || !constraint.IsGoBuild(c.Text) && !constraint.IsPlusBuild(c.Text) {
 				continue
 			}
-			x, err := constraint.Parse(c.Text)
-			switch {
-			case constraint.IsGoBuild(c.Text) && err == nil:
-				goBuild = append(goBuild, x)
-			case constraint.IsPlusBuild(c.Text) && err == nil:
-				plus = append(plus, x)
-			case constraint.IsGoBuild(c.Text) || constraint.IsPlusBuild(c.Text):
-				return false, err
+			if x, err := constraint.Parse(c.Text); err == nil {
+				for _, t := range appendTags(nil, x) {
+					if goTag(t) && !slices.Contains(free, t) {
+						free = append(free, t)
+					}
+				}
 			}
 		}
 	}
-	if len(goBuild) == 0 {
-		goBuild = plus // a +build line counts only where no //go:build line is
+	if len(free) > maxFreeTags {
+		return true, nil
 	}
-	for _, x := range goBuild {
-		if can, _ := possible(x); !can {
-			return false, nil
+	for set := 0; set < 1<<len(free); set++ {
+		c := linuxBuild(src)
+		c.ReleaseTags, c.ToolTags = nil, nil
+		for i, t := range free {
+			switch {
+			case set&(1<<i) == 0:
+			case t == "boringcrypto": // go/build reads it as this
+				c.BuildTags = append(c.BuildTags, "goexperiment.boringcrypto")
+			default:
+				c.BuildTags = append(c.BuildTags, t)
+			}
+		}
+		if ok, err := c.MatchFile(path.Dir(name), path.Base(name)); err != nil || ok {
+			return ok, err
 		}
 	}
-	return true, nil
+	return false, nil
 }
 
-// possible is whether x can be true and whether it can be false, in the
-// kernel's build with each goTag taken either way.
-func possible(x constraint.Expr) (canTrue, canFalse bool) {
-	switch x := x.(type) {
-	case *constraint.TagExpr:
-		if goTag(x.Tag) {
-			return true, true
-		}
-		v, _ := linuxBuild([]byte("//go:build "+x.Tag+"\n\npackage p\n")).MatchFile(".", "p.go")
-		return v, !v
-	case *constraint.NotExpr:
-		t, f := possible(x.X)
-		return f, t
-	case *constraint.AndExpr:
-		xt, xf := possible(x.X)
-		yt, yf := possible(x.Y)
-		return xt && yt, xf || yf
-	case *constraint.OrExpr:
-		xt, xf := possible(x.X)
-		yt, yf := possible(x.Y)
-		return xt || yt, xf && yf
-	}
-	return true, true
-}
+// maxFreeTags is the most goTags that anyGoBuild tries each way; a file that
+// names more is taken.
+const maxFreeTags = 10
 
 // goTag reports whether the Go that builds decides tag, whatever the build
-// asks: a release (go1.26), an experiment, or an architecture's level or
-// feature (amd64.v3, arm64.v8.1).
+// asks: a release (go1.26), an experiment (boringcrypto is an old name of
+// one), or an architecture's level or feature (amd64.v3, arm64.v8.1).
 func goTag(tag string) bool {
 	arch, _, dotted := strings.Cut(tag, ".")
-	return releaseTagRe.MatchString(tag) || strings.HasPrefix(tag, "goexperiment.") || dotted && knownArch[arch]
+	return releaseTagRe.MatchString(tag) || strings.HasPrefix(tag, "goexperiment.") || tag == "boringcrypto" || dotted && knownArch[arch]
 }
 
 var releaseTagRe = regexp.MustCompile(`^go[0-9]+\.[0-9]+$`)
