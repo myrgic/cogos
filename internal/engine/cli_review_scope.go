@@ -10,10 +10,15 @@
 package engine
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,24 +27,29 @@ import (
 )
 
 const reviewScopeUsage = `usage:
-  <root>/current/cogos review-scope grant --grant ID --for DURATION [--workspace PATH]
+  <root>/current/cogos review-scope grant --grant ID --for DURATION
   <root>/current/cogos review-scope revoke --grant ID
 
 grant   gives the OAuth grant ID (oag-...) the review:record scope for DURATION,
         such as 72h or 7d, at most 30d. The scope lapses then by itself. The
-        grant must be live, and an owner's agent seat. It prints the client and
-        seat the grant belongs to. Giving it again voids what the grant
-        recorded before.
+        grant must be live in the running kernel's own OAuth store, and an
+        owner's agent seat; it is looked up there, whatever directory this runs
+        in. It prints the client, the seat and the workspace of the grant.
+        Giving it again voids what the grant recorded before.
 revoke  takes the scope back from grant ID at once, and with it every record
         the grant wrote.
 
-A grant is every session of its client: each chat, thread and subagent that
-connects as that seat, the ones that read pull requests and review them
-included. Each of them can record a review while the grant holds the scope,
-and a record names only the seat. Give the scope to a client whose sessions
-do not read the changes they would vouch for.
+The scope goes to a grant, and the grant is every session that connects with
+it: each chat, thread and subagent of that connection, the ones that read pull
+requests and review them included. Each of them can record a review while the
+grant holds the scope; a record names the seat and the grant. Each consent
+makes a grant of its own (oag-...), so give the scope to a grant made for
+recording alone: connect once more, from a host whose sessions do not read the
+changes they would vouch for, approve that consent, and give the scope to the
+new grant's id.
 
-Run it as the kernel's user, with the installed kernel's own program.
+Run it as the kernel's user, with the installed kernel's own program, while the
+kernel runs.
 `
 
 // runReviewScopeCmd is `cogos review-scope`.
@@ -49,10 +59,13 @@ func runReviewScopeCmd(args []string, workspace string, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, "review-scope: run the installed kernel's own program, <root>/current/cogos:", err)
 		return 1
 	}
-	return reviewScopeCmd(args, workspace, root, time.Now(), stdout, stderr)
+	kernel := func() (string, error) { return kernelWorkspace("/proc", root, kernelHealthWorkspace) }
+	return reviewScopeCmd(args, workspace, root, kernel, time.Now(), stdout, stderr)
 }
 
-func reviewScopeCmd(args []string, defaultWorkspace, root string, now time.Time, stdout, stderr io.Writer) int {
+// reviewScopeCmd is `cogos review-scope`; kernel says which workspace the
+// running kernel has, whose OAuth store holds the grant.
+func reviewScopeCmd(args []string, defaultWorkspace, root string, kernel func() (string, error), now time.Time, stdout, stderr io.Writer) int {
 	if len(args) == 0 || (args[0] != "grant" && args[0] != "revoke") {
 		fmt.Fprint(stderr, reviewScopeUsage)
 		return 2
@@ -88,9 +101,16 @@ func reviewScopeCmd(args []string, defaultWorkspace, root string, now time.Time,
 		return 0
 	}
 	d, err := parseReviewScopeFor(*until)
-	var client, seat string
+	var ws, client, seat string
 	if err == nil {
-		client, seat, err = reviewScopeGrantSeat(*workspace, *grant)
+		// The kernel's own store: a workspace that this runs in, or that it is
+		// told, may hold any grant at all.
+		if ws, err = kernel(); err == nil && *workspace != "" && filepath.Clean(*workspace) != filepath.Clean(ws) {
+			err = fmt.Errorf("the kernel runs with the workspace %s, not %s", ws, *workspace)
+		}
+	}
+	if err == nil {
+		client, seat, err = reviewScopeGrantSeat(ws, *grant)
 	}
 	var g kernelrestart.ScopeGrant
 	if err == nil {
@@ -100,7 +120,7 @@ func reviewScopeCmd(args []string, defaultWorkspace, root string, now time.Time,
 		fmt.Fprintln(stderr, "review-scope:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "grant %s is client %s, seat %s: every session of that client can now record reviews\n", g.GrantID, client, seat)
+	fmt.Fprintf(stdout, "grant %s is client %s, seat %s, in the kernel's workspace %s: every session of that grant can now record reviews\n", g.GrantID, client, seat, ws)
 	fmt.Fprintf(stdout, "granted %s to grant %s until %s\n", g.Scope, g.GrantID, g.ExpiresAt.Format(time.RFC3339))
 	return 0
 }
@@ -127,6 +147,117 @@ func parseReviewScopeFor(s string) (time.Duration, error) {
 		return 0, errors.New("--for must be more than nothing and at most 30d")
 	}
 	return d, nil
+}
+
+// kernelWorkspace is the workspace of the kernel that runs from root, as it
+// says itself: a process of this user, other than this one, whose program is a
+// build under root, asked for /health on a socket it listens on itself, as
+// proc (/proc) shows. No such kernel, or kernels that name different
+// workspaces, cannot be told apart, and are an error. Both root and a
+// program's installation are taken with their links resolved, and one that
+// cannot be resolved counts as no match: a root that cannot is an error.
+func kernelWorkspace(proc, root string, health func(addr string) (string, error)) (string, error) {
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", errors.New("the installation's directory cannot be resolved")
+	}
+	root = filepath.Clean(root)
+	entries, err := os.ReadDir(proc)
+	if err != nil {
+		return "", errors.New("the running kernel cannot be looked for here")
+	}
+	self := strconv.Itoa(os.Getpid())
+	found := map[string]bool{}
+	for _, e := range entries {
+		pid := e.Name()
+		if pid == self || pid == "" || strings.Trim(pid, "0123456789") != "" {
+			continue
+		}
+		dir := filepath.Join(proc, pid)
+		fi, err := os.Lstat(dir)
+		if err != nil || !kernelrestart.OwnedByMe(fi) {
+			continue
+		}
+		exe, err := os.Readlink(filepath.Join(dir, "exe"))
+		if err != nil || filepath.Base(exe) != "cogos" {
+			continue
+		}
+		if install, err := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(exe))); err != nil || filepath.Clean(install) != root {
+			continue
+		}
+		for _, addr := range listeningAddrs(dir) {
+			if ws, err := health(addr); err == nil && ws != "" {
+				found[ws] = true
+			}
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", errors.New("no running kernel of this installation answered, so its OAuth store cannot be told; run it while the kernel runs")
+	case 1:
+		for ws := range found {
+			return ws, nil
+		}
+	}
+	return "", errors.New("the running kernels of this installation name more than one workspace, so the OAuth store cannot be told")
+}
+
+// listeningAddrs is where the process at dir listens on the loopback address,
+// or on every address: its own sockets, found in its net/tcp and net/tcp6.
+func listeningAddrs(dir string) []string {
+	fds, err := os.ReadDir(filepath.Join(dir, "fd"))
+	if err != nil {
+		return nil
+	}
+	mine := map[string]bool{}
+	for _, fd := range fds {
+		if to, err := os.Readlink(filepath.Join(dir, "fd", fd.Name())); err == nil {
+			if inode, ok := strings.CutPrefix(to, "socket:["); ok {
+				mine[strings.TrimSuffix(inode, "]")] = true
+			}
+		}
+	}
+	var out []string
+	for _, table := range []struct{ name, any, loop, host string }{
+		{"tcp", "00000000", "0100007F", "127.0.0.1"},
+		{"tcp6", "00000000000000000000000000000000", "00000000000000000000000001000000", "[::1]"},
+	} {
+		f, err := os.Open(filepath.Join(dir, "net", table.name))
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 10 || fields[3] != "0A" || !mine[fields[9]] { // 0A: listening
+				continue
+			}
+			ip, port, ok := strings.Cut(fields[1], ":")
+			n, err := strconv.ParseUint(port, 16, 16)
+			if ok && err == nil && n > 0 && (ip == table.any || ip == table.loop) {
+				out = append(out, table.host+":"+strconv.FormatUint(n, 10))
+			}
+		}
+		_ = f.Close()
+	}
+	return out
+}
+
+// kernelHealthWorkspace is the workspace that /health at addr names.
+func kernelHealthWorkspace(addr string) (string, error) {
+	c := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}} // no proxy: loopback
+	resp, err := c.Get("http://" + addr + "/health")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var h struct {
+		Workspace string `json:"workspace"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&h); err != nil {
+		return "", err
+	}
+	return h.Workspace, nil
 }
 
 // reviewScopeGrantSeat is the client and the seat of grant id, when it is a
@@ -157,7 +288,8 @@ const reviewLedgerUsage = `usage:
 
 withdraw  takes back the review record ID, so that it no longer counts.
 
-Run it as the kernel's user, with the installed kernel's own program.
+Run it as the user who owns <root>, the kernel's, with the installed kernel's
+own program; as any other user it refuses.
 `
 
 // runReviewLedgerCmd is `cogos review-ledger`.
@@ -207,7 +339,8 @@ set   says which proofs of review a restart is to take: both, the review
       count. No restart reads it yet: a restart takes the review gate's proof.
 show  prints the setting.
 
-Run it as the kernel's user, with the installed kernel's own program.
+Run it as the user who owns <root>, the kernel's, with the installed kernel's
+own program; as any other user it refuses.
 `
 
 // runReviewProofCmd is `cogos review-proof`.

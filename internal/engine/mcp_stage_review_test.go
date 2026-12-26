@@ -88,6 +88,22 @@ func TestRecordReview_Records(t *testing.T) {
 	}
 }
 
+// A host that has kept nothing beside its builds yet lists no records: it is
+// empty, not unreadable, and a grant there holds no scope.
+func TestListReviews_NothingKeptYet(t *testing.T) {
+	f := newRestartFixture(t)
+	logs := captureSlog(t)
+	if list := f.decode(f.m.stageListReviewsText(reviewSeat(stageOAuthDuetClient, reviewGrant), stageListReviewsIn{})); list["count"] != float64(0) || list["error"] != nil {
+		t.Errorf("restart seat's list = %v", list)
+	}
+	if got := f.decode(f.m.stageListReviewsText(reviewSeat(stageOAuthDotClient, reviewGrant), stageListReviewsIn{})); got["error"] != stageReviewNotReader {
+		t.Errorf("a grant with no scope = %v", got)
+	}
+	if strings.Contains(logs.String(), "cannot be read") {
+		t.Errorf("logged as unreadable: %s", logs)
+	}
+}
+
 // Without the scope on the grant the door resolved, held now, nothing is
 // written, whoever the caller is.
 func TestRecordReview_NeedsTheScope(t *testing.T) {
@@ -251,6 +267,11 @@ func TestStageReviewTools_Annotations(t *testing.T) {
 		if a == nil || a.ReadOnlyHint == destructive || (destructive && (a.DestructiveHint == nil || !*a.DestructiveHint)) ||
 			(!destructive && a.DestructiveHint != nil && *a.DestructiveHint) {
 			t.Errorf("%s annotations = %+v", name, a)
+		}
+		// Only the model calls them: not a page that a seat opens.
+		ui, _ := tool.Meta["ui"].(map[string]any)
+		if vis, _ := ui["visibility"].([]any); len(vis) != 1 || vis[0] != "model" {
+			t.Errorf("%s _meta = %v", name, tool.Meta)
 		}
 	}
 }

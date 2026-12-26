@@ -79,7 +79,10 @@ func heldAt(gs []ScopeGrant, grant string, at, now time.Time) bool {
 
 // Give gives grantID the scope from now for d, at most MaxReviewScopeFor. It
 // replaces what that grant held, and drops what has lapsed, so a review that
-// grant recorded before no longer counts.
+// grant recorded before no longer counts. That rests on now coming after every
+// record the grant wrote, so it is refused unless now is after each of them,
+// and after the grant's entry there: a clock that stepped back must not give a
+// scope that an older record falls under, revoked in between or not.
 func (s *ReviewScopes) Give(grantID string, d time.Duration, now time.Time) (ScopeGrant, error) {
 	switch {
 	case !oauthGrantIDRe.MatchString(grantID):
@@ -91,7 +94,26 @@ func (s *ReviewScopes) Give(grantID string, d time.Duration, now time.Time) (Sco
 	// a record written under the entry before.
 	g := ScopeGrant{GrantID: grantID, Scope: ReviewScope, GrantedAt: now.UTC()}
 	g.ExpiresAt = g.GrantedAt.Add(d)
-	_, err := s.change(now, grantID, func(gs []ScopeGrant) ([]ScopeGrant, error) {
+	_, err := s.change(now, grantID, func(all, gs []ScopeGrant) ([]ScopeGrant, error) {
+		last := time.Time{}
+		for _, e := range all {
+			if e.GrantID == grantID {
+				last = maxTime(last, e.GrantedAt)
+			}
+		}
+		recs, _, err := readReviews(filepath.Join(s.dir, reviewsName))
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range recs {
+			if r.GrantID == grantID {
+				last = maxTime(last, r.RecordedAt)
+			}
+		}
+		if !g.GrantedAt.After(last) {
+			return nil, fmt.Errorf("the clock reads %s, not after %s, when the scope or a record of this grant was last given or made; give it once the clock is past that",
+				g.GrantedAt.Format(time.RFC3339Nano), last.UTC().Format(time.RFC3339Nano))
+		}
 		if gs = append(gs, g); len(gs) > maxReviewScopeGrants {
 			return nil, fmt.Errorf("at most %d grants hold the scope at once", maxReviewScopeGrants)
 		}
@@ -106,13 +128,20 @@ func (s *ReviewScopes) Take(grantID string) (bool, error) {
 	if !oauthGrantIDRe.MatchString(grantID) {
 		return false, errors.New("the grant id must be oag- and 16 hex digits")
 	}
-	return s.change(time.Time{}, grantID, func(gs []ScopeGrant) ([]ScopeGrant, error) { return gs, nil })
+	return s.change(time.Time{}, grantID, func(_, gs []ScopeGrant) ([]ScopeGrant, error) { return gs, nil })
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // change rewrites the file under the ledger's lock: without grantID's entries,
-// without lapsed ones when now is set, then through f. It reports whether
-// grantID had an entry.
-func (s *ReviewScopes) change(now time.Time, grantID string, f func([]ScopeGrant) ([]ScopeGrant, error)) (held bool, err error) {
+// without lapsed ones when now is set, then through f, which is also shown
+// every entry there was. It reports whether grantID had an entry.
+func (s *ReviewScopes) change(now time.Time, grantID string, f func(all, kept []ScopeGrant) ([]ScopeGrant, error)) (held bool, err error) {
 	lk, err := lockDir(s.dir, true)
 	if err != nil {
 		return false, err
@@ -131,7 +160,7 @@ func (s *ReviewScopes) change(now time.Time, grantID string, f func([]ScopeGrant
 			kept = append(kept, g)
 		}
 	}
-	if kept, err = f(kept); err != nil {
+	if kept, err = f(gs, kept); err != nil {
 		return false, err
 	}
 	b, err := json.MarshalIndent(reviewScopeFile{Grants: kept}, "", "  ")
@@ -169,9 +198,12 @@ func writeFile(dir, name string, b []byte) error {
 // The review proof setting, which proofs of review a restart is to take, is
 // kept beside the ledger in reviewProofName and set with `cogos review-proof`
 // on the host: it is as hard to change as the ledger. No file, in a directory
-// that the ledger takes (dirOK), means ProofBoth. A directory that it refuses,
-// or none, and a file that is there but does not read back as one of the three
-// values, are errors, never a fall back to both. No restart reads it yet.
+// that the ledger takes (dirOK) and that holds no ledger and no scope yet,
+// means ProofBoth. A directory that it refuses, or none, no file beside a
+// ledger or a scope, which only a removal leaves (the first write there sets
+// it, seedProof), and a file that is there but does not read back as one of
+// the three values, are errors, never a fall back to both. No restart reads it
+// yet.
 const reviewProofName = "review-proof"
 
 // The values of the review proof setting.
@@ -196,6 +228,11 @@ func (l *ReviewLedger) Proof() (string, error) {
 	case err != nil:
 		return "", err
 	case f == nil:
+		for _, name := range []string{reviewsName, reviewScopeName} {
+			if _, err := os.Lstat(filepath.Join(l.dir, name)); !errors.Is(err, os.ErrNotExist) {
+				return "", errors.New("review-proof is missing beside the review ledger")
+			}
+		}
 		return ProofBoth, nil
 	}
 	defer f.Close()
