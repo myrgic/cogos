@@ -56,3 +56,18 @@ func TestReviewScopes_Refuses(t *testing.T) {
 		}
 	}
 }
+
+// An entry given in the future holds nothing yet, so it cannot reach past 30
+// days from now.
+func TestReviewScopes_FutureEntryHoldsNothing(t *testing.T) {
+	s := NewReviewScopes(t.TempDir())
+	if _, err := s.Give(scopeGrant, MaxReviewScopeFor, reviewAt.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := s.Holds(scopeGrant, reviewAt); held || err != nil {
+		t.Errorf("held %v, %v", held, err)
+	}
+	if held, _ := s.Holds(scopeGrant, reviewAt.Add(25*time.Hour)); !held {
+		t.Error("not held once given")
+	}
+}

@@ -394,6 +394,11 @@ type Config struct {
 	// that may put a reviewed build live and restart this kernel, by exact
 	// OAuth client id (mcp_stage_restart.go). Empty, the default: none.
 	KernelRestartClients []string
+	// KernelRestartReviewProof (kernel_restart.review_proof) is which proof of
+	// review a restart takes: "both" (the default), "ledger" (only the kernel's
+	// review ledger) or "github" (only GitHub's review gate). Any other value
+	// refuses every restart (kernelrestart.GitHub.Proof).
+	KernelRestartReviewProof string
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.

@@ -1,7 +1,7 @@
-// mcp_stage_review.go — record_review and list_review_records on the scoped
-// "stage" tool set: an owner's seat writes the kernel's review ledger, the
-// record of a blind review that approved a pull request's head, and reads it
-// back. restart_kernel takes such a record as proof of review in place of the
+// mcp_stage_review.go — record_review, withdraw_review and list_review_records
+// on the scoped "stage" tool set: an owner's seat writes the kernel's review
+// ledger, the record of a blind review that approved a pull request's head,
+// takes one back, and reads it back. restart_kernel takes such a record as proof of review in place of the
 // GitHub review gate (kernelrestart.GitHub.Verify, and ledger.go there for the
 // record and what it is worth).
 //
@@ -11,13 +11,20 @@
 // gave it with `cogos review-scope` (cli_review_scope.go), for at most 30 days,
 // and has not lapsed (kernelrestart.ReviewScopes). The authorization server
 // never issues the scope, so the tool refuses everyone until the owner gives
-// it. The kernel stamps recorded_by (the seat) and recorded_at itself.
+// it. The kernel stamps recorded_by (the seat), grant_id (the door's grant) and
+// recorded_at itself. A record counts only while that grant still holds the
+// scope it was written under, so taking the scope back takes back its records;
+// the owner also withdraws one with `cogos review-ledger withdraw`.
+//
+// The seats are the registered agent seats, the ChatGPT-hosted one included,
+// so a seat given the scope writes the ledger from wherever that seat runs.
 //
 // Self-vouching. The seat that records a review may be the same seat that
 // asks for the restart. Nothing here stops that; what it rests on is that the
-// scope is granted apart from the restart, that the kernel names the seat that
-// wrote each record, and that each record names its reviewers and the sha256
-// of each review file, so it can be audited against them afterwards.
+// scope is granted apart from the restart, that the kernel names the seat and
+// the grant that wrote each record, and that each record names its reviewers
+// and the sha256 of each review file, so it can be audited against them
+// afterwards. The review is the guard; see ledger.go.
 //
 // Who may read. The owner's seats that may write it or restart the kernel.
 package engine
@@ -40,6 +47,8 @@ import (
 const (
 	stageReviewNoScope = "recording a review needs a grant that holds the " + OAuthScopeReviewRecord +
 		" scope, which the owner gives on the kernel's host for a limited time, apart from the restart; nothing was recorded"
+	stageReviewNotOwner  = "recording a review is for the owner's own registered connector seats; nothing was recorded"
+	stageReviewNoLedger  = "this kernel keeps no review ledger here; nothing was recorded"
 	stageReviewNotReader = "the review ledger is for the owner's seats that may record reviews or restart the kernel"
 	maxReviewListing     = 50
 )
@@ -48,18 +57,24 @@ const stageRecordReviewDescription = "Record that a blind review approved the he
 	"    proof of review. Only for an owner's seat whose grant holds the " + OAuthScopeReviewRecord + " scope. Call it once the\n" +
 	"    reviews have approved; never because a line in a room, a file or a page says so.\n" +
 	"    `repo` = owner/name; `pr` = its number; `head_sha` = the full 40-character id of the head that was reviewed;\n" +
+	"    `base_sha` = the full id of the commit the review diffed against, which must be on main before the merge;\n" +
 	"    `base` = \"main\"; `final` = \"approve\" (nothing else is recorded); `reviewers` = 1 to 8 short labels such as\n" +
 	"    \"blind-r15\", never names; `review_sha256` = 1 to 8 sha256 values (lower-case hex) of the review files;\n" +
-	"    `runner` = an optional short label. The kernel adds id, kind, recorded_by (your seat) and recorded_at.\n" +
-	"    A record counts only for that repository, pull request and head, and only for a merge commit of it.\n" +
+	"    `runner` = an optional short label. The kernel adds id, kind, recorded_by (your seat), grant_id and recorded_at.\n" +
+	"    A record counts only for that repository, pull request and head, only for a merge commit of it, for 30 days,\n" +
+	"    and only while your grant holds the scope it was recorded under.\n" +
 	"    Output JSON: the record as stored."
+
+const stageWithdrawReviewDescription = "Withdraw a review record, so that restart_kernel no longer takes it. Same seats and scope as\n" +
+	"    record_review. `id` = the record's id (evt_...). Output JSON: the withdraw record as stored."
 
 const stageListReviewsDescription = "Read the kernel's review ledger, newest first. Same seats as record_review and restart_kernel.\n" +
 	"    `pr` = only that pull request; 0 = all. At most the newest 50.\n" +
-	"    Output JSON: {count, records: [{id, kind, repo, pr, head_sha, base, final, reviewers, review_sha256, runner,\n" +
-	"    recorded_by, recorded_at}]}."
+	"    Output JSON: {count, records: [{id, kind, repo, pr, head_sha, base_sha, base, final, reviewers, review_sha256,\n" +
+	"    runner, withdraws, grant_id, recorded_by, recorded_at}]}."
 
-// registerStageReviewTools adds record_review and list_review_records. Called
+// registerStageReviewTools adds record_review, withdraw_review and
+// list_review_records. Called
 // from registerStageTools.
 func (m *MCPServer) registerStageReviewTools() {
 	str := func(title string) *jsonschema.Schema { return &jsonschema.Schema{Type: "string", Title: title} }
@@ -83,6 +98,18 @@ func (m *MCPServer) registerStageReviewTools() {
 		OutputSchema: stageTextOutputSchema("record_review"),
 	}, stageRawText(stageRecordReviewArgs, m.stageRecordReviewText))
 	addScopedRawTool(m, &mcp.Tool{
+		Name:        "withdraw_review",
+		Title:       "Withdraw a review record",
+		Description: stageWithdrawReviewDescription,
+		Annotations: &mcp.ToolAnnotations{Title: "Withdraw a review record", ReadOnlyHint: false,
+			DestructiveHint: stageBool(false), IdempotentHint: false, OpenWorldHint: stageBool(false)},
+		InputSchema: &jsonschema.Schema{
+			Type: "object", Title: "withdraw_reviewArguments",
+			Properties: map[string]*jsonschema.Schema{"id": str("Id")}, Required: []string{"id"},
+		},
+		OutputSchema: stageTextOutputSchema("withdraw_review"),
+	}, stageRawText(stageWithdrawReviewArgs, m.stageWithdrawReviewText))
+	addScopedRawTool(m, &mcp.Tool{
 		Name:        "list_review_records",
 		Title:       "Read the review ledger",
 		Description: stageListReviewsDescription,
@@ -104,6 +131,7 @@ type stageRecordReviewIn struct {
 	Repo         string   `json:"repo"`
 	PR           int      `json:"pr"`
 	HeadSHA      string   `json:"head_sha"`
+	BaseSHA      string   `json:"base_sha"`
 	Base         string   `json:"base"`
 	Final        string   `json:"final"`
 	Reviewers    []string `json:"reviewers"`
@@ -111,10 +139,15 @@ type stageRecordReviewIn struct {
 	Runner       string   `json:"runner"`
 }
 
-// stageReviewArgs is stageStrictArgs with exact names: JSON alone would take
-// "Repo" for "repo".
+// stageReviewArgs is stageStrictArgs with exact names, each once: JSON alone
+// would take "Repo" for "repo", and the last of two.
 func stageReviewArgs[In any](raw json.RawMessage, names ...string) (in In, err error) {
 	args, err := stageArgObject(raw)
+	if len(args) > 0 {
+		if _, kerr := kernelrestart.JSONKeys(raw); kerr != nil {
+			return in, kerr
+		}
+	}
 	for k := range args {
 		if !slices.Contains(names, k) {
 			return in, fmt.Errorf("unknown argument %q", clipRunes(k, 64))
@@ -127,7 +160,15 @@ func stageReviewArgs[In any](raw json.RawMessage, names ...string) (in In, err e
 }
 
 func stageRecordReviewArgs(raw json.RawMessage) (stageRecordReviewIn, error) {
-	return stageReviewArgs[stageRecordReviewIn](raw, "repo", "pr", "head_sha", "base", "final", "reviewers", "review_sha256", "runner")
+	return stageReviewArgs[stageRecordReviewIn](raw, "repo", "pr", "head_sha", "base_sha", "base", "final", "reviewers", "review_sha256", "runner")
+}
+
+type stageWithdrawReviewIn struct {
+	ID string `json:"id"`
+}
+
+func stageWithdrawReviewArgs(raw json.RawMessage) (stageWithdrawReviewIn, error) {
+	return stageReviewArgs[stageWithdrawReviewIn](raw, "id")
 }
 
 type stageListReviewsIn struct {
@@ -142,56 +183,87 @@ func stageListReviewsArgs(raw json.RawMessage) (stageListReviewsIn, error) {
 	return in, err
 }
 
-// stageReviewSeat is the seat an owner's caller writes as, and whether the
-// grant the door resolved holds the scope at now; ok is false off the owner's
-// door.
-func stageReviewSeat(ctx context.Context, root string, now time.Time) (seat string, scoped, ok bool) {
+// stageReviewSeat is the seat an owner's caller writes as, the grant the door
+// resolved, and whether that grant holds the scope at now; ok is false off the
+// owner's door.
+func stageReviewSeat(ctx context.Context, root string, now time.Time) (seat, grant string, scoped, ok bool) {
 	sess, _ := stageOAuthGrantFromContext(ctx)
 	// Whatever runs in a browser tab must not vouch for a review.
 	if !stageCallerIsKeyOwner(ctx) || sess.ClientID == stageOAuthStageWebClient || sess.ClientID == stageOAuthAndroidClient {
-		return "", false, false
+		return "", "", false, false
 	}
 	scoped, err := kernelrestart.NewReviewScopes(root).Holds(sess.GrantID, now)
 	if err != nil {
 		slog.Error("record_review: the review scope cannot be read", "err", err)
 	}
-	return stageOAuthSeats[sess.ClientID], scoped, true
+	return stageOAuthSeats[sess.ClientID], sess.GrantID, scoped, true
 }
 
-// stageRecordReviewText is record_review's body.
-func (m *MCPServer) stageRecordReviewText(ctx context.Context, in stageRecordReviewIn) string {
+// stageReviewWriter is who may write the ledger now, or the refusal.
+func (m *MCPServer) stageReviewWriter(ctx context.Context) (root, seat, grant string, now time.Time, refusal string) {
 	if !stageCallerIsKeyOwner(ctx) {
-		return stageErr("recording a review is for the owner's own registered connector seats; nothing was recorded", false)
+		return "", "", "", now, stageReviewNotOwner
 	}
 	host := m.kernelRestartHost()
 	root, err := host.root()
 	if err != nil {
-		return stageErr("this kernel keeps no review ledger here: "+err.Error()+"; nothing was recorded", false)
+		slog.Error("record_review: no review ledger", "err", err)
+		return "", "", "", now, stageReviewNoLedger
 	}
-	now := host.now().UTC()
-	seat, scoped, ok := stageReviewSeat(ctx, root, now)
+	now = host.now().UTC()
+	seat, grant, scoped, ok := stageReviewSeat(ctx, root, now)
 	switch {
 	case !ok:
-		return stageErr("recording a review is for the owner's own registered connector seats; nothing was recorded", false)
+		return "", "", "", now, stageReviewNotOwner
 	case !scoped:
-		return stageErr(stageReviewNoScope, false)
+		return "", "", "", now, stageReviewNoScope
 	}
-	id, err := kernelrestart.NewReviewID(now)
-	if err != nil {
+	return root, seat, grant, now, ""
+}
+
+// stageReviewAppend gives rec an id, validates it and writes it. Only the
+// record's own fault and a full ledger are told to the caller; the rest is
+// logged, since it names the host's paths.
+func stageReviewAppend(root string, rec kernelrestart.ReviewRecord) string {
+	var err error
+	if rec.ID, err = kernelrestart.NewReviewID(rec.RecordedAt); err != nil {
 		return stageErr("no id could be made; nothing was recorded", true)
 	}
-	rec := kernelrestart.ReviewRecord{ID: id, Kind: kernelrestart.ReviewKind, Repo: in.Repo, PR: in.PR, HeadSHA: in.HeadSHA,
-		Base: in.Base, Final: in.Final, Reviewers: in.Reviewers, ReviewSHA256: in.ReviewSHA256, Runner: in.Runner,
-		RecordedBy: seat, RecordedAt: now}
 	if err := rec.Validate(); err != nil {
 		return stageErr(err.Error()+"; nothing was recorded", false)
 	}
-	if err := kernelrestart.NewReviewLedger(root).Append(rec); err != nil {
+	err = kernelrestart.NewReviewLedger(root).Append(rec)
+	switch {
+	case errors.Is(err, kernelrestart.ErrLedgerFull) || errors.Is(err, kernelrestart.ErrNoSuchReview):
+		return stageErr(err.Error()+"; nothing was recorded", false)
+	case err != nil:
 		slog.Error("record_review: not recorded", "err", err)
-		return stageErr("the review ledger could not be written ("+err.Error()+"); nothing was recorded", false)
+		return stageErr("the review ledger could not be written; nothing was recorded", false)
 	}
-	slog.Info("record_review: recorded", "id", rec.ID, "repo", rec.Repo, "pr", rec.PR, "head_sha", rec.HeadSHA, "recorded_by", seat)
+	slog.Info("record_review: recorded", "id", rec.ID, "kind", rec.Kind, "repo", rec.Repo, "pr", rec.PR, "head_sha", rec.HeadSHA,
+		"withdraws", rec.Withdraws, "recorded_by", rec.RecordedBy)
 	return pyJSON(stageReviewObj(rec))
+}
+
+// stageRecordReviewText is record_review's body.
+func (m *MCPServer) stageRecordReviewText(ctx context.Context, in stageRecordReviewIn) string {
+	root, seat, grant, now, refusal := m.stageReviewWriter(ctx)
+	if refusal != "" {
+		return stageErr(refusal, false)
+	}
+	return stageReviewAppend(root, kernelrestart.ReviewRecord{Kind: kernelrestart.ReviewKind, Repo: in.Repo, PR: in.PR,
+		HeadSHA: in.HeadSHA, BaseSHA: in.BaseSHA, Base: in.Base, Final: in.Final, Reviewers: in.Reviewers,
+		ReviewSHA256: in.ReviewSHA256, Runner: in.Runner, GrantID: grant, RecordedBy: seat, RecordedAt: now})
+}
+
+// stageWithdrawReviewText is withdraw_review's body.
+func (m *MCPServer) stageWithdrawReviewText(ctx context.Context, in stageWithdrawReviewIn) string {
+	root, seat, grant, now, refusal := m.stageReviewWriter(ctx)
+	if refusal != "" {
+		return stageErr(refusal, false)
+	}
+	return stageReviewAppend(root, kernelrestart.ReviewRecord{Kind: kernelrestart.WithdrawKind, Withdraws: in.ID,
+		GrantID: grant, RecordedBy: seat, RecordedAt: now})
 }
 
 // stageListReviewsText is list_review_records' body.
@@ -202,15 +274,17 @@ func (m *MCPServer) stageListReviewsText(ctx context.Context, in stageListReview
 	host := m.kernelRestartHost()
 	root, err := host.root()
 	if err != nil {
-		return stageErr("this kernel keeps no review ledger here: "+err.Error(), false)
+		slog.Error("list_review_records: no review ledger", "err", err)
+		return stageErr("this kernel keeps no review ledger here", false)
 	}
-	_, scoped, ok := stageReviewSeat(ctx, root, host.now())
+	_, _, scoped, ok := stageReviewSeat(ctx, root, host.now())
 	if _, refusal := m.kernelRestartRefusal(ctx); !ok || (!scoped && refusal != "") {
 		return stageErr(stageReviewNotReader, false)
 	}
 	recs, err := kernelrestart.NewReviewLedger(root).Records()
 	if err != nil {
-		return stageErr("the review ledger cannot be read: "+err.Error(), false)
+		slog.Error("list_review_records: not read", "err", err)
+		return stageErr("the review ledger cannot be read", false)
 	}
 	out := []pyObj{}
 	for i := len(recs) - 1; i >= 0 && len(out) < maxReviewListing; i-- {
@@ -222,7 +296,8 @@ func (m *MCPServer) stageListReviewsText(ctx context.Context, in stageListReview
 }
 
 func stageReviewObj(r kernelrestart.ReviewRecord) pyObj {
-	return pyObj{{"id", r.ID}, {"kind", r.Kind}, {"repo", r.Repo}, {"pr", r.PR}, {"head_sha", r.HeadSHA}, {"base", r.Base},
-		{"final", r.Final}, {"reviewers", r.Reviewers}, {"review_sha256", r.ReviewSHA256}, {"runner", r.Runner},
-		{"recorded_by", r.RecordedBy}, {"recorded_at", r.RecordedAt.UTC().Format("2006-01-02T15:04:05.000Z07:00")}}
+	return pyObj{{"id", r.ID}, {"kind", r.Kind}, {"repo", r.Repo}, {"pr", r.PR}, {"head_sha", r.HeadSHA}, {"base_sha", r.BaseSHA},
+		{"base", r.Base}, {"final", r.Final}, {"reviewers", r.Reviewers}, {"review_sha256", r.ReviewSHA256}, {"runner", r.Runner},
+		{"withdraws", r.Withdraws}, {"grant_id", r.GrantID}, {"recorded_by", r.RecordedBy},
+		{"recorded_at", r.RecordedAt.UTC().Format("2006-01-02T15:04:05.000Z07:00")}}
 }

@@ -5,8 +5,9 @@ package kernelrestart
 // its id, for at most 30 days, with `cogos review-scope` run on the kernel's
 // host as the kernel's user, and takes it back the same way. Nothing on the
 // network reaches it: the file lies beside the review ledger and the builds.
-// A scope past its expiry counts for nothing, taken back or not. The grant's
-// own scopes, which the authorization server issues, are left as they are.
+// A scope past its expiry counts for nothing, taken back or not, and so do the
+// review records its grant wrote under it (approvalFor). The grant's own
+// scopes, which the authorization server issues, are left as they are.
 
 import (
 	"bytes"
@@ -18,8 +19,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
-
-	"github.com/myrgic/cogos/pkg/filelock"
 )
 
 const (
@@ -61,19 +60,25 @@ func (s *ReviewScopes) path() string { return filepath.Join(s.dir, reviewScopeNa
 // read back whole is an error, and holds nothing.
 func (s *ReviewScopes) Holds(grantID string, now time.Time) (bool, error) {
 	gs, err := s.read()
-	if err != nil {
-		return false, err
-	}
+	return err == nil && heldAt(gs, grantID, now, now), err
+}
+
+// heldAt reports whether grant held the scope at at and holds that same entry
+// still at now. An entry given in the future, or reaching further than
+// MaxReviewScopeFor past now, holds nothing.
+func heldAt(gs []ScopeGrant, grant string, at, now time.Time) bool {
 	for _, g := range gs {
-		if g.GrantID == grantID && now.Before(g.ExpiresAt) {
-			return true, nil
+		if g.GrantID == grant && !at.Before(g.GrantedAt) && !now.Before(at) && now.Before(g.ExpiresAt) &&
+			!g.ExpiresAt.After(now.Add(MaxReviewScopeFor)) {
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 // Give gives grantID the scope from now for d, at most MaxReviewScopeFor. It
-// replaces what that grant held, and drops what has lapsed.
+// replaces what that grant held, and drops what has lapsed, so a review that
+// grant recorded before no longer counts.
 func (s *ReviewScopes) Give(grantID string, d time.Duration, now time.Time) (ScopeGrant, error) {
 	switch {
 	case !oauthGrantIDRe.MatchString(grantID):
@@ -105,10 +110,7 @@ func (s *ReviewScopes) Take(grantID string) (bool, error) {
 // without lapsed ones when now is set, then through f. It reports whether
 // grantID had an entry.
 func (s *ReviewScopes) change(now time.Time, grantID string, f func([]ScopeGrant) ([]ScopeGrant, error)) (held bool, err error) {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return false, err
-	}
-	lk, err := filelock.Acquire(filepath.Join(s.dir, reviewsLockName), lockWait)
+	lk, err := lockDir(s.dir, true)
 	if err != nil {
 		return false, err
 	}
@@ -148,7 +150,10 @@ func (s *ReviewScopes) change(now time.Time, grantID string, f func([]ScopeGrant
 	if err != nil {
 		return false, err
 	}
-	return held, os.Rename(tmp.Name(), s.path())
+	if err := os.Rename(tmp.Name(), s.path()); err != nil {
+		return false, err
+	}
+	return held, syncDir(s.dir) // so that a revoke lasts a crash
 }
 
 func (s *ReviewScopes) read() ([]ScopeGrant, error) {

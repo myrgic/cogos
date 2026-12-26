@@ -10,7 +10,8 @@ import (
 	"github.com/myrgic/cogos/internal/kernelrestart"
 )
 
-const reviewArgs = `{"repo": "myrgic/cogos", "pr": 12, "head_sha": "cccccccccccccccccccccccccccccccccccccccc", "base": "main",
+const reviewArgs = `{"repo": "myrgic/cogos", "pr": 12, "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+	"base_sha": "dddddddddddddddddddddddddddddddddddddddd", "base": "main",
 	"final": "approve", "reviewers": ["blind-r15", "attack-r14"],
 	"review_sha256": ["abababababababababababababababababababababababababababababababab"], "runner": "local"}`
 
@@ -59,15 +60,22 @@ func TestRecordReview_Records(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 	recs := f.reviews()
-	if len(recs) != 1 || recs[0].ID != got["id"] || recs[0].RecordedBy != "cog-duet" || !recs[0].RecordedAt.Equal(f.now) {
+	if len(recs) != 1 || recs[0].ID != got["id"] || recs[0].RecordedBy != "cog-duet" || recs[0].GrantID != reviewGrant ||
+		recs[0].BaseSHA != strings.Repeat("d", 40) || !recs[0].RecordedAt.Equal(f.now) {
 		t.Fatalf("ledger = %+v", recs)
 	}
+	// The kernel names the seat that wrote it, whichever seat that is.
+	f.giveScope(otherGrant)
+	if got := f.record(reviewSeat(stageOAuthDotClient, otherGrant), reviewArgs); got["recorded_by"] != stageOAuthSeats[stageOAuthDotClient] ||
+		got["grant_id"] != otherGrant {
+		t.Errorf("Dot's record = %v", got)
+	}
 	list := f.decode(f.m.stageListReviewsText(reviewSeat(stageOAuthDotClient, reviewGrant), stageListReviewsIn{}))
-	if list["count"] != float64(1) {
+	if list["count"] != float64(2) {
 		t.Errorf("list = %v", list)
 	}
 	// A seat listed for the restart may read without the scope; others may not.
-	if list := f.decode(f.m.stageListReviewsText(keyOwnerSeat(stageOAuthDuetClient), stageListReviewsIn{})); list["count"] != float64(1) {
+	if list := f.decode(f.m.stageListReviewsText(keyOwnerSeat(stageOAuthDuetClient), stageListReviewsIn{})); list["count"] != float64(2) {
 		t.Errorf("restart seat's list = %v", list)
 	}
 	if list := f.decode(f.m.stageListReviewsText(keyOwnerSeat(stageOAuthDotClient), stageListReviewsIn{})); list["error"] == nil {
@@ -85,12 +93,16 @@ func TestRecordReview_NeedsTheScope(t *testing.T) {
 		"scope on another grant": reviewSeat(stageOAuthDuetClient, otherGrant),
 		"no door":                context.Background(),
 		"stage page, with scope": reviewSeat(stageOAuthStageWebClient, reviewGrant),
+		"android, with scope":    reviewSeat(stageOAuthAndroidClient, reviewGrant),
 		"attribution, no grant":  withStageAttribution(context.Background(), stageOAuthAttribution(stageOAuthPrincipal{Actor: oauthActor, ClientID: stageOAuthDuetClient})),
 		"another principal":      withStageOAuthGrant(context.Background(), stageOAuthPrincipal{Actor: "someone", ClientID: stageOAuthDuetClient, GrantID: reviewGrant}),
 	} {
 		got := f.record(ctx, reviewArgs)
 		if got["error"] == nil {
 			t.Errorf("%s: recorded %v", name, got)
+		}
+		if got := f.decode(f.m.stageWithdrawReviewText(ctx, stageWithdrawReviewIn{ID: "evt_01MAPH4ZG0NBAC83VC4MFWV1FG"})); got["error"] == nil {
+			t.Errorf("%s: withdrew %v", name, got)
 		}
 	}
 	if recs := f.reviews(); len(recs) != 0 {
@@ -106,6 +118,7 @@ func TestRecordReview_Arguments(t *testing.T) {
 		`{"pr": 1.5}`,
 		`{"reviewers": "blind-r15"}`,
 		`{"Repo": "myrgic/cogos"}`,
+		`{"pr": 12, "pr": 13}`,
 		`[]`,
 	} {
 		if _, err := stageRecordReviewArgs(json.RawMessage(args)); err == nil {
@@ -123,6 +136,7 @@ func TestRecordReview_Arguments(t *testing.T) {
 			return strings.Replace(s, `"cccccccccccccccccccccccccccccccccccccccc"`, `"ccccccc"`, 1)
 		},
 		func(s string) string { return strings.Replace(s, `"abab`, `"zz`, 1) },
+		func(s string) string { return strings.Replace(s, `"dddd`, `"dd`, 1) },
 	} {
 		if got := f.record(ctx, change(reviewArgs)); got["error"] == nil {
 			t.Errorf("recorded %v", got)
@@ -143,5 +157,39 @@ func TestRecordReview_Arguments(t *testing.T) {
 func TestReviewScopeIsTheToolsScope(t *testing.T) {
 	if OAuthScopeReviewRecord != kernelrestart.ReviewScope {
 		t.Errorf("%q != %q", OAuthScopeReviewRecord, kernelrestart.ReviewScope)
+	}
+}
+
+func TestWithdrawReview(t *testing.T) {
+	f := newRestartFixture(t)
+	f.giveScope(reviewGrant)
+	ctx := reviewSeat(stageOAuthDuetClient, reviewGrant)
+	rec := f.record(ctx, reviewArgs)
+	if got := f.decode(f.m.stageWithdrawReviewText(ctx, stageWithdrawReviewIn{ID: "evt_01MAPH4ZG0NBAC83VC4MFWV1FG"})); got["error"] == nil {
+		t.Errorf("withdrew a record that is not there: %v", got)
+	}
+	got := f.decode(f.m.stageWithdrawReviewText(ctx, stageWithdrawReviewIn{ID: rec["id"].(string)}))
+	if got["kind"] != "withdraw" || got["withdraws"] != rec["id"] || got["grant_id"] != reviewGrant {
+		t.Fatalf("got %v", got)
+	}
+	if recs := f.reviews(); len(recs) != 2 || recs[1].Withdraws != rec["id"] {
+		t.Errorf("ledger = %+v", recs)
+	}
+	if _, err := stageWithdrawReviewArgs(json.RawMessage(`{"id": "x", "pr": 1}`)); err == nil {
+		t.Error("an unknown argument was taken")
+	}
+}
+
+// review_proof reaches the restart's check, and only its three values are kept
+// quiet.
+func TestKernelRestartReviewProofConfig(t *testing.T) {
+	for _, v := range []string{"", "both", "ledger", "github", "neither"} {
+		cfg := &Config{}
+		applyKernelRestartSection(cfg, &kernelRestartConfigSection{ReviewProof: v})
+		m := &MCPServer{cfg: cfg}
+		g, ok := m.kernelRestartHost().review.(*kernelrestart.GitHub)
+		if !ok || g.Proof != v || kernelrestart.ValidProof(v) == (v == "neither") {
+			t.Errorf("%q: %+v", v, g)
+		}
 	}
 }

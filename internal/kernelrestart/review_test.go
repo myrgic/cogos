@@ -41,6 +41,7 @@ type record struct {
 	moreChecks int // these are listed in total_count only
 	moreRuns   int
 	moreJobs   int
+	older      map[string]bool // commits on main before shaLive
 }
 
 func check(id int, name, headSHA, conclusion string) obj {
@@ -102,9 +103,14 @@ func goodRecord() *record {
 		runs:    []obj{ghRun(7002, ".github/workflows/doctor.yml", shaM2, "success"), ghRun(ciRun, ciWorkflow, shaM2, "success")},
 		jobs:    []obj{job("lint", "success"), job("build", "success"), job("test", "success"), job("e2e", "success"), job("changelog", "skipped")},
 		reviews: map[int][]obj{1: {approval(shaH1)}, 2: {approval(shaH2)}},
-		files:   map[string][]obj{shaM1: {{"filename": "a.go"}}, shaM2: {{"filename": "docs/b.md"}}},
+		files:   map[string][]obj{shaM1: {changed("a.go", "+y")}, shaM2: {changed("docs/b.md", "+y")}},
 		fail:    map[string]int{},
 	}
+}
+
+// changed is a file of a merge as GitHub lists it, with its patch.
+func changed(name string, added ...string) obj {
+	return obj{"filename": name, "status": "modified", "additions": len(added), "patch": "@@ -1 +1 @@\n-x\n" + strings.Join(added, "\n")}
 }
 
 func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -127,6 +133,8 @@ func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case strings.HasSuffix(path, "...refs/heads/main"):
 		out = obj{"status": r.onMain, "base_commit": obj{"sha": path[len("/compare/") : len("/compare/")+40]}, "commits": []obj{}}
+	case strings.HasPrefix(path, "/compare/") && len(path) > 49 && r.older[path[9:49]]:
+		out = obj{"status": "ahead", "base_commit": obj{"sha": path[9:49]}}
 	case strings.HasPrefix(path, "/compare/"):
 		cs := []obj{}
 		for _, c := range r.order {

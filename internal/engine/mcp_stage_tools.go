@@ -89,6 +89,7 @@ var stageToolNames = []string{
 	"restart_kernel",
 	"kernel_restart_status",
 	"record_review",
+	"withdraw_review",
 	"list_review_records",
 	"append_log",
 	"read_log",

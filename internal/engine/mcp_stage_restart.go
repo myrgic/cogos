@@ -41,7 +41,8 @@ import (
 
 // kernelRestartConfigSection is the `kernel_restart:` block of kernel.yaml.
 type kernelRestartConfigSection struct {
-	Clients []string `yaml:"clients"`
+	Clients     []string `yaml:"clients"`
+	ReviewProof string   `yaml:"review_proof"`
 }
 
 // applyKernelRestartSection keeps the exact ids of registered agent seats. The
@@ -50,6 +51,9 @@ type kernelRestartConfigSection struct {
 func applyKernelRestartSection(cfg *Config, s *kernelRestartConfigSection) {
 	if s == nil {
 		return
+	}
+	if cfg.KernelRestartReviewProof = s.ReviewProof; !kernelrestart.ValidProof(s.ReviewProof) {
+		slog.Error("kernel_restart: review_proof must be both, ledger or github; every restart is refused until it is", "review_proof", s.ReviewProof)
 	}
 	cfg.KernelRestartClients = nil
 	for _, id := range s.Clients {
@@ -89,9 +93,9 @@ func (m *MCPServer) kernelRestartHost() kernelRestartHost {
 	if m.kernelRestart != nil {
 		return *m.kernelRestart
 	}
-	port := 0
+	port, proof := 0, ""
 	if m.cfg != nil {
-		port = m.cfg.Port
+		port, proof = m.cfg.Port, m.cfg.KernelRestartReviewProof
 	}
 	return kernelRestartHost{
 		version: Version,
@@ -100,7 +104,7 @@ func (m *MCPServer) kernelRestartHost() kernelRestartHost {
 			_, root, err := kernelInstallRoot()
 			return root, err
 		},
-		review: &kernelrestart.GitHub{Ledger: kernelReviewLedger()},
+		review: &kernelrestart.GitHub{Ledger: kernelReviewLedger(), Proof: proof},
 		preflight: func(ctx context.Context, t kernelrestart.Target, commit string) (string, error) {
 			return kernelrestart.Host{Target: t}.Preflight(ctx, commit)
 		},
@@ -479,6 +483,12 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		fmt.Fprintln(stderr, "kernel-restart: this program cannot restart the kernel:", err)
 		return 1
 	}
+	// The proof setting is read again here, as the request is checked again.
+	cfg, err := LoadConfig(workspace, 0)
+	if err != nil {
+		fmt.Fprintln(stderr, "kernel-restart: the kernel's config cannot be read:", err)
+		return 1
+	}
 	store := kernelrestart.NewStore(root)
 	rec, err := store.Read(args[2], now)
 	if err != nil {
@@ -486,7 +496,7 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		return 1
 	}
 	up := &kernelrestart.Updater{
-		Root: root, Store: store, Review: &kernelrestart.GitHub{Ledger: kernelrestart.NewReviewLedger(root)}, System: kernelrestart.Host{Target: rec.Target},
+		Root: root, Store: store, Review: &kernelrestart.GitHub{Ledger: kernelrestart.NewReviewLedger(root), Proof: cfg.KernelRestartReviewProof}, System: kernelrestart.Host{Target: rec.Target},
 		Timing: kernelrestart.DefaultTiming, Now: time.Now,
 		Sleep: func(ctx context.Context, d time.Duration) {
 			select {

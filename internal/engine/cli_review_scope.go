@@ -1,6 +1,7 @@
 // cli_review_scope.go — `cogos review-scope`: the owner gives one OAuth grant
 // the review:record scope that record_review needs, for a limited time, or
-// takes it back. It is the only way to give that scope. It runs on the kernel's
+// takes it back; and `cogos review-ledger withdraw`, which takes back one
+// review record. It is the only way to give that scope. It runs on the kernel's
 // host, from the installed kernel's own program, as the kernel's user, and
 // writes beside the builds (kernelrestart.ReviewScopes); no tool and no route
 // reaches it. The grant itself, and its mcp:connector scope, stay as they are.
@@ -135,4 +136,50 @@ func reviewScopeGrantOK(workspace, id string) error {
 		return errors.New("that grant is not an owner's agent seat")
 	}
 	return nil
+}
+
+const reviewLedgerUsage = `usage:
+  <root>/current/cogos review-ledger withdraw --id evt_...
+
+withdraw  takes back the review record ID, so that a restart no longer takes it.
+
+Run it as the kernel's user, with the installed kernel's own program.
+`
+
+// runReviewLedgerCmd is `cogos review-ledger`.
+func runReviewLedgerCmd(args []string, stdout, stderr io.Writer) int {
+	_, root, err := kernelInstallRoot()
+	if err != nil {
+		fmt.Fprintln(stderr, "review-ledger: run the installed kernel's own program, <root>/current/cogos:", err)
+		return 1
+	}
+	return reviewLedgerCmd(args, root, time.Now(), stdout, stderr)
+}
+
+func reviewLedgerCmd(args []string, root string, now time.Time, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] != "withdraw" {
+		fmt.Fprint(stderr, reviewLedgerUsage)
+		return 2
+	}
+	fs := flag.NewFlagSet("review-ledger withdraw", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	of := fs.String("id", "", "the review record's id, evt_...")
+	if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprint(stderr, reviewLedgerUsage)
+		return 2
+	}
+	id, err := kernelrestart.NewReviewID(now)
+	if err == nil {
+		err = kernelrestart.NewReviewLedger(root).Append(kernelrestart.ReviewRecord{ID: id, Kind: kernelrestart.WithdrawKind,
+			Withdraws: *of, RecordedBy: "owner-host", RecordedAt: now.UTC()})
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "review-ledger:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "withdrew review %s\n", *of)
+	return 0
 }

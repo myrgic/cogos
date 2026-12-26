@@ -7,12 +7,21 @@ package kernelrestart
 // Self-vouching: the seat that records a review may be the same seat that asks
 // for the restart, so a record proves only that a holder of the review:record
 // scope said so. What it rests on: that scope is its own, apart from the
-// restart, and only the owner grants it; the kernel stamps recorded_by from the
-// door's own record, never from what the caller says; and each record names its
-// reviewers and holds the sha256 of each review file, so that it can be checked
-// against those files afterwards. The file lies beside the builds and the run
-// records, where only someone who could replace the kernel itself can change
-// it, and a file that anyone else may read or write is refused.
+// restart, and only the kernel's user gives it (scope.go); the kernel stamps
+// recorded_by and grant_id from the door's own record, never from what the
+// caller says; a record counts only while the grant that wrote it still holds
+// the scope it was written under, and for at most 30 days; a withdraw record
+// takes one back; and each record names its reviewers and holds the sha256 of
+// each review file, so that it can be checked against those files afterwards.
+// The file lies beside the builds and the run records, where only someone who
+// could replace the kernel itself can change it, and a file or directory that
+// anyone else owns or may write is refused.
+//
+// The review is the guard. The paths a record cannot vouch for, and the
+// content tripwire on what a merge adds (ledgerGatePaths, addsHiddenCode in
+// review.go), are a backstop against a review that missed a change to the trust
+// code itself; no list of paths can hold all of the code that runs in the
+// kernel's process.
 
 import (
 	"bytes"
@@ -25,6 +34,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,30 +49,38 @@ const (
 	maxReviewLine   = 4 << 10
 	maxReviewList   = 8
 
-	ReviewKind  = "verdict" // the only kind recorded
-	ReviewFinal = "approve" // the only verdict recorded
-	ReviewBase  = "main"
+	ReviewKind   = "verdict"  // a review's approval
+	WithdrawKind = "withdraw" // takes a verdict back
+	ReviewFinal  = "approve"  // the only verdict recorded
+	ReviewBase   = "main"
+	// MaxReviewAge is how long a verdict counts after it was recorded.
+	MaxReviewAge = 30 * 24 * time.Hour
 )
 
 // ReviewRecord is one line of the review ledger. Its fields follow the record
-// of the draft RFC "Myrgic blind review gate" where they can.
+// of the draft RFC "Myrgic blind review gate" where they can. A withdraw record
+// holds only id, kind, withdraws, grant_id, recorded_by and recorded_at.
 type ReviewRecord struct {
 	ID           string    `json:"id"` // evt_ and a ULID
 	Kind         string    `json:"kind"`
-	Repo         string    `json:"repo"` // owner/name
-	PR           int       `json:"pr"`
-	HeadSHA      string    `json:"head_sha"`
-	Base         string    `json:"base"`
-	Final        string    `json:"final"`
-	Reviewers    []string  `json:"reviewers"`     // short labels, never names
-	ReviewSHA256 []string  `json:"review_sha256"` // of the review files
+	Repo         string    `json:"repo,omitempty"` // owner/name
+	PR           int       `json:"pr,omitempty"`
+	HeadSHA      string    `json:"head_sha,omitempty"`
+	BaseSHA      string    `json:"base_sha,omitempty"` // what the review diffed against
+	Base         string    `json:"base,omitempty"`
+	Final        string    `json:"final,omitempty"`
+	Reviewers    []string  `json:"reviewers,omitempty"`     // short labels, never names
+	ReviewSHA256 []string  `json:"review_sha256,omitempty"` // of the review files
 	Runner       string    `json:"runner,omitempty"`
-	RecordedBy   string    `json:"recorded_by"` // the seat, as the kernel's door knows it
+	Withdraws    string    `json:"withdraws,omitempty"` // the id of the verdict taken back
+	GrantID      string    `json:"grant_id,omitempty"`  // the door's grant; none from the host's own command
+	RecordedBy   string    `json:"recorded_by"`         // the seat, as the kernel's door knows it
 	RecordedAt   time.Time `json:"recorded_at"`
 }
 
-var reviewFields = map[string]bool{"id": true, "kind": true, "repo": true, "pr": true, "head_sha": true, "base": true,
-	"final": true, "reviewers": true, "review_sha256": true, "runner": true, "recorded_by": true, "recorded_at": true}
+var reviewFields = map[string]bool{"id": true, "kind": true, "repo": true, "pr": true, "head_sha": true, "base_sha": true,
+	"base": true, "final": true, "reviewers": true, "review_sha256": true, "runner": true, "withdraws": true, "grant_id": true,
+	"recorded_by": true, "recorded_at": true}
 
 var (
 	reviewIDRe = regexp.MustCompile(`^evt_[0-9A-HJKMNP-TV-Z]{26}$`)
@@ -76,24 +94,41 @@ func (r *ReviewRecord) Validate() error {
 	switch {
 	case !reviewIDRe.MatchString(r.ID):
 		return errors.New("id must be evt_ and a ULID")
+	case r.GrantID != "" && !oauthGrantIDRe.MatchString(r.GrantID):
+		return errors.New("grant_id must be oag- and 16 hex digits")
+	case !labelRe.MatchString(r.RecordedBy):
+		return errors.New("recorded_by must be a short label")
+	case r.RecordedAt.IsZero():
+		return errors.New("recorded_at is missing")
+	case r.Kind == WithdrawKind:
+		if !reviewIDRe.MatchString(r.Withdraws) || r.Withdraws == r.ID {
+			return errors.New("withdraws must be the id of another record")
+		}
+		if r.Repo != "" || r.PR != 0 || r.HeadSHA != "" || r.BaseSHA != "" || r.Base != "" || r.Final != "" ||
+			r.Reviewers != nil || r.ReviewSHA256 != nil || r.Runner != "" {
+			return errors.New("a withdraw record holds only id, kind, withdraws, grant_id, recorded_by and recorded_at")
+		}
+		return nil
 	case r.Kind != ReviewKind:
-		return fmt.Errorf("kind must be %q", ReviewKind)
+		return fmt.Errorf("kind must be %q or %q", ReviewKind, WithdrawKind)
+	case r.GrantID == "":
+		return errors.New("grant_id is missing")
 	case !repoRe.MatchString(r.Repo) || strings.HasSuffix(r.Repo, "/.") || strings.HasSuffix(r.Repo, "/.."):
 		return errors.New("repo must be owner/name")
 	case r.PR < 1 || r.PR > 1<<30:
 		return errors.New("pr must be a pull request number")
 	case !ValidCommit(r.HeadSHA):
 		return errors.New("head_sha must be the full 40-character id, in lower case")
+	case !ValidCommit(r.BaseSHA):
+		return errors.New("base_sha must be the full 40-character id of the commit the review diffed against")
 	case r.Base != ReviewBase:
 		return fmt.Errorf("base must be %q", ReviewBase)
 	case r.Final != ReviewFinal:
 		return fmt.Errorf("final must be %q", ReviewFinal)
 	case r.Runner != "" && !labelRe.MatchString(r.Runner):
 		return errors.New("runner must be a short label of letters, digits, '.', '_' or '-'")
-	case !labelRe.MatchString(r.RecordedBy):
-		return errors.New("recorded_by must be a short label")
-	case r.RecordedAt.IsZero():
-		return errors.New("recorded_at is missing")
+	case r.Withdraws != "":
+		return errors.New("a verdict withdraws nothing")
 	}
 	if err := checkList(r.Reviewers, labelRe, "reviewers", "short labels of letters, digits, '.', '_' or '-'"); err != nil {
 		return err
@@ -118,13 +153,13 @@ func checkList(l []string, re *regexp.Regexp, name, what string) error {
 	return nil
 }
 
-// ParseReviewRecord reads one record strictly: known fields only, spelled
-// exactly, and nothing after the object.
+// ParseReviewRecord reads one record strictly: known fields only, each once
+// and spelled exactly, and nothing after the object.
 func ParseReviewRecord(b []byte) (ReviewRecord, error) {
 	var r ReviewRecord
-	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(b, &keys); err != nil {
-		return r, errors.New("a record is not a JSON object")
+	keys, err := JSONKeys(b)
+	if err != nil {
+		return r, fmt.Errorf("a record: %w", err)
 	}
 	for k := range keys {
 		if !reviewFields[k] {
@@ -140,6 +175,36 @@ func ParseReviewRecord(b []byte) (ReviewRecord, error) {
 		return r, errors.New("a record has more after it")
 	}
 	return r, r.Validate()
+}
+
+// JSONKeys is the keys of the JSON object b. A key given twice is an error,
+// since readers differ on which one counts.
+func JSONKeys(b []byte) (map[string]bool, error) {
+	bad := errors.New("not a JSON object")
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, bad
+	}
+	keys := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		k, ok := t.(string)
+		switch {
+		case err != nil || !ok:
+			return nil, bad
+		case keys[k]:
+			return nil, fmt.Errorf("the field %q is given twice", clip(k, 32))
+		}
+		keys[k] = true
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, bad
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, bad
+	}
+	return keys, nil
 }
 
 // NewReviewID is evt_ and a ULID: the time to the millisecond, then 80 random
@@ -177,7 +242,11 @@ func (l *ReviewLedger) path() string { return filepath.Join(l.dir, reviewsName) 
 // ErrLedgerFull is returned by Append when the record would pass the bound.
 var ErrLedgerFull = errors.New("the review ledger is full; it is kept by hand from here")
 
-// Append validates r and adds it as one line, synced to disk.
+// ErrNoSuchReview is returned by Append for a withdraw of no verdict there.
+var ErrNoSuchReview = errors.New("the ledger holds no review with that id")
+
+// Append validates r and adds it as one line, synced to disk. A withdraw record
+// must name a verdict already in the ledger.
 func (l *ReviewLedger) Append(r ReviewRecord) error {
 	if err := r.Validate(); err != nil {
 		return err
@@ -189,10 +258,7 @@ func (l *ReviewLedger) Append(r ReviewRecord) error {
 	if line = append(line, '\n'); len(line) > maxReviewLine {
 		return errors.New("the record is too long")
 	}
-	if err := os.MkdirAll(l.dir, 0o700); err != nil {
-		return err
-	}
-	lk, err := filelock.Acquire(filepath.Join(l.dir, reviewsLockName), lockWait)
+	lk, err := lockDir(l.dir, true)
 	if err != nil {
 		return err
 	}
@@ -201,6 +267,9 @@ func (l *ReviewLedger) Append(r ReviewRecord) error {
 	recs, size, err := l.read()
 	if err != nil {
 		return err
+	}
+	if r.Kind == WithdrawKind && !slices.ContainsFunc(recs, func(x ReviewRecord) bool { return x.ID == r.Withdraws && x.Kind == ReviewKind }) {
+		return ErrNoSuchReview
 	}
 	for _, x := range recs {
 		if x.ID == r.ID {
@@ -222,19 +291,24 @@ func (l *ReviewLedger) Append(r ReviewRecord) error {
 		err = cerr
 	}
 	if err == nil && created {
-		if d, derr := os.Open(l.dir); derr == nil {
-			err = d.Sync()
-			_ = d.Close()
-		}
+		err = syncDir(l.dir)
 	}
 	return err
 }
 
-// Records is every record, oldest first. A ledger that is not there holds none.
-// Any line that does not read as a valid record makes the whole ledger an
-// error: it is the kernel's own file, so a bad line is a sign that someone else
-// wrote to it.
+// Records is every record, oldest first, read under the ledger's lock. A ledger
+// that is not there holds none. Any line that does not read as a valid record
+// makes the whole ledger an error: it is the kernel's own file, so a bad line is
+// a sign that someone else wrote to it.
 func (l *ReviewLedger) Records() ([]ReviewRecord, error) {
+	if _, err := os.Lstat(l.path()); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	lk, err := lockDir(l.dir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer lk.Release()
 	recs, _, err := l.read()
 	return recs, err
 }
@@ -255,7 +329,7 @@ func (l *ReviewLedger) read() ([]ReviewRecord, int64, error) {
 		return nil, 0, errors.New("the review ledger ends in a partial line")
 	}
 	var recs []ReviewRecord
-	ids := map[string]bool{}
+	kinds := map[string]string{}
 	for i, line := range bytes.Split(b, []byte{'\n'}) {
 		if len(line) == 0 && i == bytes.Count(b, []byte{'\n'}) {
 			break // after the last newline
@@ -264,22 +338,76 @@ func (l *ReviewLedger) read() ([]ReviewRecord, int64, error) {
 			return nil, 0, fmt.Errorf("line %d of the review ledger is too long", i+1)
 		}
 		r, err := ParseReviewRecord(line)
-		if err != nil {
+		switch {
+		case err != nil:
 			return nil, 0, fmt.Errorf("line %d of the review ledger: %w", i+1, err)
-		}
-		if ids[r.ID] {
+		case kinds[r.ID] != "":
 			return nil, 0, fmt.Errorf("line %d of the review ledger repeats an id", i+1)
+		case r.Kind == WithdrawKind && kinds[r.Withdraws] != ReviewKind:
+			return nil, 0, fmt.Errorf("line %d of the review ledger withdraws no review before it", i+1)
 		}
-		ids[r.ID] = true
+		kinds[r.ID] = r.Kind
 		recs = append(recs, r)
 	}
 	return recs, int64(len(b)), nil
 }
 
-// openLedger opens a file of the ledger's, to read, or to append (creating it). It refuses a
-// link, anything but a regular file, and a file that anyone but its owner may
-// read or write. To read, a missing file is (nil, false, nil).
+// lockDir takes the lock of the ledger's directory, making the directory if
+// make is set. The directory must be the kernel user's own and not writable by
+// anyone else.
+func lockDir(dir string, make bool) (*filelock.FileLock, error) {
+	if make {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, errors.New("the directory of the review ledger could not be made")
+		}
+	}
+	if err := dirOK(dir); err != nil {
+		return nil, err
+	}
+	lk, err := filelock.Acquire(filepath.Join(dir, reviewsLockName), lockWait)
+	if err != nil {
+		return nil, errors.New("the review ledger's lock could not be taken")
+	}
+	return lk, nil
+}
+
+func dirOK(dir string) error {
+	fi, err := os.Lstat(dir)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%s could not be looked at", filepath.Base(dir))
+	case !fi.IsDir():
+		return fmt.Errorf("%s is not a directory", fi.Name())
+	case !ownedByMe(fi) || fi.Mode().Perm()&0o022 != 0:
+		return fmt.Errorf("%s is not the kernel user's own, or others may write to it", fi.Name())
+	}
+	return nil
+}
+
+// syncDir makes a new name in dir last a crash.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// openLedger opens a file of the ledger's, to read, or to append (creating it).
+// It refuses a link, anything but a regular file, a file in a directory that
+// dirOK refuses, and a file that anyone but the kernel's user owns or may read
+// or write. To read, a missing file is (nil, false, nil).
 func openLedger(path string, appendTo bool) (f *os.File, created bool, err error) {
+	if err := dirOK(filepath.Dir(path)); err != nil {
+		if _, lerr := os.Lstat(path); !appendTo && errors.Is(lerr, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
 	before, err := os.Lstat(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -323,20 +451,30 @@ func ledgerFileOK(fi os.FileInfo) error {
 	switch {
 	case !fi.Mode().IsRegular():
 		return fmt.Errorf("%s is not a regular file", fi.Name())
-	case fi.Mode().Perm()&0o077 != 0:
-		return fmt.Errorf("%s may be read or written by others than the kernel's user", fi.Name())
+	case !ownedByMe(fi) || fi.Mode().Perm()&0o077 != 0:
+		return fmt.Errorf("%s is not the kernel user's own, or others may read or write it", fi.Name())
 	}
 	return nil
 }
 
-// approvalFor is the record that approves head as pull request pr of repo, or
-// nil. A record binds to all three: it never stands for another pull request,
-// another repository or another commit.
-func approvalFor(recs []ReviewRecord, repo string, pr int, head string) *ReviewRecord {
+// approvalFor is the verdict that approves head as pull request pr of repo and
+// still counts at now, or nil. A verdict binds to all three: it never stands
+// for another pull request, another repository or another commit. It counts
+// for MaxReviewAge after it was recorded, while it is not withdrawn, and while
+// the grant that wrote it still holds the scope it held then (heldAt), so that
+// a scope taken back or lapsed takes back what was recorded under it.
+func approvalFor(recs []ReviewRecord, grants []ScopeGrant, repo string, pr int, head string, now time.Time) *ReviewRecord {
+	withdrawn := map[string]bool{}
+	for _, r := range recs {
+		if r.Kind == WithdrawKind {
+			withdrawn[r.Withdraws] = true
+		}
+	}
 	for i := len(recs) - 1; i >= 0; i-- {
 		r := &recs[i]
-		if strings.EqualFold(r.Repo, repo) && r.PR == pr && r.HeadSHA == head &&
-			r.Kind == ReviewKind && r.Final == ReviewFinal && r.Base == ReviewBase {
+		if r.Kind == ReviewKind && !withdrawn[r.ID] && strings.EqualFold(r.Repo, repo) && r.PR == pr && r.HeadSHA == head &&
+			r.Final == ReviewFinal && r.Base == ReviewBase && !r.RecordedAt.After(now) && now.Sub(r.RecordedAt) < MaxReviewAge &&
+			heldAt(grants, r.GrantID, r.RecordedAt, now) {
 			return r
 		}
 	}

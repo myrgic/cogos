@@ -137,12 +137,46 @@ func TestReviewScopeCmd_OnlyLiveSeatGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Another actor's grant of the same seat is not the owner's.
+	other, err := st.CreateGrant(OAuthGrantInput{ClientID: stageOAuthDuetClient, Resource: doorResource, Scope: []string{OAuthScopeMCPConnector},
+		Actor: "someone-else", Delegate: oauthDelegate, Consent: OAuthConsent{RequestID: "req-other", ApprovedVia: OAuthApprovedViaPairedDevice}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.Revoke(f.grant, "test", "test"); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{web.GrantID, f.grant} {
+	for _, id := range []string{web.GrantID, other.GrantID, f.grant} {
 		if code, out, _ := f.run("grant", "--grant", id, "--for", "1d"); code == 0 {
 			t.Errorf("%s: %q", id, out)
+		}
+	}
+}
+
+func TestReviewLedgerCmd_Withdraw(t *testing.T) {
+	f := newScopeFixture(t)
+	f.giveScope(f.grant)
+	rec := f.record(reviewSeat(stageOAuthDuetClient, f.grant), reviewArgs)
+	id, _ := rec["id"].(string)
+	run := func(args ...string) (int, string, string) {
+		var o, e bytes.Buffer
+		code := reviewLedgerCmd(args, f.install, f.now, &o, &e)
+		return code, o.String(), e.String()
+	}
+	if code, out, errOut := run("withdraw", "--id", id); code != 0 || out != "withdrew review "+id+"\n" || errOut != "" {
+		t.Fatalf("withdraw = %d %q %q", code, out, errOut)
+	}
+	if recs := f.reviews(); len(recs) != 2 || recs[1].Withdraws != id || recs[1].GrantID != "" || recs[1].RecordedBy != "owner-host" {
+		t.Errorf("ledger = %+v", recs)
+	}
+	for _, args := range [][]string{{"withdraw", "--id", "evt_01MAPH4ZG0NBAC83VC4MFWV1FG"}, {"withdraw", "--id", "x"}, {"withdraw"}} {
+		if code, _, _ := run(args...); code != 1 {
+			t.Errorf("%v: %d", args, code)
+		}
+	}
+	for _, args := range [][]string{{}, {"delete", "--id", id}, {"withdraw", "--id", id, "extra"}} {
+		if code, _, _ := run(args...); code != 2 {
+			t.Errorf("%v: %d", args, code)
 		}
 	}
 }
