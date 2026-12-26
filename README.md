@@ -142,7 +142,8 @@ cogos self-update                     # move to the newest release
 cogos help                            # everything else
 ```
 
-`start`, `stop`, `restart` and `logs` manage the kernel as a container.
+`cogos stop` ends a kernel started with `--detach`. `start`, `restart` and `logs` are for
+running it as a container, which doesn't work right now: the image doesn't build.
 
 ## Status
 
@@ -170,7 +171,7 @@ one maintenance agent.
 ```sh
 ./scripts/setup-dev.sh    # build, install to ~/.cog/bin, set PATH
 make hooks                # the repository's git hooks
-make test                 # unit tests, with the race detector
+make test                 # unit tests
 make e2e-local            # a full cold start and shutdown
 ```
 
