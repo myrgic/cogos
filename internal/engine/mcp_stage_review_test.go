@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -180,16 +182,45 @@ func TestWithdrawReview(t *testing.T) {
 	}
 }
 
-// review_proof reaches the restart's check, and only its three values are kept
-// quiet.
+// review_proof is read for a restart strictly: a kernel.yaml that does not
+// parse refuses it, where LoadConfig would fall back to both.
 func TestKernelRestartReviewProofConfig(t *testing.T) {
-	for _, v := range []string{"", "both", "ledger", "github", "neither"} {
-		cfg := &Config{}
-		applyKernelRestartSection(cfg, &kernelRestartConfigSection{ReviewProof: v})
-		m := &MCPServer{cfg: cfg}
-		g, ok := m.kernelRestartHost().review.(*kernelrestart.GitHub)
-		if !ok || g.Proof != v || kernelrestart.ValidProof(v) == (v == "neither") {
-			t.Errorf("%q: %+v", v, g)
-		}
+	for name, tc := range map[string]struct {
+		file  string // "" writes none
+		proof string
+		bad   bool
+	}{
+		"no file":     {"", "", false},
+		"no key":      {"port: 6931\nkernel_restart:\n  clients: []\n", "", false},
+		"ledger":      {"kernel_restart:\n  review_proof: ledger\n", "ledger", false},
+		"v3 wins":     {"kernel_restart:\n  review_proof: ledger\nv3:\n  kernel_restart:\n    review_proof: github\n", "github", false},
+		"broken file": {"kernel_restart:\n  review_proof: [ledger\n", "", true},
+		"wrong type":  {"kernel_restart:\n  review_proof: {a: b}\n", "", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ws := t.TempDir()
+			if tc.file != "" {
+				dir := filepath.Join(ws, ".cog", "config")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "kernel.yaml"), []byte(tc.file), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := &MCPServer{cfg: &Config{WorkspaceRoot: ws}}
+			g, ok := m.kernelRestartHost().review.(*kernelrestart.GitHub)
+			if !ok || g.Proof != tc.proof || (g.ProofErr != nil) != tc.bad {
+				t.Fatalf("%+v", g)
+			}
+			if !tc.bad {
+				return
+			}
+			// The check refuses before it reads anything.
+			_, err := g.Verify(context.Background(), "abcdef1", strings.Repeat("a", 40))
+			if err == nil || !strings.Contains(err.Error(), "kernel.yaml does not parse") {
+				t.Errorf("verify: %v", err)
+			}
+		})
 	}
 }

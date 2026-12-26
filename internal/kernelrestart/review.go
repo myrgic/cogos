@@ -109,7 +109,9 @@ type GitHub struct {
 	// Proof is which proofs count: ProofBoth (also ""), ProofLedger or
 	// ProofGitHub (kernel_restart.review_proof).
 	Proof string
-	Now   func() time.Time // default time.Now
+	// ProofErr is why Proof could not be read; set, every merge is refused.
+	ProofErr error
+	Now      func() time.Time // default time.Now
 }
 
 // The values of GitHub.Proof.
@@ -256,6 +258,9 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	}
 	if Blocked(target) {
 		return nil, refuse("commit %s is on the never-deploy list", target[:7])
+	}
+	if g.ProofErr != nil {
+		return nil, refuse("which proofs of review count cannot be told (%v), so nothing goes live until the config is fixed", g.ProofErr)
 	}
 	if !ValidProof(g.Proof) || (g.Proof == ProofLedger && g.Ledger == nil) {
 		return nil, refuse("kernel_restart.review_proof is %q, which this kernel cannot check; it must be both, ledger or github", g.Proof)

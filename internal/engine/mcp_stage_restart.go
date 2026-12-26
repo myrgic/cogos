@@ -37,6 +37,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/myrgic/cogos/internal/kernelrestart"
+	"gopkg.in/yaml.v3"
 )
 
 // kernelRestartConfigSection is the `kernel_restart:` block of kernel.yaml.
@@ -52,7 +53,7 @@ func applyKernelRestartSection(cfg *Config, s *kernelRestartConfigSection) {
 	if s == nil {
 		return
 	}
-	if cfg.KernelRestartReviewProof = s.ReviewProof; !kernelrestart.ValidProof(s.ReviewProof) {
+	if !kernelrestart.ValidProof(s.ReviewProof) {
 		slog.Error("kernel_restart: review_proof must be both, ledger or github; every restart is refused until it is", "review_proof", s.ReviewProof)
 	}
 	cfg.KernelRestartClients = nil
@@ -93,10 +94,11 @@ func (m *MCPServer) kernelRestartHost() kernelRestartHost {
 	if m.kernelRestart != nil {
 		return *m.kernelRestart
 	}
-	port, proof := 0, ""
+	port, workspace := 0, ""
 	if m.cfg != nil {
-		port, proof = m.cfg.Port, m.cfg.KernelRestartReviewProof
+		port, workspace = m.cfg.Port, m.cfg.WorkspaceRoot
 	}
+	proof, proofErr := kernelRestartReviewProof(workspace)
 	return kernelRestartHost{
 		version: Version,
 		locate:  func(ctx context.Context) (kernelrestart.Target, string, error) { return locateKernelInstall(ctx, port) },
@@ -104,13 +106,43 @@ func (m *MCPServer) kernelRestartHost() kernelRestartHost {
 			_, root, err := kernelInstallRoot()
 			return root, err
 		},
-		review: &kernelrestart.GitHub{Ledger: kernelReviewLedger(), Proof: proof},
+		review: &kernelrestart.GitHub{Ledger: kernelReviewLedger(), Proof: proof, ProofErr: proofErr},
 		preflight: func(ctx context.Context, t kernelrestart.Target, commit string) (string, error) {
 			return kernelrestart.Host{Target: t}.Preflight(ctx, commit)
 		},
 		launch: kernelrestart.Launch,
 		now:    time.Now,
 	}
+}
+
+// kernelRestartReviewProof is kernel_restart.review_proof (kernelrestart.GitHub.Proof)
+// as a restart reads it, afresh and strictly: a kernel.yaml that is there but
+// cannot be read or parsed is an error, never the default that LoadConfig
+// keeps, since that default would turn the GitHub proof back on. No file, or no
+// key, is "", which is both. A v3: section's kernel_restart: block wins, as in
+// LoadConfig.
+func kernelRestartReviewProof(workspace string) (string, error) {
+	if workspace == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(filepath.Join(workspace, ".cog", "config", "kernel.yaml"))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", errors.New("the kernel's kernel.yaml cannot be read")
+	}
+	var kc kernelConfig
+	if err := yaml.Unmarshal(data, &kc); err != nil {
+		return "", errors.New("the kernel's kernel.yaml does not parse")
+	}
+	proof := ""
+	for _, s := range []*kernelRestartConfigSection{kc.KernelRestart, kc.V3.KernelRestart} {
+		if s != nil {
+			proof = s.ReviewProof
+		}
+	}
+	return proof, nil
 }
 
 // kernelReviewLedger is the review ledger of this kernel's installation, or nil
@@ -483,12 +515,9 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		fmt.Fprintln(stderr, "kernel-restart: this program cannot restart the kernel:", err)
 		return 1
 	}
-	// The proof setting is read again here, as the request is checked again.
-	cfg, err := LoadConfig(workspace, 0)
-	if err != nil {
-		fmt.Fprintln(stderr, "kernel-restart: the kernel's config cannot be read:", err)
-		return 1
-	}
+	// The proof setting is read again here, as the request is checked again;
+	// a config that does not read makes the check refuse.
+	proof, proofErr := kernelRestartReviewProof(workspace)
 	store := kernelrestart.NewStore(root)
 	rec, err := store.Read(args[2], now)
 	if err != nil {
@@ -496,7 +525,7 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		return 1
 	}
 	up := &kernelrestart.Updater{
-		Root: root, Store: store, Review: &kernelrestart.GitHub{Ledger: kernelrestart.NewReviewLedger(root), Proof: cfg.KernelRestartReviewProof}, System: kernelrestart.Host{Target: rec.Target},
+		Root: root, Store: store, Review: &kernelrestart.GitHub{Ledger: kernelrestart.NewReviewLedger(root), Proof: proof, ProofErr: proofErr}, System: kernelrestart.Host{Target: rec.Target},
 		Timing: kernelrestart.DefaultTiming, Now: time.Now,
 		Sleep: func(ctx context.Context, d time.Duration) {
 			select {
