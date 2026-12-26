@@ -2012,6 +2012,26 @@
       "raw": "root"
     },
     {
+      "file": "internal/kernelrestart/ledger.go",
+      "primitive": "os.OpenFile",
+      "func": "(*ReviewLedger).openToAppend",
+      "pattern": "{root}/.restarts/reviews.jsonl",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(l.dir, reviewsName)"
+    },
+    {
+      "file": "internal/kernelrestart/ledger.go",
+      "primitive": "os.MkdirAll",
+      "func": "lockDir",
+      "pattern": "{root}/.restarts",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dir"
+    },
+    {
       "file": "internal/kernelrestart/record.go",
       "primitive": "os.MkdirAll",
       "func": "(*Store).lock",
@@ -2040,6 +2060,26 @@
       "resolved": false,
       "subsystem": "internal:kernelrestart",
       "raw": "s.path(r.ID)"
+    },
+    {
+      "file": "internal/kernelrestart/scope.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeFile",
+      "pattern": "{root}/.restarts",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/kernelrestart/scope.go",
+      "primitive": "os.Rename",
+      "func": "writeFile",
+      "pattern": "{root}/.restarts/{name}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(dir, name)"
     },
     {
       "file": "internal/kernelrestart/updater.go",
@@ -3193,21 +3233,21 @@
     }
   ],
   "summary": {
-    "total": 319,
+    "total": 323,
     "cog": 130,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 123,
+    "unanchored": 127,
     "dynamic": 52,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 15,
       "io.Copy": 8,
       "os.Create": 6,
-      "os.CreateTemp": 15,
-      "os.MkdirAll": 96,
+      "os.CreateTemp": 16,
+      "os.MkdirAll": 97,
       "os.MkdirTemp": 6,
-      "os.OpenFile": 40,
-      "os.Rename": 50,
+      "os.OpenFile": 41,
+      "os.Rename": 51,
       "os.Symlink": 2,
       "os.WriteFile": 72,
       "sql.Open(sqlite3)": 9
