@@ -97,13 +97,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the rationale.
 
 ## RFCs and ADRs
 
-For substantial design changes -- new subsystems, protocol changes, breaking behavior, or anything that touches the kernel's persistence or routing -- open an RFC before opening a PR:
-
-```sh
-./scripts/cog rfc new "<title>"
-```
-
-ADRs document decisions that have been made; RFCs gather input on decisions that are still open. RFC-004 covers the workflow.
+For substantial changes (new subsystems, protocol or breaking changes, persistence or routing), propose the design before opening an implementation PR. Follow the [CogOS RFC skill](.agents/skills/cogos-rfc/SKILL.md) to find precedents, open the public proposal, and connect the implementation to the reviewed design. RFCs gather input on open decisions; ADRs record decisions already made.
 
 ## Code style
 
