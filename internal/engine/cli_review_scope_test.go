@@ -2,8 +2,10 @@ package engine
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,7 +36,7 @@ func newScopeFixture(t *testing.T) *scopeFixture {
 
 func (f *scopeFixture) run(args ...string) (code int, out, errOut string) {
 	var o, e bytes.Buffer
-	code = reviewScopeCmd(args, f.root, f.install, f.now, &o, &e)
+	code = reviewScopeCmd(args, "", f.install, func() (string, error) { return f.root, nil }, f.now, &o, &e)
 	return code, o.String(), e.String()
 }
 
@@ -49,7 +51,7 @@ func TestReviewScopeCmd_GrantThenUse(t *testing.T) {
 		t.Fatalf("recorded before the scope was given: %v", got)
 	}
 	code, out, errOut := f.run("grant", "--grant", f.grant, "--for", "7d")
-	want := "grant " + f.grant + " is client " + stageOAuthDuetClient + ", seat cog-duet: every session of that client can now record reviews\n" +
+	want := "grant " + f.grant + " is client " + stageOAuthDuetClient + ", seat cog-duet, in the kernel's workspace " + f.root + ": every session of that grant can now record reviews\n" +
 		"granted review:record to grant " + f.grant + " until " + f.now.Add(7*24*time.Hour).Format(time.RFC3339) + "\n"
 	if code != 0 || out != want || errOut != "" {
 		t.Fatalf("grant = %d %q %q, want %q", code, out, errOut, want)
@@ -234,5 +236,159 @@ func TestReviewProofCmd(t *testing.T) {
 	}
 	if code, out, _ := run("show"); code != 0 || out != "github\n" {
 		t.Errorf("show = %d %q", code, out)
+	}
+}
+
+// The kernel's workspace is what the kernel of this installation says on its
+// own listening socket, whichever directory the command runs in.
+func TestKernelWorkspace(t *testing.T) {
+	root := t.TempDir()
+	type proc struct {
+		exe    string
+		inodes []string
+		tcp    string // lines after the header
+		owner  int    // 0: this user
+	}
+	listen := func(addr, inode string) string {
+		return "   0: " + addr + " 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 " + inode + " 1 0000000000000000 100 0 0 10 0\n"
+	}
+	build := func(procs map[string]proc) string {
+		dir := t.TempDir()
+		for pid, p := range procs {
+			pd := filepath.Join(dir, pid)
+			for _, d := range []string{pd, filepath.Join(pd, "fd"), filepath.Join(pd, "net")} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(p.exe, filepath.Join(pd, "exe")); err != nil {
+				t.Fatal(err)
+			}
+			for i, in := range p.inodes {
+				if err := os.Symlink("socket:["+in+"]", filepath.Join(pd, "fd", strconv.Itoa(3+i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(pd, "net", "tcp"), []byte("  sl  local_address rem_address   st\n"+p.tcp), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if p.owner != 0 {
+				if err := os.Chown(pd, p.owner, p.owner); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return dir
+	}
+	kernel := proc{exe: filepath.Join(root, "dev-main-gabc", "cogos"), inodes: []string{"111"}, tcp: listen("0100007F:1F90", "111")}
+	health := func(ws map[string]string) func(string) (string, error) {
+		return func(addr string) (string, error) {
+			if w, ok := ws[addr]; ok {
+				return w, nil
+			}
+			return "", errors.New("nothing there")
+		}
+	}
+	answers := health(map[string]string{"127.0.0.1:8080": "/srv/ws", "127.0.0.1:8081": "/elsewhere"})
+	if ws, err := kernelWorkspace(build(map[string]proc{"100": kernel}), root, answers); err != nil || ws != "/srv/ws" {
+		t.Errorf("one kernel: %q, %v", ws, err)
+	}
+	other := kernel
+	other.tcp = listen("0100007F:1F91", "111")
+	notListening := kernel
+	notListening.tcp = strings.Replace(kernel.tcp, " 0A ", " 01 ", 1)
+	elsewhere := kernel
+	elsewhere.exe = filepath.Join(t.TempDir(), "v", "cogos")
+	notCogos := kernel
+	notCogos.exe = filepath.Join(root, "dev-main-gabc", "helper")
+	notMine := kernel
+	notMine.owner = 65534
+	lan := kernel
+	lan.tcp = listen("0A00000A:1F90", "111")
+	foreignSocket := kernel
+	foreignSocket.inodes = []string{"222"}
+	for name, procs := range map[string]map[string]proc{
+		"no kernel":               {},
+		"two workspaces":          {"100": kernel, "101": other},
+		"a socket not listening":  {"100": notListening},
+		"another installation":    {"100": elsewhere},
+		"another program":         {"100": notCogos},
+		"another address":         {"100": lan},
+		"a socket of another one": {"100": foreignSocket},
+	} {
+		if ws, err := kernelWorkspace(build(procs), root, answers); err == nil {
+			t.Errorf("%s: %q", name, ws)
+		}
+	}
+	if _, err := kernelWorkspace(build(map[string]proc{"100": kernel, "101": other}), root, answers); err == nil || !strings.Contains(err.Error(), "more than one workspace") {
+		t.Errorf("two workspaces: %v", err)
+	}
+	if os.Geteuid() == 0 {
+		if ws, err := kernelWorkspace(build(map[string]proc{"100": notMine}), root, answers); err == nil {
+			t.Errorf("another user's: %q", ws)
+		}
+	}
+	if ws, err := kernelWorkspace(build(map[string]proc{"100": kernel, "101": kernel}), root, answers); err != nil || ws != "/srv/ws" {
+		t.Errorf("two of the same: %q, %v", ws, err)
+	}
+	if ws, err := kernelWorkspace(filepath.Join(t.TempDir(), "none"), root, answers); err == nil {
+		t.Errorf("no proc: %q", ws)
+	}
+
+	// Either side reached through a link, or written uncleaned, is the same
+	// installation; one that cannot be resolved matches nothing.
+	link := filepath.Join(t.TempDir(), "root")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	viaLink := kernel
+	viaLink.exe = filepath.Join(link, "dev-main-gabc", "cogos")
+	for name, c := range map[string]struct {
+		root string
+		p    proc
+	}{
+		"root through a link":    {link, kernel},
+		"program through a link": {root, viaLink},
+		"root uncleaned":         {root + "/./", kernel},
+	} {
+		if ws, err := kernelWorkspace(build(map[string]proc{"100": c.p}), c.root, answers); err != nil || ws != "/srv/ws" {
+			t.Errorf("%s: %q, %v", name, ws, err)
+		}
+	}
+	gone := kernel
+	gone.exe = filepath.Join(root, "gone", "dev-main-gabc", "cogos")
+	if ws, err := kernelWorkspace(build(map[string]proc{"100": gone}), filepath.Join(root, "gone"), answers); err == nil || !strings.Contains(err.Error(), "cannot be resolved") {
+		t.Errorf("a root that is not there: %q, %v", ws, err)
+	}
+	if ws, err := kernelWorkspace(build(map[string]proc{"100": gone}), root, answers); err == nil {
+		t.Errorf("a program whose installation is not there: %q", ws)
+	}
+}
+
+// grant reads only the kernel's own OAuth store: told another workspace, or
+// with no kernel to ask, it gives nothing.
+func TestReviewScopeCmd_KernelsOwnStore(t *testing.T) {
+	f := newScopeFixture(t)
+	run := func(kernel func() (string, error), args ...string) (int, string) {
+		var o, e bytes.Buffer
+		return reviewScopeCmd(args, "", f.install, kernel, f.now, &o, &e), e.String()
+	}
+	if code, errOut := run(func() (string, error) { return f.root, nil }, "grant", "--grant", f.grant, "--for", "7d", "--workspace", t.TempDir()); code != 1 ||
+		!strings.Contains(errOut, "the kernel runs with the workspace") {
+		t.Errorf("another workspace = %d %q", code, errOut)
+	}
+	if code, errOut := run(func() (string, error) { return "", errors.New("no running kernel") }, "grant", "--grant", f.grant, "--for", "7d"); code != 1 ||
+		!strings.Contains(errOut, "no running kernel") {
+		t.Errorf("no kernel = %d %q", code, errOut)
+	}
+	// A workspace whose store holds a copy of the grant is not the kernel's.
+	if code, _ := run(func() (string, error) { return t.TempDir(), nil }, "grant", "--grant", f.grant, "--for", "7d"); code != 1 {
+		t.Errorf("a store without the grant = %d", code)
+	}
+	if held, err := kernelrestart.NewReviewScopes(f.install).Holds(f.grant, f.now); held {
+		t.Errorf("given: %v", err)
+	}
+	if code, _ := run(func() (string, error) { return f.root, nil }, "grant", "--grant", f.grant, "--for", "7d", "--workspace", f.root+"/"); code != 0 {
+		t.Errorf("the kernel's own, named = %d", code)
 	}
 }

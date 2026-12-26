@@ -81,6 +81,7 @@ func TestReviewRecord_Validate(t *testing.T) {
 		"runner free text":   func(r *ReviewRecord) { r.Runner = "my laptop" },
 		"no recorded_by":     func(r *ReviewRecord) { r.RecordedBy = "" },
 		"no recorded_at":     func(r *ReviewRecord) { r.RecordedAt = time.Time{} },
+		"no grant_id":        func(r *ReviewRecord) { r.GrantID = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := reviewRec(t, repoSlug, 1, shaH1)
@@ -454,5 +455,97 @@ func TestHeldAt_Clauses(t *testing.T) {
 		if got := heldAt(tc.gs, tc.grant, tc.at, tc.now); got != tc.want {
 			t.Errorf("%s: held %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+// A withdraw holds nothing but what names it and the verdict it takes back.
+func TestReviewRecord_WithdrawHoldsNoMore(t *testing.T) {
+	v := reviewRec(t, repoSlug, 1, shaH1)
+	l := ledgerWith(t, v)
+	withdraw := func(change func(*ReviewRecord)) ReviewRecord {
+		id, err := NewReviewID(reviewAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := ReviewRecord{ID: id, Kind: WithdrawKind, Withdraws: v.ID, GrantID: scopeGrant, RecordedBy: "cog-duet", RecordedAt: reviewAt}
+		if change != nil {
+			change(&w)
+		}
+		return w
+	}
+	if w := withdraw(nil); w.Validate() != nil {
+		t.Fatalf("a good withdraw: %v", w.Validate())
+	}
+	for name, change := range map[string]func(*ReviewRecord){
+		"repo":          func(w *ReviewRecord) { w.Repo = repoSlug },
+		"pr":            func(w *ReviewRecord) { w.PR = 1 },
+		"head_sha":      func(w *ReviewRecord) { w.HeadSHA = shaH1 },
+		"base_sha":      func(w *ReviewRecord) { w.BaseSHA = shaLive },
+		"base":          func(w *ReviewRecord) { w.Base = ReviewBase },
+		"final":         func(w *ReviewRecord) { w.Final = ReviewFinal },
+		"reviewers":     func(w *ReviewRecord) { w.Reviewers = []string{"blind-r1"} },
+		"review_sha256": func(w *ReviewRecord) { w.ReviewSHA256 = []string{strings.Repeat("ab", 32)} },
+		"runner":        func(w *ReviewRecord) { w.Runner = "local" },
+		"itself":        func(w *ReviewRecord) { w.Withdraws = w.ID },
+	} {
+		w := withdraw(change)
+		if err := w.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if err := l.Append(w); err == nil {
+			t.Errorf("%s: appended", name)
+		}
+	}
+}
+
+// Once the ledger or the scope is there, a review-proof file that is gone is
+// no setting: only a removal leaves it so.
+func TestReviewLedger_ProofGoneBesideTheLedger(t *testing.T) {
+	gone := func(l *ReviewLedger) {
+		t.Helper()
+		// The first write beside the builds sets both, so that a fresh
+		// host reads as before.
+		if p, err := l.Proof(); p != ProofBoth || err != nil {
+			t.Fatalf("as made: %q, %v", p, err)
+		}
+		if err := os.Remove(filepath.Join(l.dir, reviewProofName)); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := l.Proof(); err == nil || !strings.Contains(err.Error(), "missing beside the review ledger") {
+			t.Errorf("removed: %q, %v", p, err)
+		}
+		if err := l.SetProof(ProofLedger); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := l.Proof(); p != ProofLedger || err != nil {
+			t.Errorf("set again: %q, %v", p, err)
+		}
+	}
+	gone(ledgerWith(t)) // a scope, no records
+	l := NewReviewLedger(t.TempDir())
+	if err := l.Append(reviewRec(t, repoSlug, 1, shaH1)); err != nil {
+		t.Fatal(err)
+	}
+	gone(l)
+	// A setting already there is kept, and none is written beside a ledger
+	// that has lost it.
+	l = NewReviewLedger(t.TempDir())
+	if err := l.SetProof(ProofGitHub); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(reviewRec(t, repoSlug, 1, shaH1)); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := l.Proof(); p != ProofGitHub || err != nil {
+		t.Errorf("kept: %q, %v", p, err)
+	}
+	if err := os.Remove(filepath.Join(l.dir, reviewProofName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(reviewRec(t, repoSlug, 2, shaH2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Proof(); err == nil {
+		t.Error("written again beside a ledger")
 	}
 }

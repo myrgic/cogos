@@ -68,8 +68,9 @@ const stageRecordReviewDescription = "Record that a blind review approved the he
 	"    Output JSON: the record as stored."
 
 const stageWithdrawReviewDescription = "Withdraw a review record, so that it no longer counts. Same seats and scope as\n" +
-	"    record_review. `id` = the record's id (evt_...). It also takes back every earlier record for the same pull\n" +
-	"    request and head; a record made after it counts. Output JSON: the withdraw record as stored."
+	"    record_review. `id` = the record's id (evt_...), whichever grant wrote it: a withdraw only ever takes\n" +
+	"    approvals away. It also takes back every earlier record for the same pull request and head; a record made\n" +
+	"    after it counts. Output JSON: the withdraw record as stored."
 
 const stageListReviewsDescription = "Read the kernel's review ledger, newest first. Same seats as record_review and restart_kernel.\n" +
 	"    `pr` = only that pull request; 0 = all. At most the newest 50.\n" +
@@ -81,6 +82,7 @@ const stageListReviewsDescription = "Read the kernel's review ledger, newest fir
 // from registerStageTools.
 func (m *MCPServer) registerStageReviewTools() {
 	addScopedRawTool(m, &mcp.Tool{
+		Meta:        stageReviewToolMeta(),
 		Name:        "record_review",
 		Title:       "Record a review",
 		Description: stageRecordReviewDescription,
@@ -90,6 +92,7 @@ func (m *MCPServer) registerStageReviewTools() {
 		OutputSchema: stageTextOutputSchema("record_review"),
 	}, stageRawText(stageRecordReviewArgs, m.stageRecordReviewText))
 	addScopedRawTool(m, &mcp.Tool{
+		Meta:        stageReviewToolMeta(),
 		Name:        "withdraw_review",
 		Title:       "Withdraw a review record",
 		Description: stageWithdrawReviewDescription,
@@ -99,6 +102,7 @@ func (m *MCPServer) registerStageReviewTools() {
 		OutputSchema: stageTextOutputSchema("withdraw_review"),
 	}, stageRawText(stageWithdrawReviewArgs, m.stageWithdrawReviewText))
 	addScopedRawTool(m, &mcp.Tool{
+		Meta:        stageReviewToolMeta(),
 		Name:        "list_review_records",
 		Title:       "Read the review ledger",
 		Description: stageListReviewsDescription,
@@ -107,6 +111,12 @@ func (m *MCPServer) registerStageReviewTools() {
 		InputSchema:  stageListReviewsSchema(),
 		OutputSchema: stageTextOutputSchema("list_review_records"),
 	}, stageRawText(stageListReviewsArgs, m.stageListReviewsText))
+}
+
+// stageReviewToolMeta keeps the review tools to the model (MCP Apps): a page
+// that a seat opens, open_desktop's, is not to call them as that seat.
+func stageReviewToolMeta() mcp.Meta {
+	return mcp.Meta{"ui": map[string]any{"visibility": []string{"model"}}}
 }
 
 func stageReviewStr(title string) *jsonschema.Schema {

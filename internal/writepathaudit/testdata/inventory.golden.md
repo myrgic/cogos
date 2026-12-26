@@ -257,12 +257,12 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{root}` | newSource (`os.MkdirTemp`) | internal/kernelrestart/host.go:209 | internal:kernelrestart |
 | `{dir}/cogos` | copyExecutable (`os.OpenFile`) | internal/kernelrestart/host.go:398 | internal:kernelrestart |
 | `{dir}/cogos` | copyExecutable (`io.Copy`) | internal/kernelrestart/host.go:402 | internal:kernelrestart |
-| `{root}/.restarts` | lockDir (`os.MkdirAll`) | internal/kernelrestart/ledger.go:358 | internal:kernelrestart |
-| `{root}/.restarts/reviews.jsonl` | (*ReviewLedger).openToAppend (`os.OpenFile`) | internal/kernelrestart/ledger.go:406 | internal:kernelrestart |
+| `{root}/.restarts` | lockDir (`os.MkdirAll`) | internal/kernelrestart/ledger.go:366 | internal:kernelrestart |
+| `{root}/.restarts/reviews.jsonl` | (*ReviewLedger).openToAppend (`os.OpenFile`) | internal/kernelrestart/ledger.go:437 | internal:kernelrestart |
 | `{root}/.restarts/runs` | (*Store).lock (`os.MkdirAll`) | internal/kernelrestart/record.go:158 | internal:kernelrestart |
 | `{root}/.restarts/runs` | (*Store).write (`os.CreateTemp`) | internal/kernelrestart/record.go:382 | internal:kernelrestart |
-| `{root}/.restarts` | writeFile (`os.CreateTemp`) | internal/kernelrestart/scope.go:148 | internal:kernelrestart |
-| `{root}/.restarts/{name}` | writeFile (`os.Rename`) | internal/kernelrestart/scope.go:161 | internal:kernelrestart |
+| `{root}/.restarts` | writeFile (`os.CreateTemp`) | internal/kernelrestart/scope.go:177 | internal:kernelrestart |
+| `{root}/.restarts/{name}` | writeFile (`os.Rename`) | internal/kernelrestart/scope.go:190 | internal:kernelrestart |
 | `{r.rec.Target.Root}` | (*run).build (`os.MkdirTemp`) | internal/kernelrestart/updater.go:233 | internal:kernelrestart |
 | `{r.rec.Target.Root}/.current-{r.rec.ID}` | (*run).point (`os.Symlink`) | internal/kernelrestart/updater.go:412 | internal:kernelrestart |
 | `{r.rec.Target.Root}/current` | (*run).point (`os.Rename`) | internal/kernelrestart/updater.go:415 | internal:kernelrestart |

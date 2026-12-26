@@ -310,8 +310,11 @@ func (l *ReviewLedger) Records() ([]ReviewRecord, error) {
 	return recs, err
 }
 
-func (l *ReviewLedger) read() ([]ReviewRecord, int64, error) {
-	f, _, err := openLedger(l.path(), nil)
+func (l *ReviewLedger) read() ([]ReviewRecord, int64, error) { return readReviews(l.path()) }
+
+// readReviews reads the ledger at path; see read.
+func readReviews(path string) ([]ReviewRecord, int64, error) {
+	f, _, err := openLedger(path, nil)
 	if err != nil || f == nil {
 		return nil, 0, err
 	}
@@ -351,9 +354,14 @@ func (l *ReviewLedger) read() ([]ReviewRecord, int64, error) {
 
 // lockDir takes the lock of the ledger's directory, making the directory if
 // make is set. The directory must be the kernel user's own and not writable by
-// anyone else.
+// anyone else. To make it, the installation's directory must be this user's
+// own too: a command run as another user, root say, must not leave a directory
+// there that the kernel cannot use.
 func lockDir(dir string, make bool) (*filelock.FileLock, error) {
 	if make {
+		if fi, err := os.Lstat(filepath.Dir(dir)); err != nil || !fi.IsDir() || !ownedByMe(fi) {
+			return nil, errors.New("the installation's directory is not this user's own; run it as the kernel's user")
+		}
 		_, statErr := os.Lstat(dir)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, errors.New("the directory of the review ledger could not be made")
@@ -372,8 +380,31 @@ func lockDir(dir string, make bool) (*filelock.FileLock, error) {
 	if err != nil {
 		return nil, errors.New("the review ledger's lock could not be taken")
 	}
+	if make {
+		if err := seedProof(dir); err != nil {
+			_ = lk.Release()
+			return nil, err
+		}
+	}
 	return lk, nil
 }
+
+// seedProof writes ProofBoth into a directory that holds none of the ledger's
+// files yet, so that the review proof setting is there before the ledger or
+// the scope is: one missing beside them is then only ever a removal, which
+// Proof refuses.
+func seedProof(dir string) error {
+	for _, name := range []string{reviewProofName, reviewsName, reviewScopeName} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	return writeFile(dir, reviewProofName, []byte(ProofBoth+"\n"))
+}
+
+// OwnedByMe reports whether fi belongs to the user this program runs as; where
+// that cannot be told, it is true.
+func OwnedByMe(fi os.FileInfo) bool { return ownedByMe(fi) }
 
 func dirOK(dir string) error {
 	fi, err := os.Lstat(dir)
@@ -408,13 +439,16 @@ func (l *ReviewLedger) openToAppend() (*os.File, error) {
 
 // openLedger opens a file of the ledger's, to read, or with write, which opens
 // path to append and creates it. It refuses a link, anything but a regular
-// file, a file in a directory that dirOK refuses, and a file that anyone but the
-// kernel's user owns or may read or write. To read, a missing file is (nil,
-// false, nil).
+// file, a file in a directory that dirOK refuses, missing or not, and a file
+// that anyone but the kernel's user owns or may read or write. To read, a
+// missing file in a directory that dirOK takes is (nil, false, nil), and so is
+// any file of a directory that is not there at all, as on a host that has not
+// kept one yet: nothing can be read from it. A directory that is there but
+// refused is an error, whatever it holds.
 func openLedger(path string, write func() (*os.File, error)) (f *os.File, created bool, err error) {
 	appendTo := write != nil
 	if err := dirOK(filepath.Dir(path)); err != nil {
-		if _, lerr := os.Lstat(path); !appendTo && errors.Is(lerr, os.ErrNotExist) {
+		if _, lerr := os.Lstat(filepath.Dir(path)); !appendTo && errors.Is(lerr, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, err
