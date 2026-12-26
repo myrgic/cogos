@@ -195,15 +195,14 @@ func writeFile(dir, name string, b []byte) error {
 	return syncDir(dir)
 }
 
-// The review proof setting, which proofs of review a restart is to take, is
-// kept beside the ledger in reviewProofName and set with `cogos review-proof`
-// on the host: it is as hard to change as the ledger. No file, in a directory
-// that the ledger takes (dirOK) and that holds no ledger and no scope yet,
-// means ProofBoth. A directory that it refuses, or none, no file beside a
-// ledger or a scope, which only a removal leaves (the first write there sets
-// it, seedProof), and a file that is there but does not read back as one of
-// the three values, are errors, never a fall back to both. No restart reads it
-// yet.
+// The review proof setting, which of Verify's two proofs count, is kept beside
+// the ledger in reviewProofName and set with `cogos review-proof` on the host:
+// it is as hard to change as the ledger. No file, in a directory that the
+// ledger takes (dirOK) and that holds no ledger and no scope yet, means
+// ProofBoth. A directory that it refuses, or none, no file beside a ledger or a
+// scope, which only a removal leaves (the first write there sets it,
+// seedProof), and a file that is there but does not read back as one of the
+// three values, refuse every restart.
 const reviewProofName = "review-proof"
 
 // The values of the review proof setting.
@@ -216,20 +215,25 @@ const (
 // ValidProof reports whether p is a value of the review proof setting.
 func ValidProof(p string) bool { return p == ProofBoth || p == ProofLedger || p == ProofGitHub }
 
-// Proof is the review proof setting of the ledger's installation.
+// Proof is the review proof setting of the ledger's installation. Every name
+// it reads is looked up through one handle on the directory that dirOK took
+// (openDir), so that a directory renamed away and back, or swapped, while it
+// reads cannot make a setting that is there read as missing.
 func (l *ReviewLedger) Proof() (string, error) {
 	// A directory that the ledger refuses holds no setting: not even the
 	// default, which a missing file would mean in a directory that it takes.
-	if err := dirOK(l.dir); err != nil {
+	d, err := openDir(l.dir)
+	if err != nil {
 		return "", err
 	}
-	f, _, err := openLedger(filepath.Join(l.dir, reviewProofName), nil)
+	defer d.Close()
+	f, err := openIn(d, reviewProofName)
 	switch {
 	case err != nil:
 		return "", err
 	case f == nil:
 		for _, name := range []string{reviewsName, reviewScopeName} {
-			if _, err := os.Lstat(filepath.Join(l.dir, name)); !errors.Is(err, os.ErrNotExist) {
+			if _, err := d.Lstat(name); !errors.Is(err, os.ErrNotExist) {
 				return "", errors.New("review-proof is missing beside the review ledger")
 			}
 		}
@@ -294,8 +298,11 @@ func strictJSON(b []byte, v any) error {
 	return nil
 }
 
-func (s *ReviewScopes) read() ([]ScopeGrant, error) {
-	f, _, err := openLedger(s.path(), nil)
+func (s *ReviewScopes) read() ([]ScopeGrant, error) { return readScopes(s.dir) }
+
+// readScopes reads the scope file in dir; see read.
+func readScopes(dir string) ([]ScopeGrant, error) {
+	f, _, err := openLedger(filepath.Join(dir, reviewScopeName), nil)
 	if err != nil || f == nil {
 		return nil, err
 	}

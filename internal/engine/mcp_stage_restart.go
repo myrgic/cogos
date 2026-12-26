@@ -79,8 +79,11 @@ type kernelRestartHost struct {
 	// a restart, when the current link names another build.
 	root   func() (string, error)
 	review kernelrestart.Reviewer
-	// preflight does all of a build but the compiling, and names the Go for it.
-	preflight func(ctx context.Context, t kernelrestart.Target, commit string) (goVersion string, err error)
+	// ledger is the review ledger that review reads, or nil.
+	ledger *kernelrestart.ReviewLedger
+	// preflight does all of a build but the compiling, check on the fetched
+	// sources included, and names the Go for it.
+	preflight func(ctx context.Context, t kernelrestart.Target, commit string, check kernelrestart.SourceCheck) (goVersion string, err error)
 	launch    func(ctx context.Context, exe, workspace, id string) error
 	now       func() time.Time
 }
@@ -89,9 +92,17 @@ func (m *MCPServer) kernelRestartHost() kernelRestartHost {
 	if m.kernelRestart != nil {
 		return *m.kernelRestart
 	}
-	port := 0
+	port, workspace := 0, ""
 	if m.cfg != nil {
-		port = m.cfg.Port
+		port, workspace = m.cfg.Port, m.cfg.WorkspaceRoot
+	}
+	_, root, rootErr := kernelInstallRoot()
+	review := kernelRestartReview(root, workspace)
+	var reviewer kernelrestart.Reviewer = review
+	if rootErr != nil { // then no review ledger says which proofs count
+		reviewer = dryRunReview(func(context.Context, string, string) ([]kernelrestart.Merge, error) {
+			return nil, errors.New("this kernel cannot be restarted from here: " + rootErr.Error())
+		})
 	}
 	return kernelRestartHost{
 		version: Version,
@@ -100,13 +111,33 @@ func (m *MCPServer) kernelRestartHost() kernelRestartHost {
 			_, root, err := kernelInstallRoot()
 			return root, err
 		},
-		review: &kernelrestart.GitHub{},
-		preflight: func(ctx context.Context, t kernelrestart.Target, commit string) (string, error) {
-			return kernelrestart.Host{Target: t}.Preflight(ctx, commit)
+		review: reviewer,
+		ledger: review.Ledger,
+		preflight: func(ctx context.Context, t kernelrestart.Target, commit string, check kernelrestart.SourceCheck) (string, error) {
+			return kernelrestart.Host{Target: t}.Preflight(ctx, commit, check)
 		},
 		launch: kernelrestart.Launch,
 		now:    time.Now,
 	}
+}
+
+// kernelRestartReview is the review check of a restart, for the dry run and the
+// restart itself alike: the review gate's proof, and the review ledger of the
+// installation at root ("" where the kernel does not run from one), whose
+// records count only while their OAuth grant is live in workspace's OAuth
+// store.
+func kernelRestartReview(root, workspace string) *kernelrestart.GitHub {
+	g := &kernelrestart.GitHub{LiveGrant: func(id string) bool {
+		if workspace == "" {
+			return false
+		}
+		_, _, err := reviewScopeGrantSeat(workspace, id)
+		return err == nil
+	}}
+	if root != "" {
+		g.Ledger = kernelrestart.NewReviewLedger(root)
+	}
+	return g
 }
 
 // locateKernelInstall recognizes <root>/<version>/cogos with <root>/current
@@ -170,7 +201,9 @@ const stageRestartKernelDescription = "Put a reviewed build of this kernel live 
 	"    For a commit it also checks that this machine has what the build needs: a Go new enough for it, its Go modules,\n" +
 	"    make and a C compiler.\n" +
 	"    A commit is refused unless every merge from the running build up to it came from a pull request that passed\n" +
-	"    all checks and the review gate. The build is made beside the running one, then the kernel waits up to 15\n" +
+	"    all checks and the review gate, or CI's checks as a merge commit of a head that record_review recorded as\n" +
+	"    approved; such a merge is also checked on the fetched sources, by the dry run as well, and goes live by hand\n" +
+	"    if it changes what that check refuses. The build is made beside the running one, then the kernel waits up to 15\n" +
 	"    minutes for running turns to end, restarts once, and goes back to the old build if the new one is not healthy.\n" +
 	"    Restarts are at least 10 minutes apart, and a commit that was rolled back is not taken again.\n" +
 	"    A real call answers at once with {restart_id, state}. The restart cuts this connection for a few minutes:\n" +
@@ -345,38 +378,83 @@ func kernelRestartNotQueued(err error) string {
 }
 
 // kernelRestartDryRuns keeps dry runs from using up the hourly GitHub reads
-// that a real run needs: one at a time, and what passed is kept for a while. A
-// real run never uses what is kept. What the build needs of the machine is looked
+// that a real run needs: one at a time, and what passed is kept for a while,
+// while the review ledger stays as it was. What only the ledger vouched for is
+// not kept: its grant may end at any time. A real run never uses what is kept. What the build needs of the machine is looked
 // at every time: it costs GitHub's hourly reads nothing.
 type kernelRestartDryRuns struct {
 	mu     sync.Mutex
-	of     string // running build and commit
+	of     string // running build and commit, and the ledger's stamp
 	at     time.Time
 	merges []kernelrestart.Merge
 }
 
 const kernelRestartDryRunKept = 5 * time.Minute
 
+// check runs the review's check on the fetched sources, as the restart does
+// (kernelrestart.VerifyCheckout), and the rest of a build but the compiling.
 func (d *kernelRestartDryRuns) check(ctx context.Context, host kernelRestartHost, t kernelrestart.Target, live, commit string) (ms []kernelrestart.Merge, goVersion string, err error) {
 	if !d.mu.TryLock() {
 		return nil, "", &kernelrestart.Refusal{Msg: "another check is running", Later: true}
 	}
 	defer d.mu.Unlock()
-	of := live + " " + commit
-	if since := host.now().Sub(d.at); d.of != of || since < 0 || since >= kernelRestartDryRunKept {
-		if ms, err = host.review.Verify(ctx, live, commit); err != nil {
-			return nil, "", err
+	var refused error
+	checked := false
+	check := func(ctx context.Context, co kernelrestart.Checkout) error {
+		if checked {
+			// What the first check found stands, as in the restart: a
+			// second one is not asked.
+			if refused == nil {
+				refused = &kernelrestart.Refusal{Msg: "the build asked for its sources to be checked more than once"}
+			}
+			return refused
 		}
-		d.of, d.at, d.merges = of, host.now(), ms
+		checked = true
+		ms, refused = kernelrestart.VerifyCheckout(ctx, co, d.cached(host), live, commit)
+		return refused
 	}
-	if goVersion, err = host.preflight(ctx, t, commit); err != nil {
+	if goVersion, err = host.preflight(ctx, t, commit, check); err != nil {
 		var r *kernelrestart.Refusal
-		if errors.As(err, &r) && r.Later {
+		if refused != nil || (errors.As(err, &r) && r.Later) {
 			return nil, "", err
 		}
 		return nil, "", fmt.Errorf("the build would fail: %w", err)
 	}
-	return d.merges, goVersion, nil
+	switch {
+	case !checked:
+		return nil, "", errors.New("the sources were not checked")
+	case refused != nil: // a preflight that went on past the check's refusal
+		return nil, "", refused
+	}
+	return ms, goVersion, nil
+}
+
+// cached is host's review, with what passed in the last few minutes kept.
+func (d *kernelRestartDryRuns) cached(host kernelRestartHost) kernelrestart.Reviewer {
+	return dryRunReview(func(ctx context.Context, live, commit string) ([]kernelrestart.Merge, error) {
+		of := live + " " + commit
+		if host.ledger != nil {
+			of += " " + host.ledger.Stamp()
+		}
+		if since := host.now().Sub(d.at); d.of != of || since < 0 || since >= kernelRestartDryRunKept || anyLedger(d.merges) {
+			ms, err := host.review.Verify(ctx, live, commit)
+			if err != nil {
+				return nil, err
+			}
+			d.of, d.at, d.merges = of, host.now(), ms
+		}
+		return d.merges, nil
+	})
+}
+
+func anyLedger(ms []kernelrestart.Merge) bool {
+	return slices.ContainsFunc(ms, func(m kernelrestart.Merge) bool { return m.Ledger })
+}
+
+type dryRunReview func(ctx context.Context, live, commit string) ([]kernelrestart.Merge, error)
+
+func (f dryRunReview) Verify(ctx context.Context, live, commit string) ([]kernelrestart.Merge, error) {
+	return f(ctx, live, commit)
 }
 
 func (m *MCPServer) stageRestartDryRun(ctx context.Context, host kernelRestartHost, target kernelrestart.Target, commit, version string) string {
@@ -455,6 +533,24 @@ func appendKernelRestartEvent(workspace, eventType string, r kernelrestart.Recor
 	return kernelrestart.Within(30*time.Second, func() error { return AppendEvent(workspace, session, event) })
 }
 
+// kernelRestartUpdater is the updater of the installation at root, which checks
+// the review again as the dry run did (kernelRestartReview).
+func kernelRestartUpdater(root, workspace string, store *kernelrestart.Store, target kernelrestart.Target) *kernelrestart.Updater {
+	return &kernelrestart.Updater{
+		Root: root, Store: store, Review: kernelRestartReview(root, workspace), System: kernelrestart.Host{Target: target},
+		Timing: kernelrestart.DefaultTiming, Now: time.Now,
+		Sleep: func(ctx context.Context, d time.Duration) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(d):
+			}
+		},
+		Event: func(r kernelrestart.Record) error {
+			return appendKernelRestartEvent(workspace, "kernel.restart."+string(r.State), r)
+		},
+	}
+}
+
 // runKernelRestartCmd is `cogos kernel-restart run --id ID`: the updater, which
 // restart_kernel starts in a systemd unit of its own. It carries out only a
 // request that is already queued, and checks it from scratch.
@@ -475,20 +571,7 @@ func runKernelRestartCmd(args []string, workspace string, stdout, stderr io.Writ
 		fmt.Fprintln(stderr, "kernel-restart:", err)
 		return 1
 	}
-	up := &kernelrestart.Updater{
-		Root: root, Store: store, Review: &kernelrestart.GitHub{}, System: kernelrestart.Host{Target: rec.Target},
-		Timing: kernelrestart.DefaultTiming, Now: time.Now,
-		Sleep: func(ctx context.Context, d time.Duration) {
-			select {
-			case <-ctx.Done():
-			case <-time.After(d):
-			}
-		},
-		Event: func(r kernelrestart.Record) error {
-			return appendKernelRestartEvent(workspace, "kernel.restart."+string(r.State), r)
-		},
-	}
-	rec, err = up.Run(context.Background(), args[2])
+	rec, err = kernelRestartUpdater(root, workspace, store, rec.Target).Run(context.Background(), args[2])
 	if err != nil {
 		fmt.Fprintln(stderr, "kernel-restart:", err)
 		return 1

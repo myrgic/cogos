@@ -154,7 +154,7 @@ func TestBuildFrom(t *testing.T) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := buildFrom(context.Background(), repo, good, "dev-main-gabc", dir); err != nil {
+	if err := buildFrom(context.Background(), repo, good, "dev-main-gabc", dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if left, err := os.ReadDir(builds); err != nil || len(left) != 1 {
@@ -168,18 +168,34 @@ func TestBuildFrom(t *testing.T) {
 		nothing: "left no kernel", sha('d'): "could not be fetched",
 		missing: "a Go module that is not on this machine", newer: "it needs go1.999, and the newest Go on this machine is go1.",
 	} {
-		if err := buildFrom(context.Background(), repo, c, "dev-main-gabc", t.TempDir()); err == nil || !strings.Contains(err.Error(), want) {
+		if err := buildFrom(context.Background(), repo, c, "dev-main-gabc", t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", c[:7], err, want)
 		}
 	}
 
+	// The check of the sources runs on the fetched commit, with its history,
+	// before make; what it refuses is not built.
+	var full string
+	check := func(ctx context.Context, co Checkout) error {
+		var err error
+		full, err = co.FullCommit(ctx, good[:7])
+		return errors.Join(err, errors.New("the sources say no"))
+	}
+	if err := buildFrom(context.Background(), repo, good, "dev-main-gabc", t.TempDir(), check); err == nil ||
+		err.Error() != "the sources say no" || full != good {
+		t.Errorf("checked build: %v, live %q", err, full)
+	}
+	if _, err := preflightFrom(context.Background(), repo, good, t.TempDir(), check); err == nil || err.Error() != "the sources say no" {
+		t.Errorf("checked preflight: %v", err)
+	}
+
 	// The check before a build refuses what the build would, and leaves nothing.
 	root := t.TempDir()
-	if v, err := preflightFrom(context.Background(), repo, good, root); err != nil || !strings.HasPrefix(v, "go1.") {
+	if v, err := preflightFrom(context.Background(), repo, good, root, nil); err != nil || !strings.HasPrefix(v, "go1.") {
 		t.Errorf("preflight = %q, %v", v, err)
 	}
 	for c, want := range map[string]string{missing: "a Go module that is not on this machine", newer: "it needs go1.999", sha('d'): "could not be fetched"} {
-		if v, err := preflightFrom(context.Background(), repo, c, root); err == nil || v != "" || !strings.Contains(err.Error(), want) {
+		if v, err := preflightFrom(context.Background(), repo, c, root, nil); err == nil || v != "" || !strings.Contains(err.Error(), want) {
 			t.Errorf("preflight of %s = %q, %v, want %q", c[:7], v, err, want)
 		}
 	}
@@ -189,10 +205,10 @@ func TestBuildFrom(t *testing.T) {
 	late, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancel()
 	var r *Refusal
-	if _, err := preflightFrom(late, repo, good, root); !errors.As(err, &r) || !r.Later || !strings.Contains(err.Error(), "not enough time") {
+	if _, err := preflightFrom(late, repo, good, root, nil); !errors.As(err, &r) || !r.Later || !strings.Contains(err.Error(), "not enough time") {
 		t.Errorf("no time: %v", err)
 	}
-	if _, err := preflightFrom(context.Background(), repo, sha('d'), root); !errors.As(err, &r) || !r.Later {
+	if _, err := preflightFrom(context.Background(), repo, sha('d'), root, nil); !errors.As(err, &r) || !r.Later {
 		t.Errorf("nothing to fetch: %v", err)
 	}
 	bare := t.TempDir() // a PATH with git and Go, but nothing to build with
@@ -206,7 +222,7 @@ func TestBuildFrom(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", bare)
-	if _, err := preflightFrom(context.Background(), repo, good, root); err == nil || !strings.Contains(err.Error(), "it needs make, ") {
+	if _, err := preflightFrom(context.Background(), repo, good, root, nil); err == nil || !strings.Contains(err.Error(), "it needs make, ") {
 		t.Errorf("no make: %v", err)
 	}
 	if left, err := os.ReadDir(root); err != nil || len(left) != 1 || left[0].Name() != ".source-1" {
@@ -373,7 +389,104 @@ func TestBuildFrom_GoWorkspace(t *testing.T) {
 	}
 	t.Setenv("GOMODCACHE", modules)
 	t.Setenv("PATH", filepath.Dir(old)+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
-	if err := buildFrom(context.Background(), repo, strings.TrimSpace(string(head)), "dev-main-gabc", t.TempDir()); err != nil {
+	if err := buildFrom(context.Background(), repo, strings.TrimSpace(string(head)), "dev-main-gabc", t.TempDir(), nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A .gitattributes can have a checkout write other bytes than were committed:
+// with working-tree-encoding, the review and the content check read one text
+// and git writes another. The fetch writes the committed bytes, and checks that
+// it did.
+func TestFetch_WritesTheCommittedBytes(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	repo := t.TempDir()
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	committed := "package main\n\nfunc main() {}\n"
+	utf16 := []byte{0xff, 0xfe} // what the working tree holds, little-endian with a mark
+	for _, r := range committed {
+		utf16 = append(utf16, byte(r), 0)
+	}
+	git(repo, "init", "-q")
+	git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+	write(t, repo, ".gitattributes", "*.go working-tree-encoding=UTF-16\n")
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), utf16, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("main.go", filepath.Join(repo, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	git(repo, "add", "-A")
+	git(repo, "commit", "-q", "-m", "x")
+	commit := git(repo, "rev-parse", "HEAD")
+	if blob := git(repo, "cat-file", "blob", "HEAD:main.go"); blob+"\n" != committed {
+		t.Fatalf("the blob is %q", blob)
+	}
+	// An ordinary checkout writes the other bytes.
+	plain := t.TempDir()
+	git(plain, "clone", "-q", repo, ".")
+	if b, err := os.ReadFile(filepath.Join(plain, "main.go")); err != nil || string(b) == committed {
+		t.Fatalf("an ordinary checkout wrote %q, %v", b, err)
+	}
+
+	home := t.TempDir()
+	work := t.TempDir()
+	s := &source{work: work, src: filepath.Join(work, "src"), tmp: filepath.Join(work, "tmp")}
+	for _, d := range []string{s.src, s.tmp} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.env = buildEnv(home, s.tmp)
+	ctx := context.Background()
+	if err := s.fetch(ctx, repo, commit); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(s.src, "main.go")); err != nil || string(b) != committed {
+		t.Errorf("the fetch wrote %q, %v", b, err)
+	}
+	gitIn := func(args ...string) (string, error) { return s.run(ctx, s.src, "git", args...) }
+	// A checkout that writes a link as a file of its target passes git
+	// status, and not the fetch.
+	other := &source{work: work, src: filepath.Join(work, "other"), tmp: s.tmp,
+		env: append(buildEnv(home, s.tmp), "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.symlinks", "GIT_CONFIG_VALUE_0=false")}
+	if err := os.Mkdir(other.src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.fetch(ctx, repo, commit); err == nil || !strings.Contains(err.Error(), "differs from the commit") {
+		t.Errorf("a link written as a file: %v", err)
+	}
+	if err := s.committedBytes(gitIn); err != nil {
+		t.Errorf("committed bytes: %v", err)
+	}
+	// The bytes that the commit's attributes would have written.
+	if err := os.WriteFile(filepath.Join(s.src, "main.go"), utf16, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.committedBytes(gitIn); err == nil || !strings.Contains(err.Error(), "differs from the commit") {
+		t.Errorf("other bytes: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(s.src, "main.go"), []byte(committed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(s.src, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other.go", filepath.Join(s.src, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.committedBytes(gitIn); err == nil {
+		t.Error("a link to elsewhere passed")
 	}
 }

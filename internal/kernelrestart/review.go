@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"strings"
 	"time"
 )
 
@@ -24,11 +23,23 @@ const (
 	// passed.
 	ciWorkflow = ".github/workflows/ci.yml"
 
-	// maxMerges bounds one deploy. Unauthenticated reads are capped at 60 an
-	// hour, a dry run and a real run both check, and each check costs five and
-	// three more for each merge. An old pull request or one with over a hundred
-	// reviews costs a read more, so a check that needs those may have to wait.
+	// maxMerges bounds one deploy, and maxReads one check. Unauthenticated
+	// reads are capped at 60 an hour, and a dry run and the real run after it
+	// both check, so one check reads at most half of that. A check costs five
+	// reads, and for each merge:
+	//   - under the review gate's proof, three: checks, reviews, files;
+	//   - under the ledger's, two: checks, files; five when the review's base
+	//     is not the merge's first parent (three compares). Where both proofs
+	//     count, a merge with a record has the gate's reviews read too,
+	//     three or six;
+	//   - a read more for a pull request that is not among the hundred last
+	//     closed, and one for each hundred reviews past the first.
+	// The files are read once for both proofs. So eight merges fit under the
+	// gate's proof (29), and three to eight under the ledger's; a check that
+	// would read more than maxReads stops, and is refused: pick an earlier
+	// commit first.
 	maxMerges = 8
+	maxReads  = 30
 
 	// maxFiles is where GitHub starts to cut a commit's list of files.
 	maxFiles = 300
@@ -81,6 +92,9 @@ func Blocked(commit string) bool { return blockedCommits[commit] }
 var (
 	ciJobs   = []string{"lint", "build", "test", "e2e"}
 	prChecks = []string{"lint", "build", "test", "e2e", gateCheck}
+	// ledgerChecks are the checks a pull request's head needs under the
+	// ledger's proof: CI's, without the review gate.
+	ledgerChecks = []string{"lint", "build", "test", "e2e"}
 )
 
 const gateCheck = "cog-review"
@@ -102,6 +116,15 @@ func refuse(format string, a ...any) error { return &Refusal{Msg: fmt.Sprintf(fo
 type GitHub struct {
 	BaseURL string // default https://api.github.com
 	Client  *http.Client
+	// Ledger is the kernel's own review ledger, the second proof of review;
+	// nil accepts only the review gate's. Its review-proof file says which
+	// proofs count (ReviewLedger.Proof).
+	Ledger *ReviewLedger
+	// LiveGrant reports whether the OAuth grant id is live in the kernel's
+	// OAuth store, not revoked or expired; a record of any other grant does
+	// not count. Nil: none is live.
+	LiveGrant func(id string) bool
+	Now       func() time.Time // default time.Now
 }
 
 type ghCommit struct {
@@ -130,6 +153,7 @@ type ghFiles struct {
 type ghCompare struct {
 	Status       string     `json:"status"`
 	BaseCommit   ghCommit   `json:"base_commit"`
+	MergeBase    ghCommit   `json:"merge_base_commit"`
 	TotalCommits int        `json:"total_commits"`
 	Commits      []ghCommit `json:"commits"`
 }
@@ -202,17 +226,33 @@ type ghReview struct {
 	CommitID string `json:"commit_id"`
 }
 
-// Verify decides whether target may replace the build of live (a commit id,
-// possibly short). It needs all of:
+// Verify decides whether target may replace the build of live, both full
+// commit ids. It needs all of:
 //
 //   - target is on main, ahead of live, and not blocked
 //   - main's CI ran on target itself, and its tests passed in that run
 //   - every merge from live to target was made by GitHub from a pull request
-//     into main whose last commit passed every required check, and whose
-//     newest verdict from the review gate, on that same commit, is an approval
-//   - no such merge changed the review gate or CI
+//     into main, and is proven reviewed in one of two ways:
+//     (a) its last commit passed every required check, its newest verdict from
+//     the review gate, on that same commit, is an approval, and the merge did
+//     not change the review gate or CI; or
+//     (b) the review ledger holds an approval of exactly this repository, pull
+//     request and last commit, written under an OAuth grant that is still live
+//     (LiveGrant) and still holds the review:record scope; the merge is a
+//     merge commit whose second parent is that commit; the record's base_sha
+//     is on main before the merge, and the commit parts from the merge's first
+//     parent where it parts from base_sha; the commit and main passed CI's
+//     checks; and the merge did not change the review gate, CI, the ledger or
+//     the restart code (ledgerGatePaths). Such a merge comes back with Ledger
+//     set, and the build checks what it changes on its sources (content.go).
 //
-// Anything it cannot read is a refusal.
+// The review-proof file beside the ledger (ReviewLedger.Proof, set with
+// `cogos review-proof`) says which of the two count; with none, both do. Where
+// both count, (b) does not carry a merge whose newest verdict from the review
+// gate on its last commit asks for changes.
+// Anything Verify cannot read is a refusal, that file and a review ledger that
+// does not read back whole included. The ledger's own trust, and how far one
+// seat can vouch for itself there, is in ledger.go.
 //
 // The approval and the checks on a pull request are as good as the record.
 // GitHub gives every workflow in the repository the same identity, so whoever
@@ -223,8 +263,31 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	if !ValidCommit(target) {
 		return nil, refuse("the commit must be the full 40-character id")
 	}
+	// The live build by its full id: GitHub reads a short one as a branch or a
+	// tag of that name first, which anyone who may push can make.
+	if !ValidCommit(live) {
+		return nil, refuse("the live build must be named by its full commit")
+	}
 	if Blocked(target) {
 		return nil, refuse("commit %s is on the never-deploy list", target[:7])
+	}
+	ctx = context.WithValue(ctx, readsKey{}, new(int))
+	ledger := approvals{gate: true, live: g.LiveGrant}
+	proof := ProofBoth
+	switch {
+	case g.Ledger == nil:
+	case g.Ledger.absent():
+		// A host that has never restarted, or kept a review, has no
+		// directory beside the builds: the review gate's proof alone, as
+		// before the ledger.
+		proof = ProofGitHub
+		ledger.gate = true
+	default:
+		var err error
+		if proof, err = g.Ledger.Proof(); err != nil {
+			return nil, refuse("which proofs of review count cannot be told (%v); nothing goes live until it is set again with review-proof", err)
+		}
+		ledger.gate = proof != ProofLedger
 	}
 	var onMain ghCompare
 	if err := g.get(ctx, "/compare/"+target+"...refs/heads/main?per_page=1", &onMain); err != nil {
@@ -239,11 +302,11 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 		return nil, err
 	}
 	base := cmp.BaseCommit.SHA
-	if !ValidCommit(base) || !strings.HasPrefix(base, live) {
-		return nil, refuse("GitHub does not know the live build's commit %s", live)
+	if base != live {
+		return nil, refuse("GitHub does not know the live build's commit %s", live[:7])
 	}
 	if cmp.Status != "ahead" {
-		return nil, refuse("commit %s is not ahead of the live build %s; this only goes forward", target[:7], live)
+		return nil, refuse("commit %s is not ahead of the live build %s; this only goes forward", target[:7], live[:7])
 	}
 	if cmp.TotalCommits > len(cmp.Commits) {
 		return nil, refuse("too many commits since the live build to check in one go; pick an earlier commit first")
@@ -256,7 +319,7 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	for sha := target; sha != base; {
 		c, ok := bySHA[sha]
 		if !ok || len(c.Parents) == 0 {
-			return nil, refuse("the live build %s is not on the line of merges that leads to this commit", live)
+			return nil, refuse("the live build %s is not on the line of merges that leads to this commit", live[:7])
 		}
 		delete(bySHA, sha) // each commit once, so a malformed answer cannot loop
 		if line = append(line, c); len(line) > maxMerges {
@@ -267,51 +330,180 @@ func (g *GitHub) Verify(ctx context.Context, live, target string) ([]Merge, erro
 	if err := g.testsRan(ctx, target); err != nil {
 		return nil, err
 	}
+	if g.Ledger != nil && proof != ProofGitHub {
+		var err error
+		if ledger.recs, err = g.Ledger.Records(); err == nil {
+			ledger.grants, err = readScopes(g.Ledger.dir)
+		}
+		if err != nil {
+			return nil, refuse("no review can be checked: %v", err)
+		}
+		ledger.now = time.Now()
+		if g.Now != nil {
+			ledger.now = g.Now()
+		}
+	}
 	var recent []ghPull
 	if err := g.get(ctx, "/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100", &recent); err != nil {
 		return nil, err
 	}
 	merges := make([]Merge, 0, len(line))
 	for i := len(line) - 1; i >= 0; i-- {
-		pr, err := g.reviewedMerge(ctx, line[i], recent)
+		pr, byLedger, err := g.reviewedMerge(ctx, line[i], recent, ledger)
 		if err != nil {
 			return nil, err
 		}
-		merges = append(merges, Merge{PR: pr, Commit: line[i].SHA})
+		merges = append(merges, Merge{PR: pr, Commit: line[i].SHA, Ledger: byLedger})
 	}
 	return merges, nil
 }
 
-// reviewedMerge returns the pull request c merged, once it is proven reviewed.
-func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull) (int, error) {
+// approvals is what the ledger's proof reads once for all merges.
+type approvals struct {
+	recs   []ReviewRecord
+	grants []ScopeGrant
+	now    time.Time
+	live   func(string) bool
+	gate   bool // the review gate's proof counts too
+}
+
+// reviewedMerge returns the pull request c merged, once it is proven reviewed,
+// and whether the ledger's proof is what proves it.
+func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull, ledger approvals) (int, bool, error) {
 	short := c.SHA[:7]
 	// GitHub signs the merges it makes itself. A merge made elsewhere and
 	// pushed could hold changes that no pull request showed.
 	if !c.Commit.Verification.Verified || c.Committer.Login != "web-flow" {
-		return 0, refuse("commit %s on main was not merged by GitHub from a pull request", short)
+		return 0, false, refuse("commit %s on main was not merged by GitHub from a pull request", short)
 	}
 	pr := mergedPull(recent, c.SHA)
 	if pr == nil {
 		var of []ghPull
 		if err := g.get(ctx, "/commits/"+c.SHA+"/pulls", &of); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if pr = mergedPull(of, c.SHA); pr == nil {
-			return 0, refuse("commit %s on main has no merged pull request", short)
+			return 0, false, refuse("commit %s on main has no merged pull request", short)
 		}
 	}
 	head := pr.Head.SHA
 	if !ValidCommit(head) || len(c.Parents) > 2 || (len(c.Parents) == 2 && c.Parents[1].SHA != head) {
-		return 0, refuse("PR %d was not merged at its last commit", pr.Number)
+		return 0, false, refuse("PR %d was not merged at its last commit", pr.Number)
 	}
-	if err := g.checksPassed(ctx, head, prChecks, fmt.Sprintf("PR %d", pr.Number)); err != nil {
-		return 0, err
+	rec := approvalFor(ledger.recs, ledger.grants, ledger.live, repoSlug, pr.Number, head, ledger.now)
+	if rec == nil && !ledger.gate {
+		return 0, false, refuse("PR %d has no review in the kernel's review ledger that counts now, and only the ledger's proof is on", pr.Number)
+	}
+	// Both proofs read the same checks on the head, and the same files of the
+	// merge, so each is read once.
+	checks, err := g.readChecks(ctx, head, fmt.Sprintf("PR %d", pr.Number))
+	if err != nil {
+		return 0, false, err
+	}
+	files, gate := &mergeFiles{sha: c.SHA}, &gateVerdict{}
+	// The review gate's proof, where it counts, is taken as it always was, and
+	// then the ledger's content check is not run. The ledger's proof is for a
+	// merge that the gate does not vouch for.
+	var gateErr error
+	if ledger.gate {
+		if gateErr = g.gateProof(ctx, files, gate, pr.Number, head, checks); gateErr == nil {
+			return pr.Number, false, nil
+		}
+	}
+	if rec == nil {
+		return 0, false, gateErr
+	}
+	// Where the gate's proof counts too, a record does not overrule it: its
+	// newest verdict on the head, if that asks for changes, stands.
+	if ledger.gate {
+		v, err := g.verdictOn(ctx, gate, pr.Number, head)
+		if err != nil {
+			return 0, false, err
+		}
+		if v == "CHANGES_REQUESTED" {
+			return 0, false, refuse("PR %d has changes asked for by the review gate on its last commit, which a review ledger record does not overrule", pr.Number)
+		}
+	}
+	if err := g.ledgerProof(ctx, c, files, pr.Number, rec, checks); err != nil {
+		return 0, false, err // the ledger's reason, since a record was there
+	}
+	return pr.Number, true, nil
+}
+
+// ledgerProof is proof (b) of Verify for merge c of pull request pr.
+func (g *GitHub) ledgerProof(ctx context.Context, c ghCommit, files *mergeFiles, pr int, rec *ReviewRecord, checks ghChecks) error {
+	// A squash or a rebase makes a new commit that no review saw.
+	if len(c.Parents) != 2 || c.Parents[1].SHA != rec.HeadSHA {
+		return refuse("PR %d was not merged with a merge commit, so its reviewed head cannot be tied to main; merge with merge_method=merge", pr)
+	}
+	// The review saw the head's change from where it parts from base_sha. The
+	// merge lands its change from where it parts from main. Unless the two are
+	// the same commit, the review did not see what lands: a stacked base hides
+	// what it holds, and an old one hides what the head takes out again.
+	if p := c.Parents[0].SHA; rec.BaseSHA != p {
+		var onMain ghCompare
+		if err := g.get(ctx, "/compare/"+rec.BaseSHA+"..."+p+"?per_page=1", &onMain); err != nil {
+			return err
+		}
+		if onMain.BaseCommit.SHA != rec.BaseSHA || onMain.Status != "ahead" {
+			return refuse("PR %d was reviewed against %s, which is not on main before its merge", pr, rec.BaseSHA[:7])
+		}
+		mbs := [2]string{}
+		for i, from := range []string{rec.BaseSHA, p} {
+			var cmp ghCompare
+			if err := g.get(ctx, "/compare/"+from+"..."+rec.HeadSHA+"?per_page=1", &cmp); err != nil {
+				return err
+			}
+			if cmp.BaseCommit.SHA != from || !ValidCommit(cmp.MergeBase.SHA) {
+				return refuse("GitHub did not tell where PR %d parts from %s", pr, from[:7])
+			}
+			mbs[i] = cmp.MergeBase.SHA
+		}
+		if mbs[0] != mbs[1] {
+			return refuse("PR %d was reviewed against %s, which does not show what its merge lands", pr, rec.BaseSHA[:7])
+		}
+	}
+	// Not evidence that tests ran, since any workflow can post these; main's
+	// own run on the target is (testsRan).
+	if err := checksIn(checks, rec.HeadSHA, ledgerChecks, fmt.Sprintf("PR %d", pr)); err != nil {
+		return err
+	}
+	return g.leavesTheGateAlone(ctx, files, pr, ledgerGatePaths, "the review gate, CI or the restart code")
+}
+
+// gateProof is proof (a) of Verify: the review gate's, as it was before the
+// ledger.
+func (g *GitHub) gateProof(ctx context.Context, files *mergeFiles, gate *gateVerdict, pr int, head string, checks ghChecks) error {
+	if err := checksIn(checks, head, prChecks, fmt.Sprintf("PR %d", pr)); err != nil {
+		return err
+	}
+	verdict, err := g.verdictOn(ctx, gate, pr, head)
+	if err != nil {
+		return err
+	}
+	if verdict != "APPROVED" {
+		return refuse("PR %d has no approval from the review gate on its last commit", pr)
+	}
+	return g.leavesTheGateAlone(ctx, files, pr, gatePaths, "the review gate or CI")
+}
+
+// gateVerdict is the review gate's newest verdict on a head, read once.
+type gateVerdict struct {
+	read  bool
+	state string // "" for none
+}
+
+// verdictOn is the state of the review gate's newest review of head on pr that
+// is not a comment.
+func (g *GitHub) verdictOn(ctx context.Context, v *gateVerdict, pr int, head string) (string, error) {
+	if v.read {
+		return v.state, nil
 	}
 	verdict := ""
 	for page := 1; ; page++ {
 		var rs []ghReview
-		if err := g.get(ctx, fmt.Sprintf("/pulls/%d/reviews?per_page=100&page=%d", pr.Number, page), &rs); err != nil {
-			return 0, err
+		if err := g.get(ctx, fmt.Sprintf("/pulls/%d/reviews?per_page=100&page=%d", pr, page), &rs); err != nil {
+			return "", err
 		}
 		for _, r := range rs { // oldest first
 			if r.User.Login == reviewBotLogin && r.User.Type == "Bot" && r.CommitID == head && r.State != "COMMENTED" {
@@ -322,28 +514,36 @@ func (g *GitHub) reviewedMerge(ctx context.Context, c ghCommit, recent []ghPull)
 			break
 		}
 		if page == 5 {
-			return 0, refuse("PR %d has too many reviews to read", pr.Number)
+			return "", refuse("PR %d has too many reviews to read", pr)
 		}
 	}
-	if verdict != "APPROVED" {
-		return 0, refuse("PR %d has no approval from the review gate on its last commit", pr.Number)
-	}
-	return pr.Number, g.leavesTheGateAlone(ctx, c.SHA, pr.Number)
+	v.read, v.state = true, verdict
+	return verdict, nil
 }
 
-// leavesTheGateAlone looks at what merge changed on main, not at what the pull
-// request says it changed.
-func (g *GitHub) leavesTheGateAlone(ctx context.Context, merge string, pr int) error {
-	var got ghFiles
-	if err := g.get(ctx, "/commits/"+merge, &got); err != nil {
-		return err
+// mergeFiles is what a merge changed on main, read once for both proofs.
+type mergeFiles struct {
+	sha  string
+	read bool
+	got  ghFiles
+}
+
+// leavesTheGateAlone looks at what the merge changed on main, not at what the
+// pull request says it changed.
+func (g *GitHub) leavesTheGateAlone(ctx context.Context, files *mergeFiles, pr int, paths *regexp.Regexp, what string) error {
+	if !files.read {
+		if err := g.get(ctx, "/commits/"+files.sha, &files.got); err != nil {
+			return err
+		}
+		files.read = true
 	}
-	if got.SHA != merge || got.Files == nil || len(got.Files) >= maxFiles {
+	got := files.got
+	if got.SHA != files.sha || got.Files == nil || len(got.Files) >= maxFiles {
 		return refuse("PR %d changes too many files to check", pr)
 	}
 	for _, f := range got.Files {
-		if gatePaths.MatchString(f.Filename) || gatePaths.MatchString(f.PreviousFilename) {
-			return refuse("PR %d changes the review gate or CI itself, so its review does not count here; it has to go live by hand", pr)
+		if paths.MatchString(f.Filename) || paths.MatchString(f.PreviousFilename) {
+			return refuse("PR %d changes %s itself, so its review does not count here; it has to go live by hand", pr, what)
 		}
 	}
 	return nil
@@ -430,18 +630,23 @@ func (g *GitHub) testsRan(ctx context.Context, target string) error {
 	return nil
 }
 
-// checksPassed wants each named check on sha to have passed. CI runs twice on a
-// commit, for the push and for the pull request, and both count. The review
-// gate runs again whenever the pull request is touched, also while it is a
-// draft, so of its runs only the newest counts.
-func (g *GitHub) checksPassed(ctx context.Context, sha string, names []string, what string) error {
+// readChecks reads the latest check results on sha, all of them or none.
+func (g *GitHub) readChecks(ctx context.Context, sha, what string) (ghChecks, error) {
 	var got ghChecks
 	if err := g.get(ctx, "/commits/"+sha+"/check-runs?filter=latest&per_page=100", &got); err != nil {
-		return err
+		return ghChecks{}, err
 	}
 	if got.TotalCount > len(got.CheckRuns) {
-		return refuse("%s has too many check results to read", what)
+		return ghChecks{}, refuse("%s has too many check results to read", what)
 	}
+	return got, nil
+}
+
+// checksIn wants each named check on sha, in results that readChecks read, to
+// have passed. CI runs twice on a commit, for the push and for the pull
+// request, and both count. The review gate runs again whenever the pull request
+// is touched, also while it is a draft, so of its runs only the newest counts.
+func checksIn(got ghChecks, sha string, names []string, what string) error {
 	for _, name := range names {
 		var newest int64
 		finished, passed := true, true
@@ -471,7 +676,15 @@ func (g *GitHub) checksPassed(ctx context.Context, sha string, names []string, w
 	return nil
 }
 
+// readsKey holds, in a check's context, how many reads it has made.
+type readsKey struct{}
+
 func (g *GitHub) get(ctx context.Context, path string, out any) error {
+	if n, ok := ctx.Value(readsKey{}).(*int); ok {
+		if *n++; *n > maxReads {
+			return refuse("checking this commit takes more of GitHub's hourly reads than one check may use; pick an earlier commit first")
+		}
+	}
 	base := g.BaseURL
 	if base == "" {
 		base = "https://api.github.com"

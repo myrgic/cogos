@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -273,5 +275,38 @@ func TestStageReviewTools_Annotations(t *testing.T) {
 		if vis, _ := ui["visibility"].([]any); len(vis) != 1 || vis[0] != "model" {
 			t.Errorf("%s _meta = %v", name, tool.Meta)
 		}
+	}
+}
+
+// Both the dry run and the restart itself check with kernelRestartReview: the
+// ledger of the installation, with its review-proof file, and records whose
+// grant is live in the workspace's OAuth store.
+func TestKernelRestartReview(t *testing.T) {
+	root := t.TempDir()
+	g := kernelRestartReview(root, t.TempDir())
+	if g.Ledger == nil || g.LiveGrant == nil {
+		t.Fatalf("%+v", g)
+	}
+	if err := kernelrestart.NewReviewLedger(root).SetProof(kernelrestart.ProofLedger); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := g.Ledger.Proof(); p != kernelrestart.ProofLedger || err != nil {
+		t.Errorf("the ledger is not the installation's: %q, %v", p, err)
+	}
+	if g.LiveGrant("oag-0123456789abcdef") {
+		t.Error("a grant the OAuth store does not hold is live")
+	}
+	if g := kernelRestartReview("", ""); g.Ledger != nil || g.LiveGrant("oag-0123456789abcdef") {
+		t.Errorf("no installation: %+v", g)
+	}
+	// A proof file that does not read refuses the check before it reads
+	// anything from GitHub.
+	if err := os.WriteFile(filepath.Join(root, ".restarts", "review-proof"), []byte("all\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.BaseURL = "http://127.0.0.1:1" // nothing listens
+	_, err := g.Verify(context.Background(), strings.Repeat("b", 40), strings.Repeat("a", 40))
+	if err == nil || !strings.Contains(err.Error(), "which proofs of review count cannot be told") {
+		t.Errorf("verify: %v", err)
 	}
 }

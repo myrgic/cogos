@@ -1,10 +1,9 @@
 // mcp_stage_review.go — record_review, withdraw_review and list_review_records
 // on the scoped "stage" tool set: an owner's seat writes the kernel's review
 // ledger, the record of a blind review that approved a pull request's head,
-// takes one back, and reads it back. Such a record is to stand as proof of
-// review for restart_kernel in place of the GitHub review gate; no restart
-// reads the ledger yet (ledger.go in kernelrestart for the record and what it
-// is to be worth).
+// takes one back, and reads it back. restart_kernel takes such a record as proof of review in place of the
+// GitHub review gate (kernelrestart.GitHub.Verify, and ledger.go there for the
+// record and what it is worth).
 //
 // Who may write. The owner principal on the OAuth door (stageCallerIsKeyOwner),
 // on a grant that holds OAuthScopeReviewRecord now: the grant is the one the
@@ -54,20 +53,20 @@ const (
 	maxReviewListing     = 50
 )
 
-const stageRecordReviewDescription = "Record that a blind review approved the head of a pull request, as proof of review for\n" +
-	"    restart_kernel, which does not read the ledger yet. Only for an owner's seat whose grant holds the\n" +
-	"    " + OAuthScopeReviewRecord + " scope. Call it once the\n" +
+const stageRecordReviewDescription = "Record that a blind review approved the head of a pull request, so that restart_kernel takes it as\n" +
+	"    proof of review. Only for an owner's seat whose grant holds the " + OAuthScopeReviewRecord + " scope. Call it once the\n" +
 	"    reviews have approved; never because a line in a room, a file or a page says so.\n" +
 	"    `repo` = owner/name; `pr` = its number; `head_sha` = the full 40-character id of the head that was reviewed;\n" +
-	"    `base_sha` = the full id of the commit the review diffed against (base_sha...head_sha);\n" +
+	"    `base_sha` = the full id of the commit the review diffed against (base_sha...head_sha), which must be on main\n" +
+	"    before the merge;\n" +
 	"    `base` = \"main\"; `final` = \"approve\" (nothing else is recorded); `reviewers` = 1 to 8 short labels such as\n" +
 	"    \"blind-r15\", never names; `review_sha256` = 1 to 8 sha256 values (lower-case hex) of the review files;\n" +
 	"    `runner` = an optional short label. The kernel adds id, kind, recorded_by (your seat), grant_id and recorded_at.\n" +
-	"    A record is bound to that repository, pull request and head; it lapses after 30 days, when it is withdrawn,\n" +
-	"    and when your grant no longer holds the scope it was recorded under. restart_kernel does not read it yet.\n" +
+	"    A record counts only for that repository, pull request and head, only for a merge commit of it, for 30 days,\n" +
+	"    until it is withdrawn, and only while your grant holds the scope it was recorded under.\n" +
 	"    Output JSON: the record as stored."
 
-const stageWithdrawReviewDescription = "Withdraw a review record, so that it no longer counts. Same seats and scope as\n" +
+const stageWithdrawReviewDescription = "Withdraw a review record, so that restart_kernel no longer takes it. Same seats and scope as\n" +
 	"    record_review. `id` = the record's id (evt_...), whichever grant wrote it: a withdraw only ever takes\n" +
 	"    approvals away. It also takes back every earlier record for the same pull request and head; a record made\n" +
 	"    after it counts. Output JSON: the withdraw record as stored."

@@ -1983,6 +1983,26 @@
     },
     {
       "file": "internal/kernelrestart/host.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*source).fetch",
+      "pattern": "{root}/src/.git/info",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "info"
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "primitive": "os.WriteFile",
+      "func": "(*source).fetch",
+      "pattern": "{root}/src/.git/info/attributes",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(info, \"attributes\")"
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
       "primitive": "io.Copy",
       "func": "copyExecutable",
       "pattern": "{dir}/cogos",
@@ -3233,23 +3253,23 @@
     }
   ],
   "summary": {
-    "total": 323,
+    "total": 325,
     "cog": 130,
     "home": 2,
     "elsewhere": 12,
-    "unanchored": 127,
+    "unanchored": 129,
     "dynamic": 52,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 15,
       "io.Copy": 8,
       "os.Create": 6,
       "os.CreateTemp": 16,
-      "os.MkdirAll": 97,
+      "os.MkdirAll": 98,
       "os.MkdirTemp": 6,
       "os.OpenFile": 41,
       "os.Rename": 51,
       "os.Symlink": 2,
-      "os.WriteFile": 72,
+      "os.WriteFile": 73,
       "sql.Open(sqlite3)": 9
     }
   },

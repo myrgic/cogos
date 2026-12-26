@@ -1,9 +1,8 @@
 package kernelrestart
 
 // The review ledger is the kernel's own record of the blind reviews that
-// approved the head of a pull request, to stand as proof of review for a
-// kernel restart in place of the review gate's approval. No restart reads it
-// yet; approvalFor says which record counts, for when one does.
+// approved the head of a pull request. GitHub.Verify takes a record in it as
+// proof of review in place of the review gate's approval (see ledgerProof).
 //
 // Self-vouching: the seat that records a review may be the same seat that asks
 // for the restart, so a record proves only that a holder of the review:record
@@ -18,7 +17,11 @@ package kernelrestart
 // could replace the kernel itself can change it, and a file or directory that
 // anyone else owns or may write is refused.
 //
-// The review is the guard.
+// The review is the guard. The paths a record cannot vouch for
+// (ledgerGatePaths in review.go), and the check of what a merge changes on the
+// sources that are built (content.go), are a backstop against a review that
+// missed a change to the trust code itself; no such check can hold all of the
+// code that runs in the kernel's process.
 
 import (
 	"bytes"
@@ -236,6 +239,28 @@ func NewReviewLedger(root string) *ReviewLedger {
 
 func (l *ReviewLedger) path() string { return filepath.Join(l.dir, reviewsName) }
 
+// Stamp changes whenever what Verify reads of the ledger may have changed: its
+// records, the scopes and the review-proof setting. It reads no file.
+func (l *ReviewLedger) Stamp() string {
+	var b strings.Builder
+	for _, name := range []string{"", reviewsName, reviewScopeName, reviewProofName} {
+		fi, err := os.Lstat(filepath.Join(l.dir, name))
+		if err != nil {
+			b.WriteString("-;")
+			continue
+		}
+		fmt.Fprintf(&b, "%d %d %v %d;", fi.Size(), fi.ModTime().UnixNano(), fi.Mode(), inode(fi))
+	}
+	return b.String()
+}
+
+// absent reports whether the directory beside the builds is not there at all,
+// as on a host that has never restarted or kept a review.
+func (l *ReviewLedger) absent() bool {
+	_, err := os.Lstat(l.dir)
+	return errors.Is(err, os.ErrNotExist)
+}
+
 // ErrLedgerFull is returned by Append when the record would pass the bound.
 var ErrLedgerFull = errors.New("the review ledger is full; it is kept by hand from here")
 
@@ -294,12 +319,18 @@ func (l *ReviewLedger) Append(r ReviewRecord) error {
 }
 
 // Records is every record, oldest first, read under the ledger's lock. A ledger
-// that is not there holds none. Any line that does not read as a valid record
+// that is not there, in a directory that the ledger takes or none, holds none;
+// a directory that is there but refused is an error. Any line that does not read as a valid record
 // makes the whole ledger an error: it is the kernel's own file, so a bad line is
 // a sign that someone else wrote to it.
 func (l *ReviewLedger) Records() ([]ReviewRecord, error) {
 	if _, err := os.Lstat(l.path()); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		// Nothing to read, and no lock to take: but a directory that is
+		// there and refused is an error, as read would say.
+		if _, err := os.Lstat(l.dir); errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, dirOK(l.dir)
 	}
 	lk, err := lockDir(l.dir, false)
 	if err != nil {
@@ -408,15 +439,91 @@ func OwnedByMe(fi os.FileInfo) bool { return ownedByMe(fi) }
 
 func dirOK(dir string) error {
 	fi, err := os.Lstat(dir)
-	switch {
-	case err != nil:
+	if err != nil {
 		return fmt.Errorf("%s could not be looked at", filepath.Base(dir))
+	}
+	return dirInfoOK(fi)
+}
+
+// dirInfoOK is dirOK of what Lstat found.
+func dirInfoOK(fi os.FileInfo) error {
+	switch {
 	case !fi.IsDir():
 		return fmt.Errorf("%s is not a directory", fi.Name())
 	case !ownedByMe(fi) || fi.Mode().Perm()&0o022 != 0:
 		return fmt.Errorf("%s is not the kernel user's own, or others may write to it", fi.Name())
 	}
 	return nil
+}
+
+// openDir opens dir, which dirOK must take, as the root that names in it are
+// looked up through. The directory opened must be the one that dirOK looked
+// at, and taken by dirOK still.
+func openDir(dir string) (*os.Root, error) {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%s could not be looked at", filepath.Base(dir))
+	}
+	if err := dirInfoOK(fi); err != nil {
+		return nil, err
+	}
+	openStep("dir")
+	d, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%s could not be opened", filepath.Base(dir))
+	}
+	if st, err := d.Stat("."); err != nil || !os.SameFile(fi, st) || dirInfoOK(st) != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("%s changed while it was opened", filepath.Base(dir))
+	}
+	return d, nil
+}
+
+// openIn opens name in d to read, as openLedger does: a missing file is nil,
+// and anything but a regular file of the kernel's user, or a file that
+// changes while it is opened, is an error.
+func openIn(d *os.Root, name string) (*os.File, error) {
+	before, err := d.Lstat(name)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("%s could not be looked at", name)
+	}
+	if err := ledgerFileOK(before); err != nil {
+		return nil, err
+	}
+	openStep("open")
+	f, err := d.Open(name)
+	if err != nil {
+		return nil, fmt.Errorf("%s could not be opened", name)
+	}
+	st, err := f.Stat()
+	if err == nil {
+		err = ledgerFileOK(st)
+	}
+	openStep("opened")
+	if err == nil {
+		if now, lerr := d.Lstat(name); lerr != nil || !os.SameFile(now, st) || !os.SameFile(before, st) {
+			err = fmt.Errorf("%s changed while it was opened", name)
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// openRace, set only by tests, is called at each step of openDir and openIn
+// where what was looked at may change before it is opened or after. No file
+// of the build sets it (TestOpenRace_SetOnlyByTests), so there it stays nil.
+var openRace func(step string)
+
+func openStep(step string) {
+	if openRace != nil {
+		openRace(step)
+	}
 }
 
 // syncDir makes a new name in dir last a crash.

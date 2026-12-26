@@ -3,8 +3,12 @@ package kernelrestart
 import (
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +107,10 @@ func writeLedger(t *testing.T, s string) *ReviewLedger {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(l.path(), []byte(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// As the first write there would have set it.
+	if err := os.WriteFile(filepath.Join(l.dir, reviewProofName), []byte(ProofBoth+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return l
@@ -252,6 +260,216 @@ func TestReviewLedger_RefusesAnOpenDirectory(t *testing.T) {
 		if _, err := (&ReviewScopes{dir: l.dir}).Holds(scopeGrant, reviewAt); err == nil {
 			t.Errorf("%s: scope read", name)
 		}
+	}
+}
+
+// What openDir and openIn look at may change before they open it, or after:
+// each change is seen, at the step where it can happen.
+func TestReviewLedger_OpenWhileChanged(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("modes")
+	}
+	t.Cleanup(func() { openRace = nil })
+	at := func(step string, do func()) {
+		openRace = func(s string) {
+			if s == step {
+				do()
+			}
+		}
+	}
+	setup := func(t *testing.T) (dir, name, other string) {
+		dir = filepath.Join(t.TempDir(), "d")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		name, other = filepath.Join(dir, "f"), filepath.Join(dir, "g")
+		for _, p := range []string{name, other} {
+			if err := os.WriteFile(p, []byte(p), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir, name, other
+	}
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(dir string) error {
+		d, err := openDir(dir)
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		f, err := openIn(d, "f")
+		if f != nil {
+			_ = f.Close()
+		}
+		return err
+	}
+	for name, tc := range map[string]struct {
+		step string
+		do   func(t *testing.T, dir, name, other string)
+	}{
+		"the directory opened to others":       {"dir", func(t *testing.T, dir, _, _ string) { must(t, os.Chmod(dir, 0o777)) }},
+		"the file swapped before it is opened": {"open", func(t *testing.T, _, name, other string) { must(t, os.Rename(other, name)) }},
+		"the file swapped after":               {"opened", func(t *testing.T, _, name, other string) { must(t, os.Rename(other, name)) }},
+		"the file opened to others":            {"open", func(t *testing.T, _, name, _ string) { must(t, os.Chmod(name, 0o644)) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, n, other := setup(t)
+			openRace = nil
+			if err := read(dir); err != nil {
+				t.Fatalf("unchanged: %v", err)
+			}
+			at(tc.step, func() { tc.do(t, dir, n, other) })
+			err := read(dir)
+			openRace = nil
+			if err == nil {
+				t.Fatal("a change while it was opened was not seen")
+			}
+		})
+	}
+}
+
+// openRace is the tests' alone: no file of the build names it but its own
+// declaration and openStep, so there openStep checks nil and calls nothing.
+func TestOpenRace_SetOnlyByTests(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), e.Name(), nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "openStep" {
+				continue
+			}
+			ast.Inspect(d, func(n ast.Node) bool {
+				if vs, ok := n.(*ast.ValueSpec); ok && len(vs.Names) == 1 && vs.Names[0].Name == "openRace" && len(vs.Values) == 0 {
+					return false
+				}
+				if id, ok := n.(*ast.Ident); ok && id.Name == "openRace" {
+					t.Errorf("%s names openRace", e.Name())
+				}
+				return true
+			})
+		}
+	}
+}
+
+// A setting of ledger never reads as both, while its directory is renamed
+// away and back as it is read: each name is looked up in the directory that
+// was taken, or the read fails.
+func TestReviewLedger_ProofWhileRenamed(t *testing.T) {
+	l := NewReviewLedger(t.TempDir())
+	if err := l.SetProof(ProofLedger); err != nil {
+		t.Fatal(err)
+	}
+	aside := l.dir + "-aside"
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.Rename(l.dir, aside)
+			_ = os.Rename(aside, l.dir)
+		}
+	}()
+	read := func() map[string]int {
+		got := map[string]int{}
+		for end := time.Now().Add(time.Second); time.Now().Before(end) || got[ProofLedger] == 0; {
+			p, err := l.Proof()
+			if err != nil {
+				p = "error"
+			}
+			if got[p]++; p == ProofBoth {
+				break
+			}
+		}
+		close(stop)
+		<-done
+		return got
+	}
+	if got := read(); got[ProofBoth] != 0 || got[ProofGitHub] != 0 {
+		t.Errorf("renamed: read %v", got)
+	}
+	// Nor while a link to a directory that holds nothing takes its place,
+	// which on its own the ledger refuses.
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.Mkdir(empty, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := l.dir + "-link"
+	if err := os.Symlink(empty, link); err != nil {
+		t.Fatal(err)
+	}
+	stop, done = make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.Rename(l.dir, aside)
+			_ = os.Rename(link, l.dir)
+			_ = os.Rename(l.dir, link)
+			_ = os.Rename(aside, l.dir)
+		}
+	}()
+	if got := read(); got[ProofBoth] != 0 || got[ProofGitHub] != 0 {
+		t.Errorf("swapped for a link: read %v", got)
+	}
+	// Nor a setting removed beside the ledger, which is an error.
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(l.dir, reviewProofName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.dir, reviewsName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop, done = make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.Rename(l.dir, aside)
+			_ = os.Rename(aside, l.dir)
+		}
+	}()
+	got := map[string]int{}
+	for end := time.Now().Add(time.Second); time.Now().Before(end); {
+		p, err := l.Proof()
+		if err != nil {
+			p = "error"
+		}
+		if got[p]++; p == ProofBoth {
+			break
+		}
+	}
+	close(stop)
+	<-done
+	if got["error"] == 0 || len(got) != 1 {
+		t.Errorf("removed beside the ledger: read %v", got)
 	}
 }
 

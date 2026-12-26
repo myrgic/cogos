@@ -124,32 +124,33 @@ func userCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// Build fetches exactly commit into a new directory and builds it there. It
+// Build fetches exactly commit, with its history, into a new directory, hands
+// the checkout to check, and builds it there if check lets it. It
 // downloads no Go toolchain and no Go module: one that is not on the machine
 // yet fails the build, because installing it is not a restart's to decide. The
 // modules that are there are taken as they are. The sources lie beside dir, not
 // in the shared temporary directory, so that they stay what was checked while
 // they compile.
-func (h Host) Build(ctx context.Context, commit, version, dir string) error {
-	return buildFrom(ctx, RepoURL, commit, version, dir)
+func (h Host) Build(ctx context.Context, commit, version, dir string, check SourceCheck) error {
+	return buildFrom(ctx, RepoURL, commit, version, dir, check)
 }
 
-// Preflight does everything that Build does before it compiles, keeps nothing,
-// and says which Go would build commit.
-func (h Host) Preflight(ctx context.Context, commit string) (goVersion string, err error) {
-	return preflightFrom(ctx, RepoURL, commit, h.Target.Root)
+// Preflight does everything that Build does before it compiles, check
+// included, keeps nothing, and says which Go would build commit.
+func (h Host) Preflight(ctx context.Context, commit string, check SourceCheck) (goVersion string, err error) {
+	return preflightFrom(ctx, RepoURL, commit, h.Target.Root, check)
 }
 
 // checkingPrefix keeps the directories of the kernel's own checks apart from the
 // updater's, which clears away what an earlier updater left.
 const checkingPrefix = ".checking-"
 
-func preflightFrom(ctx context.Context, repo, commit, root string) (string, error) {
+func preflightFrom(ctx context.Context, repo, commit, root string, check SourceCheck) (string, error) {
 	left, _ := filepath.Glob(filepath.Join(root, checkingPrefix+"*")) // of a kernel that died: checks run one at a time
 	for _, p := range left {
 		_ = os.RemoveAll(p)
 	}
-	s, err := newSource(ctx, repo, commit, root, checkingPrefix)
+	s, err := newSource(ctx, repo, commit, root, checkingPrefix, check)
 	if err != nil {
 		return "", err
 	}
@@ -157,8 +158,8 @@ func preflightFrom(ctx context.Context, repo, commit, root string) (string, erro
 	return s.goVersion, nil
 }
 
-func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
-	s, err := newSource(ctx, repo, commit, filepath.Dir(dir), ".source-")
+func buildFrom(ctx context.Context, repo, commit, version, dir string, check SourceCheck) error {
+	s, err := newSource(ctx, repo, commit, filepath.Dir(dir), ".source-", check)
 	if err != nil {
 		return err
 	}
@@ -202,10 +203,10 @@ func (s *source) run(ctx context.Context, dir, name string, args ...string) (str
 	return out.String(), err
 }
 
-// newSource makes a source in a new directory under root. The caller removes it.
-// What may pass on a second try, a lack of time or of GitHub, is a Refusal that
-// says so.
-func newSource(ctx context.Context, repo, commit, root, prefix string) (_ *source, err error) {
+// newSource makes a source in a new directory under root, and hands it to check
+// (when set) before anything in it runs. The caller removes it. What may pass on
+// a second try, a lack of time or of GitHub, is a Refusal that says so.
+func newSource(ctx context.Context, repo, commit, root, prefix string, check SourceCheck) (_ *source, err error) {
 	work, err := os.MkdirTemp(root, prefix)
 	if err != nil {
 		return nil, errors.New("the builds directory cannot be written")
@@ -232,6 +233,11 @@ func newSource(ctx context.Context, repo, commit, root, prefix string) (_ *sourc
 	if err := s.fetch(ctx, repo, commit); err != nil {
 		return nil, err
 	}
+	if check != nil {
+		if err := check(ctx, gitCheckout{dir: s.src, target: commit, env: s.env}); err != nil {
+			return nil, err
+		}
+	}
 	goBin, err := s.findGo(ctx, home)
 	if err != nil {
 		return nil, err
@@ -255,8 +261,18 @@ func (s *source) fetch(ctx context.Context, repo, commit string) error {
 	if _, err := git("init", "--quiet"); err != nil {
 		return errors.New("git could not start")
 	}
-	if out, err := git("fetch", "--quiet", "--depth=1", "--no-tags", repo, commit); err != nil {
+	// The whole history, for the content check (content.go) and to tell the
+	// live build's commit by its short name.
+	if out, err := git("fetch", "--quiet", "--no-tags", repo, commit); err != nil {
 		return &Refusal{Msg: "the commit could not be fetched (" + clip(tail(out), 200) + ")", Later: true}
+	}
+	// The build compiles the bytes that were committed, which are what a
+	// review and the content check read. A .gitattributes of the commit's could
+	// otherwise have git write other bytes (working-tree-encoding, eol, ident,
+	// filters), and the repository's own attributes file outranks it.
+	info := filepath.Join(s.src, ".git", "info")
+	if err := errors.Join(os.MkdirAll(info, 0o700), os.WriteFile(filepath.Join(info, "attributes"), []byte(noAttributes), 0o600)); err != nil {
+		return errors.New("git could not start")
 	}
 	if out, err := git("checkout", "--quiet", "--detach", commit); err != nil {
 		return fmt.Errorf("the commit could not be checked out (%s)", clip(tail(out), 200))
@@ -267,13 +283,57 @@ func (s *source) fetch(ctx context.Context, repo, commit string) error {
 	if left, err := git("status", "--porcelain"); err != nil || strings.TrimSpace(left) != "" {
 		return errors.New("the checkout differs from the commit that was reviewed")
 	}
-	return nil
+	return s.committedBytes(git)
 }
 
 // noAttributes unsets every attribute that changes what a checkout writes, and
 // has git merge every file as text, so that the content check's merge-tree
 // sees a conflict that a committed merge=union or a merge driver would hide.
 const noAttributes = "* -text -eol -crlf -ident -filter -working-tree-encoding merge=text\n"
+
+// committedBytes wants every file of the checkout to hash to its blob, read
+// without any filter: git status compares through the attributes, so it does
+// not see bytes that they changed.
+func (s *source) committedBytes(git func(args ...string) (string, error)) error {
+	differs := errors.New("the checkout differs from the commit that was reviewed")
+	out, err := git("ls-files", "--stage", "-z")
+	if err != nil {
+		return differs
+	}
+	var paths, blobs []string
+	for _, e := range strings.Split(out, "\x00") {
+		if e == "" {
+			continue
+		}
+		info, name, ok := strings.Cut(e, "\t")
+		f := strings.Fields(info)
+		if !ok || len(f) != 3 || f[2] != "0" {
+			return differs
+		}
+		switch f[0] {
+		case "100644", "100755":
+			paths, blobs = append(paths, name), append(blobs, f[1])
+		case "120000":
+			to, err := os.Readlink(filepath.Join(s.src, name))
+			want, err2 := git("cat-file", "blob", f[1])
+			if err != nil || err2 != nil || to != want {
+				return differs
+			}
+		case "160000": // a submodule, which the checkout leaves empty
+		default:
+			return differs
+		}
+	}
+	for len(paths) > 0 {
+		n := min(len(paths), 500)
+		got, err := git(append([]string{"hash-object", "--no-filters", "--"}, paths[:n]...)...)
+		if err != nil || strings.Join(strings.Fields(got), " ") != strings.Join(blobs[:n], " ") {
+			return differs
+		}
+		paths, blobs = paths[n:], blobs[n:]
+	}
+	return nil
+}
 
 // findGo puts the Go that builds the checkout first on env's PATH. The checkout
 // declares which one it needs, on the go line of its go.work. The first that is
