@@ -124,32 +124,33 @@ func userCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// Build fetches exactly commit into a new directory and builds it there. It
+// Build fetches exactly commit, with its history, into a new directory, hands
+// the checkout to check, and builds it there if check lets it. It
 // downloads no Go toolchain and no Go module: one that is not on the machine
 // yet fails the build, because installing it is not a restart's to decide. The
 // modules that are there are taken as they are. The sources lie beside dir, not
 // in the shared temporary directory, so that they stay what was checked while
 // they compile.
-func (h Host) Build(ctx context.Context, commit, version, dir string) error {
-	return buildFrom(ctx, RepoURL, commit, version, dir)
+func (h Host) Build(ctx context.Context, commit, version, dir string, check SourceCheck) error {
+	return buildFrom(ctx, RepoURL, commit, version, dir, check)
 }
 
-// Preflight does everything that Build does before it compiles, keeps nothing,
-// and says which Go would build commit.
-func (h Host) Preflight(ctx context.Context, commit string) (goVersion string, err error) {
-	return preflightFrom(ctx, RepoURL, commit, h.Target.Root)
+// Preflight does everything that Build does before it compiles, check
+// included, keeps nothing, and says which Go would build commit.
+func (h Host) Preflight(ctx context.Context, commit string, check SourceCheck) (goVersion string, err error) {
+	return preflightFrom(ctx, RepoURL, commit, h.Target.Root, check)
 }
 
 // checkingPrefix keeps the directories of the kernel's own checks apart from the
 // updater's, which clears away what an earlier updater left.
 const checkingPrefix = ".checking-"
 
-func preflightFrom(ctx context.Context, repo, commit, root string) (string, error) {
+func preflightFrom(ctx context.Context, repo, commit, root string, check SourceCheck) (string, error) {
 	left, _ := filepath.Glob(filepath.Join(root, checkingPrefix+"*")) // of a kernel that died: checks run one at a time
 	for _, p := range left {
 		_ = os.RemoveAll(p)
 	}
-	s, err := newSource(ctx, repo, commit, root, checkingPrefix)
+	s, err := newSource(ctx, repo, commit, root, checkingPrefix, check)
 	if err != nil {
 		return "", err
 	}
@@ -157,8 +158,8 @@ func preflightFrom(ctx context.Context, repo, commit, root string) (string, erro
 	return s.goVersion, nil
 }
 
-func buildFrom(ctx context.Context, repo, commit, version, dir string) error {
-	s, err := newSource(ctx, repo, commit, filepath.Dir(dir), ".source-")
+func buildFrom(ctx context.Context, repo, commit, version, dir string, check SourceCheck) error {
+	s, err := newSource(ctx, repo, commit, filepath.Dir(dir), ".source-", check)
 	if err != nil {
 		return err
 	}
@@ -202,10 +203,10 @@ func (s *source) run(ctx context.Context, dir, name string, args ...string) (str
 	return out.String(), err
 }
 
-// newSource makes a source in a new directory under root. The caller removes it.
-// What may pass on a second try, a lack of time or of GitHub, is a Refusal that
-// says so.
-func newSource(ctx context.Context, repo, commit, root, prefix string) (_ *source, err error) {
+// newSource makes a source in a new directory under root, and hands it to check
+// (when set) before anything in it runs. The caller removes it. What may pass on
+// a second try, a lack of time or of GitHub, is a Refusal that says so.
+func newSource(ctx context.Context, repo, commit, root, prefix string, check SourceCheck) (_ *source, err error) {
 	work, err := os.MkdirTemp(root, prefix)
 	if err != nil {
 		return nil, errors.New("the builds directory cannot be written")
@@ -232,6 +233,11 @@ func newSource(ctx context.Context, repo, commit, root, prefix string) (_ *sourc
 	if err := s.fetch(ctx, repo, commit); err != nil {
 		return nil, err
 	}
+	if check != nil {
+		if err := check(ctx, gitCheckout{dir: s.src, target: commit, env: s.env}); err != nil {
+			return nil, err
+		}
+	}
 	goBin, err := s.findGo(ctx, home)
 	if err != nil {
 		return nil, err
@@ -255,7 +261,9 @@ func (s *source) fetch(ctx context.Context, repo, commit string) error {
 	if _, err := git("init", "--quiet"); err != nil {
 		return errors.New("git could not start")
 	}
-	if out, err := git("fetch", "--quiet", "--depth=1", "--no-tags", repo, commit); err != nil {
+	// The whole history, for the content check (content.go) and to tell the
+	// live build's commit by its short name.
+	if out, err := git("fetch", "--quiet", "--no-tags", repo, commit); err != nil {
 		return &Refusal{Msg: "the commit could not be fetched (" + clip(tail(out), 200) + ")", Later: true}
 	}
 	if out, err := git("checkout", "--quiet", "--detach", commit); err != nil {

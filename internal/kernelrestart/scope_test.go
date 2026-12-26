@@ -50,6 +50,15 @@ func TestReviewScopes_Refuses(t *testing.T) {
 		"another scope": file(strings.Replace(string(b), ReviewScope, "mcp:connector", 1)),
 		"over 30 days":  file(strings.Replace(string(b), "2026-12-25T13:00:00Z", "2027-02-25T13:00:00Z", 1)),
 		"too large":     file(strings.Repeat(" ", maxReviewScopeBytes+1)),
+		// Read as strictly as the ledger.
+		"trailing data":   file(string(b) + "}"),
+		"a second value":  file(string(b) + `{"grants":[]}`),
+		"another case":    file(strings.Replace(string(b), `"grant_id"`, `"Grant_ID"`, 1)),
+		"a key twice":     file(strings.Replace(string(b), `"scope"`, `"scope": "x", "scope"`, 1)),
+		"a key missing":   file(strings.Replace(string(b), `"expires_at"`, `"expires"`, 1)),
+		"a top-level key": file(strings.Replace(string(b), `"grants"`, `"note": 1, "grants"`, 1)),
+		"no grants":       file(`{"grants":null}`),
+		"not an object":   file(`[]`),
 	} {
 		if _, err := s.Holds(scopeGrant, reviewAt); err == nil {
 			t.Errorf("%s: read", name)

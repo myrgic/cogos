@@ -42,6 +42,7 @@ type record struct {
 	moreRuns   int
 	moreJobs   int
 	mergeBase  map[string]string // "X...Y" -> where Y parts from X; "echo" -> the base GitHub names
+	ahead      map[string]bool   // "X...Y" where Y is ahead of X
 }
 
 func check(id int, name, headSHA, conclusion string) obj {
@@ -133,6 +134,8 @@ func (r *record) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case strings.HasSuffix(path, "...refs/heads/main"):
 		out = obj{"status": r.onMain, "base_commit": obj{"sha": path[len("/compare/") : len("/compare/")+40]}, "commits": []obj{}}
+	case strings.HasPrefix(path, "/compare/") && r.ahead[path[9:]]:
+		out = obj{"status": "ahead", "base_commit": obj{"sha": path[9:49]}}
 	case strings.HasPrefix(path, "/compare/") && r.mergeBase[path[9:]] != "":
 		echo := path[9:49]
 		if r.mergeBase["echo"] != "" {
@@ -179,7 +182,23 @@ func (r *record) verify(t *testing.T, target string) ([]Merge, error) {
 	t.Helper()
 	srv := httptest.NewServer(r)
 	defer srv.Close()
-	return (&GitHub{BaseURL: srv.URL}).Verify(context.Background(), shaLive[:7], target)
+	return (&GitHub{BaseURL: srv.URL}).Verify(context.Background(), shaLive, target)
+}
+
+// The live build is named by its full commit, and GitHub must answer for that
+// commit: a short name could be read as a branch or a tag of that name.
+func TestVerify_LiveByFullCommit(t *testing.T) {
+	srv := httptest.NewServer(goodRecord())
+	defer srv.Close()
+	g := &GitHub{BaseURL: srv.URL}
+	for live, want := range map[string]string{
+		shaLive[:7]: "the live build must be named by its full commit",
+		sha('9'):    "GitHub does not know the live build's commit 9999999", // GitHub names shaLive
+	} {
+		if _, err := g.Verify(context.Background(), live, shaM2); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v, want %q", live[:7], err, want)
+		}
+	}
 }
 
 func TestVerify_AcceptsReviewedMerges(t *testing.T) {
@@ -188,7 +207,7 @@ func TestVerify_AcceptsReviewedMerges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0] != (Merge{1, shaM1}) || got[1] != (Merge{2, shaM2}) {
+	if len(got) != 2 || got[0] != (Merge{PR: 1, Commit: shaM1}) || got[1] != (Merge{PR: 2, Commit: shaM2}) {
 		t.Errorf("merges = %v", got)
 	}
 	if want := 5 + 3*2; len(r.calls) != want {

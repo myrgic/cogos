@@ -17,11 +17,11 @@ package kernelrestart
 // could replace the kernel itself can change it, and a file or directory that
 // anyone else owns or may write is refused.
 //
-// The review is the guard. The paths a record cannot vouch for, and the
-// content tripwire on what a merge adds (ledgerGatePaths, addsHiddenCode in
-// review.go), are a backstop against a review that missed a change to the trust
-// code itself; no list of paths can hold all of the code that runs in the
-// kernel's process.
+// The review is the guard. The paths a record cannot vouch for
+// (ledgerGatePaths in review.go), and the check of what a merge changes on the
+// sources that are built (content.go), are a backstop against a review that
+// missed a change to the trust code itself; no such check can hold all of the
+// code that runs in the kernel's process.
 
 import (
 	"bytes"
@@ -462,20 +462,27 @@ func ledgerFileOK(fi os.FileInfo) error {
 // for another pull request, another repository or another commit. It counts
 // for MaxReviewAge after it was recorded, while it is not withdrawn, and while
 // the grant that wrote it still holds the scope it held then (heldAt), so that
-// a scope taken back or lapsed takes back what was recorded under it.
+// a scope taken back or lapsed takes back what was recorded under it. A
+// withdraw takes back its verdict and every verdict for the same pull request
+// and head recorded before it; one recorded after it counts again.
 func approvalFor(recs []ReviewRecord, grants []ScopeGrant, live func(string) bool, repo string, pr int, head string, now time.Time) *ReviewRecord {
 	if live == nil {
 		return nil
 	}
-	withdrawn := map[string]bool{}
-	for _, r := range recs {
-		if r.Kind == WithdrawKind {
-			withdrawn[r.Withdraws] = true
+	of := func(r *ReviewRecord) bool { return strings.EqualFold(r.Repo, repo) && r.PR == pr && r.HeadSHA == head }
+	verdicts := map[string]*ReviewRecord{}
+	cut := -1 // the last withdraw of a verdict for this pull request and head
+	for i := range recs {
+		r := &recs[i]
+		if r.Kind == ReviewKind {
+			verdicts[r.ID] = r
+		} else if v := verdicts[r.Withdraws]; v != nil && of(v) {
+			cut = i
 		}
 	}
-	for i := len(recs) - 1; i >= 0; i-- {
+	for i := len(recs) - 1; i > cut; i-- {
 		r := &recs[i]
-		if r.Kind == ReviewKind && !withdrawn[r.ID] && strings.EqualFold(r.Repo, repo) && r.PR == pr && r.HeadSHA == head &&
+		if r.Kind == ReviewKind && of(r) &&
 			r.Final == ReviewFinal && r.Base == ReviewBase && !r.RecordedAt.After(now) && now.Sub(r.RecordedAt) < MaxReviewAge &&
 			heldAt(grants, r.GrantID, r.RecordedAt, now) && live(r.GrantID) {
 			return r

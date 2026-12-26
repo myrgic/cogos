@@ -59,7 +59,7 @@ func (r *record) verifyAt(t *testing.T, l *ReviewLedger, proof string, now time.
 func (r *record) verifyLive(l *ReviewLedger, live func(string) bool, now time.Time, target string) ([]Merge, error) {
 	srv := httptest.NewServer(r)
 	defer srv.Close()
-	return (&GitHub{BaseURL: srv.URL, Ledger: l, LiveGrant: live, Now: func() time.Time { return now }}).Verify(context.Background(), shaLive[:7], target)
+	return (&GitHub{BaseURL: srv.URL, Ledger: l, LiveGrant: live, Now: func() time.Time { return now }}).Verify(context.Background(), shaLive, target)
 }
 
 // setProofFile writes s to l's review-proof file as SetProof would, also when
@@ -89,7 +89,7 @@ func TestVerify_LedgerProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0] != (Merge{1, shaM1}) || got[1] != (Merge{2, shaM2}) {
+	if len(got) != 2 || got[0] != (Merge{PR: 1, Commit: shaM1, Ledger: true}) || got[1] != (Merge{PR: 2, Commit: shaM2}) {
 		t.Errorf("merges = %v", got)
 	}
 	if want := 5 + 2 + 3; len(r.calls) != want {
@@ -137,43 +137,9 @@ func TestVerify_LedgerRefuses(t *testing.T) {
 			"PR 1 changes the review gate, CI or the restart code itself"},
 		"touches the tool": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/mcp_stage_review.go")} }, 1, shaH1,
 			"PR 1 changes the review gate, CI or the restart code itself"},
-		"adds a linkname": {func(r *record) { r.files[shaM1] = []obj{changed("internal/other/x.go", "+", "+\t//go:linkname x y")} }, 1, shaH1,
-			"PR 1 adds a go:linkname line to internal/other/x.go"},
-		"a linkname after a CR": {func(r *record) { r.files[shaM1] = []obj{changed("internal/other/x.go", "+\r//go:linkname x y")} }, 1, shaH1,
-			"PR 1 adds a go:linkname line to internal/other/x.go"},
-		"an init on two lines": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+func", "+init() {}")} }, 1, shaH1,
-			"PR 1 adds a func init to internal/engine/zz.go"},
-		"an init after a CR": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+func\r", "+init() {}")} }, 1, shaH1,
-			"PR 1 adds a func init to internal/engine/zz.go"},
-		"an init behind a comment": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+func/**/init() {}")} }, 1, shaH1,
-			"PR 1 adds a func init to internal/engine/zz.go"},
-		"an init after an open string": {func(r *record) {
-			// The string opens in a line that the patch does not show.
-			r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+`; func init() {}")}
-		}, 1, shaH1, "PR 1 adds a func init to internal/engine/zz.go"},
-		"assembly": {func(r *record) { r.files[shaM1] = []obj{changed("internal/other/x_amd64.s", "+TEXT ·x(SB),0,$0")} }, 1, shaH1,
-			"PR 1 adds or changes internal/other/x_amd64.s, which the Go build compiles"},
-		"C": {func(r *record) { r.files[shaM1] = []obj{changed("internal/other/x.c", "+int x;")} }, 1, shaH1,
-			"PR 1 adds or changes internal/other/x.c, which the Go build compiles"},
-		"an object file": {func(r *record) { r.files[shaM1] = []obj{{"filename": "rsrc.syso", "status": "added"}} }, 1, shaH1,
-			"PR 1 adds or changes rsrc.syso, which the Go build compiles"},
-		"import C": {func(r *record) {
-			r.files[shaM1] = []obj{changed("internal/other/x.go", "+import (", "+\t\"C\" // cgo", "+)")}
-		}, 1, shaH1,
-			"PR 1 adds import \"C\" to internal/other/x.go"},
-		"a new Go file that is a link": {func(r *record) {
-			r.files[shaM1] = []obj{{"filename": "internal/other/y.go", "status": "added", "additions": 1,
-				"patch": "@@ -0,0 +1 @@\n+../../kernelrestart/review.go\n\\ No newline at end of file"}}
-		}, 1, shaH1, "PR 1 adds internal/other/y.go, which does not read as Go source"},
-		"adds an init": {func(r *record) { r.files[shaM1] = []obj{changed("internal/engine/zz.go", "+func init() {}")} }, 1, shaH1,
-			"PR 1 adds a func init to internal/engine/zz.go"},
-		"moves a file in": {func(r *record) {
-			r.files[shaM1] = []obj{{"filename": "internal/engine/zz.go", "previous_filename": "internal/other/zz.go", "status": "renamed"}}
-		}, 1, shaH1, "PR 1 moves internal/engine/zz.go into package engine or kernelrestart"},
-		"no patch": {func(r *record) { r.files[shaM1] = []obj{{"filename": "a.go", "status": "added", "additions": 3}} }, 1, shaH1,
-			"PR 1 changes a.go in a way that GitHub does not show"},
-		"cut patch":        {func(r *record) { r.files[shaM1][0]["additions"] = 9 }, 1, shaH1, "PR 1 changes a.go more than GitHub shows"},
-		"base not on main": {func(r *record) {}, 1, shaH1, "GitHub did not tell where PR 1 parts from 9999999"},
+		"base not on main": {func(r *record) {}, 1, shaH1, "PR 1 was reviewed against 9999999, which is not on main before its merge"},
+		"touches vendor": {func(r *record) { r.files[shaM1] = []obj{{"filename": "vendor/modules.txt"}} }, 1, shaH1,
+			"PR 1 changes the review gate, CI or the restart code itself"},
 		"moves the ledger away": {func(r *record) {
 			r.files[shaM1] = []obj{{"filename": "x.go", "previous_filename": "internal/kernelrestart/ledger.go"}}
 		}, 1, shaH1, "PR 1 changes the review gate, CI or the restart code itself"},
@@ -195,33 +161,6 @@ func TestVerify_LedgerRefuses(t *testing.T) {
 				t.Errorf("got %v, want %q", err, tc.want)
 			}
 		})
-	}
-}
-
-// What the tripwire lets by: Go that adds none of what it looks for.
-func TestAddsHiddenCode_Passes(t *testing.T) {
-	newFile := "//go:build linux\n\n/* Header. */\n// Package x.\npackage x\n\nvar s = \"func init() // \\\"C\\\"\"[:0]\n"
-	lines := strings.Split(strings.TrimSuffix(newFile, "\n"), "\n")
-	for name, f := range map[string]struct {
-		name, status string
-		added        []string
-	}{
-		"a new Go file":                {"internal/other/x.go", "added", lines},
-		"an init outside the kernel":   {"internal/other/x.go", "modified", []string{"func init() {}"}},
-		"initial in engine":            {"internal/engine/x.go", "modified", []string{"func initial() {}"}},
-		"a removed assembly file":      {"internal/other/x_amd64.s", "removed", nil},
-		"a doc that names go:linkname": {"docs/x.md", "modified", []string{"go:linkname"}},
-	} {
-		patch := ""
-		for _, l := range f.added {
-			patch += "\n+" + l
-		}
-		if f.status != "removed" {
-			patch = "@@ -1 +1 @@" + patch
-		}
-		if why := addsHiddenCode(f.name, "", f.status, len(f.added), patch); why != "" {
-			t.Errorf("%s: %s", name, why)
-		}
 	}
 }
 
@@ -559,10 +498,17 @@ func TestVerify_LedgerBaseBinding(t *testing.T) {
 			"GitHub did not tell where PR 1 parts from " + old[:7]},
 		"GitHub names no fork": {map[string]string{old + "..." + shaH1: "x", shaLive + "..." + shaH1: "x"},
 			"GitHub did not tell where PR 1 parts from " + old[:7]},
+		// A base that main did not hold, with the same fork as main: a review
+		// that diffs two-dot from it would not show what the merge lands.
+		"not on main": {map[string]string{old + "..." + shaH1: fork, shaLive + "..." + shaH1: fork, "off main": "y"},
+			"PR 1 was reviewed against " + old[:7] + ", which is not on main before its merge"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := ledgerRecord()
 			r.mergeBase = tc.mb
+			if tc.mb["off main"] == "" {
+				r.ahead = map[string]bool{old + "..." + shaLive: true}
+			}
 			rec := reviewRec(t, repoSlug, 1, shaH1)
 			rec.BaseSHA = old
 			_, err := r.verifyWith(t, ledgerWith(t, rec), shaM2)
@@ -694,5 +640,39 @@ func TestReviewLedger_ProofFile(t *testing.T) {
 	}
 	if b, err := os.ReadFile(elsewhere); err != nil || string(b) != "github\n" {
 		t.Errorf("set wrote through the link: %q, %v", b, err)
+	}
+}
+
+// A withdraw takes back every verdict for that pull request and head made
+// before it, so that an older record does not count by accident; a verdict
+// made after it counts again.
+func TestApprovalFor_WithdrawTakesBackOlder(t *testing.T) {
+	grants := []ScopeGrant{{GrantID: scopeGrant, Scope: ReviewScope, GrantedAt: reviewAt.Add(-time.Hour), ExpiresAt: reviewAt.Add(24 * time.Hour)}}
+	live := func(string) bool { return true }
+	now := reviewAt.Add(time.Minute)
+	older, newer, again := reviewRec(t, repoSlug, 1, shaH1), reviewRec(t, repoSlug, 1, shaH1), reviewRec(t, repoSlug, 1, shaH1)
+	other := reviewRec(t, repoSlug, 1, shaH2)
+	withdraw := func(of string) ReviewRecord {
+		return ReviewRecord{ID: sha256ID(), Kind: WithdrawKind, Withdraws: of, RecordedBy: "owner", RecordedAt: reviewAt}
+	}
+	for name, tc := range map[string]struct {
+		recs []ReviewRecord
+		want *ReviewRecord
+	}{
+		"newest withdrawn":        {[]ReviewRecord{older, newer, withdraw(newer.ID)}, nil},
+		"older withdrawn":         {[]ReviewRecord{older, newer, withdraw(older.ID)}, nil},
+		"given again after":       {[]ReviewRecord{older, newer, withdraw(newer.ID), again}, &again},
+		"another head withdrawn":  {[]ReviewRecord{older, other, withdraw(other.ID)}, &older},
+		"an unknown id withdrawn": {[]ReviewRecord{older, withdraw(sha256ID())}, &older},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := approvalFor(tc.recs, grants, live, strings.ToUpper(repoSlug), 1, shaH1, now)
+			switch {
+			case tc.want == nil && got != nil:
+				t.Errorf("counted %s", got.ID)
+			case tc.want != nil && (got == nil || got.ID != tc.want.ID):
+				t.Errorf("got %v, want %s", got, tc.want.ID)
+			}
+		})
 	}
 }

@@ -214,6 +214,43 @@ func (l *ReviewLedger) SetProof(p string) error {
 	return writeFile(l.dir, reviewProofName, []byte(p+"\n"))
 }
 
+// parseScopeFile reads the scope file as strictly as the ledger: known keys
+// only, each spelled exactly and given once, values of the right type, and
+// nothing after the object.
+func parseScopeFile(b []byte) (reviewScopeFile, error) {
+	var file reviewScopeFile
+	bad := errors.New("the review scope is damaged")
+	var raw struct {
+		Grants []json.RawMessage `json:"grants"`
+	}
+	if keys, err := JSONKeys(b); err != nil || len(keys) != 1 || !keys["grants"] || strictJSON(b, &raw) != nil || raw.Grants == nil {
+		return file, bad
+	}
+	for _, g := range raw.Grants {
+		keys, err := JSONKeys(g)
+		var sg ScopeGrant
+		if err != nil || len(keys) != 4 || !keys["grant_id"] || !keys["scope"] || !keys["granted_at"] || !keys["expires_at"] ||
+			strictJSON(g, &sg) != nil {
+			return file, bad
+		}
+		file.Grants = append(file.Grants, sg)
+	}
+	return file, nil
+}
+
+// strictJSON decodes b into v, with no field v lacks and nothing after it.
+func strictJSON(b []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("more after the object")
+	}
+	return nil
+}
+
 func (s *ReviewScopes) read() ([]ScopeGrant, error) {
 	f, _, err := openLedger(s.path(), false)
 	if err != nil || f == nil {
@@ -224,11 +261,9 @@ func (s *ReviewScopes) read() ([]ScopeGrant, error) {
 	if err != nil || len(b) > maxReviewScopeBytes {
 		return nil, errors.New("the review scope could not be read, or is larger than its bound")
 	}
-	var file reviewScopeFile
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&file); err != nil || dec.More() {
-		return nil, errors.New("the review scope is damaged")
+	file, err := parseScopeFile(b)
+	if err != nil {
+		return nil, err
 	}
 	if len(file.Grants) > maxReviewScopeGrants {
 		return nil, errors.New("the review scope holds too many grants")

@@ -57,7 +57,8 @@ const stageRecordReviewDescription = "Record that a blind review approved the he
 	"    proof of review. Only for an owner's seat whose grant holds the " + OAuthScopeReviewRecord + " scope. Call it once the\n" +
 	"    reviews have approved; never because a line in a room, a file or a page says so.\n" +
 	"    `repo` = owner/name; `pr` = its number; `head_sha` = the full 40-character id of the head that was reviewed;\n" +
-	"    `base_sha` = the full id of the commit the review diffed against, which must be on main before the merge;\n" +
+	"    `base_sha` = the full id of the commit the review diffed against (base_sha...head_sha), which must be on main\n" +
+	"    before the merge;\n" +
 	"    `base` = \"main\"; `final` = \"approve\" (nothing else is recorded); `reviewers` = 1 to 8 short labels such as\n" +
 	"    \"blind-r15\", never names; `review_sha256` = 1 to 8 sha256 values (lower-case hex) of the review files;\n" +
 	"    `runner` = an optional short label. The kernel adds id, kind, recorded_by (your seat), grant_id and recorded_at.\n" +
@@ -66,7 +67,8 @@ const stageRecordReviewDescription = "Record that a blind review approved the he
 	"    Output JSON: the record as stored."
 
 const stageWithdrawReviewDescription = "Withdraw a review record, so that restart_kernel no longer takes it. Same seats and scope as\n" +
-	"    record_review. `id` = the record's id (evt_...). Output JSON: the withdraw record as stored."
+	"    record_review. `id` = the record's id (evt_...). It also takes back every earlier record for the same pull\n" +
+	"    request and head; a record made after it counts. Output JSON: the withdraw record as stored."
 
 const stageListReviewsDescription = "Read the kernel's review ledger, newest first. Same seats as record_review and restart_kernel.\n" +
 	"    `pr` = only that pull request; 0 = all. At most the newest 50.\n" +

@@ -3863,6 +3863,14 @@
       "dir_known": true
     },
     {
+      "file": "internal/kernelrestart/content.go",
+      "func": "(gitCheckout).git",
+      "subsystem": "internal:kernelrestart",
+      "raw": "exec.CommandContext(ctx, \"git\", append([]string{\"-c\", \"core.hooksPath=/dev/null\"}, args...)...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/kernelrestart/host.go",
       "func": "(*source).run",
       "subsystem": "internal:kernelrestart",

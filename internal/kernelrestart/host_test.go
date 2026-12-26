@@ -154,7 +154,7 @@ func TestBuildFrom(t *testing.T) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := buildFrom(context.Background(), repo, good, "dev-main-gabc", dir); err != nil {
+	if err := buildFrom(context.Background(), repo, good, "dev-main-gabc", dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if left, err := os.ReadDir(builds); err != nil || len(left) != 1 {
@@ -168,18 +168,34 @@ func TestBuildFrom(t *testing.T) {
 		nothing: "left no kernel", sha('d'): "could not be fetched",
 		missing: "a Go module that is not on this machine", newer: "it needs go1.999, and the newest Go on this machine is go1.",
 	} {
-		if err := buildFrom(context.Background(), repo, c, "dev-main-gabc", t.TempDir()); err == nil || !strings.Contains(err.Error(), want) {
+		if err := buildFrom(context.Background(), repo, c, "dev-main-gabc", t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", c[:7], err, want)
 		}
 	}
 
+	// The check of the sources runs on the fetched commit, with its history,
+	// before make; what it refuses is not built.
+	var full string
+	check := func(ctx context.Context, co Checkout) error {
+		var err error
+		full, err = co.FullCommit(ctx, good[:7])
+		return errors.Join(err, errors.New("the sources say no"))
+	}
+	if err := buildFrom(context.Background(), repo, good, "dev-main-gabc", t.TempDir(), check); err == nil ||
+		err.Error() != "the sources say no" || full != good {
+		t.Errorf("checked build: %v, live %q", err, full)
+	}
+	if _, err := preflightFrom(context.Background(), repo, good, t.TempDir(), check); err == nil || err.Error() != "the sources say no" {
+		t.Errorf("checked preflight: %v", err)
+	}
+
 	// The check before a build refuses what the build would, and leaves nothing.
 	root := t.TempDir()
-	if v, err := preflightFrom(context.Background(), repo, good, root); err != nil || !strings.HasPrefix(v, "go1.") {
+	if v, err := preflightFrom(context.Background(), repo, good, root, nil); err != nil || !strings.HasPrefix(v, "go1.") {
 		t.Errorf("preflight = %q, %v", v, err)
 	}
 	for c, want := range map[string]string{missing: "a Go module that is not on this machine", newer: "it needs go1.999", sha('d'): "could not be fetched"} {
-		if v, err := preflightFrom(context.Background(), repo, c, root); err == nil || v != "" || !strings.Contains(err.Error(), want) {
+		if v, err := preflightFrom(context.Background(), repo, c, root, nil); err == nil || v != "" || !strings.Contains(err.Error(), want) {
 			t.Errorf("preflight of %s = %q, %v, want %q", c[:7], v, err, want)
 		}
 	}
@@ -189,10 +205,10 @@ func TestBuildFrom(t *testing.T) {
 	late, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancel()
 	var r *Refusal
-	if _, err := preflightFrom(late, repo, good, root); !errors.As(err, &r) || !r.Later || !strings.Contains(err.Error(), "not enough time") {
+	if _, err := preflightFrom(late, repo, good, root, nil); !errors.As(err, &r) || !r.Later || !strings.Contains(err.Error(), "not enough time") {
 		t.Errorf("no time: %v", err)
 	}
-	if _, err := preflightFrom(context.Background(), repo, sha('d'), root); !errors.As(err, &r) || !r.Later {
+	if _, err := preflightFrom(context.Background(), repo, sha('d'), root, nil); !errors.As(err, &r) || !r.Later {
 		t.Errorf("nothing to fetch: %v", err)
 	}
 	bare := t.TempDir() // a PATH with git and Go, but nothing to build with
@@ -206,7 +222,7 @@ func TestBuildFrom(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", bare)
-	if _, err := preflightFrom(context.Background(), repo, good, root); err == nil || !strings.Contains(err.Error(), "it needs make, ") {
+	if _, err := preflightFrom(context.Background(), repo, good, root, nil); err == nil || !strings.Contains(err.Error(), "it needs make, ") {
 		t.Errorf("no make: %v", err)
 	}
 	if left, err := os.ReadDir(root); err != nil || len(left) != 1 || left[0].Name() != ".source-1" {
@@ -373,7 +389,7 @@ func TestBuildFrom_GoWorkspace(t *testing.T) {
 	}
 	t.Setenv("GOMODCACHE", modules)
 	t.Setenv("PATH", filepath.Dir(old)+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
-	if err := buildFrom(context.Background(), repo, strings.TrimSpace(string(head)), "dev-main-gabc", t.TempDir()); err != nil {
+	if err := buildFrom(context.Background(), repo, strings.TrimSpace(string(head)), "dev-main-gabc", t.TempDir(), nil); err != nil {
 		t.Fatal(err)
 	}
 }

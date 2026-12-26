@@ -41,8 +41,9 @@ type System interface {
 	// means that systemd did not take the order.
 	Restart(ctx context.Context) error
 	// Build puts a build of commit that calls itself version at dir/cogos, and
-	// has run it once to see that it says so. dir exists and is empty.
-	Build(ctx context.Context, commit, version, dir string) error
+	// has run it once to see that it says so. dir exists and is empty. It hands
+	// the fetched sources to check first, and builds only if check lets it.
+	Build(ctx context.Context, commit, version, dir string, check SourceCheck) error
 }
 
 // Timing is how long a run waits. The kernel needs one to two minutes to
@@ -190,7 +191,8 @@ func (r *run) precheck(ctx context.Context) error {
 func (r *run) dir(version string) string { return filepath.Join(r.rec.Target.Root, version) }
 
 // prepare verifies and builds the wanted commit. It returns a record only when
-// the run ends here.
+// the run ends here. The review is checked on the sources that are built, once
+// they are fetched and before anything in them runs (VerifyCheckout).
 func (r *run) prepare(ctx context.Context) (*Record, error) {
 	if err := r.step(StateVerifying, "checking that every change in it was reviewed and tested"); err != nil {
 		return nil, err
@@ -199,27 +201,56 @@ func (r *run) prepare(ctx context.Context) (*Record, error) {
 	if !ok {
 		return r.finish(StateRefused, "Refused, and nothing was changed: the live build does not say which commit it is.")
 	}
-	vctx, cancel := context.WithTimeout(ctx, r.Timing.Verify)
-	merges, err := r.Review.Verify(vctx, live, r.rec.Commit)
-	cancel()
-	if err != nil {
-		return r.finish(StateRefused, "Refused, and nothing was changed: "+err.Error()+".")
+	var refused, stopped error
+	checked := false
+	check := func(ctx context.Context, co Checkout) error {
+		checked = true
+		vctx, cancel := context.WithTimeout(ctx, r.Timing.Verify)
+		defer cancel()
+		merges, err := VerifyCheckout(vctx, co, r.Review, live, r.rec.Commit)
+		if err != nil {
+			refused = err
+			return err
+		}
+		r.rec.Merges = merges
+		stopped = r.step(StateBuilding, fmt.Sprintf("building %s, %d reviewed merges ahead of the live build", r.rec.Version, len(merges)))
+		return stopped
 	}
-	r.rec.Merges = merges
-	if err := r.step(StateBuilding, fmt.Sprintf("building %s, %d reviewed merges ahead of the live build", r.rec.Version, len(merges))); err != nil {
-		return nil, err
-	}
-	bctx, cancel := context.WithTimeout(ctx, r.Timing.Build)
+	bctx, cancel := context.WithTimeout(ctx, r.Timing.Verify+r.Timing.Build)
 	defer cancel()
-	if err := r.build(bctx); err != nil {
+	err := r.build(bctx, check)
+	switch {
+	case stopped != nil:
+		return nil, stopped
+	case refused != nil:
+		return r.finish(StateRefused, "Refused, and nothing was changed: "+refused.Error()+".")
+	case err != nil:
 		return r.finish(StateBuildFailed, "The new build failed, and nothing was changed: "+err.Error()+".")
+	case !checked:
+		return r.finish(StateRefused, "Refused, and nothing was changed: the build did not hand over its sources to be checked.")
 	}
 	return nil, nil
 }
 
+// VerifyCheckout is the check of a commit's review on its fetched sources co:
+// it names the live build by its full commit, found in co's history from short,
+// has review verify every merge since, and checks what the merges that the
+// review ledger vouches for change (Checkout.CheckMerges).
+func VerifyCheckout(ctx context.Context, co Checkout, review Reviewer, short, target string) ([]Merge, error) {
+	live, err := co.FullCommit(ctx, short)
+	if err != nil {
+		return nil, err
+	}
+	merges, err := review.Verify(ctx, live, target)
+	if err != nil {
+		return nil, err
+	}
+	return merges, co.CheckMerges(ctx, merges)
+}
+
 // build makes the wanted build beside the live one. A build that is there
 // already is moved aside, never used: only this run knows what it was made from.
-func (r *run) build(ctx context.Context) error {
+func (r *run) build(ctx context.Context, check SourceCheck) error {
 	dest := r.dir(r.rec.Version)
 	if r.rec.Version == r.rec.PreviousVersion {
 		return errors.New("it has the live build's name")
@@ -238,7 +269,7 @@ func (r *run) build(ctx context.Context) error {
 	if err := os.Chmod(staging, 0o755); err != nil {
 		return err
 	}
-	if err := r.System.Build(ctx, r.rec.Commit, r.rec.Version, staging); err != nil {
+	if err := r.System.Build(ctx, r.rec.Commit, r.rec.Version, staging, check); err != nil {
 		return err
 	}
 	if fi, err := os.Lstat(filepath.Join(staging, "cogos")); err != nil || !fi.Mode().IsRegular() {

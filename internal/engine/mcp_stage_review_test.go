@@ -261,7 +261,7 @@ func TestKernelRestartReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.BaseURL = "http://127.0.0.1:1" // nothing listens
-	_, err := g.Verify(context.Background(), "abcdef1", strings.Repeat("a", 40))
+	_, err := g.Verify(context.Background(), strings.Repeat("b", 40), strings.Repeat("a", 40))
 	if err == nil || !strings.Contains(err.Error(), "which proofs of review count cannot be told") {
 		t.Errorf("verify: %v", err)
 	}

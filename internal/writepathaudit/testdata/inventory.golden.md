@@ -254,18 +254,18 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `<call:turnSidecarPath>` | appendTurnSidecar (`os.OpenFile`) | internal/engine/turn_storage.go:365 | internal:engine |
 | `{path}.tmp` | writeFileAtomic (`os.WriteFile`) | internal/eval/mcp_tools.go:459 | internal:eval |
 | `{path}` | writeFileAtomic (`os.Rename`) | internal/eval/mcp_tools.go:462 | internal:eval |
-| `{root}` | newSource (`os.MkdirTemp`) | internal/kernelrestart/host.go:209 | internal:kernelrestart |
-| `{dir}/cogos` | copyExecutable (`os.OpenFile`) | internal/kernelrestart/host.go:398 | internal:kernelrestart |
-| `{dir}/cogos` | copyExecutable (`io.Copy`) | internal/kernelrestart/host.go:402 | internal:kernelrestart |
+| `{root}` | newSource (`os.MkdirTemp`) | internal/kernelrestart/host.go:210 | internal:kernelrestart |
+| `{dir}/cogos` | copyExecutable (`os.OpenFile`) | internal/kernelrestart/host.go:406 | internal:kernelrestart |
+| `{dir}/cogos` | copyExecutable (`io.Copy`) | internal/kernelrestart/host.go:410 | internal:kernelrestart |
 | `{dir}` | lockDir (`os.MkdirAll`) | internal/kernelrestart/ledger.go:360 | internal:kernelrestart |
 | `{root}/.restarts/review-proof` | openLedger (`os.OpenFile`) | internal/kernelrestart/ledger.go:426 | internal:kernelrestart |
-| `{root}/.restarts/runs` | (*Store).lock (`os.MkdirAll`) | internal/kernelrestart/record.go:158 | internal:kernelrestart |
-| `{root}/.restarts/runs` | (*Store).write (`os.CreateTemp`) | internal/kernelrestart/record.go:382 | internal:kernelrestart |
+| `{root}/.restarts/runs` | (*Store).lock (`os.MkdirAll`) | internal/kernelrestart/record.go:161 | internal:kernelrestart |
+| `{root}/.restarts/runs` | (*Store).write (`os.CreateTemp`) | internal/kernelrestart/record.go:385 | internal:kernelrestart |
 | `{dir}` | writeFile (`os.CreateTemp`) | internal/kernelrestart/scope.go:148 | internal:kernelrestart |
 | `{dir}/{name}` | writeFile (`os.Rename`) | internal/kernelrestart/scope.go:161 | internal:kernelrestart |
-| `{r.rec.Target.Root}` | (*run).build (`os.MkdirTemp`) | internal/kernelrestart/updater.go:233 | internal:kernelrestart |
-| `{r.rec.Target.Root}/.current-{r.rec.ID}` | (*run).point (`os.Symlink`) | internal/kernelrestart/updater.go:412 | internal:kernelrestart |
-| `{r.rec.Target.Root}/current` | (*run).point (`os.Rename`) | internal/kernelrestart/updater.go:415 | internal:kernelrestart |
+| `{r.rec.Target.Root}` | (*run).build (`os.MkdirTemp`) | internal/kernelrestart/updater.go:264 | internal:kernelrestart |
+| `{r.rec.Target.Root}/.current-{r.rec.ID}` | (*run).point (`os.Symlink`) | internal/kernelrestart/updater.go:443 | internal:kernelrestart |
+| `{r.rec.Target.Root}/current` | (*run).point (`os.Rename`) | internal/kernelrestart/updater.go:446 | internal:kernelrestart |
 | `{path}` | (LocalJournal).create (`os.OpenFile`) | internal/providers/ircrelay/journal.go:58 | provider:ircrelay |
 | `{path}` | bumpPinFile (`os.WriteFile`) | internal/providers/pin/pin.go:717 | provider:pin |
 | `{logPath}` | spawnDetachedUpdater (`os.OpenFile`) | internal/providers/selfupdate/spawn_unix.go:43 | provider:selfupdate |
@@ -356,9 +356,9 @@ These sites write to disk but this tool could not structurally resolve their pat
 | `<call:fmt.Sprintf>` | (*rotatingWriter).rotateLocked (`os.Rename`) | internal/engine/rotating_writer.go:130 | internal:engine |
 | `<call:fmt.Sprintf>` | (*stageMCPEvents).load (`os.Rename`) | internal/engine/stage_mcp_events.go:248 | internal:engine |
 | `<max-depth>` | rehearsalRoot (`os.MkdirAll`) | internal/engine/stageimport/kernel.go:124 | internal:engine |
-| `<call:s.path>` | (*Store).write (`os.Rename`) | internal/kernelrestart/record.go:397 | internal:kernelrestart |
-| `<call:r.dir>.replaced-{r.rec.ID}` | (*run).build (`os.Rename`) | internal/kernelrestart/updater.go:253 | internal:kernelrestart |
-| `<call:r.dir>` | (*run).build (`os.Rename`) | internal/kernelrestart/updater.go:257 | internal:kernelrestart |
+| `<call:s.path>` | (*Store).write (`os.Rename`) | internal/kernelrestart/record.go:400 | internal:kernelrestart |
+| `<call:r.dir>.replaced-{r.rec.ID}` | (*run).build (`os.Rename`) | internal/kernelrestart/updater.go:284 | internal:kernelrestart |
+| `<call:r.dir>` | (*run).build (`os.Rename`) | internal/kernelrestart/updater.go:288 | internal:kernelrestart |
 | `{dst}/<call:filepath.Rel>` | func literal (line 939) (`os.MkdirAll`) | internal/providers/site/site.go:949 | provider:site |
 | `{root}/<call:filepath.FromSlash>` | writeStoreFile (`os.MkdirAll`) | internal/reviewshadow/store.go:182 | internal:reviewshadow |
 | `{root}/<call:filepath.FromSlash>` | writeStoreFile (`os.CreateTemp`) | internal/reviewshadow/store.go:195 | internal:reviewshadow |
@@ -376,7 +376,7 @@ These sites write to disk but this tool could not structurally resolve their pat
 
 v1 counts direct filesystem primitives + sqlite only (see the package doc). A spawned process can write anywhere its own logic chooses, which this tool cannot see without executing it — these sites are enumerated for visibility, with cmd.Dir resolved where possible, but are NOT classified into any bin above and do not contribute to the totals at the top of this document. Non-Go writers (shell/Python scripts this repo runs) are not enumerable by a Go source scanner at all and are not listed here either — see the package doc.
 
-Total subprocess sites: 100
+Total subprocess sites: 101
 
 | cmd.Dir | call | file:line | subsystem |
 |---|---|---|---|
@@ -456,8 +456,9 @@ Total subprocess sites: 100
 | `{wts[i].Path}` | `exec.CommandContext(ctx, "git", "rev-parse", "--abbrev-ref", "@{upstream}")` | internal/engine/worktree_reconciler.go:951 | internal:engine |
 | `{wts[i].Path}` | `exec.CommandContext(ctx, "git", "rev-list", "--count", upstreamRef+"..HEAD")` | internal/engine/worktree_reconciler.go:963 | internal:engine |
 | `{repoRoot}` | `exec.CommandContext(ctx, "git", args...)` | internal/engine/worktree_spawn.go:134 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)` | internal/kernelrestart/content.go:84 | internal:kernelrestart |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, name, args...)` | internal/kernelrestart/host.go:119 | internal:kernelrestart |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, name, args...)` | internal/kernelrestart/host.go:196 | internal:kernelrestart |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, name, args...)` | internal/kernelrestart/host.go:197 | internal:kernelrestart |
 | `{root}` | `exec.CommandContext(ctx, cogScript, args...)` | internal/linkfeed/linkfeed.go:977 | internal:linkfeed |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("git", "rev-parse", "--show-toplevel")` | internal/providers/all/all.go:130 | provider:all |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(psCtx, e.lmsCLIPath, "ps", "--json")` | internal/providers/daemon/lms_model_state.go:513 | provider:daemon |
