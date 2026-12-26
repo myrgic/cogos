@@ -75,6 +75,10 @@ type MCPServer struct {
 	// provider is not an authorization decision.
 	stageIRC *stageIRC
 
+	// stageDiscord is the server the discord_ tools work with; nil when none
+	// is set up (mcp_stage_discord.go). Holding it authorizes nobody.
+	stageDiscord *stageDiscord
+
 	// kernelRestart is what restart_kernel works with; nil is the machine
 	// itself (mcp_stage_restart.go). Tests set it.
 	kernelRestart        *kernelRestartHost

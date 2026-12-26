@@ -394,6 +394,10 @@ type Config struct {
 	// that may put a reviewed build live and restart this kernel, by exact
 	// OAuth client id (mcp_stage_restart.go). Empty, the default: none.
 	KernelRestartClients []string
+
+	// StageDiscord (stage_discord) sets up the connector's discord_ tools
+	// (mcp_stage_discord.go). Nil, the default: they refuse everyone.
+	StageDiscord *stageDiscordConfigSection
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.
@@ -500,6 +504,9 @@ type kernelConfigSection struct {
 
 	// KernelRestart is the optional `kernel_restart:` block (mcp_stage_restart.go).
 	KernelRestart *kernelRestartConfigSection `yaml:"kernel_restart"`
+
+	// StageDiscord is the optional `stage_discord:` block (mcp_stage_discord.go).
+	StageDiscord *stageDiscordConfigSection `yaml:"stage_discord"`
 }
 
 // routingConfig holds the optional `routing:` section of kernel.yaml.
@@ -703,6 +710,9 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	applyOAuthSection(cfg, s.OAuth)
 	applyApprovalSection(cfg, s.Approval)
 	applyKernelRestartSection(cfg, s.KernelRestart)
+	if s.StageDiscord != nil {
+		cfg.StageDiscord = s.StageDiscord
+	}
 	if s.MaxToolOutputBytes != 0 {
 		cfg.MaxToolOutputBytes = s.MaxToolOutputBytes
 	}
