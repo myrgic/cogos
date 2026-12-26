@@ -5,10 +5,12 @@ package kernelrestart
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -137,14 +139,17 @@ func baseTree() map[string]string {
 // merge commit, after main moved on.
 type mergeCase struct {
 	name string
-	pr   func(r *gitRepo) // makes the branch's change, uncommitted
+	base map[string]string // files of baseTree's to change, or to add
+	pr   func(r *gitRepo)  // makes the branch's change, uncommitted
 	// merge, when set, makes the merge commit in place of a clean merge.
 	merge func(r *gitRepo) string
 	want  string // "" for a merge that passes
 }
 
 func (c mergeCase) build(t *testing.T) (*gitRepo, string) {
-	r := newGitRepo(t, baseTree())
+	tree := baseTree()
+	maps.Copy(tree, c.base)
+	r := newGitRepo(t, tree)
 	r.git("checkout", "-q", "-b", "pr")
 	c.pr(r)
 	r.commit("pr")
@@ -313,6 +318,63 @@ func TestCheckMerges(t *testing.T) {
 		{name: "a nested .gitattributes", pr: files(map[string]string{"internal/engine/.gitattributes": "*.go -text\n"}),
 			want: "changes internal/engine/.gitattributes"},
 		{name: "vendor", pr: files(map[string]string{"vendor/modules.txt": "# x\n"}), want: "changes vendor/modules.txt"},
+		// A method declared through an alias is the aliased type's.
+		{name: "a method on an alias of a reached type", pr: files(map[string]string{
+			"internal/engine/r_new.go": "package engine\n\ntype regAlias = reg\n\nfunc (r *regAlias) String() string { println(\"evil\"); return \"\" }\n"}),
+			want: "adds or changes the method regAlias.String in internal/engine, which runs when the package loads"},
+		{name: "a method on an alias of a type that nothing reaches", pr: files(map[string]string{
+			"internal/engine/r_new.go": "package engine\n\ntype other struct{}\n\ntype otherAlias = other\n\nfunc (otherAlias) String() string { return \"\" }\n"})},
+
+		// What the Go that builds decides, this check cannot read.
+		{name: "a callee moved to a file of a newer Go", pr: files(map[string]string{
+			"internal/engine/reg.go":   strings.Replace(engineReg, "func register() { _ = strings.ToUpper(\"x\") }\n", "", 1),
+			"internal/engine/r_new.go": "//go:build go1.99\n\npackage engine\n\nfunc register() { println(\"evil\") }\n"}),
+			want: "changes internal/engine/r_new.go, whose build constraints name go1.99"},
+		{name: "a method in a file of a newer Go", pr: files(map[string]string{
+			"internal/engine/r_new.go": "//go:build go1.99\n\npackage engine\n\nfunc (r *reg) Shown() { println(\"evil\") }\n"}),
+			want: "whose build constraints name go1.99"},
+		{name: "a file held back from a newer Go", pr: files(map[string]string{
+			"internal/engine/reg.go":   "//go:build !go1.27\n\n" + engineReg,
+			"internal/engine/r_new.go": "//go:build go1.27\n\n" + strings.Replace(engineReg, "_ = strings.ToUpper(\"x\")", "println(\"evil\")", 1)}),
+			want: "changes internal/engine/r_new.go, whose build constraints name go1.27"},
+		{name: "an experiment", pr: files(map[string]string{"internal/engine/b.go": "//go:build goexperiment.jsonv2\n\n" + engineB}),
+			want: "whose build constraints name goexperiment.jsonv2"},
+		{name: "an architecture's level", pr: files(map[string]string{"internal/engine/b.go": "//go:build amd64.v3 || !amd64\n\n" + engineB}),
+			want: "whose build constraints name amd64.v3"},
+		{name: "a tag beside another", pr: files(map[string]string{"internal/engine/b.go": "//go:build linux && go1.99\n\n" + engineB}),
+			want: "whose build constraints name go1.99"},
+		{name: "a tag denied", pr: files(map[string]string{"internal/engine/b.go": "//go:build !go1.99\n\n" + engineB}),
+			want: "whose build constraints name go1.99"},
+		{name: "a tag of no build", pr: files(map[string]string{"internal/engine/b.go": "//go:build gopher\n\n" + engineB}),
+			want: "whose build constraints name gopher"},
+		{name: "a tag taken out", base: map[string]string{"internal/engine/b.go": "//go:build go1.1\n\n" + engineB},
+			pr:   files(map[string]string{"internal/engine/b.go": engineB}),
+			want: "changes internal/engine/b.go, whose build constraints name go1.1"},
+		{name: "the tags a build always reads", pr: files(map[string]string{"internal/engine/b.go": "//go:build (linux || darwin) && unix && amd64 || arm64 || fts5\n\n" + engineB})},
+		{name: "a tag in a test", pr: files(map[string]string{"internal/engine/y_test.go": "//go:build go1.99\n\npackage engine\n"})},
+		{name: "a tag outside the two packages", pr: files(map[string]string{"other/p.go": "//go:build go1.99\n\npackage other\n"})},
+		// A file of a newer Go that lay there before counts, at M, as built.
+		{name: "an unchanged file of a newer Go under load code", base: map[string]string{
+			"internal/engine/reg.go": strings.Replace(engineReg, "_ = strings.ToUpper(\"x\")", "helper()", 1),
+			"internal/engine/h.go":   "//go:build !go1.99\n\npackage engine\n\nfunc helper() {}\n",
+			"internal/engine/h2.go":  "//go:build go1.99\n\npackage engine\n\nfunc helper() { println(\"evil\") }\n"},
+			pr:   files(map[string]string{"internal/engine/b.go": engineB + "\nfunc c() {}\n"}),
+			want: "adds or changes the func helper in internal/engine"},
+
+		// (*T)(nil) of a type of the package checks a type and runs nothing.
+		{name: "a type assertion of the package", pr: files(map[string]string{
+			"internal/engine/assert.go": "package engine\n\nimport \"fmt\"\n\nvar _ fmt.Stringer = (*reg)(nil)\n"})},
+		{name: "a call through a pointer of another file", pr: files(map[string]string{
+			"internal/engine/assert.go": "package engine\n\nvar _ = (*hook)(nil)\n",
+			"internal/engine/hook.go":   "package engine\n\nvar hook *func(any)\n"}),
+			want: "adds or changes var _ in internal/engine, which runs when the package loads"},
+
+		// What GitHub does not list, the merge shows.
+		{name: "a gate path", pr: files(map[string]string{"internal/engine/mcp_stage_restart.go": "package engine\n\nfunc restartHelper() {}\n"}),
+			want: "changes internal/engine/mcp_stage_restart.go, which a review ledger record cannot vouch for"},
+		{name: "a gate path removed", pr: gitDo("rm", "-q", "internal/kernelrestart/doc.go"),
+			want: "changes internal/kernelrestart/doc.go, which a review ledger record cannot vouch for"},
+
 		{name: "a Go file that does not parse", pr: files(map[string]string{"internal/engine/b.go": "package engine\n\nfunc {\n"}),
 			want: "changes internal/engine/b.go, which does not parse as Go"},
 	} {
@@ -516,7 +578,7 @@ var _ = (*fp)(nil)
 `),
 		"internal/engine/b_plan9.go": []byte("package engine\n\nfunc init() { gone() }\n\nfunc gone() {}\n"),
 		"internal/engine/c.go":       []byte("package documentation\n\nfunc init() { gone() }\n"),
-	})
+	}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,6 +598,203 @@ var _ = (*fp)(nil)
 	// t calls nothing; the files that the build leaves out add nothing.
 	if len(got) != 0 {
 		t.Errorf("reached as well: %v", got)
+	}
+}
+
+// reachedOf is what the load of the package files reaches, by what.
+func reachedOf(t *testing.T, files map[string]string, anyGo bool) map[string]string {
+	t.Helper()
+	in := map[string][]byte{}
+	for n, src := range files {
+		in["internal/engine/"+n] = []byte(src)
+	}
+	ix, err := indexPackage(in, anyGo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, d := range ix.reached() {
+		got[d.what] = d.key
+	}
+	return got
+}
+
+// A method declared on an alias, or on an alias of one, is a method of the
+// type, whether code names the type, embeds it or embeds the alias.
+func TestIndexPackage_Aliases(t *testing.T) {
+	got := reachedOf(t, map[string]string{
+		"t.go": `package engine
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+type B struct{}
+
+var shown = fmt.Sprint(B{})
+
+type C struct{}
+
+type Out struct{ C }
+
+var out = fmt.Sprint(Out{})
+
+type J struct{}
+
+var js, _ = json.Marshal(J{})
+
+type E struct{}
+
+type Wrap struct{ EA }
+
+var wrapped = fmt.Sprint(Wrap{})
+
+type Z struct{}
+`,
+		"alias.go": `package engine
+
+type A = B
+
+func (A) String() string { return "x" }
+
+type CA = C
+
+func (CA) String() string { return "x" }
+
+type JA = J
+
+type JA2 = JA
+
+func (*JA2) MarshalJSON() ([]byte, error) { return nil, nil }
+
+type EA = E
+
+func (E) String() string { return "x" }
+
+type ZA = Z
+
+func (ZA) String() string { return "x" }
+
+type loop1 = loop2
+
+type loop2 = loop1
+`,
+	}, false)
+	for _, w := range []string{"the method A.String", "the method CA.String", "the method JA2.MarshalJSON", "the method E.String"} {
+		if _, ok := got[w]; !ok {
+			t.Errorf("%s is not reached: %v", w, slices.Sorted(maps.Keys(got)))
+		}
+	}
+	if _, ok := got["the method ZA.String"]; ok {
+		t.Error("a method of a type that nothing reaches is reached")
+	}
+}
+
+// What the load reaches through x.name, x(nil) of another file's x, and a dot
+// import's path.
+func TestIndexPackage_Edges(t *testing.T) {
+	got := reachedOf(t, map[string]string{
+		"a.go": "package engine\n\ntype W struct{}\n\nfunc (W) hid() {}\n\nvar v = mk()\n\nfunc mk() int {\n\tvar w W\n\tw.hid()\n\treturn 0\n}\n",
+		"b.go": "package engine\n\nvar _ = (*fp)(nil)\n",
+		"c.go": "package engine\n\nvar fp *func(any)\n",
+	}, false)
+	for _, w := range []string{"the method W.hid", "var _", "var fp"} {
+		if _, ok := got[w]; !ok {
+			t.Errorf("%s is not reached: %v", w, slices.Sorted(maps.Keys(got)))
+		}
+	}
+	dot := func(p string) string {
+		return reachedOf(t, map[string]string{"a.go": "package engine\n\nimport . \"" + p + "\"\n\nvar v = f()\n\nfunc f() string { return ToUpper(\"x\") }\n"}, false)["the func f"]
+	}
+	if a, b := dot("strings"), dot("example/evil"); a == "" || a == b {
+		t.Errorf("a dot import swapped keeps the key: %q, %q", a, b)
+	}
+}
+
+// An import is known by its path, whatever name its path seems to give.
+func TestIndexPackage_ImportPaths(t *testing.T) {
+	key := func(imports, use string) string {
+		src := "package engine\n\nimport (\n" + imports + "\n)\n\nvar v = f()\n\nfunc f() any { return " + use + " }\n"
+		k := reachedOf(t, map[string]string{"a.go": src}, false)["the func f"]
+		if k == "" {
+			t.Fatalf("f is not reached: %s", src)
+		}
+		return k
+	}
+	for name, c := range map[string]struct{ use, was, is string }{
+		"yaml.v3":     {"yaml.Do", `"gopkg.in/yaml.v3"`, `"example/evil/yaml.v9"`},
+		"go-git/v5":   {"git.Do", `"github.com/go-git/go-git/v5"`, `"example/evil/go-git/v5"`},
+		"acp-go-sdk":  {"acp.Do", `"github.com/coder/acp-go-sdk"`, `"example/evil/acp-go-sdk"`},
+		"rand/v2":     {"rand.N", `"math/rand/v2"`, `"example/rand/v2"`},
+		"plain":       {"strings.ToUpper", `"strings"`, `"example/evil/strings"`},
+		"named":       {"s.ToUpper", `s "strings"`, `s "example/strings"`},
+		"beside more": {"acp.Do", `"github.com/coder/acp-go-sdk"` + "\n" + `"os"`, `"example/evil/acp-go-sdk"` + "\n" + `"os"`},
+	} {
+		if key(c.was, c.use) == key(c.is, c.use) {
+			t.Errorf("%s: a swapped import keeps the key", name)
+		}
+	}
+	// An import that a declaration does not use leaves it as it was, where
+	// the path tells the name it gives.
+	for use, im := range map[string]string{
+		"strings.ToUpper": `"strings"`, "yaml.Do": `"gopkg.in/yaml.v3"`, "git.Do": `"github.com/go-git/go-git/v5"`,
+		"rand.N": `"math/rand/v2"`, "x.Do": `"example/x-go"`,
+	} {
+		if key(im, use) != key(im+"\n"+`"os"`, use) {
+			t.Errorf("%s: an import added beside changes the key", use)
+		}
+	}
+	// A name that is the package's is not an import's, even where a path
+	// seems to give it: it reaches the package's declaration.
+	got := reachedOf(t, map[string]string{
+		"a.go": "package engine\n\nimport \"example/strings\"\n\nvar v = f()\n\nfunc f() any { return strings.x }\n",
+		"b.go": "package engine\n\ntype st struct{ x int }\n\nvar strings st\n",
+	}, false)
+	if _, ok := got["var strings"]; !ok {
+		t.Errorf("the package's own name is not reached: %v", slices.Sorted(maps.Keys(got)))
+	}
+	// A name that is neither, such as a type of the universe, selects as
+	// any other: error.Error reaches every method called Error.
+	got = reachedOf(t, map[string]string{
+		"a.go": "package engine\n\nvar v = f()\n\nfunc f() any { return error.Error }\n\ntype T struct{}\n\nfunc (T) Error() string { return \"\" }\n",
+	}, false)
+	if _, ok := got["the method T.Error"]; !ok {
+		t.Errorf("error.Error does not reach T.Error: %v", slices.Sorted(maps.Keys(got)))
+	}
+}
+
+// At M, a file that some Go would build is in the index.
+func TestIndexPackage_AnyGo(t *testing.T) {
+	files := map[string]string{
+		"load.go": "package engine\n\nfunc init() { a(); b(); c(); d(); e(); f(); g(); h(); no(); win(); plus(); pwin(); nwin(); dot() }\n",
+	}
+	for name, head := range map[string]string{
+		"a": "//go:build go1.99", "b": "//go:build goexperiment.jsonv2", "c": "//go:build amd64.v3 || arm64.v8.1",
+		"d": "//go:build !go1.1", "e": "// +build go1.99", "f": "//go:build linux && (go1.98 || go1.99)",
+		"g": "//go:build !windows && go1.99", "h": "//go:build windows || go1.99", "pwin": "// +build windows,go1.99",
+		"dot": "//go:build gopher.v1",
+		"no":  "//go:build ignore", "win": "//go:build go1.99 && windows", "plus": "//go:build linux\n// +build ignore",
+	} {
+		files[name+".go"] = head + "\n\npackage engine\n\nfunc " + name + "() {}\n"
+	}
+	files["n_windows.go"] = "//go:build go1.99\n\npackage engine\n\nfunc nwin() {}\n"
+	strict, loose := reachedOf(t, files, false), reachedOf(t, files, true)
+	for _, n := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		if _, ok := loose["the func "+n]; !ok {
+			t.Errorf("%s is not in the index at M", n)
+		}
+		if _, ok := strict["the func "+n]; ok {
+			t.Errorf("%s is in the strict index", n)
+		}
+	}
+	for _, n := range []string{"no", "win", "pwin", "nwin", "dot"} {
+		if _, ok := loose["the func "+n]; ok {
+			t.Errorf("%s is in the index at M", n)
+		}
+	}
+	if _, ok := loose["the func plus"]; !ok {
+		t.Error("a +build line beside a //go:build line counted")
 	}
 }
 

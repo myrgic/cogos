@@ -257,6 +257,23 @@ func TestReviewLedger_NoDirectoryYet(t *testing.T) {
 		if _, _, err := NewReviewLedger(r).read(); err == nil {
 			t.Errorf("%s: the ledger read", name)
 		}
+		if recs, err := NewReviewLedger(r).Records(); err == nil {
+			t.Errorf("%s: records %v", name, recs)
+		}
+	}
+	// A directory that is there, with no ledger in it, refused or not.
+	open := t.TempDir()
+	if err := os.Mkdir(filepath.Join(open, ".restarts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := NewReviewLedger(open).Records(); err != nil || len(recs) != 0 {
+		t.Errorf("an empty directory: %v, %v", recs, err)
+	}
+	if err := os.Chmod(filepath.Join(open, ".restarts"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := NewReviewLedger(open).Records(); err == nil {
+		t.Errorf("an empty directory open to others: %v", recs)
 	}
 }
 

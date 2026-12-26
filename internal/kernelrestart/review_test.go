@@ -194,6 +194,9 @@ func TestVerify_LiveByFullCommit(t *testing.T) {
 	for live, want := range map[string]string{
 		shaLive[:7]: "the live build must be named by its full commit",
 		sha('9'):    "GitHub does not know the live build's commit 9999999", // GitHub names shaLive
+		// A name that shares its first seven characters is not the commit.
+		shaLive[:7] + strings.Repeat("b", 33): "GitHub does not know the live build's commit aaaaaaa",
+		shaLive[:39] + "b":                    "GitHub does not know the live build's commit aaaaaaa",
 	} {
 		if _, err := g.Verify(context.Background(), live, shaM2); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: got %v, want %q", live[:7], err, want)

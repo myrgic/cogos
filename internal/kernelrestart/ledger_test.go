@@ -261,6 +261,114 @@ func TestReviewLedger_RefusesAnOpenDirectory(t *testing.T) {
 
 // The review-proof file: none is both; one that cannot be read refuses every
 // restart, the gate's proof too; set replaces whatever was there.
+// A setting of ledger never reads as both, while its directory is renamed
+// away and back as it is read: each name is looked up in the directory that
+// was taken, or the read fails.
+func TestReviewLedger_ProofWhileRenamed(t *testing.T) {
+	l := NewReviewLedger(t.TempDir())
+	if err := l.SetProof(ProofLedger); err != nil {
+		t.Fatal(err)
+	}
+	aside := l.dir + "-aside"
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.Rename(l.dir, aside)
+			_ = os.Rename(aside, l.dir)
+		}
+	}()
+	read := func() map[string]int {
+		got := map[string]int{}
+		for end := time.Now().Add(time.Second); time.Now().Before(end) || got[ProofLedger] == 0; {
+			p, err := l.Proof()
+			if err != nil {
+				p = "error"
+			}
+			if got[p]++; p == ProofBoth {
+				break
+			}
+		}
+		close(stop)
+		<-done
+		return got
+	}
+	if got := read(); got[ProofBoth] != 0 || got[ProofGitHub] != 0 {
+		t.Errorf("renamed: read %v", got)
+	}
+	// Nor while a link to a directory that holds nothing takes its place,
+	// which on its own the ledger refuses.
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.Mkdir(empty, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := l.dir + "-link"
+	if err := os.Symlink(empty, link); err != nil {
+		t.Fatal(err)
+	}
+	stop, done = make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.Rename(l.dir, aside)
+			_ = os.Rename(link, l.dir)
+			_ = os.Rename(l.dir, link)
+			_ = os.Rename(aside, l.dir)
+		}
+	}()
+	if got := read(); got[ProofBoth] != 0 || got[ProofGitHub] != 0 {
+		t.Errorf("swapped for a link: read %v", got)
+	}
+	// Nor a setting removed beside the ledger, which is an error.
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(l.dir, reviewProofName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.dir, reviewsName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop, done = make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.Rename(l.dir, aside)
+			_ = os.Rename(aside, l.dir)
+		}
+	}()
+	got := map[string]int{}
+	for end := time.Now().Add(time.Second); time.Now().Before(end); {
+		p, err := l.Proof()
+		if err != nil {
+			p = "error"
+		}
+		if got[p]++; p == ProofBoth {
+			break
+		}
+	}
+	close(stop)
+	<-done
+	if got["error"] == 0 || len(got) != 1 {
+		t.Errorf("removed beside the ledger: read %v", got)
+	}
+}
+
 func TestReviewLedger_ProofFile(t *testing.T) {
 	l := NewReviewLedger(t.TempDir())
 	if p, err := l.Proof(); err == nil {

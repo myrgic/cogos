@@ -9,18 +9,28 @@ package kernelrestart
 // It is conservative, since it reads no types. An identifier reaches every
 // package-level function, type, variable and constant of that name, whatever
 // scope it is in. x.Name reaches every method called Name, on any type. A type
-// that is reached reaches all its methods, since code elsewhere (fmt, sort,
-// encoding/json, an interface) may call any of them on a value of it, and no
-// value of a type exists but where code names the type. A declaration's form is
-// its printed text with the paths of the imports it names, so that a file whose
-// import is swapped changes the declarations that use it. Function literals
-// are read whole, called or not.
+// that is reached reaches all its exported methods, since code elsewhere (fmt,
+// sort, encoding/json, an interface) may call any of them on a value of it, and
+// no value of a type exists but where code names the type; a method declared
+// on an alias of the type, or on an alias of an alias, is one of its methods
+// too. A declaration's form is its printed text with the paths of the imports
+// it names, so that a file whose import is swapped changes the declarations
+// that use it: an import is known by its path, and where the name that a file
+// uses for it cannot be told from the path, every import of the file that it
+// may be counts. Function literals are read whole, called or not.
 //
-// What it does not see is code that runs at load in another package: an init
-// or a variable of another package, cmd/cogos's included, that calls a
-// function of engine, and a package that a merge newly imports. Data that
-// code reads at load (an embedded file, the environment, the disk) is not
-// compared either.
+// At P, the index holds the files that the kernel's build takes (linuxBuild).
+// At M, it also holds every file that some Go could take: a constraint is read
+// with each tag that the Go that builds decides (goN.M, goexperiment.*, an
+// architecture's level such as amd64.v3) taken as either true or false. A
+// changed file whose constraint names such a tag is refused (checkChanges).
+//
+// What it does not see is code outside the package: code of any other package
+// that runs at load, which is never checked, and which may also set the
+// package's exported variables, its hooks among them, without calling
+// anything here; a function of another package that this package's load calls;
+// and a package that a merge newly imports. Data that code reads at load (an
+// embedded file, the environment, the disk) is not compared either.
 
 import (
 	"bufio"
@@ -34,6 +44,8 @@ import (
 	"go/token"
 	"io"
 	"path"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +62,21 @@ type pkgDecl struct {
 	// nilTo is the T of each (*T)(nil) in a var declaration: a root unless
 	// each is a type of the package.
 	nilTo []string
+
+	// Until the whole package is read (finish): its text, x.Name where x
+	// is a name that no file's scope declares, which may be an import or a
+	// declaration of another file, and the imports of its file.
+	text  string
+	quals [][2]string
+	file  *fileImports
+}
+
+// fileImports is what one file imports.
+type fileImports struct {
+	named map[string]string   // name -> path, of an import that names itself
+	guess map[string][]string // the name that a path seems to give -> paths
+	paths []string            // every import that names no name of its own
+	dots  []string            // ".=path"
 }
 
 // pkgIndex is the declarations of one package.
@@ -59,28 +86,111 @@ type pkgIndex struct {
 	methods map[string][]int // methods, by their own name
 	ofType  map[string][]int // exported methods, by the type of their receiver
 	types   map[string]bool  // the package's type names
+	aliases map[string]string
 }
 
 // indexPackage reads the files of one package, by name, as the kernel's build
 // does: a file that the build leaves out (linuxBuild) and a file of package
-// documentation are left out.
-func indexPackage(files map[string][]byte) (*pkgIndex, error) {
-	ix := &pkgIndex{byName: map[string][]int{}, methods: map[string][]int{}, ofType: map[string][]int{}, types: map[string]bool{}}
+// documentation are left out. With anyGo, a file that the build of some Go
+// would take is in (anyGoBuild).
+func indexPackage(files map[string][]byte, anyGo bool) (*pkgIndex, error) {
+	ix := &pkgIndex{byName: map[string][]int{}, methods: map[string][]int{}, ofType: map[string][]int{}, types: map[string]bool{},
+		aliases: map[string]string{}}
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if err := ix.addFile(name, files[name]); err != nil {
+		if err := ix.addFile(name, files[name], anyGo); err != nil {
 			return nil, err
 		}
 	}
+	ix.finish()
 	return ix, nil
 }
 
-func (ix *pkgIndex) addFile(name string, src []byte) error {
+// finish settles what needs the whole package: what each x.Name names, each
+// declaration's key, and the methods declared on aliases.
+func (ix *pkgIndex) finish() {
+	for _, d := range ix.decls {
+		used := append([]string(nil), d.file.dots...)
+		for _, q := range d.quals {
+			x, sel := q[0], q[1]
+			switch {
+			case d.file.named[x] != "":
+				used = append(used, x+"="+d.file.named[x])
+			case len(ix.byName[x]) > 0:
+				// A name of the package: no import has it, since an
+				// import's name may not be declared in the package too.
+				d.refs, d.sels = append(d.refs, x), append(d.sels, sel)
+			case len(d.file.guess[x]) > 0:
+				for _, p := range d.file.guess[x] {
+					used = append(used, x+"="+p)
+				}
+			default:
+				// An import whose name its path does not tell, or
+				// something this does not know: every import that
+				// may be it, and whatever it may select.
+				for _, p := range d.file.paths {
+					used = append(used, "?="+p)
+				}
+				d.refs, d.sels = append(d.refs, x), append(d.sels, sel)
+			}
+		}
+		sort.Strings(used)
+		used = slices.Compact(used)
+		d.key = d.text + "\x00" + strings.Join(used, ",")
+		d.text, d.quals, d.file = "", nil, nil
+	}
+	// A method declared on an alias is a method of the type it names, and
+	// of every alias of that type: each of them reaches all of them.
+	class := map[string][]string{}
+	for a := range ix.aliases {
+		c, seen := a, map[string]bool{}
+		for ix.aliases[c] != "" && !seen[c] {
+			seen[c] = true
+			c = ix.aliases[c]
+		}
+		class[c] = append(class[c], a)
+	}
+	for c, as := range class {
+		names := append([]string{c}, as...)
+		var all []int
+		for _, n := range names {
+			all = append(all, ix.ofType[n]...)
+		}
+		sort.Ints(all)
+		all = slices.Compact(all)
+		for _, n := range names {
+			ix.ofType[n] = all
+		}
+	}
+}
+
+// importName is the name that an import of path p seems to give, or "" where
+// p does not tell: math/rand/v2 rand, gopkg.in/yaml.v3 yaml, go-git/v5 git.
+func importName(p string) string {
+	el := strings.Split(p, "/")
+	n := el[len(el)-1]
+	if len(el) > 1 && majorRe.MatchString(n) {
+		n = el[len(el)-2]
+	}
+	n, _, _ = strings.Cut(n, ".")
+	n = strings.TrimSuffix(strings.TrimPrefix(n, "go-"), "-go")
+	if !token.IsIdentifier(n) {
+		return ""
+	}
+	return n
+}
+
+var majorRe = regexp.MustCompile(`^v[0-9]+$`)
+
+func (ix *pkgIndex) addFile(name string, src []byte, anyGo bool) error {
 	builds, err := linuxBuild(src).MatchFile(path.Dir(name), path.Base(name))
+	if err == nil && !builds && anyGo {
+		builds, err = anyGoBuild(name, src)
+	}
 	if err != nil {
 		return fmt.Errorf("holds %s, whose build constraints do not read", name)
 	}
@@ -97,25 +207,29 @@ func (ix *pkgIndex) addFile(name string, src []byte) error {
 	if f.Name.Name == "documentation" {
 		return nil
 	}
-	imports, dots := map[string]string{}, []string(nil)
+	fi := &fileImports{named: map[string]string{}, guess: map[string][]string{}}
+	imports := map[string]string{} // for callsAtLoad, as parseGo reads them
 	for _, im := range f.Imports {
 		p, _ := strconv.Unquote(im.Path.Value)
 		switch {
 		case im.Name == nil:
 			imports[path.Base(p)] = p
+			fi.paths = append(fi.paths, p)
+			if n := importName(p); n != "" {
+				fi.guess[n] = append(fi.guess[n], p)
+			}
 		case im.Name.Name == ".":
-			dots = append(dots, "."+"="+p)
+			fi.dots = append(fi.dots, "."+"="+p)
 		default:
 			imports[im.Name.Name] = p
+			fi.named[im.Name.Name] = p
 		}
 	}
 	add := func(n ast.Node, what string, root bool) int {
 		var b strings.Builder
 		_ = printer.Fprint(&b, fset, n)
-		refs, sels, used := declRefs(n, f.Scope, imports)
-		used = append(used, dots...)
-		sort.Strings(used)
-		ix.decls = append(ix.decls, &pkgDecl{key: b.String() + "\x00" + strings.Join(used, ","), what: what, refs: refs, sels: sels, root: root})
+		refs, sels, quals := declRefs(n, f.Scope)
+		ix.decls = append(ix.decls, &pkgDecl{text: b.String(), what: what, refs: refs, sels: sels, quals: quals, file: fi, root: root})
 		return len(ix.decls) - 1
 	}
 	for _, d := range f.Decls {
@@ -145,6 +259,11 @@ func (ix *pkgIndex) addFile(name string, src []byte) error {
 					i := add(&ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{ts}}, "the type "+ts.Name.Name, false)
 					ix.types[ts.Name.Name] = true
 					ix.byName[ts.Name.Name] = append(ix.byName[ts.Name.Name], i)
+					if ts.Assign != token.NoPos {
+						if to := recvType(ts.Type); to != "" {
+							ix.aliases[ts.Name.Name] = to
+						}
+					}
 				}
 			case token.VAR, token.CONST:
 				// A group is one declaration: iota and an omitted value
@@ -177,28 +296,21 @@ func (ix *pkgIndex) addFile(name string, src []byte) error {
 }
 
 // declRefs is every name that n may use of its package, every name that it
-// selects, and the imports, name=path, that it selects from. A name that the
+// selects, and each x.Name whose x the parser leaves unresolved: an import, or
+// a declaration of another file, which finish tells apart. A name that the
 // parser resolves to a local declaration is not the package's; one it leaves
 // unresolved may be.
 //
 //nolint:staticcheck // the parser's own resolution: go/types would need every dependency's sources
-func declRefs(n ast.Node, file *ast.Scope, imports map[string]string) (refs, sels, used []string) {
-	seen := map[string]bool{}
+func declRefs(n ast.Node, file *ast.Scope) (refs, sels []string, quals [][2]string) {
 	local := func(id *ast.Ident) bool { return id.Obj != nil && file.Lookup(id.Name) != id.Obj }
 	var visit func(ast.Node) bool
 	visit = func(x ast.Node) bool {
 		switch x := x.(type) {
 		case *ast.SelectorExpr:
 			if id, ok := x.X.(*ast.Ident); ok && id.Obj == nil {
-				if p, ok := imports[id.Name]; ok {
-					// pkg.Name names another package's; the
-					// import's path is part of what it means.
-					if !seen[id.Name] {
-						seen[id.Name] = true
-						used = append(used, id.Name+"="+p)
-					}
-					return false
-				}
+				quals = append(quals, [2]string{id.Name, x.Sel.Name})
+				return false
 			}
 			sels = append(sels, x.Sel.Name)
 			ast.Inspect(x.X, visit)
@@ -211,7 +323,7 @@ func declRefs(n ast.Node, file *ast.Scope, imports map[string]string) (refs, sel
 		return true
 	}
 	ast.Inspect(n, visit)
-	return refs, sels, used
+	return refs, sels, quals
 }
 
 // nilConversions splits values into what is (*T)(nil), by T, and the rest. If
@@ -314,11 +426,11 @@ func (g gitCheckout) checkReach(ctx context.Context, p, m string, changes []chan
 	}
 	sort.Strings(list)
 	for _, dir := range list {
-		was, err := g.pkgIndexAt(ctx, p, dir)
+		was, err := g.pkgIndexAt(ctx, p, dir, false)
 		if err != nil {
 			return err
 		}
-		is, err := g.pkgIndexAt(ctx, m, dir)
+		is, err := g.pkgIndexAt(ctx, m, dir, true)
 		if err != nil {
 			return err
 		}
@@ -339,8 +451,8 @@ func (g gitCheckout) checkReach(ctx context.Context, p, m string, changes []chan
 	return nil
 }
 
-// pkgIndexAt reads the package in dir at commit.
-func (g gitCheckout) pkgIndexAt(ctx context.Context, commit, dir string) (*pkgIndex, error) {
+// pkgIndexAt reads the package in dir at commit (indexPackage).
+func (g gitCheckout) pkgIndexAt(ctx context.Context, commit, dir string, anyGo bool) (*pkgIndex, error) {
 	bad := fmt.Errorf("cannot read the package %s here", dir)
 	out, err := g.git(ctx, "ls-tree", "-z", "--full-tree", commit, "--", dir+"/")
 	if err != nil {
@@ -365,7 +477,7 @@ func (g gitCheckout) pkgIndexAt(ctx context.Context, commit, dir string) (*pkgIn
 		names, blobs = append(names, name), append(blobs, f[2])
 	}
 	if len(names) == 0 {
-		return indexPackage(nil)
+		return indexPackage(nil, anyGo)
 	}
 	out, err = g.gitInput(ctx, []byte(strings.Join(blobs, "\n")+"\n"), "cat-file", "--batch")
 	if err != nil {
@@ -392,5 +504,5 @@ func (g gitCheckout) pkgIndexAt(ctx context.Context, commit, dir string) (*pkgIn
 	if _, err := r.ReadByte(); !errors.Is(err, io.EOF) {
 		return nil, bad
 	}
-	return indexPackage(files)
+	return indexPackage(files, anyGo)
 }

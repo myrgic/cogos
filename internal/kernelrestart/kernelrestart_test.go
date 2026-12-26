@@ -37,8 +37,9 @@ type machine struct {
 	restarts    []string
 	buildErr    error
 	checkout    fakeCheckout
-	unchecked   bool // Build does not hand its sources to check
-	deafToCheck bool // Build goes on past what the check said
+	unchecked   bool   // Build does not hand its sources to check
+	deafToCheck bool   // Build goes on past what the check said
+	checkAgain  func() // when set, Build checks its sources once more after it
 	built       []string
 	onRestart   func()
 	onBuild     func()
@@ -144,7 +145,12 @@ func (m *machine) Build(ctx context.Context, commit, version, dir string, check 
 	if m.unchecked {
 		check = func(context.Context, Checkout) error { return nil }
 	}
-	if err := check(ctx, &m.checkout); err != nil && !m.deafToCheck {
+	err := check(ctx, &m.checkout)
+	if m.checkAgain != nil {
+		m.checkAgain()
+		err = check(ctx, &m.checkout)
+	}
+	if err != nil && !m.deafToCheck {
 		return err
 	}
 	m.built = append(m.built, commit+" "+version)
@@ -371,6 +377,23 @@ func TestRun_RefusesWhatTheSourcesShow(t *testing.T) {
 	g.untouched(r, StateRefused)
 	if _, err := os.Lstat(filepath.Join(g.root, r.Version)); len(g.built) != 1 || !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("built %v, and in place: %v", g.built, err)
+	}
+	// One build has one check: a second, whatever it says, puts nothing in
+	// place, and a refusal before it stands.
+	g = newRig(t)
+	g.checkAgain = func() {}
+	r = g.run(newCommit)
+	g.untouched(r, StateRefused)
+	if _, err := os.Lstat(filepath.Join(g.root, r.Version)); !errors.Is(err, os.ErrNotExist) || !strings.Contains(r.ForDuet, "checked more than once") {
+		t.Errorf("checked twice: in place: %v: %s", err, r.ForDuet)
+	}
+	g = newRig(t)
+	g.checkout.err = refuse("PR 9 adds a //go:linkname directive to x.go, so its record does not count here")
+	g.checkAgain = func() { g.checkout.err = nil }
+	r = g.run(newCommit)
+	g.untouched(r, StateRefused)
+	if _, err := os.Lstat(filepath.Join(g.root, r.Version)); !errors.Is(err, os.ErrNotExist) || !strings.Contains(r.ForDuet, "PR 9 adds a //go:linkname") {
+		t.Errorf("refused, then passed: in place: %v: %s", err, r.ForDuet)
 	}
 	// A live build that the history of the sources does not hold is refused
 	// before the review is asked.

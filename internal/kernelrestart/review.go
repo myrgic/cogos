@@ -60,10 +60,13 @@ var gatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(do
 // who a caller is at the stage UI's doors (native doors, connector, guard),
 // finds the workspace whose OAuth store a restart reads (cli_maintenance),
 // decides a restart, and builds the kernel, .gitattributes at any depth
-// included, since it changes what a checkout writes. mcp_server.go, which only
+// included, since it changes what a checkout writes. mcp_server.go, which
 // declares the restart hook that mcp_stage_restart.go fills, is not in it:
-// most changes to the server touch it. A merge that changes any of it has to go live
-// by hand when the ledger is its only proof. It is a backstop, not the guard:
+// most changes to the server touch it. It could fill the hook too, which
+// changes the dry run and who may ask for a restart, never what the updater
+// checks again. A merge that changes any of it has to go live by hand when the
+// ledger is its only proof, as GitHub lists its files and as the merge itself
+// shows them (content.go). It is a backstop, not the guard:
 // code anywhere in the kernel's process can reach the same state, which is
 // what the review is for (ledger.go).
 var ledgerGatePaths = regexp.MustCompile(`^(\.github/|scripts/ci/|\.cog/workflows/|(docs/)?CODEOWNERS$|internal/kernelrestart/|pkg/filelock/|cmd/cogos/|` +

@@ -222,8 +222,8 @@ func (r *run) prepare(ctx context.Context) (*Record, error) {
 		return nil, stopped
 	case refused != nil:
 		return r.finish(StateRefused, "Refused, and nothing was changed: "+refused.Error()+".")
-	case errors.Is(err, errNotHandedOver):
-		return r.finish(StateRefused, "Refused, and nothing was changed: the build did not hand over its sources to be checked.")
+	case errors.Is(err, errNotHandedOver), errors.Is(err, errCheckedTwice):
+		return r.finish(StateRefused, "Refused, and nothing was changed: "+err.Error()+".")
 	case err != nil:
 		return r.finish(StateBuildFailed, "The new build failed, and nothing was changed: "+err.Error()+".")
 	}
@@ -250,6 +250,11 @@ func VerifyCheckout(ctx context.Context, co Checkout, review Reviewer, short, ta
 // check: what it built is not put in place.
 var errNotHandedOver = errors.New("the build did not hand over its sources to be checked")
 
+// errCheckedTwice is build's when System.Build asked for its sources to be
+// checked more than once: one build has one check, and what it built is not
+// put in place.
+var errCheckedTwice = errors.New("the build asked for its sources to be checked more than once")
+
 // build makes the wanted build beside the live one. A build that is there
 // already is moved aside, never used: only this run knows what it was made from.
 func (r *run) build(ctx context.Context, check SourceCheck) error {
@@ -273,6 +278,14 @@ func (r *run) build(ctx context.Context, check SourceCheck) error {
 	}
 	handed, checked := false, error(nil)
 	err = r.System.Build(ctx, r.rec.Commit, r.rec.Version, staging, func(ctx context.Context, co Checkout) error {
+		if handed {
+			// What the first check found stands; a second one is
+			// not asked.
+			if checked == nil {
+				checked = errCheckedTwice
+			}
+			return checked
+		}
 		handed = true
 		checked = check(ctx, co)
 		return checked

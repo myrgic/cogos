@@ -25,7 +25,12 @@ package kernelrestart
 //     constraint that names cgo;
 //   - a changed Go file that does not parse;
 //   - in package engine or kernelrestart, or a package under either, a change
-//     to what the package's load reaches (content_reach.go).
+//     to what the package's load reaches (content_reach.go), and a changed Go
+//     file whose build constraints name a tag other than a GOOS, a GOARCH,
+//     unix or fts5, since the Go that builds decides some (go1.N,
+//     goexperiment.*, amd64.v3) and this check runs on another;
+//   - a change to a path that a record cannot vouch for (ledgerGatePaths), as
+//     the merge itself shows it, not only as GitHub lists it.
 //
 // Changed Go files are parsed whole, at P and at M. A file that the kernel's
 // build (linuxBuild) leaves out at P, a file of package documentation, and a
@@ -209,7 +214,19 @@ func (g gitCheckout) checkMerge(ctx context.Context, m string) error {
 	if err := g.checkChanges(ctx, changes); err != nil {
 		return err
 	}
-	return g.checkReach(ctx, p, m, changes)
+	if err := g.checkReach(ctx, p, m, changes); err != nil {
+		return err
+	}
+	// GitHub's list of the merge's files is checked against ledgerGatePaths
+	// already (review.go); this is the merge itself.
+	for _, c := range changes {
+		for _, name := range []string{c.src, c.dst} {
+			if name != "" && ledgerGatePaths.MatchString(name) {
+				return fmt.Errorf("changes %s, which a review ledger record cannot vouch for", name)
+			}
+		}
+	}
+	return nil
 }
 
 // parseRaw reads git diff --raw -z --no-abbrev.
@@ -255,6 +272,7 @@ type goFile struct {
 	load      []string // func init and package variables whose initializer calls
 	builds    bool     // the kernel's build compiles it (linuxBuild)
 	in        string   // what decides which builds take it: name suffixes, package name and constraints
+	tags      []string // every tag its build constraints name
 }
 
 func (g gitCheckout) checkChanges(ctx context.Context, changes []change) error {
@@ -277,18 +295,23 @@ func (g gitCheckout) checkChanges(ctx context.Context, changes []change) error {
 		}
 		var was, is goFile
 		var err error
+		var tags []string // of what the build takes, at P or at M
 		if goDst {
 			if is, err = g.readGo(ctx, c.dst, c.dstBlob); err != nil {
 				return err
 			}
 			if loadPkgRe.MatchString(c.dst) && !strings.HasSuffix(c.dst, "_test.go") {
 				after[path.Dir(c.dst)] = append(after[path.Dir(c.dst)], is.load...)
+				tags = append(tags, is.tags...)
 			}
 		}
 		// A copy's source stays as it was, so it adds nothing to compare with.
 		if goSrc && c.status != 'A' && c.status != 'C' {
 			if was, err = g.readGo(ctx, c.src, c.srcBlob); err != nil {
 				return err
+			}
+			if loadPkgRe.MatchString(c.src) && !strings.HasSuffix(c.src, "_test.go") {
+				tags = append(tags, was.tags...)
 			}
 			// Code that P's build left out, or that M takes into other
 			// builds than P did, is new to the build: P holds none of it.
@@ -304,6 +327,11 @@ func (g gitCheckout) checkChanges(ctx context.Context, changes []change) error {
 			return fmt.Errorf("changes %s, which uses cgo", c.name())
 		case len(gained(was.linknames, is.linknames)) > 0:
 			return fmt.Errorf("adds a //go:linkname directive to %s", c.dst)
+		}
+		for _, t := range tags {
+			if !fixedTag(t) {
+				return fmt.Errorf("changes %s, whose build constraints name %s, which this check cannot read as the build will", c.name(), t)
+			}
 		}
 	}
 	for pkg, decls := range after {
@@ -361,6 +389,7 @@ func parseGo(name string, src []byte) (goFile, error) {
 					return goFile{}, err
 				}
 				gf.cgo = gf.cgo || namesTag(x, "cgo")
+				gf.tags = appendTags(gf.tags, x)
 				in = append(in, strings.Join(strings.Fields(c.Text), " "))
 			}
 		}
@@ -387,7 +416,10 @@ func parseGo(name string, src []byte) (goFile, error) {
 				continue
 			}
 			for _, spec := range d.Specs {
-				if vs := spec.(*ast.ValueSpec); callsAtLoad(vs.Values, imports) {
+				// (*T)(nil) is the reach check's to judge, which knows
+				// whether T is a type of the package (content_reach.go).
+				vs := spec.(*ast.ValueSpec)
+				if rest, _ := nilConversions(vs.Values); callsAtLoad(rest, imports) {
 					gf.load = append(gf.load, text(vs))
 				}
 			}
@@ -465,6 +497,89 @@ func safeAtLoad(c *ast.CallExpr, imports map[string]string) bool {
 	return safe
 }
 
+// anyGoBuild reports whether the build of some Go could take the file name,
+// src: whether its name suits the kernel's build, and its constraint can be
+// true with each tag that the Go decides (goTag) taken either way and every
+// other tag as linuxBuild reads it. It may say yes where no Go would, never no
+// where one would.
+func anyGoBuild(name string, src []byte) (bool, error) {
+	if ok, err := linuxBuild([]byte("package p\n")).MatchFile(path.Dir(name), path.Base(name)); err != nil || !ok {
+		return false, err
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), name, src, parser.ParseComments|parser.PackageClauseOnly)
+	if err != nil {
+		return false, err
+	}
+	var goBuild, plus []constraint.Expr
+	for _, cg := range f.Comments {
+		for _, c := range cg.List {
+			if c.Pos() > f.Package {
+				continue
+			}
+			x, err := constraint.Parse(c.Text)
+			switch {
+			case constraint.IsGoBuild(c.Text) && err == nil:
+				goBuild = append(goBuild, x)
+			case constraint.IsPlusBuild(c.Text) && err == nil:
+				plus = append(plus, x)
+			case constraint.IsGoBuild(c.Text) || constraint.IsPlusBuild(c.Text):
+				return false, err
+			}
+		}
+	}
+	if len(goBuild) == 0 {
+		goBuild = plus // a +build line counts only where no //go:build line is
+	}
+	for _, x := range goBuild {
+		if can, _ := possible(x); !can {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// possible is whether x can be true and whether it can be false, in the
+// kernel's build with each goTag taken either way.
+func possible(x constraint.Expr) (canTrue, canFalse bool) {
+	switch x := x.(type) {
+	case *constraint.TagExpr:
+		if goTag(x.Tag) {
+			return true, true
+		}
+		v, _ := linuxBuild([]byte("//go:build "+x.Tag+"\n\npackage p\n")).MatchFile(".", "p.go")
+		return v, !v
+	case *constraint.NotExpr:
+		t, f := possible(x.X)
+		return f, t
+	case *constraint.AndExpr:
+		xt, xf := possible(x.X)
+		yt, yf := possible(x.Y)
+		return xt && yt, xf || yf
+	case *constraint.OrExpr:
+		xt, xf := possible(x.X)
+		yt, yf := possible(x.Y)
+		return xt || yt, xf && yf
+	}
+	return true, true
+}
+
+// goTag reports whether the Go that builds decides tag, whatever the build
+// asks: a release (go1.26), an experiment, or an architecture's level or
+// feature (amd64.v3, arm64.v8.1).
+func goTag(tag string) bool {
+	arch, _, dotted := strings.Cut(tag, ".")
+	return releaseTagRe.MatchString(tag) || strings.HasPrefix(tag, "goexperiment.") || dotted && knownArch[arch]
+}
+
+var releaseTagRe = regexp.MustCompile(`^go[0-9]+\.[0-9]+$`)
+
+// fixedTag reports whether a changed file of loadPkgRe may name tag in its
+// build constraints: a GOOS or a GOARCH, unix, or the kernel's own fts5. What
+// the build's Go decides is not (goTag), nor any other.
+func fixedTag(tag string) bool {
+	return knownOS[tag] || knownArch[tag] || tag == "unix" || tag == "fts5"
+}
+
 // linuxBuild is the build of the kernel (host.go), on this machine's
 // architecture, reading the one file src.
 func linuxBuild(src []byte) *build.Context {
@@ -511,6 +626,21 @@ func setOf(words string) map[string]bool {
 		m[w] = true
 	}
 	return m
+}
+
+// appendTags appends every tag that x names.
+func appendTags(tags []string, x constraint.Expr) []string {
+	switch x := x.(type) {
+	case *constraint.TagExpr:
+		return append(tags, x.Tag)
+	case *constraint.NotExpr:
+		return appendTags(tags, x.X)
+	case *constraint.AndExpr:
+		return appendTags(appendTags(tags, x.X), x.Y)
+	case *constraint.OrExpr:
+		return appendTags(appendTags(tags, x.X), x.Y)
+	}
+	return append(tags, "?") // an expression of a kind this does not know
 }
 
 func namesTag(x constraint.Expr, tag string) bool {
