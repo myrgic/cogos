@@ -99,6 +99,10 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 	}
 	pcfg, err := loadProvidersConfig(cfg)
 	if err != nil {
+		// providers.hidden.yaml is read on its own, as BuildRouter does.
+		var hp ProvidersConfig
+		applyHiddenConfig(cfg, &hp, loadHiddenConfig(cfg))
+		doctorHiddenState(g, hp)
 		if os.IsNotExist(err) {
 			g.add("providers.yaml endpoints", StatusUnknown, fmt.Sprintf("no providers.yaml at .cog/config: %v", err))
 		} else {
@@ -113,6 +117,10 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 	}
 	sort.Strings(names)
 
+	doctorHiddenState(g, pcfg)
+
+	outer := g
+	var hiddenChecks []*DoctorGroup
 	checked := 0
 	for _, name := range names {
 		pc := pcfg.Providers[name]
@@ -126,16 +134,37 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 		if pc.Endpoint == "" || cliProviderTypes[typ] {
 			continue
 		}
-		checked++
+		// An entry of providers.hidden.yaml is listed, labelled hidden, and
+		// never counted as routing health: no result of its probe is WARN or
+		// FAIL.
+		// Its endpoint, and the URLs in the errors its probe gives, are shown
+		// as the server alone (serverOnly). A kept hidden endpoint has no
+		// user info, query or fragment and no path but /v1 (load drops any
+		// other), so a non-2xx ping, which names the bare path, shows at
+		// most /v1/models. Its lines are labelled with the file it came
+		// from. A providers.yaml entry's lines are unchanged.
+		g := outer
+		label := "providers.yaml endpoint: " + name
+		endpoint := pc.Endpoint
+		errText := func(err error) string { return err.Error() }
+		if !pc.IsRoutable() {
+			g = &DoctorGroup{}
+			hiddenChecks = append(hiddenChecks, g)
+			label = providersHiddenFileName + " endpoint: " + name + " (hidden; not routing health)"
+			endpoint = serverOnly(pc.Endpoint)
+			errText = func(err error) string { return serversOnlyInText(err.Error()) }
+		} else {
+			checked++
+		}
 
 		if opts.SkipNetwork {
-			g.add("providers.yaml endpoint: "+name, StatusUnknown, "skipped (--skip-network)")
+			g.add(label, StatusUnknown, "skipped (--skip-network)")
 			continue
 		}
 
 		prov, perr := makeProvider(name, pc, nil)
 		if perr != nil {
-			g.add("providers.yaml endpoint: "+name, StatusUnknown, fmt.Sprintf("cannot construct provider (type %q): %v", typ, perr))
+			g.add(label, StatusUnknown, fmt.Sprintf("cannot construct provider (type %q): %s", typ, errText(perr)))
 			continue
 		}
 
@@ -163,7 +192,7 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 			if isUnreachableErr(pingErr) || (isAuthRejectedErr(pingErr) && strings.Contains(authNote, "UNSET")) {
 				status = StatusWarn
 			}
-			g.add("providers.yaml endpoint: "+name, status, fmt.Sprintf("%s: %v%s", pc.Endpoint, pingErr, authNote))
+			g.add(label, status, fmt.Sprintf("%s: %s%s", endpoint, errText(pingErr), authNote))
 			continue
 		}
 
@@ -172,8 +201,8 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 			ids, lerr := lister.ListModels(ctx)
 			cancel()
 			if lerr != nil {
-				g.add("providers.yaml endpoint: "+name, StatusWarn,
-					fmt.Sprintf("%s answered ping in %s but ListModels failed: %v%s", pc.Endpoint, latency.Round(time.Millisecond), lerr, authNote))
+				g.add(label, StatusWarn,
+					fmt.Sprintf("%s answered ping in %s but ListModels failed: %s%s", endpoint, latency.Round(time.Millisecond), errText(lerr), authNote))
 				continue
 			}
 			present := false
@@ -184,19 +213,30 @@ func doctorProviderEndpoints(g *DoctorGroup, root string, opts DoctorOptions) {
 				}
 			}
 			if !present {
-				g.add("providers.yaml endpoint: "+name, StatusWarn,
-					fmt.Sprintf("%s answered (%d models) but declared model %q is not among them%s", pc.Endpoint, len(ids), pc.Model, authNote))
+				g.add(label, StatusWarn,
+					fmt.Sprintf("%s answered (%d models) but declared model %q is not among them%s", endpoint, len(ids), pc.Model, authNote))
 				continue
 			}
-			g.add("providers.yaml endpoint: "+name, StatusOK,
-				fmt.Sprintf("%s answered in %s, %d model(s), declared model present%s", pc.Endpoint, latency.Round(time.Millisecond), len(ids), authNote))
+			g.add(label, StatusOK,
+				fmt.Sprintf("%s answered in %s, %d model(s), declared model present%s", endpoint, latency.Round(time.Millisecond), len(ids), authNote))
 			continue
 		}
 		cancel()
-		g.add("providers.yaml endpoint: "+name, StatusOK,
-			fmt.Sprintf("%s answered ping in %s%s", pc.Endpoint, latency.Round(time.Millisecond), authNote))
+		g.add(label, StatusOK,
+			fmt.Sprintf("%s answered ping in %s%s", endpoint, latency.Round(time.Millisecond), authNote))
 	}
-	if checked == 0 {
+	for _, hg := range hiddenChecks {
+		for _, c := range hg.Checks {
+			if c.Status == StatusWarn || c.Status == StatusFail {
+				c.Status = StatusUnknown
+			}
+			outer.Checks = append(outer.Checks, c)
+		}
+	}
+	switch {
+	case checked == 0 && len(hiddenChecks) > 0:
+		g.add("providers.yaml endpoints", StatusOK, "no enabled HTTP-backed routable providers declared; the providers.hidden.yaml entries above are not counted")
+	case checked == 0:
 		g.add("providers.yaml endpoints", StatusOK, "no enabled HTTP-backed providers declared")
 	}
 }
@@ -1147,4 +1187,35 @@ func isAuthRejectedErr(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403")
+}
+
+// doctorHiddenState reports what providers.hidden.yaml changed at load: a
+// file that does not load (no hidden provider; discovery and probing run as
+// without it; the surfaces recovered from it answer 503, or the mapping is
+// lost), and each entry load dropped (labelled by the file it came from).
+func doctorHiddenState(g *DoctorGroup, pcfg ProvidersConfig) {
+	if pcfg.hiddenBroken != "" {
+		detail := "does not load, so no hidden provider is active; discovery and probing run as without the file: " + pcfg.hiddenBroken
+		if len(pcfg.hiddenReserved) > 0 {
+			detail += fmt.Sprintf(". Surfaces recovered from it answer 503 to inference-only requests: %s", strings.Join(pcfg.hiddenReserved, ", "))
+		}
+		if pcfg.hiddenMappingLost {
+			detail += ". Its routing.pure_inference_surface_providers could not be read (in full or in part), so a surface it maps and that is not listed here is served as an unmapped inference-only surface until the file is fixed"
+		}
+		g.add(providersHiddenFileName, StatusWarn, detail)
+	}
+	dropped := append([]droppedEntry(nil), pcfg.dropped...)
+	sort.Slice(dropped, func(i, j int) bool {
+		if dropped[i].file != dropped[j].file {
+			return dropped[i].file < dropped[j].file
+		}
+		return dropped[i].name < dropped[j].name
+	})
+	for _, d := range dropped {
+		detail := "dropped at load: " + d.reason
+		if d.file == providersHiddenFileName {
+			detail = "dropped at load, its mapped surfaces answer 503: " + d.reason
+		}
+		g.add(d.file+" entry: "+d.name, StatusWarn, detail)
+	}
 }
