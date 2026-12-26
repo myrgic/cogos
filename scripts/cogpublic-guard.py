@@ -408,6 +408,9 @@ BUILTIN_PROBES = {
     r"ghp_[a-zA-Z0-9]{20,}": "ghp_" + "b" * 24,
     r"xoxb-[a-zA-Z0-9]+": "xoxb-abc123",
     r"@gmail\.com|@yahoo\.com|@hotmail\.com": "someone@gmail.com",
+    # Operator LAN subnet (.cogpublic guard `192\.168\.10\.`). Built-in so the
+    # LAN literal never needs to live in the tracked .cogpublic file.
+    r"192\.168\.10\.": "http://" + "192.168" + ".10.191:1234",
 }
 
 

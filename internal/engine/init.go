@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // initDirs are the directories created by cogos init.
@@ -39,7 +40,67 @@ var initFiles = []initFile{
 	{".cog/config/kernel.yaml", "defaults/kernel.yaml"},
 	{".cog/config/identity.yaml", "defaults/identity.yaml"},
 	{".cog/config/providers.yaml", "defaults/providers.yaml"},
+	{".cog/config/providers.example.yaml", "defaults/providers.example.yaml"},
 	{".cog/agents/identities/identity_cogos.md", "defaults/identity.md"},
+}
+
+// initGitignoreHeader and initGitignoreLines describe the node-local config
+// protection cogos init guarantees in every workspace. providers.local.yaml
+// holds node-specific endpoints and API-key env-var names, and the router
+// reads it at startup (router.go loadProvidersConfig). A fresh workspace must
+// not be able to commit it by accident.
+const initGitignoreHeader = "# cogos init: node-local provider config (never commit)"
+
+var initGitignoreLines = []string{
+	".cog/config/providers.local.yaml",
+	".cog/config/*.local.yaml",
+}
+
+// ensureGitignore makes sure the workspace .gitignore contains every line in
+// initGitignoreLines. It is append-only and idempotent: a missing file is
+// created, an existing file keeps all of its content, and a line that is
+// already present (after trimming whitespace) is not added again.
+func ensureGitignore(workspaceRoot string) (added int, err error) {
+	path := filepath.Join(workspaceRoot, ".gitignore")
+	existing, rerr := os.ReadFile(path)
+	if rerr != nil && !os.IsNotExist(rerr) {
+		return 0, fmt.Errorf("read .gitignore: %w", rerr)
+	}
+
+	present := make(map[string]bool)
+	for _, line := range strings.Split(string(existing), "\n") {
+		present[strings.TrimSpace(line)] = true
+	}
+
+	var missing []string
+	for _, want := range initGitignoreLines {
+		if !present[want] {
+			missing = append(missing, want)
+		}
+	}
+	if len(missing) == 0 {
+		return 0, nil
+	}
+
+	var b strings.Builder
+	b.Write(existing)
+	if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
+		b.WriteString("\n")
+	}
+	if len(existing) > 0 {
+		b.WriteString("\n")
+	}
+	if !present[initGitignoreHeader] {
+		b.WriteString(initGitignoreHeader + "\n")
+	}
+	for _, line := range missing {
+		b.WriteString(line + "\n")
+	}
+
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return 0, fmt.Errorf("write .gitignore: %w", err)
+	}
+	return len(missing), nil
 }
 
 // RunInit scaffolds a CogOS workspace at the given root directory.
@@ -94,6 +155,17 @@ func RunInit(workspaceRoot string) error {
 		written++
 	}
 	fmt.Fprintf(os.Stderr, "  config files: %d written, %d already existed\n", written, skipped)
+
+	// Protect node-local provider config from being committed (idempotent).
+	gi, err := ensureGitignore(workspaceRoot)
+	if err != nil {
+		return err
+	}
+	if gi > 0 {
+		fmt.Fprintf(os.Stderr, "  .gitignore: %d node-local config rule(s) added\n", gi)
+	} else {
+		fmt.Fprintf(os.Stderr, "  .gitignore: node-local config rules already present\n")
+	}
 
 	// Write VERSION marker.
 	versionPath := filepath.Join(workspaceRoot, ".cog", "VERSION")
