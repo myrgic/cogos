@@ -48,19 +48,24 @@ type kernelRestartConfigSection struct {
 // Stage page is not one: whatever runs in a browser tab must not restart the
 // kernel. Nor is the Stage app.
 func applyKernelRestartSection(cfg *Config, s *kernelRestartConfigSection) {
-	if s == nil {
-		return
+	if s != nil {
+		cfg.KernelRestartClients = stageAgentSeats("kernel_restart", s.Clients)
 	}
-	cfg.KernelRestartClients = nil
-	for _, id := range s.Clients {
+}
+
+// stageAgentSeats is the ids of a config block's clients that are registered
+// agent seats, each once. It logs the others and leaves them out.
+func stageAgentSeats(section string, ids []string) (seats []string) {
+	for _, id := range ids {
 		if _, seat := stageOAuthSeats[id]; !seat || id == stageOAuthStageWebClient || id == stageOAuthAndroidClient {
-			slog.Error("kernel_restart: clients names a client that is not a registered agent seat; ignored", "client_id", id)
+			slog.Error(section+": clients names a client that is not a registered agent seat; ignored", "client_id", id)
 			continue
 		}
-		if !slices.Contains(cfg.KernelRestartClients, id) {
-			cfg.KernelRestartClients = append(cfg.KernelRestartClients, id)
+		if !slices.Contains(seats, id) {
+			seats = append(seats, id)
 		}
 	}
+	return seats
 }
 
 const (

@@ -85,6 +85,9 @@ var stageToolNames = []string{
 	"irc_part",
 	"irc_topic",
 	"irc_away",
+	"discord_channels",
+	"discord_read",
+	"discord_send",
 	"revoke_keys",
 	"restart_kernel",
 	"kernel_restart_status",
@@ -161,6 +164,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStageFileTransferTools()
 	m.registerStageSignInTools()
 	m.registerStageIRCTools()
+	m.registerStageDiscordTools()
 	m.registerStageKeysTools()
 	m.registerStageRestartTools()
 	m.registerStageReviewTools()
