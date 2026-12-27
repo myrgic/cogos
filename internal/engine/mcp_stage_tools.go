@@ -88,6 +88,11 @@ var stageToolNames = []string{
 	"discord_channels",
 	"discord_read",
 	"discord_send",
+	"repo_list",
+	"repo_read",
+	"repo_pull",
+	"repo_open_pull",
+	"repo_review",
 	"revoke_keys",
 	"restart_kernel",
 	"kernel_restart_status",
@@ -165,6 +170,7 @@ func (m *MCPServer) registerStageTools() {
 	m.registerStageSignInTools()
 	m.registerStageIRCTools()
 	m.registerStageDiscordTools()
+	m.registerStageRepoTools()
 	m.registerStageKeysTools()
 	m.registerStageRestartTools()
 	m.registerStageReviewTools()

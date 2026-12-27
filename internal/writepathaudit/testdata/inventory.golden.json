@@ -3863,6 +3863,14 @@
       "dir_known": true
     },
     {
+      "file": "internal/githubrepo/client.go",
+      "func": "runTokenCommand",
+      "subsystem": "internal:githubrepo",
+      "raw": "exec.CommandContext(ctx, bin, argv[1:]...)",
+      "dir": "{c.cfg.Root}",
+      "dir_known": true
+    },
+    {
       "file": "internal/kernelrestart/host.go",
       "func": "(*source).run",
       "subsystem": "internal:kernelrestart",
