@@ -110,6 +110,9 @@ type StageFrontTurnState struct {
 	// SeatsTold is the Cog seats ACPSession has been told are itself
 	// (stageFrontSeatNote), "" when it has not been told. Python has no twin.
 	SeatsTold string `json:"seats_told,omitempty"`
+	// ApprovalsTold: ACPSession has been told that a denied request may only
+	// be an unanswered one (stageFrontApprovalNote). Python has no twin.
+	ApprovalsTold bool `json:"approvals_told,omitempty"`
 }
 
 // StageFrontStateStore holds each room's front-turn state.
@@ -581,7 +584,7 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 	}
 	// A new session has heard nothing: every note, and the room so far.
 	st.ACPSession, st.Primed, st.Caps, st.Unseeded = s.ID(), false, 0, true
-	st.BubbleUsed, st.BubbleNoteTurns, st.SeatsTold = false, 0, ""
+	st.BubbleUsed, st.BubbleNoteTurns, st.SeatsTold, st.ApprovalsTold = false, 0, "", false
 	q.live, q.unproven = s, false
 	t.noteFront(roomID, s.ID())
 	return s, nil
@@ -632,10 +635,12 @@ var _ interface{ live() error } = (*HermesACPSession)(nil)
 func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {
 	switch {
 	case accepted && reset:
-		st.Primed, st.Caps, st.Unseeded, st.SeatsTold = false, 0, false, "" // a reset asks for a clean slate
+		st.Primed, st.Caps, st.Unseeded = false, 0, false // a reset asks for a clean slate
+		st.SeatsTold, st.ApprovalsTold = "", false
 	case accepted && slash:
 	case accepted:
-		st.Primed, st.Caps, st.Unseeded, st.SeatsTold = true, stageFrontCaps, false, stageFrontCogSeatNames
+		st.Primed, st.Caps, st.Unseeded = true, stageFrontCaps, false
+		st.SeatsTold, st.ApprovalsTold = stageFrontCogSeatNames, true
 	}
 }
 
@@ -790,6 +795,9 @@ func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFront
 	st.RotationSeed = ""
 	if st.SeatsTold != stageFrontCogSeatNames {
 		pre += stageFrontSeatNote
+	}
+	if !st.ApprovalsTold {
+		pre += stageFrontApprovalNote
 	}
 	if !st.Primed && in.Private {
 		pre = strings.ReplaceAll(pre, stageFrontMirrorLine, stageFrontPrivateLine)
