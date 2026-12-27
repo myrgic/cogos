@@ -14,8 +14,8 @@
 
 providers:
   # ── Local: LM Studio (OpenAI-compatible, app default port 1234) ──────────
-  # Start LM Studio, load a model, enable its local server, then set `model`
-  # to the id of the loaded model.
+  # The one entry switched on once you copy this file. Start LM Studio, load
+  # a model, enable its local server, then set `model` to its id.
   lmstudio-local:
     type: lmstudio
     enabled: true

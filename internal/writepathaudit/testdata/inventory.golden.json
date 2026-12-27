@@ -1042,6 +1042,16 @@
       "raw": "target"
     },
     {
+      "file": "internal/engine/init.go",
+      "primitive": "os.WriteFile",
+      "func": "ensureGitignore",
+      "pattern": "\u003cWorkspaceRoot\u003e/.gitignore",
+      "category": "elsewhere",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
       "file": "internal/engine/ledger.go",
       "primitive": "os.MkdirAll",
       "func": "appendEventLocked",
@@ -3233,10 +3243,10 @@
     }
   ],
   "summary": {
-    "total": 323,
+    "total": 324,
     "cog": 130,
     "home": 2,
-    "elsewhere": 12,
+    "elsewhere": 13,
     "unanchored": 127,
     "dynamic": 52,
     "by_primitive": {
@@ -3249,7 +3259,7 @@
       "os.OpenFile": 41,
       "os.Rename": 51,
       "os.Symlink": 2,
-      "os.WriteFile": 72,
+      "os.WriteFile": 73,
       "sql.Open(sqlite3)": 9
     }
   },
