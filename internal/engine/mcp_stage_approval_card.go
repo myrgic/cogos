@@ -167,8 +167,10 @@ var (
 	// stageProjectedQueryRe is a query string.
 	stageProjectedQueryRe = regexp.MustCompile(`\?[^\s?]*=\S*`)
 	// stageProjectedHeadRe is the start of a command that is shown: a program and,
-	// when it is one plain word, what it is told to do ("git push").
-	stageProjectedHeadRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+-]{0,19}(?: [A-Za-z][A-Za-z-]{0,19})?(?: |$)`)
+	// when it is one plain word, what it is told to do ("git push"). A colon may
+	// follow that word: an agent harness puts its reason for asking in front of
+	// the command ("recursive delete: cd …"), and half of it misleads.
+	stageProjectedHeadRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+-]{0,19}(?: [A-Za-z][A-Za-z-]{0,19}:?)?(?: |$)`)
 )
 
 // stageProjectedVisible is raw up to the word that holds its first character
