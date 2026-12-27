@@ -944,6 +944,9 @@ func mergeClaudeOAuthConfig(base, overlay ClaudeOAuthAutoConfig) ClaudeOAuthAuto
 	if overlay.Auto != nil {
 		base.Auto = overlay.Auto
 	}
+	if overlay.CacheTTL != "" {
+		base.CacheTTL = overlay.CacheTTL
+	}
 	return base
 }
 
@@ -971,6 +974,9 @@ func mergeProviderConfig(base, overlay ProviderConfig) ProviderConfig {
 	}
 	if overlay.Enabled != nil {
 		base.Enabled = overlay.Enabled
+	}
+	if overlay.CacheTTL != "" {
+		base.CacheTTL = overlay.CacheTTL
 	}
 	if len(overlay.Headers) > 0 {
 		if base.Headers == nil {
