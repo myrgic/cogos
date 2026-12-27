@@ -10,8 +10,10 @@
 //
 //  1. Walking .cog/mem/ at startup and adding every existing subdirectory to
 //     the fsnotify watcher.
-//  2. On a Create event whose target is a directory, immediately calling
-//     watcher.Add on the new directory so its descendants are watched.
+//  2. On a Create event whose target is a directory, immediately watching the
+//     new directory and everything below it, and indexing the *.cog.md files
+//     that are already inside: a git checkout or an extracted archive writes
+//     them before the watch exists, so no event is ever sent for them.
 //  3. On a Create or Write event whose target is a *.cog.md file, calling
 //     indexer.IndexFile after a 500ms debounce window (coalesces rapid saves).
 //
@@ -133,7 +135,7 @@ func (w *MemWatcher) Stop() {
 }
 
 // loop is the main event loop.  Each file-system event is classified:
-//   - directory Create → add new dir to the watcher immediately (no debounce).
+//   - directory Create → watch the new dir and index what is already in it.
 //   - *.cog.md Create/Write → enqueue path for debounced IndexFile call.
 //
 // The debounce map coalesces rapid writes within a 500ms window so that a
@@ -179,7 +181,7 @@ func (w *MemWatcher) loop(fsw *fsnotify.Watcher) {
 					break
 				}
 				if info.IsDir() {
-					w.watchDir(fsw, path)
+					w.adoptDir(fsw, path, debounce, &mu)
 					break
 				}
 				// File create — fall through to the *.cog.md check below.
@@ -228,6 +230,26 @@ func (w *MemWatcher) watchDir(fsw *fsnotify.Watcher, path string) {
 	slog.Debug("mem_watcher: watching dir", "path", path)
 }
 
+// adoptDir covers a directory that appeared while the watcher was running, with
+// everything already in it.  Watching comes before listing, so a file written
+// meanwhile shows in the listing, as an event, or as both (the debounce merges
+// the two).
+func (w *MemWatcher) adoptDir(fsw *fsnotify.Watcher, path string, debounce map[string]*time.Timer, mu *sync.Mutex) {
+	w.watchDir(fsw, path)
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		slog.Warn("mem_watcher: could not list new dir", "path", path, "err", err)
+	}
+	for _, e := range entries {
+		full := filepath.Join(path, e.Name())
+		if e.IsDir() {
+			w.adoptDir(fsw, full, debounce, mu)
+		} else if strings.HasSuffix(e.Name(), ".cog.md") {
+			w.scheduleIndex(full, debounce, mu)
+		}
+	}
+}
+
 // demoteOversized re-checks every fsnotify-watched directory against the entry
 // cap.  A directory that grew past it one Create at a time would otherwise keep
 // its watch (and its per-file kqueue fds) forever; it is moved to the polled
@@ -264,7 +286,7 @@ func dirOverCap(dir string, limit int) bool {
 
 // pollOversized checks every polled directory and emits the same events the
 // fsnotify path would: new/changed *.cog.md files are scheduled for indexing
-// and new subdirectories are routed through watchDir.
+// and new subdirectories are routed through adoptDir.
 func (w *MemWatcher) pollOversized(fsw *fsnotify.Watcher, debounce map[string]*time.Timer, mu *sync.Mutex) {
 	for dir, d := range w.polled {
 		changed, ok := d.scan(time.Now())
@@ -275,7 +297,7 @@ func (w *MemWatcher) pollOversized(fsw *fsnotify.Watcher, debounce map[string]*t
 		for _, e := range changed {
 			full := filepath.Join(dir, e.name)
 			if e.dir {
-				w.watchDir(fsw, full)
+				w.adoptDir(fsw, full, debounce, mu)
 			} else {
 				w.scheduleIndex(full, debounce, mu)
 			}

@@ -256,6 +256,57 @@ func TestMemWatcher_PollRoutesChanges(t *testing.T) {
 	}
 }
 
+// Files that arrive together with a new directory, as a git checkout or a moved
+// folder brings them, reach the indexer, and later files in it do too.
+func TestMemWatcher_NewDirArrivesWithFiles(t *testing.T) {
+	mem, outside := t.TempDir(), t.TempDir()
+	write := func(p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := []string{"new/a.cog.md", "new/deep/er/b.cog.md"}
+	for i := 0; i <= memWatcherDirEntryCap; i++ { // one directory past the cap
+		files = append(files, fmt.Sprintf("new/big/f%d.cog.md", i))
+	}
+	for _, f := range files {
+		write(filepath.Join(outside, f))
+	}
+	write(filepath.Join(outside, "new/other.txt"))
+
+	idx := &fdTestIndexer{}
+	w := NewMemWatcher(mem, idx)
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	waitFor := func(f string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !idx.saw(filepath.Join(mem, f)) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s was never indexed", f)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if err := os.Rename(filepath.Join(outside, "new"), filepath.Join(mem, "new")); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		waitFor(f)
+	}
+	write(filepath.Join(mem, "new/deep/er/later.cog.md"))
+	waitFor("new/deep/er/later.cog.md")
+	if idx.saw(filepath.Join(mem, "new/other.txt")) {
+		t.Error("a file that is not a cogdoc was indexed")
+	}
+}
+
 func watchedRoot(fsw *fsnotify.Watcher, root string) bool {
 	for _, p := range fsw.WatchList() {
 		if p == root {
