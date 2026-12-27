@@ -389,6 +389,19 @@ type Config struct {
 	// id (mcp_stage_approval_card.go). Default empty: none. It never lets a
 	// seat answer one.
 	ApprovalProjectionClients []string
+
+	// KernelRestartClients (kernel_restart.clients) is the owner's agent seats
+	// that may put a reviewed build live and restart this kernel, by exact
+	// OAuth client id (mcp_stage_restart.go). Empty, the default: none.
+	KernelRestartClients []string
+
+	// StageDiscord (stage_discord) sets up the connector's discord_ tools
+	// (mcp_stage_discord.go). Nil, the default: they refuse everyone.
+	StageDiscord *stageDiscordConfigSection
+
+	// StageRepos (stage_repos) sets up the connector's repo_ tools
+	// (mcp_stage_repo.go). Nil, the default: they refuse everyone.
+	StageRepos *stageReposConfigSection
 }
 
 // UIRootConfig is one directory of workspace-hosted UI artifacts.
@@ -492,6 +505,15 @@ type kernelConfigSection struct {
 
 	// Approval is the optional `approval:` block (serve_approval_native.go).
 	Approval *approvalConfigSection `yaml:"approval"`
+
+	// KernelRestart is the optional `kernel_restart:` block (mcp_stage_restart.go).
+	KernelRestart *kernelRestartConfigSection `yaml:"kernel_restart"`
+
+	// StageDiscord is the optional `stage_discord:` block (mcp_stage_discord.go).
+	StageDiscord *stageDiscordConfigSection `yaml:"stage_discord"`
+
+	// StageRepos is the optional `stage_repos:` block (mcp_stage_repo.go).
+	StageRepos *stageReposConfigSection `yaml:"stage_repos"`
 }
 
 // routingConfig holds the optional `routing:` section of kernel.yaml.
@@ -694,6 +716,13 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	applyUISection(cfg, s.UI)
 	applyOAuthSection(cfg, s.OAuth)
 	applyApprovalSection(cfg, s.Approval)
+	applyKernelRestartSection(cfg, s.KernelRestart)
+	if s.StageDiscord != nil {
+		cfg.StageDiscord = s.StageDiscord
+	}
+	if s.StageRepos != nil {
+		cfg.StageRepos = s.StageRepos
+	}
 	if s.MaxToolOutputBytes != 0 {
 		cfg.MaxToolOutputBytes = s.MaxToolOutputBytes
 	}

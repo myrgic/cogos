@@ -796,25 +796,25 @@ func TestRound4GateFindings_NeverElsewhere(t *testing.T) {
 			},
 		},
 		{
-			name: "init.go:68 (cogos init's directory-scaffolding os.MkdirAll) — the dir-over-initDirs loop's OWN loop variable, not the SECOND loop's f.target (round-4's mis-attribution finding), and a WorkspaceRoot-rooted opaque tail is no longer treated as positively resolved",
-			gate: `internal/engine/init.go:68 (os.MkdirAll) ... pattern "<WorkspaceRoot>/{f.target}" ... Also mis-attributed: :68's loop var is dir over initDirs, but the flat local-def map gave it the later target := filepath.Join(workspaceRoot, f.target) assignment.`,
+			name: "init.go:129 (cogos init's directory-scaffolding os.MkdirAll) — the dir-over-initDirs loop's OWN loop variable, not the SECOND loop's f.target (round-4's mis-attribution finding), and a WorkspaceRoot-rooted opaque tail is no longer treated as positively resolved",
+			gate: `internal/engine/init.go:129 (os.MkdirAll) ... pattern "<WorkspaceRoot>/{f.target}" ... Also mis-attributed: :129's loop var is dir over initDirs, but the flat local-def map gave it the later target := filepath.Join(workspaceRoot, f.target) assignment.`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/init.go", 68)
+				s := wantNeverElsewhere(t, "internal/engine/init.go", 129)
 				if s.Category != "unanchored" {
-					t.Errorf("init.go:68 = category %q, want unanchored (the tail segment is a range-loop variable this tool has no data-flow into, not a positively-known non-.cog destination)", s.Category)
+					t.Errorf("init.go:129 = category %q, want unanchored (the tail segment is a range-loop variable this tool has no data-flow into, not a positively-known non-.cog destination)", s.Category)
 				}
 				if strings.Contains(s.Pattern, "f.target") {
-					t.Errorf("init.go:68 pattern %q still shows the SECOND loop's f.target — the loop-scoping fix did not take", s.Pattern)
+					t.Errorf("init.go:129 pattern %q still shows the SECOND loop's f.target — the loop-scoping fix did not take", s.Pattern)
 				}
 			},
 		},
 		{
-			name: "init.go:91 (cogos init's config-file os.WriteFile) — same WorkspaceRoot+opaque-tail rule as :68, from the SECOND loop's own f.target this time",
-			gate: `internal/engine/init.go:91 (os.WriteFile), pattern "<WorkspaceRoot>/{f.target}" ... Every element of initFiles ... is under .cog/. Stamped "elsewhere".`,
+			name: "init.go:152 (cogos init's config-file os.WriteFile) — same WorkspaceRoot+opaque-tail rule as :129, from the SECOND loop's own f.target this time",
+			gate: `internal/engine/init.go:152 (os.WriteFile), pattern "<WorkspaceRoot>/{f.target}" ... Every element of initFiles ... is under .cog/. Stamped "elsewhere".`,
 			check: func(t *testing.T) {
-				s := wantNeverElsewhere(t, "internal/engine/init.go", 91)
+				s := wantNeverElsewhere(t, "internal/engine/init.go", 152)
 				if s.Category != "unanchored" {
-					t.Errorf("init.go:91 = category %q, want unanchored", s.Category)
+					t.Errorf("init.go:152 = category %q, want unanchored", s.Category)
 				}
 			},
 		},

@@ -46,12 +46,12 @@ type FileLock struct {
 	file *os.File
 }
 
-// Acquire opens (or creates) the file at path and takes an exclusive
-// advisory lock on it, retrying until the lock is obtained or timeout
+// Acquire opens (or creates) the file at path, never through a symbolic link
+// on Unix, and takes an exclusive advisory lock on it, retrying until the lock is obtained or timeout
 // elapses. Returns ErrLockTimeout if the lock cannot be obtained before
 // the deadline.
 func Acquire(path string, timeout time.Duration) (*FileLock, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|noFollow, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("filelock: open %q: %w", path, err)
 	}
