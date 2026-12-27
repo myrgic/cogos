@@ -693,20 +693,20 @@ func (p *ClaudeCodeProvider) extractUsageFromRaw(raw json.RawMessage) TokenUsage
 	if raw == nil {
 		return TokenUsage{}
 	}
-	var usage struct {
-		InputTokens              int `json:"input_tokens"`
-		OutputTokens             int `json:"output_tokens"`
-		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-	}
+	// The CLI passes on the API's own usage object, split of the cache write
+	// by lifetime included.
+	var usage anthropicUsage
 	if err := json.Unmarshal(raw, &usage); err != nil {
 		return TokenUsage{}
 	}
+	total, w5m, w1h := usage.cacheWrite()
 	return TokenUsage{
-		InputTokens:      usage.InputTokens,
-		OutputTokens:     usage.OutputTokens,
-		CacheReadTokens:  usage.CacheReadInputTokens,
-		CacheWriteTokens: usage.CacheCreationInputTokens,
+		InputTokens:        usage.InputTokens,
+		OutputTokens:       usage.OutputTokens,
+		CacheReadTokens:    usage.CacheReadInputTokens,
+		CacheWriteTokens:   total,
+		CacheWrite5mTokens: w5m,
+		CacheWrite1hTokens: w1h,
 	}
 }
 

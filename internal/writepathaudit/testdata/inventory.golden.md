@@ -171,7 +171,7 @@ Total sites: 323  (cog: 130, home: 2, elsewhere: 12, unanchored: 127, dynamic: 5
 | `<TempDir>` | (*modalityProxy).playAudio (`os.CreateTemp`) | internal/engine/mcp_modality_proxy.go:853 | internal:engine |
 | `<TempDir>` | streamFetch (`os.CreateTemp`) | internal/engine/remote_hydrate_spike.go:195 | internal:engine |
 | `<TempDir>` | streamFetch (`io.Copy`) | internal/engine/remote_hydrate_spike.go:204 | internal:engine |
-| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1838 | internal:engine |
+| `<TempDir>` | (*Server).handleChat (`os.MkdirTemp`) | internal/engine/serve.go:1847 | internal:engine |
 | `<TempDir>` | writeTempMCPConfig (`os.CreateTemp`) | internal/engine/serve_claude_code.go:460 | internal:engine |
 | `<TempDir>` | verifyStageUICandidate (`os.MkdirTemp`) | internal/engine/stage_ui_render.go:708 | internal:engine |
 | `<TempDir>` | (*ghPagesStrategy).Deploy (`os.MkdirTemp`) | internal/providers/site/site.go:741 | provider:site |
@@ -248,10 +248,10 @@ These sites structurally resolved (the shape of the path is known) but the ROOT 
 | `{path}` | openJournal (`os.OpenFile`) | internal/engine/stageimport/journal.go:162 | internal:engine |
 | `<call:rehearsalRoot>/node-key` | NewRehearsalKernel (`os.MkdirAll`) | internal/engine/stageimport/kernel.go:49 | internal:engine |
 | `{k.Root}/{ImportedHoldsFile}.retired-{attempt}` | renameImportedHolds (`os.Rename`) | internal/engine/stageimportop/service.go:921 | internal:engine |
-| `<call:turnSidecarPath>.tmp` | PatchTurnSpeculative (`os.Create`) | internal/engine/turn_storage.go:254 | internal:engine |
-| `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:267 | internal:engine |
-| `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:356 | internal:engine |
-| `<call:turnSidecarPath>` | appendTurnSidecar (`os.OpenFile`) | internal/engine/turn_storage.go:365 | internal:engine |
+| `<call:turnSidecarPath>.tmp` | PatchTurnSpeculative (`os.Create`) | internal/engine/turn_storage.go:282 | internal:engine |
+| `<call:turnSidecarPath>` | PatchTurnSpeculative (`os.Rename`) | internal/engine/turn_storage.go:295 | internal:engine |
+| `dirname(<call:turnSidecarPath>)` | appendTurnSidecar (`os.MkdirAll`) | internal/engine/turn_storage.go:384 | internal:engine |
+| `<call:turnSidecarPath>` | appendTurnSidecar (`os.OpenFile`) | internal/engine/turn_storage.go:393 | internal:engine |
 | `{path}.tmp` | writeFileAtomic (`os.WriteFile`) | internal/eval/mcp_tools.go:459 | internal:eval |
 | `{path}` | writeFileAtomic (`os.Rename`) | internal/eval/mcp_tools.go:462 | internal:eval |
 | `{root}` | newSource (`os.MkdirTemp`) | internal/kernelrestart/host.go:209 | internal:kernelrestart |
