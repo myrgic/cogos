@@ -377,7 +377,7 @@ These sites write to disk but this tool could not structurally resolve their pat
 
 v1 counts direct filesystem primitives + sqlite only (see the package doc). A spawned process can write anywhere its own logic chooses, which this tool cannot see without executing it — these sites are enumerated for visibility, with cmd.Dir resolved where possible, but are NOT classified into any bin above and do not contribute to the totals at the top of this document. Non-Go writers (shell/Python scripts this repo runs) are not enumerable by a Go source scanner at all and are not listed here either — see the package doc.
 
-Total subprocess sites: 101
+Total subprocess sites: 102
 
 | cmd.Dir | call | file:line | subsystem |
 |---|---|---|---|
@@ -461,7 +461,7 @@ Total subprocess sites: 101
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, name, args...)` | internal/kernelrestart/host.go:119 | internal:kernelrestart |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, name, args...)` | internal/kernelrestart/host.go:196 | internal:kernelrestart |
 | `{root}` | `exec.CommandContext(ctx, cogScript, args...)` | internal/linkfeed/linkfeed.go:977 | internal:linkfeed |
-| _(not set — inherits the process's own working directory)_ | `exec.Command("git", "rev-parse", "--show-toplevel")` | internal/providers/all/all.go:130 | provider:all |
+| _(not set — inherits the process's own working directory)_ | `exec.Command("git", "rev-parse", "--show-toplevel")` | internal/providers/all/all.go:131 | provider:all |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(psCtx, e.lmsCLIPath, "ps", "--json")` | internal/providers/daemon/lms_model_state.go:513 | provider:daemon |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "launchctl", "list", label)` | internal/providers/daemon/mlx_inference.go:217 | provider:daemon |
 | `{root}` | `exec.CommandContext(ctx, bin, argv[1:]...)` | internal/providers/discord/discord_reconcile.go:486 | provider:discord |
@@ -475,6 +475,7 @@ Total subprocess sites: 101
 | `{root}` | `exec.CommandContext(ctx, "python3", script, "get", item)` | internal/providers/vaultitem/vaultitem.go:68 | provider:vaultitem |
 | `{d.work}` | `exec.CommandContext(ctx, prog, args...)` | internal/reviewshadow/runner/reviewer.go:1042 | internal:reviewshadow |
 | `<WorkspaceRoot>` | `exec.Command("git", args...)` | internal/testkernel/experiment/injectors.go:64 | internal:testkernel |
+| `{p.root}` | `exec.CommandContext(ctx, bin, c.APIKeyCommand[1:]...)` | internal/unifi/config.go:150 | internal:unifi |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "claude", args...)` | pkg/cogdoc_review/abstract.go:242 | pkg:cogdoc_review |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(command, args...)` | pkg/modality/wire.go:64 | pkg:modality |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, execPath)` | pkg/skills/skills.go:310 | pkg:skills |

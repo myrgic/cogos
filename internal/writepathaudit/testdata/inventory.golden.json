@@ -4017,6 +4017,14 @@
       "dir_known": true
     },
     {
+      "file": "internal/unifi/config.go",
+      "func": "(*Config).resolveAPIKey",
+      "subsystem": "internal:unifi",
+      "raw": "exec.CommandContext(ctx, bin, c.APIKeyCommand[1:]...)",
+      "dir": "{p.root}",
+      "dir_known": true
+    },
+    {
       "file": "pkg/cogdoc_review/abstract.go",
       "func": "callClaudeCode",
       "subsystem": "pkg:cogdoc_review",

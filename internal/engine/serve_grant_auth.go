@@ -379,6 +379,12 @@ const (
 	// decides how large a body the handler accepts. A grant holding
 	// ScopeWrite satisfies it too (scopeAlternatives).
 	ScopeBlocksWrite = "blocks:write"
+
+	// ScopeNetworkRead authorizes the read-only network-observation routes
+	// (GET /v1/unifi/*): the LAN's device and client inventory. It is its
+	// own scope, carved out of the blanket GET exemption, so a periodic
+	// observer can hold exactly this and nothing that writes.
+	ScopeNetworkRead = "network:read"
 )
 
 // scopeAlternatives lists, for a required scope, other scopes that satisfy
@@ -674,6 +680,11 @@ func classifyRequestScope(r *http.Request) (string, bool) {
 	// Internal OAuth routes (serve_oauth.go): consent, introspect, admin.
 	if isOAuthInternalPath(path) {
 		return oauthRequiredScope(path), true
+	}
+
+	// Network observation (internal/unifi): every method, including reads.
+	if isNetworkRoutePath(path) {
+		return ScopeNetworkRead, true
 	}
 
 	// Share-link store (serve_share_links.go): every method, including reads.
@@ -1289,6 +1300,11 @@ func isGrantExemptRequest(r *http.Request) bool {
 	if isIdentityRoutePath(r.URL.Path) {
 		return false
 	}
+	// Network observation routes are gated on every method too: a GET
+	// returns the LAN's device and client inventory.
+	if isNetworkRoutePath(r.URL.Path) {
+		return false
+	}
 	// The public OAuth AS paths (discovery doc, /oauth/*) authenticate inside
 	// their own handlers (serve_oauth.go): the client has no grant to present.
 	if isOAuthPublicPath(r.URL.Path) {
@@ -1395,6 +1411,26 @@ func isIdentityRoutePath(path string) bool {
 		return true
 	}
 	return strings.HasPrefix(path, identityRoutePrefix+"/")
+}
+
+// networkRoutePrefix is the read-only network-observation route family.
+const networkRoutePrefix = "/v1/unifi"
+
+func isNetworkRoutePath(path string) bool {
+	return path == networkRoutePrefix || strings.HasPrefix(path, networkRoutePrefix+"/")
+}
+
+// RequestGrantHasScope reports whether grantAuthMiddleware verified a grant
+// for r that carries scope (or node-root). It returns false when no grant was
+// verified, including when the gate is disabled by
+// disable_write_route_grant_auth, so a handler that calls it fails closed
+// rather than trusting the gate to have run.
+func RequestGrantHasScope(r *http.Request, scope string) bool {
+	g, ok := grantFromContext(r.Context())
+	if !ok {
+		return false
+	}
+	return grantHasScope(g, scope)
 }
 
 // ledgerQueryPath is GET /v1/ledger, the kernel-wide event query (serve.go).

@@ -185,6 +185,7 @@ as `X-Cogos-Grant`, `Authorization: Bearer`, or `x-api-key`.
 | `GET /v1/proprioceptive` | Legacy trace view, kept byte-compatible for the dashboard |
 | `GET /v1/kernel-log` | Kernel log tail |
 | `GET /v1/vitals` | Node health history |
+| `GET /v1/unifi/devices` · `GET /v1/unifi/clients` | Read-only UniFi gateway inventory for periodic observers; needs a grant with the `network:read` scope, even for GET (see [internal/unifi/README.md](../internal/unifi/README.md)) |
 | `GET /v1/conversation` | Turn history with full prompt and response text |
 | `GET /v1/tool-calls` | Tool-call records and correlation state |
 | `GET /v1/config` · `PATCH /v1/config` | Read or merge-patch configuration |
@@ -214,6 +215,7 @@ as `X-Cogos-Grant`, `Authorization: Bearer`, or `x-api-key`.
 | **Context and workspace** | `cog_assemble_context`, `cog_ingest`, `cog_query_field`, `cog_get_state`, `cog_emit_event`, `cog_read_file`, `cog_grep_files`, `cog_render_peer_awareness_packet` |
 | **Experiments** | `cog_run_experiment`, `cog_list_experiments`, `cog_get_experiment_status`, `cog_pin_baseline` |
 | **Catalog** | `cog_tool_search`, `cog_tool_invoke` |
+| **UniFi gateway** (read-only, network admins only; see [internal/unifi/README.md](../internal/unifi/README.md)) | `cog_unifi_status`, `cog_unifi_sites`, `cog_unifi_devices`, `cog_unifi_clients`, `cog_unifi_networks`, `cog_unifi_wifi`, `cog_unifi_wans`, `cog_unifi_firewall` |
 | **Voice (Mod³ bridge)** | `mod3_speak`, `mod3_stop`, `mod3_voices`, `mod3_status`, `mod3_tail_logs`, `mod3_register_session`, `mod3_deregister_session`, `mod3_list_sessions` |
 
 ### Providers
