@@ -71,8 +71,8 @@ Total sites: 323  (cog: 130, home: 2, elsewhere: 12, unanchored: 127, dynamic: 5
 | `<WorkspaceRoot>/.cog/VERSION` | RunInit (`os.WriteFile`) | internal/engine/init.go:101 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>` | appendEventLocked (`os.MkdirAll`) | internal/engine/ledger.go:245 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/<call:pathsafe.SanitizeComponent>/events.jsonl` | appendEventLocked (`os.OpenFile`) | internal/engine/ledger.go:287 | internal:engine |
-| `dirname(<WorkspaceRoot>/.cog/mem/{path})` | WriteCogDoc (`os.MkdirAll`) | internal/engine/mcp_server.go:1701 | internal:engine |
-| `<WorkspaceRoot>/.cog/mem/{path}` | WriteCogDoc (`os.WriteFile`) | internal/engine/mcp_server.go:1753 | internal:engine |
+| `dirname(<WorkspaceRoot>/.cog/mem/{path})` | WriteCogDoc (`os.MkdirAll`) | internal/engine/mcp_server.go:1709 | internal:engine |
+| `<WorkspaceRoot>/.cog/mem/{path}` | WriteCogDoc (`os.WriteFile`) | internal/engine/mcp_server.go:1761 | internal:engine |
 | `{workspace}/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | stageCogdocSearchable (`sql.Open(sqlite3)`) | internal/engine/mcp_stage_cogdoc.go:212 | internal:engine |
 | `<WorkspaceRoot>/.cog/.state/constellation.db?mode=ro&_journal_mode=WAL&_busy_timeout=3000` | searchMemoryFTSDriftRepair (`sql.Open(sqlite3)`) | internal/engine/mcp_stubs.go:130 | internal:engine |
 | `<WorkspaceRoot>/.cog/ledger/mcp-client/events.jsonl` | EmitLedgerEvent (`engine.AppendEvent(bucket)`) | internal/engine/mcp_stubs.go:665 | internal:engine |
@@ -376,7 +376,7 @@ These sites write to disk but this tool could not structurally resolve their pat
 
 v1 counts direct filesystem primitives + sqlite only (see the package doc). A spawned process can write anywhere its own logic chooses, which this tool cannot see without executing it — these sites are enumerated for visibility, with cmd.Dir resolved where possible, but are NOT classified into any bin above and do not contribute to the totals at the top of this document. Non-Go writers (shell/Python scripts this repo runs) are not enumerable by a Go source scanner at all and are not listed here either — see the package doc.
 
-Total subprocess sites: 100
+Total subprocess sites: 101
 
 | cmd.Dir | call | file:line | subsystem |
 |---|---|---|---|
@@ -419,7 +419,7 @@ Total subprocess sites: 100
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,ppid=,rss=")` | internal/engine/managed_session_procs.go:46 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, "python3", cmdArgs...)` | internal/engine/mcp_architecture.go:156 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(player, args...)` | internal/engine/mcp_modality_proxy.go:879 | internal:engine |
-| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(rgCtx, rgPath, "--no-config", "--files-with-matches", "--null", "--color=never", "-e", input.Pattern, "--", realSearch)` | internal/engine/mcp_server.go:3446 | internal:engine |
+| _(not set — inherits the process's own working directory)_ | `exec.CommandContext(rgCtx, rgPath, "--no-config", "--files-with-matches", "--null", "--color=never", "-e", input.Pattern, "--", realSearch)` | internal/engine/mcp_server.go:3454 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command(cogScript, "memory", "search", query)` | internal/engine/memory.go:21 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("lsof", "-ti", fmt.Sprintf(":%d", port))` | internal/engine/node_cmd.go:129 | internal:engine |
 | _(not set — inherits the process's own working directory)_ | `exec.Command("ps", "-o", "etime=", "-p", pid)` | internal/engine/node_cmd.go:141 | internal:engine |
@@ -456,6 +456,7 @@ Total subprocess sites: 100
 | `{wts[i].Path}` | `exec.CommandContext(ctx, "git", "rev-parse", "--abbrev-ref", "@{upstream}")` | internal/engine/worktree_reconciler.go:951 | internal:engine |
 | `{wts[i].Path}` | `exec.CommandContext(ctx, "git", "rev-list", "--count", upstreamRef+"..HEAD")` | internal/engine/worktree_reconciler.go:963 | internal:engine |
 | `{repoRoot}` | `exec.CommandContext(ctx, "git", args...)` | internal/engine/worktree_spawn.go:134 | internal:engine |
+| `{c.cfg.Root}` | `exec.CommandContext(ctx, bin, argv[1:]...)` | internal/githubrepo/client.go:138 | internal:githubrepo |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, name, args...)` | internal/kernelrestart/host.go:119 | internal:kernelrestart |
 | _(not set — inherits the process's own working directory)_ | `exec.CommandContext(ctx, name, args...)` | internal/kernelrestart/host.go:196 | internal:kernelrestart |
 | `{root}` | `exec.CommandContext(ctx, cogScript, args...)` | internal/linkfeed/linkfeed.go:977 | internal:linkfeed |

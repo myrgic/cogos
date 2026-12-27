@@ -79,6 +79,10 @@ type MCPServer struct {
 	// is set up (mcp_stage_discord.go). Holding it authorizes nobody.
 	stageDiscord *stageDiscord
 
+	// stageRepos is what the repo_ tools work with; nil when none is set up
+	// (mcp_stage_repo.go). Holding it authorizes nobody.
+	stageRepos *stageRepos
+
 	// kernelRestart is what restart_kernel works with; nil is the machine
 	// itself (mcp_stage_restart.go). Tests set it.
 	kernelRestart        *kernelRestartHost
