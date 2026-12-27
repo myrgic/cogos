@@ -63,6 +63,10 @@ type MemWatcher struct {
 	// the event-loop goroutine once Start has returned.
 	polled map[string]*polledDir
 
+	// indexTurn lets one queued file at a time into the indexer, so that a big
+	// folder arriving at once does not hold up other callers of IndexFile.
+	indexTurn sync.Mutex
+
 	mu      sync.Mutex
 	running bool
 }
@@ -231,10 +235,15 @@ func (w *MemWatcher) watchDir(fsw *fsnotify.Watcher, path string) {
 }
 
 // adoptDir covers a directory that appeared while the watcher was running, with
-// everything already in it.  Watching comes before listing, so a file written
+// everything already in it except .git and .state, which hold no
+// documents of their own.  Watching comes before listing, so a file written
 // meanwhile shows in the listing, as an event, or as both (the debounce merges
-// the two).
+// the two).  A folder moved from elsewhere in the corpus can still lose its watch
+// on Linux when the late events of its old name arrive; what it held is indexed.
 func (w *MemWatcher) adoptDir(fsw *fsnotify.Watcher, path string, debounce map[string]*time.Timer, mu *sync.Mutex) {
+	if name := filepath.Base(path); name == ".git" || name == ".state" {
+		return
+	}
 	w.watchDir(fsw, path)
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -318,6 +327,13 @@ func (w *MemWatcher) scheduleIndex(path string, debounce map[string]*time.Timer,
 		delete(debounce, path)
 		mu.Unlock()
 
+		w.indexTurn.Lock()
+		defer w.indexTurn.Unlock()
+		select {
+		case <-w.stopCh:
+			return
+		default:
+		}
 		if err := w.indexer.IndexFile(path); err != nil {
 			slog.Warn("mem_watcher: IndexFile failed", "path", path, "err", err)
 		} else {

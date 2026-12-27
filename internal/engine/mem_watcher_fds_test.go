@@ -276,7 +276,10 @@ func TestMemWatcher_NewDirArrivesWithFiles(t *testing.T) {
 	for _, f := range files {
 		write(filepath.Join(outside, f))
 	}
-	write(filepath.Join(outside, "new/other.txt"))
+	skipped := []string{"new/other.txt", "new/.state/s.cog.md"}
+	for _, f := range skipped {
+		write(filepath.Join(outside, f))
+	}
 
 	idx := &fdTestIndexer{}
 	w := NewMemWatcher(mem, idx)
@@ -302,8 +305,10 @@ func TestMemWatcher_NewDirArrivesWithFiles(t *testing.T) {
 	}
 	write(filepath.Join(mem, "new/deep/er/later.cog.md"))
 	waitFor("new/deep/er/later.cog.md")
-	if idx.saw(filepath.Join(mem, "new/other.txt")) {
-		t.Error("a file that is not a cogdoc was indexed")
+	for _, f := range skipped {
+		if idx.saw(filepath.Join(mem, f)) {
+			t.Errorf("%s was indexed", f)
+		}
 	}
 }
 
