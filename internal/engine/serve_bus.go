@@ -358,7 +358,8 @@ func (s *Server) handleBusEvents(w http.ResponseWriter, r *http.Request, busID s
 		return
 	}
 
-	filtered := filterBusEvents(events, params)
+	// Rotation snapshots are infrastructure, not events (bus_snapshot.go).
+	filtered := filterBusEvents(dropBusSnapshots(events), params)
 	// Match root: return "[]" (not null) when empty.
 	if filtered == nil {
 		filtered = []BusBlock{}
@@ -384,6 +385,11 @@ func (s *Server) handleBusEventBySeq(w http.ResponseWriter, r *http.Request, bus
 		http.Error(w, `{"error":"event not found"}`, http.StatusNotFound)
 		return
 	}
+	// A rotation snapshot occupies seq 1 of a state-bearing bus's fresh file.
+	// It is kernel bookkeeping (the whole materialised registry, MiBs at real
+	// size), hidden from every HTTP read surface, this one included: asking
+	// for its seq answers 404 like any other seq the bus does not expose.
+	events = dropBusSnapshots(events)
 
 	for _, e := range events {
 		if e.Seq == seq {
@@ -421,6 +427,7 @@ func (s *Server) handleBusStats(w http.ResponseWriter, r *http.Request, busID st
 	}
 
 	events, _ := mgr.ReadEvents(busID)
+	events = dropBusSnapshots(events)
 	stats := busStatsResponse{
 		BusID:      busID,
 		EventCount: len(events),
@@ -461,6 +468,21 @@ const (
 	busSSEWriteDeadline     = 10 * time.Second
 )
 
+// busStreamConsumerKey is the broker's dedup key for a stream's consumer_id:
+// the id itself, prefixed with the verified grant's id when the request
+// carries one, so a new stream replaces only an earlier stream of the same
+// consumer opened under the same grant. An empty consumer_id stays empty
+// (no dedup).
+func busStreamConsumerKey(r *http.Request, consumerID string) string {
+	if consumerID == "" {
+		return ""
+	}
+	if g, ok := grantFromContext(r.Context()); ok {
+		return g.GrantID + "\x00" + consumerID
+	}
+	return consumerID
+}
+
 // handleBusStream serves GET /v1/bus/{bus_id}/stream — the live SSE endpoint
 // for a per-bus event stream. Subscribers receive:
 //
@@ -474,7 +496,7 @@ const (
 //	no_replay=1   skip historical events (only live from this point forward)
 //	since=<N>     replay only events with seq > N; mutually exclusive with no_replay=1
 //	consumer_id   optional identity for dedup (replaces any prior connection
-//	              with the same ID)
+//	              with the same ID under the same grant: busStreamConsumerKey)
 //
 // since=<N> edge cases:
 //   - N == current highest seq: replay is skipped, stream proceeds live
@@ -499,7 +521,7 @@ func (s *Server) handleBusStream(w http.ResponseWriter, r *http.Request, busID s
 	q := r.URL.Query()
 	noReplay := q.Get("no_replay") == "1"
 	sinceRaw := q.Get("since")
-	consumerID := q.Get("consumer_id")
+	consumerID := busStreamConsumerKey(r, q.Get("consumer_id"))
 
 	// since and no_replay are mutually exclusive.
 	if sinceRaw != "" && noReplay {
@@ -521,12 +543,8 @@ func (s *Server) handleBusStream(w http.ResponseWriter, r *http.Request, busID s
 	// Validate since range before upgrading to SSE — must not exceed current tip.
 	// An empty bus has tip=0, so any since>0 is out of range (RFC 7233 / 416).
 	if hasSince && s.busSessions != nil {
-		events, err := s.busSessions.ReadEvents(busID)
+		maxSeq, err := s.busSessions.LastSeq(busID) // tip=0 for an empty bus
 		if err == nil {
-			var maxSeq int // tip=0 for an empty bus
-			if len(events) > 0 {
-				maxSeq = events[len(events)-1].Seq
-			}
 			if sinceSeq > maxSeq {
 				http.Error(w, `{"error":"since exceeds current tip","code":"range_not_satisfiable"}`, http.StatusRequestedRangeNotSatisfiable)
 				return
@@ -562,18 +580,11 @@ func (s *Server) handleBusStream(w http.ResponseWriter, r *http.Request, busID s
 	//   no_replay=1   skip replay
 	//   since=N       replay only events with seq > N
 	if !noReplay && s.busSessions != nil {
-		events, err := s.busSessions.ReadEvents(busID)
+		// ReadEventsSince(busID, 0) is ReadEvents; with since=N it returns
+		// exactly the seq > N suffix from the cache without copying the rest.
+		replayEvents, err := s.busSessions.ReadEventsSince(busID, sinceSeq)
 		if err == nil {
-			var replayEvents []BusBlock
-			if hasSince {
-				for _, e := range events {
-					if e.Seq > sinceSeq {
-						replayEvents = append(replayEvents, e)
-					}
-				}
-			} else {
-				replayEvents = events
-			}
+			replayEvents = dropBusSnapshots(replayEvents)
 			for i := range replayEvents {
 				evt := &replayEvents[i]
 				env := busSSEEnvelope{
@@ -661,6 +672,7 @@ func (s *Server) handleBusEventsGlobal(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
+		events = dropBusSnapshots(events)
 		filtered := filterBusEvents(events, busEventQueryParams{
 			Type:  params.Type,
 			From:  params.From,

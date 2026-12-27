@@ -350,17 +350,29 @@ func TestNodeWatch_RunProbesWhatever(t *testing.T) {
 	// The cadence is the watcher's own: Run probes immediately and then every
 	// Interval, with no reference to the process state (#429: the old probe only
 	// ran from emitHeartbeat, which skips while StateActive).
+	//
+	// Deterministic form: instead of counting probes inside a fixed 130ms wall
+	// window (which a loaded runner shortens), Run is stopped by the third
+	// probe itself, with a generous backstop. Run only reaches three probes if
+	// it probes immediately AND keeps ticking on its own Interval; a watcher
+	// that stopped ticking runs into the backstop and fails.
+	const wantProbes = 3
 	var hits atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.WriteHeader(200) }))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) >= wantProbes {
+			cancel()
+		}
+		w.WriteHeader(200)
+	}))
 	defer ts.Close()
 	m := &NodeManifest{Services: map[string]ServiceDef{"svc": {Port: portFromURL(t, ts.URL), Health: "/health"}}}
 	w := NewNodeWatcher(NewNodeHealth(), m, 1, nil, nil)
 	w.Interval = 20 * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), 130*time.Millisecond)
-	defer cancel()
 	w.Run(ctx)
-	if n := hits.Load(); n < 3 {
-		t.Fatalf("probes in 130ms at 20ms cadence = %d, want >= 3", n)
+	if n := hits.Load(); n < wantProbes {
+		t.Fatalf("probes before the 10s backstop at 20ms cadence = %d, want >= %d", n, wantProbes)
 	}
 }
 

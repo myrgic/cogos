@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ManifestShard is one content-addressed file entry in a model manifest.
@@ -188,40 +189,10 @@ func runBlobsCmd(args []string, workspace string) {
 		}
 
 	case "gc":
-		dryRun := len(args) > 1 && args[1] == "--dry-run"
-
-		refs, err := CollectReferencedHashes(workspace)
-		if err != nil {
+		if err := runBlobsGC(bs, workspace, len(args) > 1 && args[1] == "--dry-run"); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
-
-		if dryRun {
-			entries, err := bs.List()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "error: %v\n", err)
-				os.Exit(1)
-			}
-			wouldRemove := 0
-			var wouldFree int64
-			for _, e := range entries {
-				if !refs[e.Hash] {
-					wouldRemove++
-					wouldFree += e.Size
-					fmt.Printf("  would remove: %s (%s)\n", e.Hash[:12], humanSize(e.Size))
-				}
-			}
-			fmt.Printf("\nDry run: %d blob(s) would be removed, %s would be freed\n",
-				wouldRemove, humanSize(wouldFree))
-			return
-		}
-
-		removed, freed, err := bs.GC(refs)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Garbage collected: %d blob(s) removed, %s freed\n", removed, humanSize(freed))
 
 	case "hydrate":
 		// Restore blob content to original paths for all pointers.
@@ -274,8 +245,17 @@ func runBlobsCmd(args []string, workspace string) {
 		}
 
 		dehydrated := 0
+		storeRoot, _ := filepath.Abs(bs.root)
 		_ = filepath.WalkDir(target, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				// Never dehydrate the blob store itself, including blobs
+				// and in-flight ingest temp files under .cog/blobs/.tmp.
+				if abs, absErr := filepath.Abs(path); absErr == nil && abs == storeRoot {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			info, err := d.Info()
@@ -357,12 +337,13 @@ func runBlobsCmd(args []string, workspace string) {
 
 	case "remote-hydrate":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: cogos blobs remote-hydrate <manifest.json> --from <node> [--target <dir>] [--promote]")
+			fmt.Fprintln(os.Stderr, "usage: cogos blobs remote-hydrate <manifest.json> --from <node> [--grant-file <path>] [--target <dir>] [--promote]")
 			os.Exit(1)
 		}
 		manifestPath := args[1]
 		fromNode := ""
 		targetDir := ""
+		grantFile := ""
 		promote := false
 		for i := 2; i < len(args); i++ {
 			switch args[i] {
@@ -379,6 +360,13 @@ func runBlobsCmd(args []string, workspace string) {
 					os.Exit(1)
 				}
 				targetDir = args[i+1]
+				i++
+			case "--grant-file":
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "error: --grant-file requires a value")
+					os.Exit(1)
+				}
+				grantFile = args[i+1]
 				i++
 			case "--promote":
 				promote = true
@@ -415,7 +403,15 @@ func runBlobsCmd(args []string, workspace string) {
 		}
 
 		fmt.Fprintf(os.Stderr, "Hydrating %q (%d shards) from %s ...\n", manifest.ModelID, len(shards), fromURL)
-		rep, err := RemoteHydrate(bs, fromURL, shards, nil)
+		grant, err := remoteGrantToken(grantFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		if grant != "" && grantOverCleartext(fromURL) {
+			fmt.Fprintf(os.Stderr, "warning: sending a grant to %s over plain http; anyone on that network path can read it. Use https, or a link that encrypts (loopback, a tailnet).\n", fromURL)
+		}
+		rep, err := RemoteHydrate(bs, fromURL, shards, grantClient(grant, fromURL, 60*time.Second))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: remote-hydrate: %v\n", err)
 			os.Exit(1)
@@ -463,6 +459,41 @@ func runBlobsCmd(args []string, workspace string) {
 	}
 }
 
+// runBlobsGC is `cogos blobs gc`. It removes nothing when the references
+// cannot all be read.
+func runBlobsGC(bs *BlobStore, workspace string, dryRun bool) error {
+	refs, err := CollectReferencedHashes(workspace)
+	if err != nil {
+		return fmt.Errorf("nothing collected: %w", err)
+	}
+
+	if dryRun {
+		entries, err := bs.List()
+		if err != nil {
+			return err
+		}
+		wouldRemove := 0
+		var wouldFree int64
+		for _, e := range entries {
+			if !refs[e.Hash] {
+				wouldRemove++
+				wouldFree += e.Size
+				fmt.Printf("  would remove: %s (%s)\n", e.Hash[:12], humanSize(e.Size))
+			}
+		}
+		fmt.Printf("\nDry run: %d blob(s) would be removed, %s would be freed\n",
+			wouldRemove, humanSize(wouldFree))
+		return nil
+	}
+
+	removed, freed, err := bs.GC(refs)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Garbage collected: %d blob(s) removed, %s freed\n", removed, humanSize(freed))
+	return nil
+}
+
 func printBlobsUsage() {
 	fmt.Println(`Usage: cogos blobs <command>
 
@@ -477,7 +508,9 @@ Commands:
   dehydrate <path>  Replace large files with blob pointers
   manifest <model-dir> [--model-id <id>]
                     Emit a model.manifest JSON (shard path/hash/size) to stdout
-  remote-hydrate <manifest.json> --from <node> [--target <dir>] [--promote]
+  remote-hydrate <manifest.json> --from <node> [--grant-file <path>] [--target <dir>] [--promote]
                     Pull missing blocks from a remote node, optionally
-                    materialize into --target and self-promote on partition`)
+                    materialize into --target and self-promote on partition.
+                    The remote needs a grant with scope blocks:read, read
+                    from --grant-file and sent only to the --from host`)
 }

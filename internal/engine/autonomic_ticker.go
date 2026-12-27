@@ -100,6 +100,10 @@ type KernelHealthSnapshot struct {
 	// anomaly machinery, exactly as the abandoned-inference count above
 	// does — this field itself carries only the raw current reading.
 	HostVitals HostVitals `json:"host_vitals"`
+	// ProcessVitals is the kernel process observing itself in the same tick
+	// (process_vitals.go): CPU, RSS, Go runtime, bus read-cache resets.
+	// Observations only, like HostVitals: nothing here feeds AllGreen().
+	ProcessVitals ProcessVitals `json:"process_vitals"`
 }
 
 // HealthCounts is the four-bucket summary.
@@ -204,7 +208,10 @@ func (a AutonomicConfig) idleRecheckIn() time.Duration {
 // buildKernelHealthSnapshotPeek instead, or it will silently steal the
 // ticker's delta. See inference_inflight.go's abandonedInferencePeek doc.
 func buildKernelHealthSnapshot(ctx context.Context) KernelHealthSnapshot {
-	return buildKernelHealthSnapshotWith(ctx, abandonedInferenceSnapshot)
+	snap := buildKernelHealthSnapshotWith(ctx, abandonedInferenceSnapshot)
+	// The ticker is the only consumer of the process-vitals rate window too.
+	snap.ProcessVitals = sampleProcessVitals(true)
+	return snap
 }
 
 // buildKernelHealthSnapshotPeek is identical to buildKernelHealthSnapshot
@@ -214,7 +221,9 @@ func buildKernelHealthSnapshot(ctx context.Context) KernelHealthSnapshot {
 // caller (e.g. the ambient-state-of-self block for looped kernel-interior
 // dispatch) so the ticker remains the only consumer of the delta.
 func buildKernelHealthSnapshotPeek(ctx context.Context) KernelHealthSnapshot {
-	return buildKernelHealthSnapshotWith(ctx, abandonedInferencePeek)
+	snap := buildKernelHealthSnapshotWith(ctx, abandonedInferencePeek)
+	snap.ProcessVitals = sampleProcessVitals(false)
+	return snap
 }
 
 // buildKernelHealthSnapshotWith is the shared implementation behind both
@@ -423,6 +432,12 @@ func healDegradedProviders(ctx context.Context) {
 		// Check backoff: if a previous failure scheduled a skip window, honour it.
 		if !healBackoff.Ready(name, currentTick) {
 			continue // silently skip — already warned when backoff was set
+		}
+
+		// Heap watermark guard (#716): skip memory-heavy providers while the
+		// heap is above the watermark. No backoff penalty — a skip is not a failure.
+		if heapGuardSkip(p, name) {
+			continue
 		}
 
 		slog.Info("autonomic: self-heal: starting reconcile cycle",

@@ -246,7 +246,7 @@ func TestGrantAuth_GetRoutesAndHealth_Unaffected(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	for _, path := range []string{"/health", "/v1/manifest", "/v1/context"} {
+	for _, path := range []string{"/health", "/v1/manifest", "/v1/vitals"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -863,7 +863,11 @@ func TestGrantAuth_NonIdentityGetRoutes_StillExempt(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	for _, path := range []string{"/health", "/v1/manifest", "/v1/context", "/v1/ledger", "/v1/vitals"} {
+	// /v1/ledger left this list deliberately: it is now gated by ledger:read
+	// (see TestGrantAuth_ContentReads_*), because it returns every session's
+	// stored chats and Responses items. /v1/context left it too: it names the
+	// documents in the attentional field (see serve_grant_auth_state_reads_test.go).
+	for _, path := range []string{"/health", "/v1/manifest", "/v1/vitals"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -912,16 +916,18 @@ func TestGrantAuth_InferenceScopedGrant_DeniedOnWriteRoute(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
+	// An inference-only grant is refused outside the model routes by the
+	// gate's allowlist (inferenceOnlyGrantRoute), ahead of the scope check.
 	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("PATCH /v1/config with an inference-scoped grant = %d; want 403 insufficient_scope", resp.StatusCode)
+		t.Fatalf("PATCH /v1/config with an inference-scoped grant = %d; want 403 inference_only_grant", resp.StatusCode)
 	}
 	var body map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
 	errObj, _ := body["error"].(map[string]any)
-	if errObj["type"] != "insufficient_scope" {
-		t.Errorf("error.type = %v; want insufficient_scope", errObj["type"])
+	if errObj["type"] != "inference_only_grant" {
+		t.Errorf("error.type = %v; want inference_only_grant", errObj["type"])
 	}
 }
 
@@ -943,14 +949,21 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 	routes := []routeCase{
 		{"chat-completions", http.MethodPost, "/v1/chat/completions", ScopeInference},
 		{"anthropic-messages", http.MethodPost, "/v1/messages", ScopeInference},
+		{"openai-responses", http.MethodPost, "/v1/responses", ScopeInference},
+		{"openai-responses-get", http.MethodGet, "/v1/responses/resp_x", ScopeInference},
+		{"openai-responses-delete", http.MethodDelete, "/v1/responses/resp_x", ScopeInference},
 		{"config-patch", http.MethodPatch, "/v1/config", ScopeWrite},
 		{"config-rollback", http.MethodPost, "/v1/config/rollback", ScopeWrite},
 		{"mcp", http.MethodPost, "/mcp", ScopeWrite},
 		{"grant-mint", http.MethodPost, "/v1/identity/grants", ScopeAdmin},
 		{"grant-list", http.MethodGet, "/v1/identity/grants", ScopeAdmin},
 		{"grant-current", http.MethodPost, "/v1/identity/grants/current?surface=node-root", ScopeAdmin},
+		// The relay plane (Slack, mail) sends outside the node, so it takes
+		// its own scope rather than riding on write.
+		{"relay-slack-post", http.MethodPost, "/v1/relay/slack/post", ScopeRelaySend},
+		{"relay-mail-send", http.MethodPost, "/v1/relay/mail/send", ScopeRelaySend},
 	}
-	scopes := []string{ScopeInference, ScopeWrite, ScopeAdmin}
+	scopes := []string{ScopeInference, ScopeWrite, ScopeAdmin, ScopeRelaySend}
 
 	// One grant per scope, each on its own surface so MintOrReuse doesn't
 	// supersede a sibling.
@@ -968,7 +981,8 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 	// status-only check could not tell "the gate stopped it" from "the
 	// handler ran and declined" — which would make the matching-scope half
 	// of this matrix a false failure.
-	deniedForScope := func(t *testing.T, rc routeCase, token string) bool {
+	// denialType returns the gate's error type for a 403 ("" otherwise).
+	denialType := func(t *testing.T, rc routeCase, token string) string {
 		t.Helper()
 		req, err := http.NewRequest(rc.method, ts.URL+rc.path, bytes.NewBufferString(`{}`))
 		if err != nil {
@@ -982,24 +996,46 @@ func TestGrantAuth_ScopeMatrix(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusForbidden {
-			return false
+			return ""
 		}
 		var body map[string]any
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-			return false
+			return ""
 		}
 		errObj, _ := body["error"].(map[string]any)
-		return errObj["type"] == "insufficient_scope"
+		typ, _ := errObj["type"].(string)
+		return typ
+	}
+	// The scope check's own refusal. inference_only_grant also counts as a
+	// refusal of a non-matching scope: the gate's allowlist refuses an
+	// inference-only grant outside the model routes before the scope check
+	// runs (inferenceOnlyGrantRoute). For the matching scope only the scope
+	// check's own verdict is tested here; which routes an inference-only
+	// grant may reach is TestInferenceOnlyGrant_RefusedOutsideModelRoutes.
+	deniedForScope := func(t *testing.T, rc routeCase, token string) bool {
+		typ := denialType(t, rc, token)
+		return typ == "insufficient_scope" || typ == "inference_only_grant"
 	}
 
 	for _, rc := range routes {
 		for _, sc := range scopes {
-			denied := deniedForScope(t, rc, tokenForScope[sc])
 			if sc == rc.want {
-				if denied {
+				typ := denialType(t, rc, tokenForScope[sc])
+				if typ == "insufficient_scope" {
 					t.Errorf("%s with the matching %q scope was denied insufficient_scope; the gate must not reject a correctly-scoped grant", rc.name, sc)
 				}
-			} else if !denied {
+				// The model routes themselves must not refuse a
+				// correctly-scoped inference grant at the gate; the stored
+				// Responses reads (GET/DELETE /v1/responses/{id}) are
+				// deliberately off the inference-only allowlist.
+				storedResponse := strings.HasPrefix(rc.path, "/v1/responses/")
+				if storedResponse && typ != "inference_only_grant" {
+					t.Errorf("%s with an inference-only grant: denial = %q; want inference_only_grant (off the allowlist)", rc.name, typ)
+				}
+				if !storedResponse && typ == "inference_only_grant" {
+					t.Errorf("%s with the matching %q scope was denied inference_only_grant; the model routes must admit it", rc.name, sc)
+				}
+			} else if !deniedForScope(t, rc, tokenForScope[sc]) {
 				t.Errorf("%s with a %q-scoped grant was NOT denied; want 403 insufficient_scope (route requires %q)",
 					rc.name, sc, rc.want)
 			}
@@ -1043,32 +1079,44 @@ func TestGrantAuth_EmptyScopeGrant_DeniedOnScopedRoute(t *testing.T) {
 }
 
 // TestGrantAuth_UnscopedRoutes_TakeAnyLiveGrant pins the other half of the
-// blast radius: L02 only ADDS requirements on the routes
-// requiredScopeForRequest names. Every other gated write route keeps its
-// pre-change behavior — any live grant passes.
+// blast radius. It used to assert that every unclassified write route took
+// any live grant; the gate now fails closed (an unmapped mutating route needs
+// ScopeWrite), so the routes that still take any live grant are exactly the
+// ones listed in anyLiveGrantWriteRoutes. A live grant with no relevant scope
+// passes the gate on those and is refused on a formerly unclassified write
+// such as POST /v1/attention.
 func TestGrantAuth_UnscopedRoutes_TakeAnyLiveGrant(t *testing.T) {
 	t.Parallel()
 	srv := newGrantAuthTestServer(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	token := mintScopedTestGrant(t, srv, "narrow-surface", ScopeInference)
+	// A live grant with no relevant scope. Not an inference-only grant: that
+	// one is refused outside the model routes (inferenceOnlyGrantRoute).
+	token := mintScopedTestGrant(t, srv, "narrow-surface", "test")
 
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/attention",
-		bytes.NewBufferString(`{}`))
-	if err != nil {
-		t.Fatalf("build request: %v", err)
+	post := func(method, path string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, bytes.NewBufferString(`{`))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(GrantHeaderName, token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		resp.Body.Close()
+		return resp
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(GrantHeaderName, token)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("POST /v1/attention: %v", err)
+	for _, rt := range anyLiveGrantWriteRoutes {
+		method, path := splitRoutePattern(rt.Pattern)
+		if resp := post(method, concreteRoutePath(path)); resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+			t.Errorf("%s = %d with a live grant; an any-live-grant route must pass the gate", rt.Pattern, resp.StatusCode)
+		}
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusForbidden {
-		t.Fatal("POST /v1/attention = 403 with a live grant; L02 must not add a scope requirement to unclassified routes")
+	if resp := post(http.MethodPost, "/v1/attention"); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("POST /v1/attention = %d with a scopeless live grant; want 403 (unmapped writes fail closed)", resp.StatusCode)
 	}
 }

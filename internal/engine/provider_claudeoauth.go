@@ -225,17 +225,21 @@ func detectClaudeCodeVersion() string {
 		if err != nil {
 			continue
 		}
-		s := strings.TrimSpace(string(out))
-		if s == "" {
-			continue
-		}
-		// Output formats: "2.1.74 (Claude Code)" or just "2.1.74"
-		parts := strings.Fields(s)
-		if len(parts) > 0 && len(parts[0]) > 0 && parts[0][0] >= '0' && parts[0][0] <= '9' {
-			return parts[0]
+		if v, ok := parseClaudeCodeVersion(string(out)); ok {
+			return v
 		}
 	}
 	return claudeCodeVersionFallback
+}
+
+// parseClaudeCodeVersion extracts the version from `claude --version` output.
+// Output formats: "2.1.74 (Claude Code)" or just "2.1.74".
+func parseClaudeCodeVersion(out string) (string, bool) {
+	parts := strings.Fields(strings.TrimSpace(out))
+	if len(parts) > 0 && len(parts[0]) > 0 && parts[0][0] >= '0' && parts[0][0] <= '9' {
+		return parts[0], true
+	}
+	return "", false
 }
 
 func getClaudeCodeVersion() string {
@@ -1160,7 +1164,9 @@ func (p *ClaudeOAuthProvider) Complete(ctx context.Context, req *CompletionReque
 		}
 	}
 	if resp.statusCode == http.StatusTooManyRequests {
-		if p.fallback != nil {
+		// No CLI fallback for an inference-only grant
+		// (serve_pure_inference.go): the 429 is the answer.
+		if p.fallback != nil && !req.PureInference {
 			slog.Warn("claude-oauth: rate limited (429) after backoff; falling back to CLI",
 				"fallback", p.fallback.Name())
 			return p.fallback.Complete(ctx, req)
@@ -1285,7 +1291,9 @@ func (p *ClaudeOAuthProvider) Stream(ctx context.Context, req *CompletionRequest
 		wait := oauthRetryAfter(resp.Header, attempt)
 		_ = resp.Body.Close()
 		if attempt >= oauthMax429Retries || wait > oauthMax429Backoff {
-			if p.fallback != nil {
+			// No CLI fallback for an inference-only grant
+			// (serve_pure_inference.go): the 429 is the answer.
+			if p.fallback != nil && !req.PureInference {
 				slog.Warn("claude-oauth: stream rate limited (429) after backoff; falling back to CLI",
 					"fallback", p.fallback.Name())
 				return p.fallback.Stream(ctx, req)

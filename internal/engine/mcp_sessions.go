@@ -206,6 +206,7 @@ func (m *MCPServer) toolRegisterSession(ctx context.Context, req *mcp.CallToolRe
 	if in.Workspace == "" || in.Role == "" {
 		return textResult("workspace and role are required")
 	}
+	in.Extras = withoutPresenceOwnerKeys(in.Extras)
 	now := time.Now().UTC()
 	state := SessionState{
 		SessionID: in.SessionID, Workspace: in.Workspace, Role: in.Role,
@@ -436,7 +437,7 @@ func (m *MCPServer) toolOfferHandoff(ctx context.Context, req *mcp.CallToolReque
 		HandoffID: handoffID, FromSession: in.FromSession,
 		ToSession: in.ToSession, Reason: in.Reason,
 		TTLSeconds: in.TTLSeconds, CreatedAt: now,
-		ExpiresAt: now.Add(time.Duration(in.TTLSeconds) * time.Second),
+		ExpiresAt: handoffExpiry(now, in.TTLSeconds),
 	}
 	payload := map[string]interface{}{
 		"handoff_id":       handoffID,

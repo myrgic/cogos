@@ -18,7 +18,7 @@ import (
 // HermesACPDriver tests spawn os.Args[0] with ACPFAKE_AGENT=1.
 func TestMain(m *testing.M) {
 	acpfake.MaybeRunMain()
-	os.Exit(m.Run())
+	os.Exit(runWithHermeticNodeDir(m))
 }
 
 func fakeHermesDriver(t *testing.T, mut func(*HermesACPDriverConfig)) *HermesACPDriver {
@@ -179,11 +179,19 @@ func TestHermesACPDriver_PermissionParksUntilAnswered(t *testing.T) {
 	if err := s.ResolvePermission("bogus", "allow"); err != ErrPermissionNotFound {
 		t.Fatalf("bogus resolve: %v", err)
 	}
-	if err := s.ResolvePermission(pr.RequestID, "allow"); err != nil {
+	// An allow through the untyped route is refused and the request stays
+	// parked: approval is typed (TestHermesACPDriver_TypedApproval*).
+	if err := s.ResolvePermission(pr.RequestID, "allow"); !errors.Is(err, ErrPermissionTypedOnly) {
+		t.Fatalf("untyped allow: %v", err)
+	}
+	if len(s.Info().PendingPermissions) != 1 {
+		t.Fatal("a refused allow dropped the request")
+	}
+	if err := s.ResolvePermission(pr.RequestID, ""); err != nil {
 		t.Fatal(err)
 	}
 	ev := waitEvent(t, s, req.Seq, func(ev ManagedSessionEvent) bool {
-		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "permission:selected:allow")
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "permission:cancelled:")
 	})
 	waitEvent(t, s, ev.Seq, kind(MSEventTurnEnd))
 }
@@ -223,10 +231,10 @@ func TestHermesACPDriver_CancelAndSingleTurn(t *testing.T) {
 	if !strings.Contains(string(end.Data), `"stop_reason":"cancelled"`) {
 		t.Fatalf("turn_end = %s", end.Data)
 	}
-	if err := s.SetMode(context.Background(), "accept_edits"); err != nil {
+	if err := s.SetMode(context.Background(), "plan"); err != nil {
 		t.Fatal(err)
 	}
-	if s.Info().Mode != "accept_edits" {
+	if s.Info().Mode != "plan" {
 		t.Fatalf("mode = %q", s.Info().Mode)
 	}
 }
@@ -283,7 +291,7 @@ func TestHermesACPDriver_SetModelSurvivesCrashRestart(t *testing.T) {
 	if err := s.SetModel(context.Background(), "custom:cogos:sentinel-model-777"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetMode(context.Background(), "accept_edits"); err != nil {
+	if err := s.SetMode(context.Background(), "plan"); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.Info().Model; got != "custom:cogos:sentinel-model-777" {
@@ -308,7 +316,53 @@ func TestHermesACPDriver_SetModelSurvivesCrashRestart(t *testing.T) {
 	}
 	waitEvent(t, s, ev.Seq, func(ev ManagedSessionEvent) bool {
 		return ev.Kind == MSEventSessionUpdate &&
-			strings.Contains(string(ev.Data), "settings:mode=accept_edits:model=custom:cogos:sentinel-model-777")
+			strings.Contains(string(ev.Data), "settings:mode=plan:model=custom:cogos:sentinel-model-777")
+	})
+}
+
+// An agent without session/set_model (opencode's ACP agent, runtime class
+// "opencode") changes models through session/set_config_option. SetModel falls
+// back to it on method-not-found, records the model, and a crash-restart puts
+// it back the same way.
+func TestHermesACPDriver_SetModelFallsBackToConfigOption(t *testing.T) {
+	d := fakeHermesDriver(t, func(c *HermesACPDriverConfig) { c.CrashWindow = time.Nanosecond })
+	s, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const model = acpfake.ConfigOnlyPrefix + "openrouter/deepseek/deepseek-v4.1-flash-1017"
+	if err := s.SetModel(context.Background(), model); err != nil {
+		t.Fatalf("set_model with config-option fallback: %v", err)
+	}
+	if got := s.Info().Model; got != model {
+		t.Fatalf("info model = %q", got)
+	}
+	if _, err := s.Prompt(json.RawMessage(`"modelinfo"`)); err != nil {
+		t.Fatal(err)
+	}
+	ev := waitEvent(t, s, 0, func(ev ManagedSessionEvent) bool {
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "modelinfo:model="+model+":")
+	})
+	// A refusal that is not method-not-found is not retried as a config option.
+	if err := s.SetModel(context.Background(), "reject-me"); err == nil {
+		t.Fatal("a refused set_model must stay refused")
+	}
+	if got := s.Info().Model; got != model {
+		t.Fatalf("a refused set_model must not change the recorded model: %q", got)
+	}
+
+	_, _ = s.Prompt(json.RawMessage(`"crash now"`))
+	ev = waitEvent(t, s, ev.Seq, func(ev ManagedSessionEvent) bool {
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "replayed history for "+s.ID())
+	})
+	waitEvent(t, s, ev.Seq, func(ev ManagedSessionEvent) bool {
+		return ev.Kind == MSEventState && strings.Contains(string(ev.Data), `"live"`)
+	})
+	if _, err := s.Prompt(json.RawMessage(`"settings?"`)); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, ev.Seq, func(ev ManagedSessionEvent) bool {
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), ":model="+model)
 	})
 }
 
@@ -604,5 +658,280 @@ func TestHermesACPDriver_CreateOverDeadProcessFails(t *testing.T) {
 	}
 	if n := len(d.List()); n != 0 {
 		t.Fatalf("a failed create left %d session(s) registered", n)
+	}
+}
+
+func TestHermesACPSession_RedirectFoldsIntoRunningTurn(t *testing.T) {
+	d := fakeHermesDriver(t, nil)
+	s, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := s.Prompt(json.RawMessage(`"redir start"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, func(ev ManagedSessionEvent) bool {
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "working")
+	})
+	got, err := s.Redirect(json.RawMessage(`"actually do Y"`))
+	if err != nil {
+		t.Fatalf("redirect: %v", err)
+	}
+	if got != turn {
+		t.Fatalf("redirect joined %q, want the running turn %q", got, turn)
+	}
+	// The running turn finishes by itself, carrying the redirect text: no cancel was sent.
+	end := waitEvent(t, s, 0, kind(MSEventTurnEnd))
+	if !strings.Contains(string(end.Data), `"end_turn"`) || !strings.Contains(string(end.Data), turn) {
+		t.Fatalf("turn_end = %s", end.Data)
+	}
+	fwd := waitEvent(t, s, 0, kind(MSEventPromptForwarded))
+	if !strings.Contains(string(fwd.Data), `"confirmed":true`) {
+		t.Fatalf("a real fold-in must be confirmed: %s", fwd.Data)
+	}
+	if !strings.Contains(string(fwd.Data), "actually do Y") || !strings.Contains(string(fwd.Data), turn) {
+		t.Fatalf("prompt_forwarded = %s", fwd.Data)
+	}
+	waitEvent(t, s, 0, func(ev ManagedSessionEvent) bool {
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "continued:actually do Y")
+	})
+	// Exactly one turn_start and one turn_end: the forward opened no second turn.
+	starts, ends := 0, 0
+	for _, ev := range s.Events().Subscribe(0, 512).Replay {
+		switch ev.Kind {
+		case MSEventTurnStart:
+			starts++
+		case MSEventTurnEnd:
+			ends++
+		}
+	}
+	if starts != 1 || ends != 1 {
+		t.Fatalf("turn_start=%d turn_end=%d, want 1 and 1", starts, ends)
+	}
+	if s.Info().TurnInFlight != "" {
+		t.Fatalf("turn still in flight: %q", s.Info().TurnInFlight)
+	}
+}
+
+func TestHermesACPSession_RedirectRefusals(t *testing.T) {
+	d := fakeHermesDriver(t, nil)
+	s, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Redirect(json.RawMessage(`"idle"`)); err != ErrNoTurnInFlight {
+		t.Fatalf("idle redirect: %v, want ErrNoTurnInFlight", err)
+	}
+	if _, err := s.Prompt(json.RawMessage(`"redir start"`)); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, kind(MSEventSessionUpdate))
+	img := json.RawMessage(`[{"type":"text","text":"x"},{"type":"image","data":"AA==","mimeType":"image/png"}]`)
+	if _, err := s.Redirect(img); err != ErrTurnInFlight {
+		t.Fatalf("rich-media redirect: %v, want ErrTurnInFlight", err)
+	}
+	if err := s.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, kind(MSEventTurnEnd))
+}
+
+// An agent that does NOT fold the prompt in starts a second turn. If the first
+// turn has ended by the time the grace passes, the kernel must adopt the
+// second as the session's turn: a running turn is never left untracked.
+func TestHermesACPSession_RedirectIntoNonRedirectingAgentIsAdopted(t *testing.T) {
+	old := forwardGrace
+	forwardGrace = 300 * time.Millisecond
+	defer func() { forwardGrace = old }()
+	d := fakeHermesDriver(t, nil)
+	s, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prompt(json.RawMessage(`"sleep150 first"`)); err != nil { // ends before the grace
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, kind(MSEventSessionUpdate))
+	// The fake treats "sleep" prompts as independent turns, so this one runs now,
+	// for 1.2 s, and outlives both the first turn and the grace.
+	if _, err := s.Redirect(json.RawMessage(`"sleep1200 second"`)); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, kind(MSEventTurnEnd)) // the first turn's end
+	time.Sleep(forwardGrace + 150*time.Millisecond)
+	if s.Info().TurnInFlight == "" {
+		t.Fatalf("second turn is running but the session tracks none: %+v", s.Info())
+	}
+	starts := 0
+	for _, ev := range s.Events().Subscribe(0, 512).Replay {
+		if ev.Kind == MSEventTurnStart {
+			starts++
+		}
+	}
+	if starts != 2 {
+		t.Fatalf("turn_start events = %d, want 2 (the adopted turn is announced)", starts)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for s.Info().TurnInFlight != "" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if s.Info().TurnInFlight != "" {
+		t.Fatalf("adopted turn never closed: %+v", s.Info())
+	}
+	ends := 0
+	for _, ev := range s.Events().Subscribe(0, 512).Replay {
+		if ev.Kind == MSEventTurnEnd {
+			ends++
+		}
+	}
+	if ends != 2 {
+		t.Fatalf("turn_end events = %d, want 2", ends)
+	}
+}
+
+// cog-review (PR #712): a normal Prompt() must not take the turn slot while a forward is unresolved,
+// or the forward runs on as an untracked second turn.
+func TestHermesACPSession_PromptRefusedWhileForwardUnresolved(t *testing.T) {
+	old := forwardGrace
+	forwardGrace = 400 * time.Millisecond
+	defer func() { forwardGrace = old }()
+	d := fakeHermesDriver(t, nil)
+	s, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prompt(json.RawMessage(`"sleep100 first"`)); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, kind(MSEventSessionUpdate))
+	if _, err := s.Redirect(json.RawMessage(`"sleep1500 second"`)); err != nil { // a non-redirecting agent: runs as its own turn
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, kind(MSEventTurnEnd)) // the first turn is over; the grace window is still open
+	if _, err := s.Prompt(json.RawMessage(`"B"`)); err != ErrTurnInFlight {
+		t.Fatalf("Prompt inside the grace window = %v, want ErrTurnInFlight (the forward may still be a turn)", err)
+	}
+	time.Sleep(forwardGrace + 200*time.Millisecond) // past the grace: the forward is adopted
+	if s.Info().TurnInFlight == "" {
+		t.Fatalf("forward not adopted after the grace: %+v", s.Info())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for s.Info().TurnInFlight != "" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := s.Prompt(json.RawMessage(`"C"`)); err != nil {
+		t.Fatalf("Prompt after the adopted turn ended: %v", err)
+	}
+}
+
+// cog-review (PR #712, round 2): an agent that does not redirect but answers the forwarded prompt as a quick
+// turn of its own must not be reported as a fold-in; the turn that ran has to be visible.
+func TestHermesACPSession_FastNonRedirectingAnswerIsNotAFoldIn(t *testing.T) {
+	d := fakeHermesDriver(t, nil)
+	s, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prompt(json.RawMessage(`"slow job"`)); err != nil { // runs until cancelled; does not redirect
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, kind(MSEventSessionUpdate))
+	running := s.Info().TurnInFlight
+	if _, err := s.Redirect(json.RawMessage(`"quick question"`)); err != nil { // the fake answers: echo, end_turn, at once
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, func(ev ManagedSessionEvent) bool {
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "echo:quick question")
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	var starts []ManagedSessionEvent
+	for time.Now().Before(deadline) && len(starts) < 2 {
+		starts = starts[:0]
+		for _, ev := range s.Events().Subscribe(0, 512).Replay {
+			if ev.Kind == MSEventTurnStart {
+				starts = append(starts, ev)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, ev := range s.Events().Subscribe(0, 512).Replay {
+		if ev.Kind == MSEventPromptForwarded && strings.Contains(string(ev.Data), `"confirmed":true`) {
+			t.Fatalf("a quick non-redirecting answer was reported as a confirmed fold-in: %s", ev.Data)
+		}
+	}
+	if len(starts) != 2 {
+		t.Fatalf("turn_start events = %d, want 2: the turn that actually ran must be announced", len(starts))
+	}
+	if got := s.Info().TurnInFlight; got != running {
+		t.Fatalf("the original turn must still be the tracked one: have %q want %q", got, running)
+	}
+	if err := s.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Only one forward may be unresolved at a time.
+func TestHermesACPSession_SecondForwardWhileOnePending(t *testing.T) {
+	old := forwardGrace
+	forwardGrace = 5 * time.Second
+	defer func() { forwardGrace = old }()
+	d := fakeHermesDriver(t, nil)
+	s, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prompt(json.RawMessage(`"slow job"`)); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, s, 0, kind(MSEventSessionUpdate))
+	if _, err := s.Redirect(json.RawMessage(`"sleep800 first forward"`)); err != nil { // pending for 800 ms
+		t.Fatal(err)
+	}
+	if _, err := s.Redirect(json.RawMessage(`"second forward"`)); err != ErrTurnInFlight {
+		t.Fatalf("second forward while one is pending = %v, want ErrTurnInFlight", err)
+	}
+	if err := s.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	// Let the first forward resolve before the test returns: its goroutine must not outlive the test.
+	waitForwardsResolved(t, s)
+}
+
+// waitForwardsResolved blocks until no forwarded prompt is unresolved.
+func waitForwardsResolved(t *testing.T, s *HermesACPSession) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		n := s.fwdPending
+		s.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("a forwarded prompt never resolved")
+}
+
+// A resume of a registered (crashed) session keeps its room: naming another
+// room is refused, naming none comes back in the original room.
+func TestHermesACPDriver_ResumeOfCrashedKeepsRoom(t *testing.T) {
+	d := fakeHermesDriver(t, nil)
+	old, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir(), Room: "room-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = old.Prompt(json.RawMessage(`"crash now"`))
+	waitState(t, old, StateCrashed)
+	if _, err := d.Create(context.Background(), HermesACPOpts{Load: old.ID(), Cwd: t.TempDir(), Room: "room-b"}); !errors.Is(err, ErrManagedSessionForbidden) {
+		t.Fatalf("resume into another room: err = %v, want forbidden", err)
+	}
+	fresh, err := d.Create(context.Background(), HermesACPOpts{Load: old.ID(), Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fresh.Info().Room; got != "room-a" {
+		t.Fatalf("resumed room = %q, want room-a", got)
 	}
 }

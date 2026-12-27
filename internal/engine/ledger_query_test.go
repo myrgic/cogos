@@ -586,3 +586,41 @@ func TestHandleLedgerBrokenChainStillReturns200(t *testing.T) {
 		t.Errorf("Count = %d; want 2 (data should still flow)", body.Count)
 	}
 }
+
+// QueryLedgerNewest pages each session past QueryLedger's limit, and when
+// there are more matches than max it keeps the newest.
+func TestQueryLedgerNewestKeepsNewest(t *testing.T) {
+	t.Parallel()
+	// The ledger caches the last event by session id alone, so a test that runs
+	// beside this one must not use the same ids.
+	root := t.TempDir()
+	appendTestEvent(t, root, "newest-a", "x.one", map[string]interface{}{"n": -1}, "")
+	appendTestEvent(t, root, "newest-a", "y.other", nil, "")
+	old := time.Now().Add(-2 * time.Minute)
+	_ = os.Chtimes(filepath.Join(root, ".cog", "ledger", "newest-a", "events.jsonl"), old, old)
+	const n = 2100
+	for i := 0; i < n; i++ {
+		appendTestEvent(t, root, "newest-b", "x.one", map[string]interface{}{"n": i}, "")
+	}
+
+	all, truncated, err := QueryLedgerNewest(root, LedgerQuery{EventType: "x.one"}, 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if truncated || len(all) != n+1 || all[0].SessionID != "newest-b" || all[n].SessionID != "newest-a" {
+		t.Fatalf("all: len %d truncated %v first %s last %s", len(all), truncated, all[0].SessionID, all[len(all)-1].SessionID)
+	}
+
+	some, truncated, err := QueryLedgerNewest(root, LedgerQuery{EventType: "x.one"}, 1200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated || len(some) != 1200 {
+		t.Fatalf("capped: len %d truncated %v", len(some), truncated)
+	}
+	first, _ := some[0].Data["n"].(float64)
+	last, _ := some[len(some)-1].Data["n"].(float64)
+	if int(first) != n-1200 || int(last) != n-1 {
+		t.Fatalf("kept n %v..%v, want %d..%d", first, last, n-1200, n-1)
+	}
+}

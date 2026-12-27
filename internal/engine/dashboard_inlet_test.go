@@ -27,7 +27,8 @@ import (
 //   - A user_message event on bus_dashboard_chat lands in the pending FIFO.
 //   - DrainEnginePendingUserMessages returns the contents and clears the queue.
 func TestDashboardInletQueueAndDrain(t *testing.T) {
-	t.Parallel()
+	// Not parallel — reads and drains the package-level pending queue, which
+	// any concurrently running test could enqueue into or drain from.
 	clearEnginePendingQueue(t)
 
 	root := t.TempDir()
@@ -81,7 +82,8 @@ func TestDashboardInletQueueAndDrain(t *testing.T) {
 // TestDashboardInletNonChatBusIgnored verifies that events on unrelated buses
 // do not land in the pending queue.
 func TestDashboardInletNonChatBusIgnored(t *testing.T) {
-	t.Parallel()
+	// Not parallel — drains the package-level pending queue and asserts it is
+	// empty, so a message enqueued by a concurrent test would fail it.
 	clearEnginePendingQueue(t)
 
 	root := t.TempDir()
@@ -435,9 +437,16 @@ func TestBuildContextualFallback(t *testing.T) {
 // --- Test helpers ---
 
 // clearEnginePendingQueue drains the package-level queue and resets the bus
-// manager pointer. Used by tests that need a clean state.
+// manager pointer, now and again when the test finishes, so no test starts
+// with or leaves behind pending messages. Used by tests that need a clean
+// state. Every caller touches the shared queue and must not run in parallel.
 func clearEnginePendingQueue(t *testing.T) {
 	t.Helper()
+	resetEnginePendingState()
+	t.Cleanup(resetEnginePendingState)
+}
+
+func resetEnginePendingState() {
 	enginePendingMu.Lock()
 	enginePendingMsgs = enginePendingMsgs[:0]
 	enginePendingMu.Unlock()

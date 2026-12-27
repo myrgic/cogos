@@ -57,7 +57,20 @@ type Config struct {
 	// actually runs a compaction pass, so compaction cost is bounded
 	// regardless of tick frequency. Default 300 (5m).
 	CompactCheckIntervalSeconds int `yaml:"compact_check_interval_seconds,omitempty"`
+
+	// LegacyDirs decides what happens to node directories that carry no
+	// .node marker (written before the node key moved from the hostname to
+	// node_id): "adopt" (default) reads and compacts them as this node's
+	// history; "ignore" leaves them alone. Set "ignore" if this base dir is
+	// ever shared with another node's unmarked files.
+	LegacyDirs string `yaml:"legacy_dirs,omitempty"`
+
+	// NodeAliases lists extra node directories to read as this node,
+	// marked or not. Explicit; applied regardless of LegacyDirs.
+	NodeAliases []string `yaml:"node_aliases,omitempty"`
 }
+
+func (c Config) adoptLegacyDirs() bool { return c.LegacyDirs != "ignore" }
 
 func (c Config) rawRetentionHours() time.Duration {
 	h := c.RawRetentionHours

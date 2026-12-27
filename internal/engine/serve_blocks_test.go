@@ -348,3 +348,33 @@ func TestPostBlocksVerify(t *testing.T) {
 		t.Errorf("missing should contain absent=%s; got %v", absent, resp.Missing)
 	}
 }
+
+// TestPutBlockHashMismatchStoresNothing: a PUT whose body does not hash to
+// the URL hash gets 409 with the actual hash and leaves nothing behind.
+func TestPutBlockHashMismatchStoresNothing(t *testing.T) {
+	t.Parallel()
+	handler, proc := newBlobsTestServer(t)
+
+	wrong := strings.Repeat("cd", 32)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/v1/blocks/"+wrong, strings.NewReader("some other bytes"))
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("PUT status = %d; want 409; body=%q", rec.Code, rec.Body.String())
+	}
+	var body map[string]string
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("some other bytes"))
+	if body["actual"] != hex.EncodeToString(sum[:]) || body["expected"] != wrong {
+		t.Fatalf("409 body = %v", body)
+	}
+	bs := NewBlobStore(proc.cfg.WorkspaceRoot)
+	if bs.Exists(wrong) || bs.Exists(body["actual"]) {
+		t.Fatal("mismatched PUT stored a blob")
+	}
+	if entries, _ := bs.List(); len(entries) != 0 {
+		t.Fatalf("manifest has %d entries; want 0", len(entries))
+	}
+}

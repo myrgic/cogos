@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -266,7 +267,59 @@ func TestBuildOpenAIRequestSuppressesToolsWhenNone(t *testing.T) {
 	})
 }
 
-// ── parseOpenAIResponse ──────────────────────────────────────────────────────
+// TestBuildOpenAIRequestReasoningEffortPassthrough: CompletionRequest.ReasoningEffort must reach
+// the wire body verbatim when the caller sets it, and the key must be entirely absent (not just
+// null) when the caller doesn't — so a caller that never heard of this field sees no change in
+// behavior (2026-12-07, kernel reasoning_effort passthrough).
+func TestBuildOpenAIRequestReasoningEffortPassthrough(t *testing.T) {
+	t.Parallel()
+	msgs := []ProviderMessage{{Role: "user", Content: "hi"}}
+
+	t.Run("set reaches the wire body", func(t *testing.T) {
+		t.Parallel()
+		none := "none"
+		req := &CompletionRequest{Messages: msgs, ReasoningEffort: &none}
+		r := buildOpenAIRequest("m", req, false, 4096)
+		if r.ReasoningEffort == nil || *r.ReasoningEffort != "none" {
+			t.Fatalf("ReasoningEffort = %v; want \"none\"", r.ReasoningEffort)
+		}
+		body, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		v, present := raw["reasoning_effort"]
+		if !present {
+			t.Fatal("wire body missing 'reasoning_effort' key; want it present when the caller set it")
+		}
+		if string(v) != `"none"` {
+			t.Errorf("wire body reasoning_effort = %s; want \"none\"", v)
+		}
+	})
+
+	t.Run("absent stays absent on the wire (no default, no behavior change)", func(t *testing.T) {
+		t.Parallel()
+		req := &CompletionRequest{Messages: msgs}
+		r := buildOpenAIRequest("m", req, false, 4096)
+		if r.ReasoningEffort != nil {
+			t.Fatalf("ReasoningEffort = %v; want nil when the caller didn't set it", *r.ReasoningEffort)
+		}
+		body, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, present := raw["reasoning_effort"]; present {
+			t.Error("wire body contains 'reasoning_effort' key; want omitted when the caller never set it")
+		}
+	})
+}
 
 func TestParseOpenAIResponseBasic(t *testing.T) {
 	t.Parallel()
@@ -1281,6 +1334,12 @@ func TestOpenAICompleteDoesNotPropagateCancelToServer(t *testing.T) {
 func TestOpenAICompleteCancelSafePropagatesToServer(t *testing.T) {
 	t.Parallel()
 	closed := make(chan struct{})
+	// firstChunkSent is closed once the server has flushed the first chunk,
+	// i.e. the request is genuinely in flight. Cancelling on that signal (not
+	// after a fixed sleep) keeps the test from cancelling before the request
+	// ever reached the handler on a loaded runner.
+	firstChunkSent := make(chan struct{})
+	var firstOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
@@ -1291,10 +1350,11 @@ func TestOpenAICompleteCancelSafePropagatesToServer(t *testing.T) {
 		b, _ := json.Marshal(chunk)
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
+		firstOnce.Do(func() { close(firstChunkSent) })
 		select {
 		case <-r.Context().Done():
 			close(closed)
-		case <-time.After(3 * time.Second):
+		case <-time.After(15 * time.Second):
 		}
 	}))
 	defer srv.Close()
@@ -1302,7 +1362,10 @@ func TestOpenAICompleteCancelSafePropagatesToServer(t *testing.T) {
 	p := newTestOpenAIProvider(t, srv.URL, "m")
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-firstChunkSent:
+		case <-time.After(10 * time.Second):
+		}
 		cancel()
 	}()
 	_, err := p.CompleteCancelSafe(ctx, &CompletionRequest{Messages: []ProviderMessage{{Role: "user", Content: "hi"}}})
@@ -1313,8 +1376,8 @@ func TestOpenAICompleteCancelSafePropagatesToServer(t *testing.T) {
 	select {
 	case <-closed:
 		// Expected: the server observed the cancellation (connection closed).
-	case <-time.After(2 * time.Second):
-		t.Fatal("server never observed ctx cancellation within 2s — CompleteCancelSafe did not propagate cancellation")
+	case <-time.After(10 * time.Second):
+		t.Fatal("server never observed ctx cancellation within 10s — CompleteCancelSafe did not propagate cancellation")
 	}
 }
 

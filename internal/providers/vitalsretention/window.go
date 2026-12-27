@@ -116,36 +116,96 @@ func (r *Recorder) Window(metric string, since time.Time, resolution string) ([]
 	if err != nil {
 		return nil, err
 	}
-	nodeKey := currentNodeKey()
+	// This node's history may live under more than one directory: the
+	// canonical node key plus legacy hostname-keyed directories written
+	// before the key moved to node_id (see nodeKeysForRead). They are read
+	// as one series; nothing is moved or rewritten.
+	keys := nodeKeysForRead(base, currentNodeKey())
 
 	since = since.UTC()
 	now := time.Now().UTC()
 
-	var points []Point
-	for d := since.Truncate(24 * time.Hour); !d.After(now); d = d.AddDate(0, 0, 1) {
-		path := dayFilePath(base, nodeKey, resolution, metric, d)
-		rows, err := readDayFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", path, err)
-		}
-		for _, rw := range rows {
-			ts, err := rw.parseTs()
+	//
+	// Within one directory a timestamp is read once. Across directories, raw
+	// rows are tick singletons (first one wins), but a compacted 5m/1h row is
+	// an aggregate: when the hostname changed inside a bucket, each directory
+	// holds part of that bucket, so the rows are merged (counts add, the mean
+	// is count-weighted, min/max span both) rather than one being dropped.
+	byTs := map[time.Time][]row{}
+	var order []time.Time
+	for _, nodeKey := range keys {
+		seen := map[time.Time]bool{}
+		for d := since.Truncate(24 * time.Hour); !d.After(now); d = d.AddDate(0, 0, 1) {
+			path := dayFilePath(base, nodeKey, resolution, metric, d)
+			rows, err := readDayFile(path)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("read %s: %w", path, err)
 			}
-			if ts.Before(since) {
-				continue
+			for _, rw := range rows {
+				ts, err := rw.parseTs()
+				if err != nil {
+					continue
+				}
+				if ts.Before(since) || seen[ts] {
+					continue
+				}
+				seen[ts] = true
+				if _, ok := byTs[ts]; !ok {
+					order = append(order, ts)
+				}
+				byTs[ts] = append(byTs[ts], rw)
 			}
-			points = append(points, Point{
-				Ts:    ts,
-				Value: rw.V,
-				Min:   rw.Min,
-				Max:   rw.Max,
-				Count: rw.N,
-			})
 		}
+	}
+
+	points := make([]Point, 0, len(order))
+	for _, ts := range order {
+		rws := byTs[ts]
+		rw := rws[0]
+		if resolution != tierRaw && len(rws) > 1 {
+			rw = mergeBucketRows(rws)
+		}
+		points = append(points, Point{
+			Ts:    ts,
+			Value: rw.V,
+			Min:   rw.Min,
+			Max:   rw.Max,
+			Count: rw.N,
+		})
 	}
 
 	sort.Slice(points, func(i, j int) bool { return points[i].Ts.Before(points[j].Ts) })
 	return points, nil
+}
+
+// mergeBucketRows folds aggregate rows for the same bucket from different
+// directories into one, the same way aggregateRows folds 5m rows into 1h:
+// a row without N counts as one sample, and a row without Min/Max spans its
+// own value.
+func mergeBucketRows(rows []row) row {
+	var sum float64
+	var n int
+	lo, hi := rows[0].V, rows[0].V
+	for i, rw := range rows {
+		c := rw.N
+		if c <= 0 {
+			c = 1
+		}
+		sum += rw.V * float64(c)
+		n += c
+		rlo, rhi := rw.V, rw.V
+		if rw.Min != nil {
+			rlo = *rw.Min
+		}
+		if rw.Max != nil {
+			rhi = *rw.Max
+		}
+		if i == 0 || rlo < lo {
+			lo = rlo
+		}
+		if i == 0 || rhi > hi {
+			hi = rhi
+		}
+	}
+	return row{Ts: rows[0].Ts, V: sum / float64(n), Min: &lo, Max: &hi, N: n}
 }

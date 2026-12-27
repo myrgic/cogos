@@ -19,7 +19,6 @@
 package conversations
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -209,8 +208,10 @@ func loadQuarantineKeys(path string) map[string]struct{} {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, maxScannerTokenSize), maxScannerTokenSize)
+	// An oversized line is skipped (line_reader.go): with bufio.Scanner it
+	// ended the scan, so every key after it was missing and those records
+	// were re-appended on every cycle.
+	scanner := newLineReader(f, maxScannerTokenSize)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {

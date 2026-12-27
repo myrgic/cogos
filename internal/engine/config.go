@@ -2,9 +2,12 @@
 package engine
 
 import (
+	"time"
+
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -34,6 +37,26 @@ const (
 	// hardcoded limit — agentic workflows push dispatch budgets past any
 	// fixed number.
 	DefaultDispatchTimeoutCapSeconds = 600
+	// DefaultBlockPutMaxBytes caps one PUT /v1/blocks/{hash} body from a
+	// grant that holds no block-write authority (any live grant may PUT a
+	// block), when kernel.yaml sets no block_put_max_bytes: 64 MiB. That is
+	// well above the blocks such grants store (chat items, attachments,
+	// tokenizer and config files of a few MB at most) while one request can
+	// no longer fill the disk; model shards go through the large cap.
+	DefaultBlockPutMaxBytes int64 = 64 << 20
+	// DefaultBlockPutLargeMaxBytes caps one PUT /v1/blocks/{hash} body from a
+	// grant holding blocks:write (or write, or node-root), and every PUT when
+	// the grant gate is off, when kernel.yaml sets no
+	// block_put_large_max_bytes: 64 GiB, above the largest single model file
+	// the weight cache handles (Hugging Face stores files of at most 50 GB;
+	// safetensors shards are usually 2-10 GB).
+	DefaultBlockPutLargeMaxBytes int64 = 64 << 30
+	// DefaultMCPSessionTimeoutSeconds is how long an MCP streamable-HTTP
+	// session may sit with no client request before the kernel closes it,
+	// when kernel.yaml sets no mcp_session_timeout_seconds. Without a bound,
+	// every client that went away without a DELETE kept its session and read
+	// goroutine for the life of the kernel (myrgic/cogos#755).
+	DefaultMCPSessionTimeoutSeconds = 1800
 )
 
 // hasUsableCogConfig reports whether dir looks like a real workspace root for
@@ -61,6 +84,46 @@ type Config struct {
 	// Users opting in to non-loopback binds are expected to handle the
 	// network boundary themselves (trusted network, VPN, firewall).
 	BindAddr string
+
+	// AllowedHosts lists the extra DNS names the main HTTP listener answers
+	// to (allowed_hosts in kernel.yaml). IP literals and "localhost" are
+	// always answered, with any port; a request whose Host header is any
+	// other name gets 421 Misdirected Request before CORS, auth or any
+	// handler runs — the DNS-rebinding guard in serve_host_allow.go. List a
+	// name here when a real caller reaches the kernel by it: a container
+	// service name, a tailnet name, a reverse proxy that forwards the
+	// client's Host. Entries are bare names ("kernel.example.internal");
+	// a port or trailing dot is ignored, matching is case-insensitive.
+	AllowedHosts []string
+
+	// SeatGrantIDs lists the grant ids of the kernel's own front seat and
+	// its workers (seat_grant_ids in kernel.yaml, empty by default). A
+	// grant without kernel authority (neither write nor node-root:
+	// kernelAuthorityGrant in serve_pure_inference.go, so ["inference"] or
+	// inference mixed with other non-write scopes) whose id is listed here
+	// is not treated as pure inference on the model routes: it may resolve
+	// to a CLI agent or remote provider and keep its tools, exactly as such
+	// a grant could before the rule. Its routes are unchanged (an
+	// inference-only grant keeps the gate's model-route allowlist, a mixed
+	// one the routes its other scopes name plus what any live grant
+	// reaches; serve_grant_auth.go's requiredScopeForRequest). A listed id
+	// does nothing unless a live, unexpired, unrevoked grant with that id
+	// presents its own token; an id that names a write or node-root grant widens nothing.
+	// Ids are grant ids ("grant-..."), never tokens. When a listed grant is
+	// re-minted its id changes and the new id must be listed: the boot
+	// warning, the /health seat_grants counts and scripts/seat-canary.sh
+	// all show a listed id that no longer verifies.
+	SeatGrantIDs []string
+
+	// CORSOrigins lists browser origins ("http://localhost:7860",
+	// "https://dash.example.internal") that may read the kernel's content
+	// and credential routes cross-origin, with credentials (cors_origins in
+	// kernel.yaml). The kernel's own origin and the origin of Mod3URL are
+	// always trusted; any other origin, including another port on localhost,
+	// gets no Access-Control-Allow-Origin on content routes and "*" without
+	// credentials on metadata routes. A loopback entry also matches the
+	// other loopback spellings (localhost, 127.0.0.1, [::1]) on its port.
+	CORSOrigins []string
 
 	// ConsolidationInterval is how often the consolidation loop fires (seconds).
 	ConsolidationInterval int
@@ -225,6 +288,17 @@ type Config struct {
 	// for long-running agentic dispatch workloads instead of patching code.
 	DispatchTimeoutCapSeconds int
 
+	// BlockPutMaxBytes caps the body of one PUT /v1/blocks/{hash} from a
+	// grant without block-write authority; a larger body is refused with 413
+	// and nothing is stored. 0 means use DefaultBlockPutMaxBytes.
+	// Configurable via block_put_max_bytes in kernel.yaml.
+	BlockPutMaxBytes int64
+	// BlockPutLargeMaxBytes is the same cap for a grant holding blocks:write
+	// (or write, or node-root) and for every PUT when the grant gate is off.
+	// 0 means use DefaultBlockPutLargeMaxBytes; it is never below
+	// BlockPutMax. Configurable via block_put_large_max_bytes in kernel.yaml.
+	BlockPutLargeMaxBytes int64
+
 	localModelConfigured bool
 
 	// IdentityNakedDefault controls per-session identity embedding at the
@@ -254,6 +328,15 @@ type Config struct {
 	// Configurable via max_tool_output_bytes in kernel.yaml.
 	MaxToolOutputBytes int
 
+	// MCPSessionTimeoutSeconds closes an MCP streamable-HTTP session after
+	// this many seconds with no client request. 0 means use
+	// DefaultMCPSessionTimeoutSeconds (30 min); a negative value disables
+	// the timeout (the pre-#755 behaviour: idle sessions are never closed).
+	// A client whose session expired gets 404 on its next request and must
+	// re-initialize, as the MCP spec requires. Configurable via
+	// mcp_session_timeout_seconds in kernel.yaml.
+	MCPSessionTimeoutSeconds int
+
 	// CoreInference is the node's declared N-tier inference contract.
 	// Loaded from .cog/config/core-inference.yaml; falls back to
 	// inference.DefaultCoreInferenceConfig() if the file is absent.
@@ -264,12 +347,91 @@ type Config struct {
 	// use the hardcoded default. Installed into the package-level deny table
 	// by NewServer via SetProviderModelDeny.
 	RoutingDeny []ProviderDenyRule
+
+	// ManagedSessions is the kernel.yaml managedSessions section (nil = none).
+	ManagedSessions *ManagedSessionsConfig
+
+	// StageUI configures the opt-in Stage UI listener (serve_stage_ui.go).
+	// Zero value (empty Addr) means no listener.
+	StageUI StageUIConfig
+
+	// StageUIListeners are the additional, simultaneous stage_ui listeners
+	// (`stage_ui_listeners:`, serve_stage_ui_listeners.go). Empty (the
+	// default) means only the primary StageUI listener, exactly as before.
+	StageUIListeners []StageUIListenerConfig
+	// UIRoots is the optional `ui.roots:` list of artifact directories
+	// (serve_ui_artifacts.go). Empty means the single root $WORKSPACE/ui.
+	UIRoots []UIRootConfig
+
+	// OAuth configures the OAuth Authorization Server surface (serve_oauth.go).
+	// Zero value (Enabled false) registers none of it.
+	OAuth OAuthConfig
+
+	// ApprovalNative turns on the owner's typed approval surface
+	// (`approval.native`, serve_approval_native.go). Default off; off, its
+	// routes do not exist.
+	ApprovalNative bool
+	// ApprovalRootDevices are the share-link ids of the owner's own paired
+	// screens (`approval.root_devices`, approval_device_trust.go): the roots
+	// a device's pairing chain must reach for it to answer approvals or OAuth
+	// consent as the owner. Empty: no device is trusted.
+	ApprovalRootDevices []string
+	// ApprovalWait is how long an approval waits for the owner's answer: the
+	// broker hold's TTL and the managed-session PermissionTimeout, together.
+	// kernel.yaml approval.wait (a duration such as "5m"); zero means
+	// approval.DefaultTTL. Clamped to [ApprovalWaitMin, ApprovalWaitMax].
+	ApprovalWait time.Duration
+	// ApprovalYOLONever (approval.yolo_never) adds fragments no standing
+	// grant answers for (serve_approval_autonomy.go).
+	ApprovalYOLONever []string
+	// ApprovalProjectionClients (approval.projection_clients) is the model
+	// seats that may SEE a waiting approval as a read-only card, by exact client
+	// id (mcp_stage_approval_card.go). Default empty: none. It never lets a
+	// seat answer one.
+	ApprovalProjectionClients []string
+
+	// KernelRestartClients (kernel_restart.clients) is the owner's agent seats
+	// that may put a reviewed build live and restart this kernel, by exact
+	// OAuth client id (mcp_stage_restart.go). Empty, the default: none.
+	KernelRestartClients []string
+
+	// StageDiscord (stage_discord) sets up the connector's discord_ tools
+	// (mcp_stage_discord.go). Nil, the default: they refuse everyone.
+	StageDiscord *stageDiscordConfigSection
+
+	// StageRepos (stage_repos) sets up the connector's repo_ tools
+	// (mcp_stage_repo.go). Nil, the default: they refuse everyone.
+	StageRepos *stageReposConfigSection
+}
+
+// UIRootConfig is one directory of workspace-hosted UI artifacts.
+type UIRootConfig struct {
+	// Path is the absolute directory (a relative path is resolved against the
+	// workspace root).
+	Path string
+	// Only limits this root to the named artifacts. Empty means every one.
+	Only []string
+	// LocalOnly pins every artifact in this root to local exposure, whatever
+	// its artifact.json says.
+	LocalOnly bool
+}
+
+// uiConfigSection is the optional `ui:` block of kernel.yaml.
+type uiConfigSection struct {
+	Roots []struct {
+		Path      string   `yaml:"path"`
+		Only      []string `yaml:"only"`
+		LocalOnly bool     `yaml:"local_only"`
+	} `yaml:"roots"`
 }
 
 // kernelConfigSection holds settings that can appear at the top level or inside v3:.
 type kernelConfigSection struct {
 	Port                        int      `yaml:"port"`
 	BindAddr                    string   `yaml:"bind_addr"`
+	AllowedHosts                []string `yaml:"allowed_hosts"`
+	SeatGrantIDs                []string `yaml:"seat_grant_ids"`
+	CORSOrigins                 []string `yaml:"cors_origins"`
 	ConsolidationInterval       int      `yaml:"consolidation_interval"`
 	HeartbeatInterval           int      `yaml:"heartbeat_interval"`
 	SalienceDaysWindow          int      `yaml:"salience_days_window"`
@@ -296,10 +458,14 @@ type kernelConfigSection struct {
 	HarnessProvider             string   `yaml:"harness_provider"`
 	// DispatchTimeoutCapSeconds caps dispatch timeout_seconds requests.
 	// 0 means use DefaultDispatchTimeoutCapSeconds (600).
-	DispatchTimeoutCapSeconds int               `yaml:"dispatch_timeout_cap_seconds,omitempty"`
-	DigestPaths               map[string]string `yaml:"digest_paths"`
-	KernelLogPath             string            `yaml:"kernel_log_path"`
-	Mod3URL                   string            `yaml:"mod3_url"`
+	DispatchTimeoutCapSeconds int `yaml:"dispatch_timeout_cap_seconds,omitempty"`
+	// BlockPutMaxBytes caps one PUT /v1/blocks/{hash} body (Config.BlockPutMaxBytes).
+	BlockPutMaxBytes int64 `yaml:"block_put_max_bytes,omitempty"`
+	// BlockPutLargeMaxBytes is Config.BlockPutLargeMaxBytes.
+	BlockPutLargeMaxBytes int64             `yaml:"block_put_large_max_bytes,omitempty"`
+	DigestPaths           map[string]string `yaml:"digest_paths"`
+	KernelLogPath         string            `yaml:"kernel_log_path"`
+	Mod3URL               string            `yaml:"mod3_url"`
 	// CoreInferencePath is an optional override for the core-inference.yaml file path.
 	// When empty, LoadConfig uses workspaceRoot/.cog/config/core-inference.yaml.
 	// Reserved for future use — not yet wired into the loader.
@@ -310,9 +476,44 @@ type kernelConfigSection struct {
 	// Floor: MinToolOutputBytes (4 KiB).
 	MaxToolOutputBytes int `yaml:"max_tool_output_bytes,omitempty"`
 
+	// MCPSessionTimeoutSeconds bounds idle MCP sessions. 0 means use
+	// DefaultMCPSessionTimeoutSeconds; negative disables the timeout.
+	MCPSessionTimeoutSeconds int `yaml:"mcp_session_timeout_seconds,omitempty"`
+
 	// Routing holds optional routing knobs from kernel.yaml. Currently only
 	// the per-provider model deny table.
 	Routing *routingConfig `yaml:"routing"`
+
+	// ManagedSessions declares runtime classes for kernel-managed sessions
+	// (rooms RFC §5.2; managed_session_classes.go).
+	ManagedSessions *ManagedSessionsConfig `yaml:"managedSessions,omitempty"`
+
+	// StageUI is the optional `stage_ui:` block (serve_stage_ui.go).
+	StageUI *stageUISection `yaml:"stage_ui"`
+
+	// StageUIListeners is the optional `stage_ui_listeners:` list: more
+	// stage_ui listeners alongside the primary one (serve_stage_ui_listeners.go).
+	// Held as a raw node and decoded entry by entry, so a malformed entry is
+	// refused alone instead of making LoadConfig drop the whole file.
+	StageUIListeners yaml.Node `yaml:"stage_ui_listeners"`
+
+	// UI is the optional `ui:` block (serve_ui_artifacts.go).
+	UI *uiConfigSection `yaml:"ui"`
+
+	// OAuth is the optional `oauth:` block (serve_oauth.go).
+	OAuth *oauthConfigSection `yaml:"oauth"`
+
+	// Approval is the optional `approval:` block (serve_approval_native.go).
+	Approval *approvalConfigSection `yaml:"approval"`
+
+	// KernelRestart is the optional `kernel_restart:` block (mcp_stage_restart.go).
+	KernelRestart *kernelRestartConfigSection `yaml:"kernel_restart"`
+
+	// StageDiscord is the optional `stage_discord:` block (mcp_stage_discord.go).
+	StageDiscord *stageDiscordConfigSection `yaml:"stage_discord"`
+
+	// StageRepos is the optional `stage_repos:` block (mcp_stage_repo.go).
+	StageRepos *stageReposConfigSection `yaml:"stage_repos"`
 }
 
 // routingConfig holds the optional `routing:` section of kernel.yaml.
@@ -405,6 +606,15 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	if s.BindAddr != "" {
 		cfg.BindAddr = s.BindAddr
 	}
+	if len(s.AllowedHosts) > 0 {
+		cfg.AllowedHosts = s.AllowedHosts
+	}
+	if len(s.SeatGrantIDs) > 0 {
+		cfg.SeatGrantIDs = s.SeatGrantIDs
+	}
+	if len(s.CORSOrigins) > 0 {
+		cfg.CORSOrigins = s.CORSOrigins
+	}
 	if s.ConsolidationInterval != 0 {
 		cfg.ConsolidationInterval = s.ConsolidationInterval
 	}
@@ -481,6 +691,12 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	if s.DispatchTimeoutCapSeconds != 0 {
 		cfg.DispatchTimeoutCapSeconds = s.DispatchTimeoutCapSeconds
 	}
+	if s.BlockPutMaxBytes > 0 {
+		cfg.BlockPutMaxBytes = s.BlockPutMaxBytes
+	}
+	if s.BlockPutLargeMaxBytes > 0 {
+		cfg.BlockPutLargeMaxBytes = s.BlockPutLargeMaxBytes
+	}
 	if len(s.DigestPaths) > 0 {
 		if cfg.DigestPaths == nil {
 			cfg.DigestPaths = make(map[string]string, len(s.DigestPaths))
@@ -495,11 +711,51 @@ func applyKernelSection(cfg *Config, s kernelConfigSection) {
 	if s.Mod3URL != "" {
 		cfg.Mod3URL = s.Mod3URL
 	}
+	applyStageUISection(cfg, s.StageUI)
+	applyStageUIListenersSection(cfg, s.StageUIListeners)
+	applyUISection(cfg, s.UI)
+	applyOAuthSection(cfg, s.OAuth)
+	applyApprovalSection(cfg, s.Approval)
+	applyKernelRestartSection(cfg, s.KernelRestart)
+	if s.StageDiscord != nil {
+		cfg.StageDiscord = s.StageDiscord
+	}
+	if s.StageRepos != nil {
+		cfg.StageRepos = s.StageRepos
+	}
 	if s.MaxToolOutputBytes != 0 {
 		cfg.MaxToolOutputBytes = s.MaxToolOutputBytes
 	}
+	if s.MCPSessionTimeoutSeconds != 0 {
+		cfg.MCPSessionTimeoutSeconds = s.MCPSessionTimeoutSeconds
+	}
+	if s.ManagedSessions != nil {
+		cfg.ManagedSessions = s.ManagedSessions
+	}
 	if s.Routing != nil && len(s.Routing.Deny) > 0 {
 		cfg.RoutingDeny = s.Routing.Deny
+	}
+}
+
+// applyUISection overlays a kernel.yaml ui block onto cfg. Roots with an empty
+// path are skipped; relative paths resolve against the workspace root.
+func applyUISection(cfg *Config, s *uiConfigSection) {
+	if s == nil || len(s.Roots) == 0 {
+		return
+	}
+	var roots []UIRootConfig
+	for _, r := range s.Roots {
+		if strings.TrimSpace(r.Path) == "" {
+			continue
+		}
+		p := r.Path
+		if !filepath.IsAbs(p) && !strings.HasPrefix(p, `\\`) {
+			p = filepath.Join(cfg.WorkspaceRoot, p)
+		}
+		roots = append(roots, UIRootConfig{Path: p, Only: r.Only, LocalOnly: r.LocalOnly})
+	}
+	if len(roots) > 0 {
+		cfg.UIRoots = roots
 	}
 }
 
@@ -518,6 +774,27 @@ func (c *Config) ContextGating() (maxDocs int, salienceFloor float64) {
 		salienceFloor = DefaultSalienceFloor
 	}
 	return maxDocs, salienceFloor
+}
+
+// BlockPutMax returns the effective cap on one PUT /v1/blocks/{hash} body:
+// BlockPutMaxBytes, or DefaultBlockPutMaxBytes when unset. Nil-receiver-safe.
+func (c *Config) BlockPutMax() int64 {
+	if c == nil || c.BlockPutMaxBytes <= 0 {
+		return DefaultBlockPutMaxBytes
+	}
+	return c.BlockPutMaxBytes
+}
+
+// BlockPutLargeMax returns the effective cap on one PUT /v1/blocks/{hash}
+// body from a caller with block-write authority: BlockPutLargeMaxBytes, or
+// DefaultBlockPutLargeMaxBytes when unset, and never less than BlockPutMax.
+// Nil-receiver-safe.
+func (c *Config) BlockPutLargeMax() int64 {
+	limit := DefaultBlockPutLargeMaxBytes
+	if c != nil && c.BlockPutLargeMaxBytes > 0 {
+		limit = c.BlockPutLargeMaxBytes
+	}
+	return max(limit, c.BlockPutMax())
 }
 
 // DispatchTimeoutCap returns the effective ceiling for dispatch

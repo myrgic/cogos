@@ -21,9 +21,9 @@
 package conversations
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
+	"log"
 	"regexp"
 	"strings"
 	"time"
@@ -40,33 +40,33 @@ var systemReminderRE = regexp.MustCompile(`(?s)<system-reminder>.*?</system-remi
 // rawRecord is the outermost envelope of every JSONL line.
 // We decode into this first and then dispatch on Type.
 type rawRecord struct {
-	Type       string          `json:"type"`
-	UUID       string          `json:"uuid"`
-	ParentUUID string          `json:"parentUuid"`
-	SessionID  string          `json:"sessionId"`
-	Timestamp  string          `json:"timestamp"`
-	Message    json.RawMessage `json:"message"`
-	Content    string          `json:"content"` // system records use content string
-	UserType   string          `json:"userType"`
-	Entrypoint string          `json:"entrypoint"`
-	IsSidechain bool           `json:"isSidechain"`
-	Level      string          `json:"level"`
+	Type        string          `json:"type"`
+	UUID        string          `json:"uuid"`
+	ParentUUID  string          `json:"parentUuid"`
+	SessionID   string          `json:"sessionId"`
+	Timestamp   string          `json:"timestamp"`
+	Message     json.RawMessage `json:"message"`
+	Content     string          `json:"content"` // system records use content string
+	UserType    string          `json:"userType"`
+	Entrypoint  string          `json:"entrypoint"`
+	IsSidechain bool            `json:"isSidechain"`
+	Level       string          `json:"level"`
 }
 
 // rawMessage is message.* within a user or assistant record.
 type rawMessage struct {
-	Role    string             `json:"role"`
-	Model   string             `json:"model"`
-	Content json.RawMessage    `json:"content"`
+	Role    string          `json:"role"`
+	Model   string          `json:"model"`
+	Content json.RawMessage `json:"content"`
 }
 
 // rawContentBlock is one element of message.content when it is an array.
 type rawContentBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text"`
-	Thinking  string          `json:"thinking"`
-	Input     json.RawMessage `json:"input,omitempty"`    // tool_use
-	Content   json.RawMessage `json:"content,omitempty"`  // tool_result nested
+	Type     string          `json:"type"`
+	Text     string          `json:"text"`
+	Thinking string          `json:"thinking"`
+	Input    json.RawMessage `json:"input,omitempty"`   // tool_use
+	Content  json.RawMessage `json:"content,omitempty"` // tool_result nested
 }
 
 // rawAITitle is the ai-title record type.
@@ -104,28 +104,26 @@ func ParseSession(r io.Reader, sessionID string, maxTurnLen int, meta *SessionMe
 		maxTurnLen = 8192
 	}
 
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, maxScannerTokenSize), maxScannerTokenSize)
-
-	// consumedOffset tracks the cumulative number of bytes bufio.ScanLines
-	// has advanced the stream by, across every token seen so far — the
-	// standard split function's own advance value, which (unlike
-	// len(scanner.Bytes())) includes the line terminator. Wrapping
-	// bufio.ScanLines instead of reimplementing line splitting keeps the
-	// existing tokenization behavior (including the maxScannerTokenSize
-	// buffer cap) byte-for-byte unchanged; this only observes it.
-	var consumedOffset int64
-	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
-		advance, token, err = bufio.ScanLines(data, atEOF)
-		if err == nil && advance > 0 {
-			consumedOffset += int64(advance)
-		}
-		return advance, token, err
-	})
+	// A line over maxScannerTokenSize is skipped (line_reader.go) rather than
+	// failing the whole session. A skipped line that ended in "\n" is
+	// complete, so the watermark may move past it; an unterminated one may be
+	// a torn last line still being written, so it may not (the same rule as
+	// an unparseable line below).
+	scanner := newLineReader(r, maxScannerTokenSize)
 
 	// lastGoodOffset only advances past a line once it has been
 	// successfully unmarshaled as JSON — see the doc comment above.
 	var lastGoodOffset int64
+	scanner.OnSkip = func(offset int64, terminated bool) {
+		if terminated {
+			lastGoodOffset = offset
+		}
+	}
+	defer func() {
+		if n := scanner.Skipped(); n > 0 {
+			log.Printf("conversations: session %s: skipped %d line(s) over %d bytes", sessionID, n, maxScannerTokenSize)
+		}
+	}()
 
 	seenUUIDs := make(map[string]struct{})
 	turnIndex := 0
@@ -134,7 +132,7 @@ func ParseSession(r io.Reader, sessionID string, maxTurnLen int, meta *SessionMe
 		if len(line) == 0 {
 			// A zero-length line is complete by construction (it can't be a
 			// torn record), so it's safe to advance the watermark past it.
-			lastGoodOffset = consumedOffset
+			lastGoodOffset = scanner.Offset()
 			continue
 		}
 
@@ -146,7 +144,7 @@ func ParseSession(r io.Reader, sessionID string, maxTurnLen int, meta *SessionMe
 			// past bytes that were never actually parsed.
 			continue
 		}
-		lastGoodOffset = consumedOffset
+		lastGoodOffset = scanner.Offset()
 
 		// Populate session-level metadata from whichever record has it.
 		if rec.Entrypoint != "" && meta.Entrypoint == "" {

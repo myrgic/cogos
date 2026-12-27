@@ -30,6 +30,7 @@ const (
 	MSEventTurnStart          = "turn_start"          // data: {turn_id, prompt}
 	MSEventTurnEnd            = "turn_end"            // data: {turn_id, stop_reason, error}
 	MSEventState              = "state"               // data: {state, error}
+	MSEventPromptForwarded    = "prompt_forwarded"    // data: {turn_id, forward_id, prompt, stop_reason, error}: a prompt sent into a running turn (Redirect)
 )
 
 // ManagedSessionEvent is one entry on a managed session's event stream, and
@@ -51,8 +52,13 @@ type EventRing struct {
 	buf    []ManagedSessionEvent // ring storage, len <= size
 	start  int                   // index of oldest event in buf
 	seq    uint64                // seq of the newest event (0 = none yet)
+	lastAt time.Time             // time of the newest event (zero = none yet); the driver's activity clock reads it
 	subs   map[chan ManagedSessionEvent]struct{}
 	closed bool
+
+	// journal, when set, receives a bounded copy of every appended event so
+	// the kernel records the session where it drives it (session_journal.go).
+	journal *SessionJournal
 }
 
 // NewEventRing returns an empty ring holding at most size events.
@@ -82,6 +88,7 @@ func (r *EventRing) Append(kind string, data any) ManagedSessionEvent {
 	defer r.mu.Unlock()
 	r.seq++
 	ev := ManagedSessionEvent{Seq: r.seq, SessionID: r.sessionID, Time: time.Now().UTC(), Kind: kind, Data: raw}
+	r.lastAt = ev.Time
 	if len(r.buf) < r.size {
 		r.buf = append(r.buf, ev)
 	} else {
@@ -96,7 +103,19 @@ func (r *EventRing) Append(kind string, data any) ManagedSessionEvent {
 			close(ch)
 		}
 	}
+	if r.journal != nil {
+		r.journal.Write(ev)
+	}
 	return ev
+}
+
+// SetJournal attaches an append-only journal that mirrors every event appended
+// to the ring (nil detaches). The write path is non-blocking and never
+// propagates an error into the driven turn.
+func (r *EventRing) SetJournal(j *SessionJournal) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.journal = j
 }
 
 // LastSeq returns the newest event's seq (0 if none).
@@ -104,6 +123,13 @@ func (r *EventRing) LastSeq() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.seq
+}
+
+// LastEventAt returns the time of the newest event (zero if none).
+func (r *EventRing) LastEventAt() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastAt
 }
 
 // oldestLocked returns the seq of the oldest retained event (0 if empty).
@@ -187,5 +213,8 @@ func (r *EventRing) Close() {
 	for ch := range r.subs {
 		delete(r.subs, ch)
 		close(ch)
+	}
+	if r.journal != nil {
+		r.journal.Close()
 	}
 }

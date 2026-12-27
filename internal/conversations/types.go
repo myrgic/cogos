@@ -260,6 +260,12 @@ type ingestSourceInfo struct {
 	// name (observer run files are timestamp-named → chronological order).
 	Files []string
 
+	// Sizes holds each file's size, aligned with Files, as last observed by
+	// discovery. watermarkDrift compares against it instead of re-statting
+	// every file each tick. Nil when the caller built the struct by hand;
+	// watermarkDrift then stats.
+	Sizes []int64
+
 	// TotalSize is the sum of file sizes (drift detection).
 	TotalSize int64
 

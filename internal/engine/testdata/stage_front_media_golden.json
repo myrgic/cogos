@@ -1,0 +1,105 @@
+{
+ "source": "stage-python 611027f common.MEDIA_RE",
+ "cases": [
+  {
+   "in": "plain reply",
+   "sub_strip": "plain reply",
+   "sub": "plain reply"
+  },
+  {
+   "in": "see MEDIA:/tmp/a.png here",
+   "sub_strip": "see  here",
+   "sub": "see  here"
+  },
+  {
+   "in": "MEDIA:/tmp/a.png",
+   "sub_strip": "",
+   "sub": ""
+  },
+  {
+   "in": "x MEDIA:/a/b.c.tar.gz, y",
+   "sub_strip": "x .tar.gz, y",
+   "sub": "x .tar.gz, y"
+  },
+  {
+   "in": "MEDIA:/a/b.toolongext end",
+   "sub_strip": "MEDIA:/a/b.toolongext end",
+   "sub": "MEDIA:/a/b.toolongext end"
+  },
+  {
+   "in": "MEDIA:/a/b.png!",
+   "sub_strip": "!",
+   "sub": "!"
+  },
+  {
+   "in": "MEDIA:/a b.png ok",
+   "sub_strip": "ok",
+   "sub": " ok"
+  },
+  {
+   "in": "MEDIA:/a/`b.png",
+   "sub_strip": "MEDIA:/a/`b.png",
+   "sub": "MEDIA:/a/`b.png"
+  },
+  {
+   "in": "MEDIA:relative.png",
+   "sub_strip": "MEDIA:relative.png",
+   "sub": "MEDIA:relative.png"
+  },
+  {
+   "in": "MEDIA:/a.png\nMEDIA:/b.jpg",
+   "sub_strip": "",
+   "sub": "\n"
+  },
+  {
+   "in": "MEDIA:/p/q.html)",
+   "sub_strip": ")",
+   "sub": ")"
+  },
+  {
+   "in": "two MEDIA:/x.y MEDIA:/z.w",
+   "sub_strip": "two",
+   "sub": "two  "
+  },
+  {
+   "in": "MEDIA:/.png",
+   "sub_strip": "MEDIA:/.png",
+   "sub": "MEDIA:/.png"
+  },
+  {
+   "in": "MEDIA:/a.pé",
+   "sub_strip": "MEDIA:/a.pé",
+   "sub": "MEDIA:/a.pé"
+  },
+  {
+   "in": "MEDIA:/a.png tail",
+   "sub_strip": "tail",
+   "sub": " tail"
+  },
+  {
+   "in": "MEDIA:/x/y.pngz9 more",
+   "sub_strip": "more",
+   "sub": " more"
+  },
+  {
+   "in": "  MEDIA:/x.png  ",
+   "sub_strip": "",
+   "sub": "    "
+  },
+  {
+   "in": "MEDIA:/a.b.c",
+   "sub_strip": ".c",
+   "sub": ".c"
+  },
+  {
+   "in": "nested MEDIA:MEDIA:/k.txt",
+   "sub_strip": "nested MEDIA:",
+   "sub": "nested MEDIA:"
+  },
+  {
+   "in": "MEDIA:/a.png'quoted'",
+   "sub_strip": "'quoted'",
+   "sub": "'quoted'"
+  }
+ ]
+}

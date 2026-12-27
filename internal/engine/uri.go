@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -33,6 +34,42 @@ import (
 // ResolveURI delegates to the registry for cross-workspace URIs.  It is
 // background because ResolveURI has no caller-supplied context.
 var resolveURIContext = context.Background()
+
+// maxResolveURIDepth caps how many times one resolution may pass between
+// ResolveURI and URIRegistry.Resolve. A legitimate URI needs at most two
+// hops (ResolveURI to the registry, the registry back to ResolveURI for the
+// path inside the workspace); a cycle that slipped past the per-form checks
+// otherwise grew the stack until the kernel died.
+const maxResolveURIDepth = 8
+
+// maxResolveURILen caps the length of a URI either resolver accepts, so a
+// huge URI can't make one resolution allocate without bound.
+const maxResolveURILen = 4096
+
+// uriResolveDepthKey carries the ResolveURI ↔ URIRegistry hop count through
+// the context handed to URIRegistry.Resolve.
+type uriResolveDepthKey struct{}
+
+// uriResolveDepth reads the hop count from ctx (0 for a fresh resolution).
+func uriResolveDepth(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	d, _ := ctx.Value(uriResolveDepthKey{}).(int)
+	return d
+}
+
+// checkResolveURILimits refuses a URI over maxResolveURILen or a resolution
+// past maxResolveURIDepth hops.
+func checkResolveURILimits(uri string, depth int) error {
+	if len(uri) > maxResolveURILen {
+		return fmt.Errorf("cog: URI is %d bytes, over the %d-byte limit", len(uri), maxResolveURILen)
+	}
+	if depth > maxResolveURIDepth {
+		return fmt.Errorf("cog: URI %.64q resolves through more than %d registry hops", uri, maxResolveURIDepth)
+	}
+	return nil
+}
 
 // ErrUnknownAuthority is returned when a cog://workspace/... URI references a
 // workspace name that is not registered in the local URIRegistry.  The URI
@@ -61,6 +98,12 @@ type Projection struct {
 	// Suffix is appended to the resolved path for "direct" patterns
 	// (e.g. ".cog.md" for specs).
 	Suffix string
+	// SuffixRetry lists suffixes tried, in order, when a "direct" path with no
+	// forced Suffix does not exist as written (e.g. ".cog.md" so that
+	// cog:mem/x and cog:mem/x.md find x.cog.md).  The as-written path always
+	// wins when it exists; when nothing exists the as-written path is
+	// returned unchanged (so writers still target exactly what was named).
+	SuffixRetry []string
 	// GlobPat is a fmt.Sprintf template (one %s) for "glob" patterns.
 	// E.g. "%s-*.md" matches numbered ADR files.
 	GlobPat string
@@ -70,7 +113,7 @@ type Projection struct {
 // Aliases (e.g. "role"/"roles") point to equivalent Projections.
 var projections = map[string]*Projection{
 	// ── Memory corpus ────────────────────────────────────────────────────
-	"mem": {Base: ".cog/mem/", Pattern: "direct"},
+	"mem": {Base: ".cog/mem/", Pattern: "direct", SuffixRetry: []string{".cog.md", ".md"}},
 
 	// ── Architecture decision records ────────────────────────────────────
 	"adr": {Base: ".cog/adr/", Pattern: "glob", GlobPat: "%s-*.md"},
@@ -128,6 +171,15 @@ var projections = map[string]*Projection{
 
 	// ── Hooks ────────────────────────────────────────────────────────────
 	"hooks": {Base: ".cog/hooks/", Pattern: "direct"},
+
+	// ── Registered aliases (URI fix U3) ──────────────────────────────────
+	// cog://memory is the pre-projection name for cog://mem (cogdoc refs).
+	"memory": {Base: ".cog/mem/", Pattern: "direct"},
+	// cog://I/ is the identity card; the path component is ignored.
+	"I": {Base: ".cog/bin/agents/identities/identity_cog_interface.md", Pattern: "singleton"},
+	// cog://architecture and cog://rfc live in the workspace-root architecture tree.
+	"architecture": {ExtBase: "architecture/", Pattern: "direct"},
+	"rfc":          {ExtBase: "architecture/rfcs/", Pattern: "direct"},
 }
 
 // ── Resolution ───────────────────────────────────────────────────────────────
@@ -161,6 +213,15 @@ var cogURIPattern = regexp.MustCompile(
 // (cogdoc patching, content service, etc.) benefit from the registry chain
 // without needing to call it directly.
 func ResolveURI(workspaceRoot, uri string) (*URIResolution, error) {
+	return resolveURIAtDepth(workspaceRoot, uri, 0)
+}
+
+// resolveURIAtDepth is ResolveURI for a resolution already depth hops into
+// the ResolveURI ↔ URIRegistry cycle.
+func resolveURIAtDepth(workspaceRoot, uri string, depth int) (*URIResolution, error) {
+	if err := checkResolveURILimits(uri, depth); err != nil {
+		return nil, err
+	}
 	if !strings.HasPrefix(uri, "cog:") {
 		return nil, fmt.Errorf("not a cog: URI: %q", uri)
 	}
@@ -239,10 +300,20 @@ func ResolveURI(workspaceRoot, uri string) (*URIResolution, error) {
 
 	proj, ok := projections[uriType]
 	if !ok {
+		// A name the registry treats as a local projection namespace but this
+		// resolver has no filesystem projection for (signals, context, thread,
+		// coherence, identity, src, inference, voices) must not be handed
+		// to the registry: it hands a projection namespace straight back here,
+		// and the two recursed until the goroutine stack overflowed, a fatal
+		// error that kills the kernel rather than a panic anything recovers.
+		if isProjectionNamespace(uriType) {
+			return nil, fmt.Errorf("cog: projection %q in URI %q has no filesystem resolver", uriType, uri)
+		}
 		if isAuthorityForm {
 			// Not a known projection — attempt registry delegation before giving up.
 			if URIRegistry != nil {
-				content, regErr := URIRegistry.Resolve(resolveURIContext, uri)
+				ctx := context.WithValue(resolveURIContext, uriResolveDepthKey{}, depth+1)
+				content, regErr := URIRegistry.Resolve(ctx, uri)
 				if regErr == nil {
 					path, _ := content.Metadata["path"].(string)
 					frag, _ := content.Metadata["fragment"].(string)
@@ -301,7 +372,11 @@ func resolveProjection(workspaceRoot string, proj *Projection, uriPath string) (
 		return filepath.Join(workspaceRoot, proj.Base), nil
 
 	case "direct":
-		return filepath.Join(base, uriPath) + proj.Suffix, nil
+		p := filepath.Join(base, uriPath) + proj.Suffix
+		if len(proj.SuffixRetry) > 0 && proj.Suffix == "" && uriPath != "" {
+			p = resolveSuffixVariants(p, proj.SuffixRetry)
+		}
+		return p, nil
 
 	case "directory":
 		if uriPath == "" {
@@ -324,6 +399,33 @@ func resolveProjection(workspaceRoot string, proj *Projection, uriPath string) (
 	default:
 		return "", fmt.Errorf("unknown projection pattern %q", proj.Pattern)
 	}
+}
+
+// resolveSuffixVariants returns p when it exists as written; otherwise the
+// first existing variant among: p+retry[i], and — for a p ending in a bare
+// ".md" (not ".cog.md") — p with ".md" swapped for each retry suffix.  This
+// makes cog:mem/x, cog:mem/x.md, cog:mem/x.cog.md all find x.cog.md, the form
+// docs actually use.  When no variant exists p is returned unchanged.
+func resolveSuffixVariants(p string, retry []string) string {
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	cands := make([]string, 0, 2*len(retry))
+	for _, sfx := range retry {
+		cands = append(cands, p+sfx)
+	}
+	if strings.HasSuffix(p, ".md") && !strings.HasSuffix(p, ".cog.md") {
+		stem := strings.TrimSuffix(p, ".md")
+		for _, sfx := range retry {
+			cands = append(cands, stem+sfx)
+		}
+	}
+	for _, c := range cands {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return p
 }
 
 // ── Reverse mapping (path → URI) ─────────────────────────────────────────────

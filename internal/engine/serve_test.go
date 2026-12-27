@@ -268,6 +268,62 @@ func TestHandleChatWithRouterNonStreaming(t *testing.T) {
 	}
 }
 
+// TestHandleChat_ReasoningEffortReachesProvider: an incoming reasoning_effort in the raw HTTP
+// JSON body must survive handleChat's oaiChatRequest -> CompletionRequest conversion and reach
+// the provider verbatim. A request that omits it must leave CompletionRequest.ReasoningEffort
+// nil, so existing callers see no behavior change (2026-12-07, kernel reasoning_effort passthrough).
+func TestHandleChat_ReasoningEffortReachesProvider(t *testing.T) {
+	t.Parallel()
+	srv := newTestServer(t)
+
+	stub := NewStubProvider("stub", "hello world")
+	router := NewSimpleRouter(RoutingConfig{Default: "stub"})
+	router.RegisterProvider(stub)
+	srv.SetRouter(router)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":false,"reasoning_effort":"none"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.handleChat(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200", w.Code)
+	}
+	if stub.lastRequest == nil {
+		t.Fatal("provider did not receive a request")
+	}
+	if stub.lastRequest.ReasoningEffort == nil || *stub.lastRequest.ReasoningEffort != "none" {
+		t.Errorf("CompletionRequest.ReasoningEffort = %v; want \"none\"", stub.lastRequest.ReasoningEffort)
+	}
+}
+
+func TestHandleChat_ReasoningEffortAbsentStaysNil(t *testing.T) {
+	t.Parallel()
+	srv := newTestServer(t)
+
+	stub := NewStubProvider("stub", "hello world")
+	router := NewSimpleRouter(RoutingConfig{Default: "stub"})
+	router.RegisterProvider(stub)
+	srv.SetRouter(router)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.handleChat(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200", w.Code)
+	}
+	if stub.lastRequest == nil {
+		t.Fatal("provider did not receive a request")
+	}
+	if stub.lastRequest.ReasoningEffort != nil {
+		t.Errorf("CompletionRequest.ReasoningEffort = %v; want nil when the caller didn't set it", *stub.lastRequest.ReasoningEffort)
+	}
+}
+
 func TestHandleChatWithRouterStreaming(t *testing.T) {
 	t.Parallel()
 	srv := newTestServer(t)

@@ -144,6 +144,70 @@ type SessionState struct {
 	// Lifecycle flag, computed from EndedAt. Kept as its own JSON field so
 	// presence responses don't need derivation on the client side.
 	Ended bool `json:"ended"`
+
+	// RegisteredBy is the surface (and actor) of the grant that registered
+	// the row over HTTP (zero when none was verified: the gate disabled, an
+	// MCP or fork registration, or a row from before this field). The row
+	// is bound to the surface, not to one grant id, so a grant re-minted on
+	// the same surface for the same actor keeps it after the old one expires
+	// or is revoked. presenceActor's may* methods say who may write it. Not
+	// part of the presence JSON; it is carried in the bus payload
+	// (registered_by_surface, registered_by_actor) and the bus snapshot.
+	RegisteredBy presenceOwner `json:"-"`
+}
+
+// presenceOwner is who registered a session row: the verified grant's
+// surface and the actor it acts for ("" for a legacy surface grant). The
+// zero value (no surface) is a row no grant owns.
+type presenceOwner struct {
+	Surface string `json:"surface"`
+	Actor   string `json:"actor,omitempty"`
+}
+
+func (o presenceOwner) owned() bool { return o.Surface != "" }
+
+// presenceActor is who writes a session row: the verified grant's surface
+// and actor, and whether that grant holds write or node-root authority,
+// which may act on any row. The kernel's own paths (MCP tools, fork) act as
+// presenceKernel.
+type presenceActor struct {
+	owner    presenceOwner
+	elevated bool
+}
+
+var presenceKernel = presenceActor{elevated: true}
+
+// errSessionNotOwner is returned when the actor may not make this write to
+// the row (presenceActor's may* methods).
+var errSessionNotOwner = errors.New("session is not registered by this grant's surface")
+
+// mayHeartbeat reports whether a may heartbeat row: an elevated actor, the
+// surface that registered it, or anyone when no grant owns it (a row the
+// kernel registered, which a hook still refreshes).
+func (a presenceActor) mayHeartbeat(row *SessionState) bool {
+	return a.elevated || !row.RegisteredBy.owned() || row.RegisteredBy == a.owner
+}
+
+// mayEnd reports whether a may end row: an elevated actor or the surface
+// that registered it. A row no grant owns is ended only with write or
+// node-root.
+func (a presenceActor) mayEnd(row *SessionState) bool {
+	return a.elevated || (row.RegisteredBy.owned() && row.RegisteredBy == a.owner)
+}
+
+// mayRegister reports whether a may register over row: an elevated actor;
+// the surface that registered it, live or ended; and, for a row no grant
+// owns, anyone once it has ended (a fresh lifecycle) but only write or
+// node-root while it is live.
+func (a presenceActor) mayRegister(row *SessionState) bool {
+	switch {
+	case a.elevated:
+		return true
+	case row.RegisteredBy.owned():
+		return row.RegisteredBy == a.owner
+	default:
+		return row.Ended
+	}
 }
 
 // IsActive returns true iff the session has been heard from within the given
@@ -229,6 +293,20 @@ func (r *SessionRegistry) ApplyRegister(
 	now time.Time,
 	appendFn func(canonicalRegisteredAt time.Time) error,
 ) (*SessionState, bool, error) {
+	return r.applyRegisterAs(presenceKernel, state, activeWindow, now, appendFn)
+}
+
+// applyRegisterAs is ApplyRegister on behalf of actor. A row actor may not
+// register over (presenceActor.mayRegister) is refused with
+// errSessionNotOwner, unmutated. The stored row records actor's surface, or
+// keeps the live row's own when actor names none (the kernel).
+func (r *SessionRegistry) applyRegisterAs(
+	actor presenceActor,
+	state SessionState,
+	activeWindow time.Duration,
+	now time.Time,
+	appendFn func(canonicalRegisteredAt time.Time) error,
+) (*SessionState, bool, error) {
 	if err := ValidateSessionID(state.SessionID); err != nil {
 		return nil, false, err
 	}
@@ -241,6 +319,13 @@ func (r *SessionRegistry) ApplyRegister(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	existing, found := r.rows[state.SessionID]
+	if found && !actor.mayRegister(existing) {
+		return nil, false, errSessionNotOwner
+	}
+	state.RegisteredBy = actor.owner
+	if found && !existing.Ended && !actor.owner.owned() {
+		state.RegisteredBy = existing.RegisteredBy
+	}
 	if found && !existing.Ended {
 		// Live prior row — allow re-register only if heartbeat is stale.
 		if existing.IsActive(activeWindow, now) {
@@ -286,11 +371,28 @@ func (r *SessionRegistry) ApplyHeartbeat(
 	now time.Time,
 	appendFn func() error,
 ) (*SessionState, bool, error) {
+	return r.applyHeartbeatAs(presenceKernel, id, contextUsage, status, currentTask, now, appendFn)
+}
+
+// applyHeartbeatAs is ApplyHeartbeat on behalf of actor: a row actor may not
+// heartbeat (presenceActor.mayHeartbeat) is refused with errSessionNotOwner,
+// unmutated.
+func (r *SessionRegistry) applyHeartbeatAs(
+	actor presenceActor,
+	id string,
+	contextUsage float64,
+	status, currentTask string,
+	now time.Time,
+	appendFn func() error,
+) (*SessionState, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	row, ok := r.rows[id]
 	if !ok {
 		return nil, false, nil
+	}
+	if !actor.mayHeartbeat(row) {
+		return nil, true, errSessionNotOwner
 	}
 	if row.Ended {
 		// Return the CURRENT (unmutated) state so the caller can still
@@ -331,11 +433,25 @@ func (r *SessionRegistry) ApplyEnd(
 	now time.Time,
 	appendFn func() error,
 ) (*SessionState, bool, error) {
+	return r.applyEndAs(presenceKernel, id, reason, handoffID, now, appendFn)
+}
+
+// applyEndAs is ApplyEnd on behalf of actor: a row actor may not end
+// (presenceActor.mayEnd) is refused with errSessionNotOwner, unmutated.
+func (r *SessionRegistry) applyEndAs(
+	actor presenceActor,
+	id, reason, handoffID string,
+	now time.Time,
+	appendFn func() error,
+) (*SessionState, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	row, ok := r.rows[id]
 	if !ok {
 		return nil, false, nil
+	}
+	if !actor.mayEnd(row) {
+		return nil, true, errSessionNotOwner
 	}
 	if row.Ended {
 		cp := *row
@@ -469,6 +585,24 @@ type HandoffState struct {
 	NextHandoffID     string    `json:"next_handoff_id,omitempty"`
 }
 
+// handoffExpiry is when an offer created at createdAt with a TTL of
+// ttlSeconds expires, or zero when it has no TTL. The live offer paths and
+// bus replay (plain events and rotation-snapshot rows) all derive ExpiresAt
+// here, so a restarted kernel sees the same expiry the live kernel did.
+func handoffExpiry(createdAt time.Time, ttlSeconds int) time.Time {
+	if ttlSeconds <= 0 || createdAt.IsZero() {
+		return time.Time{}
+	}
+	return createdAt.Add(time.Duration(ttlSeconds) * time.Second)
+}
+
+// fillExpiry sets ExpiresAt from CreatedAt+TTL when it is unset.
+func (h *HandoffState) fillExpiry() {
+	if h.ExpiresAt.IsZero() {
+		h.ExpiresAt = handoffExpiry(h.CreatedAt, h.TTLSeconds)
+	}
+}
+
 // IsExpired is true when TTL > 0 and now is past ExpiresAt.
 func (h *HandoffState) IsExpired(now time.Time) bool {
 	if h.TTLSeconds <= 0 || h.ExpiresAt.IsZero() {
@@ -542,9 +676,7 @@ func (r *HandoffRegistry) ApplyOffer(
 	if h.CreatedAt.IsZero() {
 		h.CreatedAt = now
 	}
-	if h.TTLSeconds > 0 && h.ExpiresAt.IsZero() {
-		h.ExpiresAt = h.CreatedAt.Add(time.Duration(h.TTLSeconds) * time.Second)
-	}
+	h.fillExpiry()
 	h.State = HandoffStateOpen
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -690,13 +822,30 @@ func ReplaySessionRegistry(mgr *BusSessionManager, reg *SessionRegistry) error {
 	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].Seq < events[j].Seq
 	})
+	applySessionEvents(reg, events)
+	slog.Info("sessions: replay complete", "sessions", reg.Len(), "events", len(events))
+	return nil
+}
+
+// applySessionEvents folds bus_sessions events (already sorted ascending by
+// Seq) into reg. A rotation snapshot (EvtBusSnapshot) replaces the registry
+// with the state it carries; the events after it apply on top, exactly as
+// they would have on top of the history the snapshot folded in.
+func applySessionEvents(reg *SessionRegistry, events []BusBlock) {
 	// bridge-v0.1 payload shape: the entire session dict lives at the top
 	// level of the bus event's payload map. Some bridge code writes a
 	// nested "content" (the message text) plus flat fields; we tolerate
 	// both by preferring explicit top-level keys and falling back to
 	// reasonable defaults.
-	for _, evt := range events {
+	for i := range events {
+		evt := events[i]
 		switch evt.Type {
+		case EvtBusSnapshot:
+			var st sessionsSnapshotState
+			if snapshotState(&evt, snapshotKindSessionsV1, &st) {
+				reg.restoreRows(st.Sessions, st.RegisteredBy)
+			}
+
 		case EvtSessionRegister:
 			state := parseSessionPayload(evt.From, evt.Payload)
 			if state == nil {
@@ -722,8 +871,15 @@ func ReplaySessionRegistry(mgr *BusSessionManager, reg *SessionRegistry) error {
 				}
 			}
 			// Replay bypasses the "refuse re-register when live" check —
-			// we're reconstructing history, not enforcing invariants.
+			// we're reconstructing history, not enforcing invariants. The
+			// registering surface follows applyRegisterAs: the payload's, or
+			// the live row's own when the payload names none.
 			reg.mu.Lock()
+			if by := presenceOwnerFromPayload(evt.Payload); by.owned() {
+				state.RegisteredBy = by
+			} else if prev, ok := reg.rows[state.SessionID]; ok && !prev.Ended {
+				state.RegisteredBy = prev.RegisteredBy
+			}
 			row := *state
 			reg.rows[state.SessionID] = &row
 			reg.mu.Unlock()
@@ -793,6 +949,11 @@ func ReplaySessionRegistry(mgr *BusSessionManager, reg *SessionRegistry) error {
 				child.Role = body.Overlay.Role.Role
 			}
 			reg.mu.Lock()
+			// The live path registers the child with no owner, which keeps
+			// the owner of a live row of that id; replay does the same.
+			if prev, ok := reg.rows[body.ChildSessionID]; ok && !prev.Ended {
+				child.RegisteredBy = prev.RegisteredBy
+			}
 			row := child
 			reg.rows[body.ChildSessionID] = &row
 			reg.mu.Unlock()
@@ -825,8 +986,6 @@ func ReplaySessionRegistry(mgr *BusSessionManager, reg *SessionRegistry) error {
 			reg.mu.Unlock()
 		}
 	}
-	slog.Info("sessions: replay complete", "sessions", reg.Len(), "events", len(events))
-	return nil
 }
 
 // ReplayHandoffRegistry replays bus_handoffs into the handoff registry.
@@ -845,7 +1004,23 @@ func ReplayHandoffRegistry(mgr *BusSessionManager, reg *HandoffRegistry) error {
 	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].Seq < events[j].Seq
 	})
-	for _, evt := range events {
+	applyHandoffEvents(reg, events)
+	slog.Info("handoffs: replay complete", "handoffs", reg.Len(), "events", len(events))
+	return nil
+}
+
+// applyHandoffEvents folds bus_handoffs events (sorted ascending by Seq) into
+// reg; a rotation snapshot replaces the registry with the state it carries.
+func applyHandoffEvents(reg *HandoffRegistry, events []BusBlock) {
+	for i := range events {
+		evt := events[i]
+		if evt.Type == EvtBusSnapshot {
+			var st handoffsSnapshotState
+			if snapshotState(&evt, snapshotKindHandoffsV1, &st) {
+				reg.restoreRows(st.Handoffs)
+			}
+			continue
+		}
 		payload := evt.Payload
 		if payload == nil {
 			continue
@@ -856,12 +1031,12 @@ func ReplayHandoffRegistry(mgr *BusSessionManager, reg *HandoffRegistry) error {
 			if h == nil {
 				continue
 			}
-			if ts, err := parseBusTS(evt.Ts); err == nil && h.CreatedAt.IsZero() {
-				h.CreatedAt = ts
-				if h.TTLSeconds > 0 && h.ExpiresAt.IsZero() {
-					h.ExpiresAt = ts.Add(time.Duration(h.TTLSeconds) * time.Second)
+			if h.CreatedAt.IsZero() {
+				if ts, err := parseBusTS(evt.Ts); err == nil {
+					h.CreatedAt = ts
 				}
 			}
+			h.fillExpiry()
 			h.State = HandoffStateOpen
 			reg.mu.Lock()
 			row := *h
@@ -911,8 +1086,6 @@ func ReplayHandoffRegistry(mgr *BusSessionManager, reg *HandoffRegistry) error {
 			reg.mu.Unlock()
 		}
 	}
-	slog.Info("handoffs: replay complete", "handoffs", reg.Len(), "events", len(events))
-	return nil
 }
 
 // ─── payload helpers ─────────────────────────────────────────────────────────
@@ -947,6 +1120,7 @@ func parseSessionPayload(fromField string, p map[string]interface{}) *SessionSta
 		"session_id": true, "workspace": true, "role": true, "task": true,
 		"model": true, "hostname": true, "status": true,
 		"current_task": true, "context_usage": true, "content": true,
+		presencePayloadSurface: true, presencePayloadActor: true,
 	}
 	for k, v := range p {
 		if known[k] {
@@ -1038,4 +1212,44 @@ func parseBusTS(ts string) (time.Time, error) {
 		return t, nil
 	}
 	return time.Parse(time.RFC3339, strings.TrimSpace(ts))
+}
+
+// The bus payload keys of a register event that carry SessionState.
+// RegisteredBy. A request's extras never supply them.
+const (
+	presencePayloadSurface = "registered_by_surface"
+	presencePayloadActor   = "registered_by_actor"
+)
+
+// withoutPresenceOwnerKeys returns extras without the owner keys, so no
+// caller's extras can name the registering surface. Every register path
+// (HTTP presence and MCP) passes its extras through it.
+func withoutPresenceOwnerKeys(extras map[string]interface{}) map[string]interface{} {
+	if extras == nil {
+		return nil
+	}
+	_, s := extras[presencePayloadSurface]
+	_, a := extras[presencePayloadActor]
+	if !s && !a {
+		return extras
+	}
+	out := make(map[string]interface{}, len(extras))
+	for k, v := range extras {
+		if k == presencePayloadSurface || k == presencePayloadActor {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// presenceOwnerFromPayload reads the registering surface and actor from a
+// register event's payload (zero when it names none).
+func presenceOwnerFromPayload(p map[string]interface{}) presenceOwner {
+	surface, _ := p[presencePayloadSurface].(string)
+	if surface == "" {
+		return presenceOwner{}
+	}
+	actor, _ := p[presencePayloadActor].(string)
+	return presenceOwner{Surface: surface, Actor: actor}
 }

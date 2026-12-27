@@ -134,10 +134,15 @@ func TestManagedSessionHTTP_FullFlowWithReplay(t *testing.T) {
 		RequestID string `json:"request_id"`
 	}
 	_ = json.Unmarshal(permEv.Data, &reqID)
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusOK {
-		t.Fatalf("permission = %d", code)
+	// An allow is refused on this untyped route (approval is typed); a
+	// cancel is the one answer it takes.
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusForbidden {
+		t.Fatalf("untyped allow = %d, want 403", code)
 	}
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": "allow"}, nil); code != http.StatusNotFound {
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": ""}, nil); code != http.StatusOK {
+		t.Fatalf("permission cancel = %d", code)
+	}
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/permission", map[string]any{"request_id": reqID.RequestID, "option_id": ""}, nil); code != http.StatusNotFound {
 		t.Fatalf("double answer = %d, want 404", code)
 	}
 	// Let the turn finish while nobody is attached.
@@ -178,10 +183,10 @@ func TestManagedSessionHTTP_FullFlowWithReplay(t *testing.T) {
 	}
 
 	// Live tail on the same socket: mode change + cancel.
-	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/mode", map[string]any{"mode_id": "dont_ask"}, nil); code != http.StatusOK {
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/mode", map[string]any{"mode_id": "plan"}, nil); code != http.StatusOK {
 		t.Fatalf("mode = %d", code)
 	}
-	if f := wsRead(t, c2); f.Kind != MSEventSessionUpdate || !strings.Contains(string(f.Data), "dont_ask") || f.Seq != next {
+	if f := wsRead(t, c2); f.Kind != MSEventSessionUpdate || !strings.Contains(string(f.Data), "plan") || f.Seq != next {
 		t.Fatalf("live frame = %+v", f)
 	}
 	msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/prompt", map[string]any{"prompt": []any{map[string]any{"type": "text", "text": "slow"}}}, nil)
@@ -285,7 +290,7 @@ func TestManagedSessionHTTP_Validation(t *testing.T) {
 	}
 }
 
-func TestManagedSessionHTTP_WritesNeedGrant(t *testing.T) {
+func TestManagedSessionHTTP_NeedsGrant(t *testing.T) {
 	srv := newTestServer(t)
 	srv.cfg.WriteRouteGrantAuthDisabled = false
 	ts := httptest.NewServer(srv.Handler())
@@ -293,7 +298,38 @@ func TestManagedSessionHTTP_WritesNeedGrant(t *testing.T) {
 	if code := msDo(t, ts, "POST", "/v1/managed-sessions", map[string]any{}, nil); code != http.StatusUnauthorized {
 		t.Fatalf("ungranted create = %d, want 401", code)
 	}
-	if code := msDo(t, ts, "GET", "/v1/managed-sessions", nil, nil); code != http.StatusOK {
-		t.Fatalf("list = %d, want 200", code)
+	if code := msDo(t, ts, "GET", "/v1/managed-sessions", nil, nil); code != http.StatusUnauthorized {
+		t.Fatalf("ungranted list = %d, want 401", code)
+	}
+	tok := mintScopedTestGrant(t, srv, "sessions", ScopeManagedSessions)
+	if code := g0Do(t, ts, tok, "GET", "/v1/managed-sessions", nil, nil); code != http.StatusOK {
+		t.Fatalf("granted list = %d, want 200", code)
+	}
+}
+
+func TestManagedSessionHTTP_IfBusyForward(t *testing.T) {
+	ts, _ := managedSessionTestServer(t)
+	var info ManagedSessionInfo
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions", map[string]any{"driver": "hermes-acp", "profile": "cog", "cwd": t.TempDir()}, &info); code != http.StatusCreated {
+		t.Fatalf("create = %d", code)
+	}
+	id := info.SessionID
+	var first map[string]any
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/prompt", map[string]any{"prompt": "redir go"}, &first); code != http.StatusAccepted {
+		t.Fatalf("first = %d", code)
+	}
+	// default is unchanged: busy -> 409
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/prompt", map[string]any{"prompt": "again"}, nil); code != http.StatusConflict {
+		t.Fatalf("default busy prompt = %d, want 409", code)
+	}
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/prompt", map[string]any{"prompt": "x", "if_busy": "bogus"}, nil); code != http.StatusBadRequest {
+		t.Fatalf("bad if_busy = %d, want 400", code)
+	}
+	var fwd map[string]any
+	if code := msDo(t, ts, "POST", "/v1/managed-sessions/"+id+"/prompt", map[string]any{"prompt": "do Y instead", "if_busy": "forward"}, &fwd); code != http.StatusAccepted {
+		t.Fatalf("forward = %d", code)
+	}
+	if fwd["forwarded"] != true || fwd["turn_id"] != first["turn_id"] {
+		t.Fatalf("forward reply = %v (first %v)", fwd, first)
 	}
 }

@@ -762,21 +762,10 @@ func echoRiskPeersForSid(bus peerAwarenessBusReader, sid string) map[string]bool
 	if err != nil || len(events) == 0 {
 		return out
 	}
-	for _, e := range events {
-		if e.Type != EvtPeerAwarenessRendered {
-			continue
-		}
-		recvSid, _ := e.Payload["sid"].(string)
-		if recvSid != sid {
-			continue
-		}
-		// The rendered beacon carries a `peers[]` list of sids it mentioned.
-		peers, _ := e.Payload["peers"].([]interface{})
-		for _, p := range peers {
-			if s, ok := p.(string); ok && s != "" {
-				out[s] = true
-			}
-		}
+	// peerRenderFold understands both the beacons and a rotation snapshot,
+	// so the memory survives the bus rotating.
+	for p := range peerRenderFold(events)[sid] {
+		out[p] = true
 	}
 	return out
 }

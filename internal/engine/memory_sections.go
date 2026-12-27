@@ -262,9 +262,9 @@ func readCogDocContentV3(cogRoot, path string) (string, error) {
 	if perr != nil {
 		return "", perr
 	}
-	data, err := os.ReadFile(fullPath)
+	data, err := readGuardedContent(cogRoot, fullPath, contentReadAuth{}) // no secrets, ledger or blocks (cogdoc_read_guard.go)
 	if err != nil {
-		return "", fmt.Errorf("file not found: %s", path)
+		return "", contentReadPathError(err, path)
 	}
 	return string(data), nil
 }

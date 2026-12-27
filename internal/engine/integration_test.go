@@ -120,7 +120,7 @@ func TestIntegrationFullLifecycle(t *testing.T) {
 			Content:   "integration test message",
 			Timestamp: time.Now(),
 		})
-		waitForState(t, process, StateActive, 2*time.Second)
+		waitForProcessState(t, process, StateActive, 2*time.Second)
 	})
 
 	t.Run("ledger_records_start_event", func(t *testing.T) {
@@ -213,9 +213,9 @@ func TestIntegrationConcurrentRequests(t *testing.T) {
 	}
 }
 
-// waitForState polls process.State() until it equals want or the deadline expires.
+// waitForProcessState polls process.State() until it equals want or the deadline expires.
 // Uses a channel-based ticker (no raw sleep) to avoid flakiness.
-func waitForState(t *testing.T, p *Process, want ProcessState, timeout time.Duration) {
+func waitForProcessState(t *testing.T, p *Process, want ProcessState, timeout time.Duration) {
 	t.Helper()
 	deadline := time.After(timeout)
 	tick := time.NewTicker(5 * time.Millisecond)

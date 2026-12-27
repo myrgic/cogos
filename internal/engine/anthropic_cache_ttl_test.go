@@ -361,3 +361,25 @@ func TestCacheTTL_ConfigKeyReachesProviders(t *testing.T) {
 		t.Fatalf("claude_oauth.cache_ttl not parsed: %v %+v", err, y)
 	}
 }
+
+// The claude CLI hands on the API's usage object, so its provider reads the
+// split too, on the whole result and on the streamed one alike.
+func TestClaudeCodeUsage_CacheWriteSplit(t *testing.T) {
+	p := &ClaudeCodeProvider{}
+	for name, tc := range map[string]struct {
+		raw             string
+		total, w5m, w1h int
+	}{
+		"split":      {`{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":5,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}`, 30, 10, 20},
+		"split only": {`{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":5,"cache_creation":{"ephemeral_1h_input_tokens":20}}`, 20, 0, 20},
+		"older CLI":  {`{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":5,"cache_creation_input_tokens":30}`, 30, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := TokenUsage{InputTokens: 3, OutputTokens: 4, CacheReadTokens: 5,
+				CacheWriteTokens: tc.total, CacheWrite5mTokens: tc.w5m, CacheWrite1hTokens: tc.w1h}
+			if got := p.extractUsage(&ccResult{Usage: []byte(tc.raw)}); got != want {
+				t.Errorf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}

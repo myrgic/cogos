@@ -21,7 +21,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -71,7 +73,27 @@ func (bs *BlobStore) Init() error {
 	if _, err := os.Stat(gitkeep); os.IsNotExist(err) {
 		_ = os.WriteFile(gitkeep, []byte(""), 0o644)
 	}
+	bs.cleanStaleIngestTemps(time.Hour)
 	return nil
+}
+
+// cleanStaleIngestTemps removes ingest temp files older than maxAge, left
+// behind when the process died in the middle of a StoreReader.
+func (bs *BlobStore) cleanStaleIngestTemps(maxAge time.Duration) {
+	tmpDir := filepath.Join(bs.root, ".tmp")
+	ents, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "ingest-") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(tmpDir, e.Name()))
+		}
+	}
 }
 
 // Store writes content to the blob store and returns the SHA-256 hash.
@@ -112,20 +134,131 @@ func (bs *BlobStore) Store(content []byte, contentType string, refs ...string) (
 	return hash, nil
 }
 
-// StoreFile stores a file from disk into the blob store.
+// StoreFile stores a file from disk into the blob store. The file is
+// streamed through StoreReader, so its size does not bound memory use.
 func (bs *BlobStore) StoreFile(path string, contentType string, refs ...string) (string, error) {
-	content, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("read file: %w", err)
 	}
-	return bs.Store(content, contentType, refs...)
+	defer f.Close()
+	hash, _, err := bs.StoreReader(f, contentType, refs...)
+	return hash, err
+}
+
+// ErrBlobHashMismatch is returned by StoreReaderVerified when the streamed
+// content does not hash to the expected value. Nothing is stored.
+var ErrBlobHashMismatch = errors.New("blob hash mismatch")
+
+// ErrBlobRead wraps an error from the caller's reader (for example a client
+// that hung up mid-upload), as opposed to a failure of the store itself.
+var ErrBlobRead = errors.New("blob source read failed")
+
+// sourceReader tags errors that come from the caller's reader so they can be
+// told apart from write errors inside io.Copy.
+type sourceReader struct{ r io.Reader }
+
+func (s sourceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && err != io.EOF {
+		err = fmt.Errorf("%w: %w", ErrBlobRead, err)
+	}
+	return n, err
+}
+
+// blobIngestLocks serialises the final exists-check, rename and manifest
+// append per store root. It is package-level because callers (the PUT
+// handler among them) construct a fresh BlobStore per call, so bs.mu does
+// not span concurrent ingests of the same store.
+var blobIngestLocks sync.Map // root -> *sync.Mutex
+
+func (bs *BlobStore) ingestLock() *sync.Mutex {
+	m, _ := blobIngestLocks.LoadOrStore(bs.root, &sync.Mutex{})
+	return m.(*sync.Mutex)
+}
+
+// StoreReader streams r into the blob store, hashing while it writes, and
+// returns the SHA-256 hex hash and the byte count. Memory use is constant in
+// the size of the content. If a blob with the same hash and size already
+// exists, the streamed copy is discarded and the manifest is not touched.
+func (bs *BlobStore) StoreReader(r io.Reader, contentType string, refs ...string) (string, int64, error) {
+	return bs.storeStream(r, "", contentType, refs)
+}
+
+// StoreReaderVerified is StoreReader with an expected hash: when the content
+// hashes to anything else it returns the actual hash and ErrBlobHashMismatch
+// and stores nothing.
+func (bs *BlobStore) StoreReaderVerified(r io.Reader, expectedHash, contentType string, refs ...string) (string, int64, error) {
+	return bs.storeStream(r, strings.ToLower(expectedHash), contentType, refs)
+}
+
+func (bs *BlobStore) storeStream(r io.Reader, expected, contentType string, refs []string) (string, int64, error) {
+	// The temp file lives under the store root so the final rename stays on
+	// one filesystem. Its prefix directory is unknown until the hash is.
+	tmpDir := filepath.Join(bs.root, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return "", 0, fmt.Errorf("mkdir blob tmp: %w", err)
+	}
+	tmp, err := os.CreateTemp(tmpDir, "ingest-*")
+	if err != nil {
+		return "", 0, fmt.Errorf("create blob tmp: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath) // no-op after a successful rename
+
+	hasher := sha256.New()
+	size, err := io.Copy(tmp, io.TeeReader(sourceReader{r}, hasher))
+	if err != nil {
+		tmp.Close()
+		return "", 0, fmt.Errorf("write blob: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", 0, fmt.Errorf("close blob tmp: %w", err)
+	}
+
+	hash := hex.EncodeToString(hasher.Sum(nil))
+	if expected != "" && hash != expected {
+		return hash, size, ErrBlobHashMismatch
+	}
+
+	lock := bs.ingestLock()
+	lock.Lock()
+	defer lock.Unlock()
+
+	blobPath := bs.blobPath(hash)
+	if bs.holds(hash, size) {
+		return hash, size, nil // already stored
+	}
+	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
+		return "", 0, fmt.Errorf("mkdir blob prefix: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return "", 0, fmt.Errorf("chmod blob: %w", err)
+	}
+	if err := os.Rename(tmpPath, blobPath); err != nil {
+		if bs.holds(hash, size) {
+			// Another process stored the same content first (on Windows
+			// a rename onto an open file fails); the bytes are identical.
+			return hash, size, nil
+		}
+		return "", 0, fmt.Errorf("rename blob: %w", err)
+	}
+
+	bs.appendManifest(BlobEntry{
+		Hash:        hash,
+		Size:        size,
+		ContentType: contentType,
+		Refs:        refs,
+		StoredAt:    time.Now().UTC().Format(time.RFC3339),
+	})
+	return hash, size, nil
 }
 
 // Open returns a read-only file handle for the blob identified by hash.
 // Returns os.ErrNotExist if the blob is not stored.
 func (bs *BlobStore) Open(hash string) (*os.File, error) {
 	blobPath := bs.blobPath(hash)
-	f, err := os.Open(blobPath)
+	f, err := openBlobFile(hash, blobPath) // refuses a non-hex hash (serve_blocks.go)
 	if err != nil {
 		return nil, fmt.Errorf("open blob %s: %w", hash[:12], err)
 	}
@@ -175,14 +308,20 @@ func (bs *BlobStore) List() ([]BlobEntry, error) {
 	defer f.Close()
 
 	var entries []BlobEntry
+	seen := make(map[string]bool)
 	dec := json.NewDecoder(f)
 	for dec.More() {
 		var e BlobEntry
 		if err := dec.Decode(&e); err != nil {
 			continue // skip corrupt entries
 		}
-		// Only include entries whose blobs still exist on disk.
+		// Only include entries whose blobs still exist on disk, once per
+		// hash (concurrent stores by separate processes can append twice).
+		if seen[e.Hash] {
+			continue
+		}
 		if bs.Exists(e.Hash) {
+			seen[e.Hash] = true
 			entries = append(entries, e)
 		}
 	}
@@ -202,7 +341,7 @@ func (bs *BlobStore) Size() (int64, int, error) {
 	return total, len(entries), nil
 }
 
-// GC removes blobs not referenced by any CogDoc pointer in the workspace.
+// GC removes blobs not in referencedHashes (see CollectReferencedHashes).
 // Returns the number of blobs removed and total bytes freed.
 func (bs *BlobStore) GC(referencedHashes map[string]bool) (removed int, freed int64, err error) {
 	entries, err := bs.List()
@@ -297,6 +436,13 @@ func (bs *BlobStore) appendManifest(entry BlobEntry) {
 	_, _ = f.Write(append(data, '\n'))
 }
 
+// holds is Exists for content whose size is known: a stored file of another
+// size is a damaged copy, which a store of the content replaces.
+func (bs *BlobStore) holds(hash string, size int64) bool {
+	info, err := os.Stat(bs.blobPath(hash))
+	return err == nil && info.Size() == size
+}
+
 // hashBytes computes SHA-256 of content and returns the hex string.
 func hashBytes(content []byte) string {
 	h := sha256.Sum256(content)
@@ -380,7 +526,9 @@ func FindBlobPointers(workspaceRoot string) ([]BlobPointer, error) {
 	return pointers, nil
 }
 
-// CollectReferencedHashes returns all blob hashes referenced by pointer CogDocs.
+// CollectReferencedHashes returns all blob hashes referenced by pointer
+// CogDocs or by a file record of any room (room_meta.go). An error means the
+// references are not all known, so nothing may be collected on them.
 func CollectReferencedHashes(workspaceRoot string) (map[string]bool, error) {
 	pointers, err := FindBlobPointers(workspaceRoot)
 	if err != nil {
@@ -389,6 +537,13 @@ func CollectReferencedHashes(workspaceRoot string) (map[string]bool, error) {
 	refs := make(map[string]bool, len(pointers))
 	for _, p := range pointers {
 		refs[p.Hash] = true
+	}
+	files, err := roomFileHashes(workspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("room files index: %w", err)
+	}
+	for _, h := range files {
+		refs[h] = true
 	}
 	return refs, nil
 }
