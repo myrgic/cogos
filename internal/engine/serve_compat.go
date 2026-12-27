@@ -26,10 +26,11 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -269,8 +270,14 @@ func modelsCacheFor(router Router) *modelsCacheEntry {
 // advertised id never gets a boundary 400.
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	s.logCompatDeprecated(r)
+	r = s.modelsListGrantRequest(r)
 
-	data := composeModelsList(r.Context(), s.router)
+	var data []compatModel
+	if isPureInferenceRequest(r) {
+		data = pureInferenceModelsList(r.Context(), s.router)
+	} else {
+		data = composeModelsList(r.Context(), s.router)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(compatModelsResponse{
@@ -933,7 +940,7 @@ func (s *Server) handleMemorySearch(w http.ResponseWriter, r *http.Request) {
 
 	// Cogdoc hits come from SearchMemory. Transcript hits come from the wired
 	// observatory searcher, and the "sources" map reports each side.
-	fused := fuseMemorySearch(query, out, limit, includeTranscripts)
+	fused := fuseMemorySearch(r.Context(), query, out, limit, includeTranscripts)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(fused)
@@ -963,12 +970,21 @@ func (s *Server) handleMemoryRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "path outside memory root", http.StatusForbidden)
 		return
 	}
-
-	content, err := os.ReadFile(cleanPath)
+	// The containment check above is lexical; a symlink under .cog/mem/ can
+	// still point at a vault or at ledger-class content. Same refusal as
+	// GET /v1/cogdoc/read, judged on the file as opened.
+	content, err := readGuardedContent(s.cfg.WorkspaceRoot, cleanPath, s.httpContentReadAuth(r))
+	if msg, refused := contentReadRefusal(err); refused {
+		http.Error(w, msg, http.StatusForbidden)
+		return
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			http.Error(w, "not found", http.StatusNotFound)
-		} else {
+		case errors.Is(err, errContentReadTooLarge):
+			http.Error(w, contentReadTooLargeMessage, http.StatusRequestEntityTooLarge)
+		default:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 		return

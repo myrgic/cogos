@@ -56,8 +56,9 @@ jobs:
 
       - name: Run self-contained integration tests
         run: |
-          # #637: package wall must exceed engine's -race time (140-160s on CI);
-          # per-test tightness belongs in t.Deadline, not here.
-          go test -tags "integration fts5" -race -count=1 -v -timeout 10m \
+          # #637: package wall must exceed engine's -race time, now about
+          # 410-590 s on hosted runners (ci.yml uses 20m for the same
+          # reason); per-test tightness belongs in t.Deadline, not here.
+          go test -tags "integration fts5" -race -count=1 -v -timeout 20m \
             ./internal/engine/ \
             ./sdk/

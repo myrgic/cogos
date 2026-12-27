@@ -167,6 +167,12 @@ type CompletionRequest struct {
 	// Stop sequences that terminate generation.
 	Stop []string `json:"stop,omitempty"`
 
+	// ReasoningEffort is an OpenAI-compatible reasoning-model knob, forwarded verbatim from the
+	// HTTP request's oaiChatRequest.ReasoningEffort with no default and no validation (serve.go).
+	// nil means the caller didn't ask, and no provider should behave differently than before this
+	// field existed.
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
+
 	// Tools defines MCP tool definitions the model can invoke. For OpenAI /
 	// Anthropic HTTP providers these are forwarded to the upstream API so
 	// the model can emit tool_use events. The full list includes both
@@ -221,6 +227,16 @@ type CompletionRequest struct {
 	// (today's behavior, and the behavior when IdentityNakedDefault=false).
 	// Only ClaudeCodeProvider consults this field; other providers ignore it.
 	WorkDir string `json:"work_dir,omitempty"`
+
+	// PureInference marks a request on a verified grant without kernel
+	// authority, neither write nor node-root (kernelAuthorityGrant: scoped
+	// ["inference"], or inference mixed with other non-write scopes) and
+	// not a listed seat grant (see isPureInferenceRequest,
+	// serve_pure_inference.go). Such a request gets plain model inference:
+	// no tools, no server-side tool execution, no CLI provider (the router
+	// skips them and ClaudeOAuthProvider does not fall back to its CLI), and
+	// no context assembly. Kernel-local, never serialized upstream.
+	PureInference bool `json:"-"`
 }
 
 // ProviderMessage is a single conversation turn.

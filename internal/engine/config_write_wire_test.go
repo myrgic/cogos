@@ -62,7 +62,9 @@ func TestToolReadConfig_IncludesDefaults(t *testing.T) {
 	t.Parallel()
 	server, root := newMCPForTest(t)
 	seedKernelYAML(t, root, "port: 6931\n")
-	result, _, err := server.toolReadConfig(context.Background(), nil, readConfigInput{
+	// include_raw_yaml needs admin (stampedRequest: a grant's scopes as
+	// serveByToolSet stamps them).
+	result, _, err := server.toolReadConfig(context.Background(), stampedRequest(ScopeWrite, ScopeAdmin), readConfigInput{
 		IncludeDefaults: true,
 		IncludeRawYAML:  true,
 	})

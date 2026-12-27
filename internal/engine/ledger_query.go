@@ -38,6 +38,7 @@ type LedgerQuery struct {
 	Actor          string // match the event data's "actor" field (board events)
 	Limit          int    // default 100, capped at 1000
 	VerifyChain    bool   // recompute hashes + validate prior_hash links
+	StreamContent  bool   // include log stream content (serve_ledger_stream.go); only for callers holding ScopeLedgerRead
 }
 
 // LedgerEvent is the public JSON shape for a returned event. It flattens the
@@ -80,7 +81,7 @@ type LedgerQueryResult struct {
 const (
 	defaultLedgerLimit = 100
 	maxLedgerLimit     = 1000
-	ledgerScanBufSize  = 1 << 20 // 1 MiB per line, matches readLastJSONLEntries
+	ledgerScanBufSize  = ledgerLineMaxBytes
 )
 
 // QueryLedger reads the hash-chained ledger under workspaceRoot and returns
@@ -210,7 +211,11 @@ readLoop:
 				}
 			}
 
-			result.Events = append(result.Events, envelopeToLedgerEvent(&env))
+			ev := envelopeToLedgerEvent(&env)
+			if !q.StreamContent {
+				ev.Data = withholdStreamContent(ev.Type, ev.Data)
+			}
+			result.Events = append(result.Events, ev)
 			if len(result.Events) >= limit {
 				result.Truncated = true
 				f.Close()
@@ -275,6 +280,11 @@ func verifyEventAgainstChain(env *EventEnvelope, lastHash, hashAlg string) error
 	}
 	if computed != env.Metadata.Hash {
 		return fmt.Errorf("hash mismatch: computed=%s stored=%s", computed, env.Metadata.Hash)
+	}
+	// A bucket's first event links to another bucket's last one
+	// (GetLastGlobalEvent), which this reader does not have.
+	if lastHash == "" && env.Metadata.Seq == 1 {
+		return nil
 	}
 	if env.HashedPayload.PriorHash != lastHash {
 		return fmt.Errorf("prior_hash mismatch: stored=%s expected=%s",
@@ -369,4 +379,52 @@ func listLedgerSessions(workspaceRoot, filter string) ([]string, error) {
 		out[i] = s.id
 	}
 	return out, nil
+}
+
+// QueryLedgerNewest returns up to max events matching q from every session,
+// keeping the newest when there are more. QueryLedger reads sessions newest
+// first but each session oldest first, and stops at its limit, so on a busy
+// session it keeps the oldest matches; this pages each session to its end
+// instead. Sessions come newest first and events within a session oldest
+// first, as QueryLedger returns them. q.SessionID, q.AfterSeq and q.Limit are
+// ignored; truncated reports that older matches were dropped.
+func QueryLedgerNewest(workspaceRoot string, q LedgerQuery, max int) ([]LedgerEvent, bool, error) {
+	if max <= 0 {
+		return nil, false, nil
+	}
+	sessions, err := listLedgerSessions(workspaceRoot, "")
+	if err != nil {
+		return nil, false, err
+	}
+	var out []LedgerEvent
+	truncated := false
+	for _, sid := range sessions {
+		room := max - len(out)
+		if room <= 0 {
+			truncated = true
+			break
+		}
+		var sess []LedgerEvent
+		page := q
+		page.SessionID, page.AfterSeq, page.Limit = sid, 0, maxLedgerLimit
+		for {
+			res, err := QueryLedger(workspaceRoot, page)
+			if err != nil {
+				return nil, false, err
+			}
+			sess = append(sess, res.Events...)
+			if len(sess) > room {
+				// Keep this session's newest; the dropped ones are older
+				// than everything kept.
+				sess = append([]LedgerEvent(nil), sess[len(sess)-room:]...)
+				truncated = true
+			}
+			if !res.Truncated || len(res.Events) == 0 {
+				break
+			}
+			page.AfterSeq = res.Events[len(res.Events)-1].Seq
+		}
+		out = append(out, sess...)
+	}
+	return out, truncated, nil
 }

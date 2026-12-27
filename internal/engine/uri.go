@@ -35,6 +35,42 @@ import (
 // background because ResolveURI has no caller-supplied context.
 var resolveURIContext = context.Background()
 
+// maxResolveURIDepth caps how many times one resolution may pass between
+// ResolveURI and URIRegistry.Resolve. A legitimate URI needs at most two
+// hops (ResolveURI to the registry, the registry back to ResolveURI for the
+// path inside the workspace); a cycle that slipped past the per-form checks
+// otherwise grew the stack until the kernel died.
+const maxResolveURIDepth = 8
+
+// maxResolveURILen caps the length of a URI either resolver accepts, so a
+// huge URI can't make one resolution allocate without bound.
+const maxResolveURILen = 4096
+
+// uriResolveDepthKey carries the ResolveURI ↔ URIRegistry hop count through
+// the context handed to URIRegistry.Resolve.
+type uriResolveDepthKey struct{}
+
+// uriResolveDepth reads the hop count from ctx (0 for a fresh resolution).
+func uriResolveDepth(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	d, _ := ctx.Value(uriResolveDepthKey{}).(int)
+	return d
+}
+
+// checkResolveURILimits refuses a URI over maxResolveURILen or a resolution
+// past maxResolveURIDepth hops.
+func checkResolveURILimits(uri string, depth int) error {
+	if len(uri) > maxResolveURILen {
+		return fmt.Errorf("cog: URI is %d bytes, over the %d-byte limit", len(uri), maxResolveURILen)
+	}
+	if depth > maxResolveURIDepth {
+		return fmt.Errorf("cog: URI %.64q resolves through more than %d registry hops", uri, maxResolveURIDepth)
+	}
+	return nil
+}
+
 // ErrUnknownAuthority is returned when a cog://workspace/... URI references a
 // workspace name that is not registered in the local URIRegistry.  The URI
 // registry implementation lives in #167; until that lands the error is always
@@ -177,6 +213,15 @@ var cogURIPattern = regexp.MustCompile(
 // (cogdoc patching, content service, etc.) benefit from the registry chain
 // without needing to call it directly.
 func ResolveURI(workspaceRoot, uri string) (*URIResolution, error) {
+	return resolveURIAtDepth(workspaceRoot, uri, 0)
+}
+
+// resolveURIAtDepth is ResolveURI for a resolution already depth hops into
+// the ResolveURI ↔ URIRegistry cycle.
+func resolveURIAtDepth(workspaceRoot, uri string, depth int) (*URIResolution, error) {
+	if err := checkResolveURILimits(uri, depth); err != nil {
+		return nil, err
+	}
 	if !strings.HasPrefix(uri, "cog:") {
 		return nil, fmt.Errorf("not a cog: URI: %q", uri)
 	}
@@ -255,10 +300,20 @@ func ResolveURI(workspaceRoot, uri string) (*URIResolution, error) {
 
 	proj, ok := projections[uriType]
 	if !ok {
+		// A name the registry treats as a local projection namespace but this
+		// resolver has no filesystem projection for (signals, context, thread,
+		// coherence, identity, src, inference, voices) must not be handed
+		// to the registry: it hands a projection namespace straight back here,
+		// and the two recursed until the goroutine stack overflowed, a fatal
+		// error that kills the kernel rather than a panic anything recovers.
+		if isProjectionNamespace(uriType) {
+			return nil, fmt.Errorf("cog: projection %q in URI %q has no filesystem resolver", uriType, uri)
+		}
 		if isAuthorityForm {
 			// Not a known projection — attempt registry delegation before giving up.
 			if URIRegistry != nil {
-				content, regErr := URIRegistry.Resolve(resolveURIContext, uri)
+				ctx := context.WithValue(resolveURIContext, uriResolveDepthKey{}, depth+1)
+				content, regErr := URIRegistry.Resolve(ctx, uri)
 				if regErr == nil {
 					path, _ := content.Metadata["path"].(string)
 					frag, _ := content.Metadata["fragment"].(string)

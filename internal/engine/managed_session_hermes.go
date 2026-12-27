@@ -35,6 +35,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -43,6 +44,7 @@ import (
 	"time"
 
 	"github.com/myrgic/cogos/internal/acprpc"
+	"github.com/myrgic/cogos/internal/approval"
 )
 
 // DriverHermesACP is the driver name accepted by POST /v1/managed-sessions.
@@ -54,6 +56,10 @@ var (
 	ErrTurnInFlight           = errors.New("managed session: a turn is already in flight")
 	ErrInvalidManagedSession  = errors.New("managed session: invalid request")
 	ErrPermissionNotFound     = errors.New("managed session: no such pending permission request")
+	// ErrPermissionTypedOnly: an allow (any option id) was sent to the untyped
+	// permission route. Approval is a typed approval.Response from the owner
+	// on a paired device; the route only cancels. See PermissionTypedOnlyError.
+	ErrPermissionTypedOnly = errors.New("managed session: permission answers other than cancel are typed approvals")
 	// ErrManagedSessionForbidden: the request is well-formed but the caller
 	// may not do it (today: a fork naming a room other than its parent's).
 	ErrManagedSessionForbidden = errors.New("managed session: forbidden")
@@ -84,14 +90,86 @@ type HermesACPOpts struct {
 	// resume of a resident session they replace the held lease.
 	Owner        string `json:"owner,omitempty"`
 	LeaseTTLSecs int    `json:"lease_ttl_secs,omitempty"`
+	// Restricted is set by the HTTP layer when the caller's grant holds
+	// neither write nor node-root (json:"-": a body can never supply it).
+	// A restricted caller may not choose a default-class (class-less)
+	// session's MCP servers, profile or working directory: it gets the
+	// default profile, no request servers and a cwd under the driver's
+	// CwdRoots. A runtime class's own policy (cwdPolicy, mcpServers)
+	// decides for a classed session, whoever the caller is.
+	Restricted bool `json:"-"`
+	// requested holds what the caller itself sent, captured by Create before
+	// a session record fills any gaps, so the Restricted checks look only at
+	// the caller's own choices.
+	requested requestedSessionShape
 }
 
-// roomIDPattern bounds a managed session's room name.
-const roomIDPattern = `^[a-z0-9][a-z0-9-]{0,62}$`
+// requestedSessionShape is the part of a create or resume request a
+// restricted caller may not choose.
+type requestedSessionShape struct {
+	profile, cwd string
+	mcp          bool
+}
+
+// actorMayTake reports whether the caller in opts may fork or resume a
+// session whose actor is owner. A caller with write (not Restricted) may; a
+// caller without it may take only its own actor's sessions. A session with
+// no actor (made with the gate off, by a legacy surface grant, or recorded
+// before records kept the actor) is not bound to one, as before.
+func actorMayTake(opts HermesACPOpts, owner string) bool {
+	return !opts.Restricted || owner == "" || owner == opts.Actor
+}
+
+// classForkCwd is the cwd a fork of the classed parent runs in, held to the
+// parent class's policy the way a create is (RuntimeClassRegistry.Resolve):
+// the class owns the profile, so the request may not send one; a cwd other
+// than the parent's is resolved through the class, and cwdPolicy fixed
+// refuses it. MCP servers are refused for every fork before this is asked.
+func (d *HermesACPDriver) classForkCwd(parent *HermesACPSession, req requestedSessionShape) (string, error) {
+	if req.profile != "" {
+		return "", fmt.Errorf("%w: profile comes from the forked session's runtime class and may not be sent", ErrInvalidManagedSession)
+	}
+	if req.cwd == "" || req.cwd == parent.cwd {
+		return parent.cwd, nil
+	}
+	base := d.cfg.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	class, err := d.cfg.Classes.Resolve(parent.class, base, req.cwd)
+	if err != nil {
+		return "", err
+	}
+	return class.Cwd, nil
+}
+
+// roomIDPattern bounds a managed session's room name. 64 characters at
+// most, so a kernel room id (64 lowercase hex, the Stage front turner's
+// room) fits as well as a short Stage room id.
+const roomIDPattern = `^[a-z0-9][a-z0-9-]{0,63}$`
 
 var roomIDRe = regexp.MustCompile(roomIDPattern)
 
 func validRoomID(s string) bool { return roomIDRe.MatchString(s) }
+
+// stageRoomOwnerPrefix is the owner label a Stage room's front session
+// carries ("stage:room:<room>"): stage-python creates its front sessions
+// with that owner and no room, and sessions made before kernel room ids fit
+// roomIDPattern carry it with no room too.
+const stageRoomOwnerPrefix = "stage:room:"
+
+// roomFromOwner is the room an owner label names: only the exact form
+// "stage:room:<room>" with a valid room id, else "". It is used only where
+// the same request could already name that room itself (a fresh create, or
+// a cold load of a record that has no room), so it gives a caller no room it
+// could not already declare; an explicit room always wins.
+func roomFromOwner(owner string) string {
+	r, ok := strings.CutPrefix(owner, stageRoomOwnerPrefix)
+	if !ok || !validRoomID(r) {
+		return ""
+	}
+	return r
+}
 
 // HermesACPDriverConfig tunes the driver. Zero values pick defaults.
 type HermesACPDriverConfig struct {
@@ -118,12 +196,33 @@ type HermesACPDriverConfig struct {
 	// (internal/testkernel boots two; ADR-101's isolation discipline). "" = the
 	// standalone fallback in DefaultSessionJournalDir.
 	JournalDir string
+	// CwdRoots are the directories a restricted caller (HermesACPOpts.
+	// Restricted) may name as a default-class session's cwd, the path or
+	// anything below it. Empty: such a caller may name no cwd at all.
+	CwdRoots []string
 	// RingSize bounds each session's replay buffer.
 	RingSize int
+	// Approvals is the typed approval broker (serve_approval_native.go). When
+	// set, every session/request_permission becomes a broker hold, answered
+	// only by the owner's typed approval.Response. Nil (approval.native off):
+	// no request can be allowed; it waits until it is cancelled or
+	// PermissionTimeout passes, then resolves cancelled (a deny).
+	Approvals *approval.Broker
 	// PermissionTimeout is how long a permission request waits in the kernel
-	// for an answer before resolving as cancelled. Default 30 minutes — long
-	// enough to survive a stage restart, short enough not to wedge a turn.
+	// for an answer before resolving as cancelled. Default approval.DefaultTTL
+	// (5 minutes), the same as the broker's hold, so a hold the owner sees is
+	// one the agent still waits on. kernel.yaml approval.wait sets both.
 	PermissionTimeout time.Duration
+	// OnHeld is called once a permission request is held in Approvals, with
+	// the session's room and the hold. It may answer the hold under a
+	// standing grant (room autonomy) and returns what answered it ("" when
+	// it did not), which the ring records as "by". Nil: nothing answers
+	// automatically.
+	OnHeld func(sessionID, room string, h approval.Hold) string
+	// WaitFromHold makes a held request wait until its hold's own deadline
+	// (the broker's TTL when it was raised, which developer mode on the
+	// owner's page can change) instead of PermissionTimeout.
+	WaitFromHold bool
 	// InitTimeout bounds initialize + session/new|fork|load. Default 3 min.
 	InitTimeout time.Duration
 	// CrashWindow, MaxRestarts, RestartBackoff: ADR-093 §4 restart policy.
@@ -181,7 +280,7 @@ func (c *HermesACPDriverConfig) defaults() {
 		c.RingSize = DefaultManagedEventRingSize
 	}
 	if c.PermissionTimeout <= 0 {
-		c.PermissionTimeout = 30 * time.Minute
+		c.PermissionTimeout = approval.DefaultTTL
 	}
 	if c.InitTimeout <= 0 {
 		c.InitTimeout = 3 * time.Minute
@@ -616,6 +715,9 @@ type HermesACPSession struct {
 	proc      *hermesProcess
 	ring      *EventRing
 	permTO    time.Duration
+	approvals *approval.Broker // nil = approval.native off: nothing can allow
+	onHeld    func(sessionID, room string, h approval.Hold) string
+	waitHold  bool
 	mcp       []json.RawMessage
 
 	mu         sync.Mutex
@@ -655,8 +757,30 @@ type pendingPermission struct {
 	ID        string          `json:"request_id"`
 	Params    json.RawMessage `json:"params"`
 	CreatedAt time.Time       `json:"created_at"`
-	answer    chan string
+	// HoldID and ContentHash name the broker hold (approval.native on): the
+	// owner answers it at /v1/approvals/<hold_id>. Empty when off.
+	HoldID      string `json:"hold_id,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+	answer      chan string
 }
+
+// PermissionTypedOnlyError is ResolvePermission's refusal of an allow sent to
+// the untyped route. errors.Is(err, ErrPermissionTypedOnly) holds.
+type PermissionTypedOnlyError struct {
+	RequestID string
+	HoldID    string
+}
+
+func (e *PermissionTypedOnlyError) Error() string {
+	if e.HoldID != "" {
+		return fmt.Sprintf("approval is a typed answer: the owner answers %s on a paired device at /v1/approvals/%s; "+
+			"this route only cancels (option_id \"\"); nothing was approved", e.RequestID, e.HoldID)
+	}
+	return fmt.Sprintf("approval is a typed answer from the owner's paired device, and approval.native is off, so %s "+
+		"cannot be allowed: it resolves as a deny when cancelled (option_id \"\") or when it times out; nothing was approved", e.RequestID)
+}
+
+func (e *PermissionTypedOnlyError) Is(target error) bool { return target == ErrPermissionTypedOnly }
 
 // ManagedSessionInfo is the JSON view of a session (GET routes).
 type ManagedSessionInfo struct {
@@ -728,7 +852,12 @@ func (s *HermesACPSession) setState(st ManagedSessionState, err error) {
 		data["error"] = err.Error()
 	}
 	s.ring.Append(MSEventState, data)
-	if st == StateCrashed || st == StateDetached {
+	// A parked permission belongs to the agent process that asked. It is
+	// cancelled (and its approval hold ended) whenever that process is gone:
+	// a crash (terminal), a detach, and a restart (Starting with the exit
+	// error), where the reloaded session never re-sends the request, so an
+	// owner answer to the old hold would reach nobody.
+	if st == StateCrashed || st == StateDetached || (st == StateStarting && err != nil) {
 		s.cancelAllPermissions("session " + st.String())
 	}
 }
@@ -1120,11 +1249,60 @@ func (s *HermesACPSession) Cancel() error {
 	}
 	s.noteActivity()
 	s.cancelAllPermissions("turn cancelled")
-	return s.proc.currentConn().Notify("session/cancel", map[string]any{"sessionId": s.id})
+	conn, sent := s.proc.currentConn(), make(chan error, 1)
+	go func() { sent <- conn.Notify("session/cancel", map[string]any{"sessionId": s.id}) }()
+	select {
+	case err := <-sent:
+		return err
+	case <-time.After(cancelWriteWait):
+		return errAgentNotReading
+	}
 }
 
-// SetMode calls session/set_mode (Hermes: default | accept_edits | dont_ask).
+// cancelWriteWait bounds the write of a session/cancel. An agent that stopped
+// reading leaves the write waiting behind its full pipe, and whoever stops the
+// turn has to get as far as stopping the process, which also ends that write.
+const cancelWriteWait = time.Second
+
+var errAgentNotReading = errors.New("managed session: the agent is not reading its input")
+
+// permissionKeepingModes are the session modes known to keep every guarded
+// action behind session/request_permission. Hermes offers default |
+// accept_edits | dont_ask: accept_edits applies file edits without asking and
+// dont_ask asks nothing, so either would take an action around the typed
+// approval. "plan" (no actions at all) is allowed for agents that offer it.
+// Anything not listed is refused, so a new or renamed bypass mode
+// (bypassPermissions, yolo, auto-approve, ...) fails closed.
+var permissionKeepingModes = map[string]bool{"default": true, "plan": true}
+
+// ErrModeBypassesApproval: the mode would let the agent act without asking.
+var ErrModeBypassesApproval = errors.New("managed session: mode would bypass permission requests")
+
+// ModeRefusedError is SetMode's refusal of a mode outside
+// permissionKeepingModes. errors.Is(err, ErrModeBypassesApproval) holds.
+type ModeRefusedError struct{ Mode string }
+
+func (e *ModeRefusedError) Error() string {
+	return fmt.Sprintf("mode %q is refused: only modes that keep every action behind a permission request "+
+		"(default, plan) may be set; approval is a typed answer from the owner, and a mode may not skip it", e.Mode)
+}
+
+func (e *ModeRefusedError) Is(target error) bool { return target == ErrModeBypassesApproval }
+
+func checkPermissionMode(modeID string) error {
+	if permissionKeepingModes[modeID] {
+		return nil
+	}
+	return &ModeRefusedError{Mode: modeID}
+}
+
+// SetMode calls session/set_mode with a mode from permissionKeepingModes;
+// any other mode is refused (typed, logged) before it reaches the agent.
 func (s *HermesACPSession) SetMode(ctx context.Context, modeID string) error {
+	if err := checkPermissionMode(modeID); err != nil {
+		log.Printf("managed session %s: set_mode refused: %v", s.id, err)
+		return err
+	}
 	if err := s.live(); err != nil {
 		return err
 	}
@@ -1188,6 +1366,16 @@ func (s *HermesACPSession) reapplySettings(ctx context.Context, conn *acprpc.Con
 		}
 	}
 	if mode != "" {
+		if err := checkPermissionMode(mode); err != nil {
+			// A mode recorded before the allowlist (or edited on disk) is not
+			// put back: the agent restarts in its default mode.
+			log.Printf("managed session %s: restart: recorded mode not re-applied: %v", s.id, err)
+			s.ring.Append(MSEventState, map[string]any{"state": s.State().String(), "error": "restart: re-apply mode: " + err.Error()})
+			s.mu.Lock()
+			s.mode = ""
+			s.mu.Unlock()
+			return
+		}
 		if err := conn.Call(ctx, "session/set_mode", map[string]any{"sessionId": s.id, "modeId": mode}, nil); err != nil {
 			s.ring.Append(MSEventState, map[string]any{"state": s.State().String(), "error": "restart: re-apply mode: " + err.Error()})
 		}
@@ -1196,6 +1384,11 @@ func (s *HermesACPSession) reapplySettings(ctx context.Context, conn *acprpc.Con
 
 // parkPermission records a request, emits it, and blocks until answered,
 // cancelled or timed out. Returns the chosen option id ("" = cancelled).
+//
+// With an approval broker (approval.native on) the request is also a broker
+// hold, and the only answer that can select an option is the owner's typed
+// approval.Response on that hold. Without one, nothing can select an option:
+// the request resolves cancelled when cancelled or at the timeout.
 func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 	pp := &pendingPermission{
 		ID:        "perm-" + strconv.FormatUint(s.permSeq.Add(1), 10),
@@ -1203,26 +1396,104 @@ func (s *HermesACPSession) parkPermission(params json.RawMessage) string {
 		CreatedAt: time.Now().UTC(),
 		answer:    make(chan string, 1),
 	}
+	broker := s.approvals
+	var held approval.Hold
+	if broker != nil {
+		h, err := broker.Raise(params)
+		if err != nil {
+			// A request the broker cannot hold (no options, duplicate ids, not
+			// JSON) cannot be answered by anyone: deny it now.
+			log.Printf("managed session %s: permission request not held, denied: %v", s.id, err)
+			s.ring.Append(MSEventPermissionRequest, map[string]any{"request_id": pp.ID, "params": params})
+			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "unholdable"})
+			return ""
+		}
+		pp.HoldID, pp.ContentHash = string(h.ID), h.ContentHash
+		held = h
+	}
 	s.mu.Lock()
 	if s.perms == nil {
 		s.perms = map[string]*pendingPermission{}
 	}
 	s.perms[pp.ID] = pp
 	s.mu.Unlock()
-	s.ring.Append(MSEventPermissionRequest, map[string]any{"request_id": pp.ID, "params": params})
+	ev := map[string]any{"request_id": pp.ID, "params": params}
+	if pp.HoldID != "" {
+		ev["hold_id"], ev["content_hash"], ev["answer_at"] = pp.HoldID, pp.ContentHash, "/v1/approvals/"+pp.HoldID
+	}
+	s.ring.Append(MSEventPermissionRequest, ev)
 
-	timer := time.NewTimer(s.permTO)
+	var typed chan acpOutcome
+	if broker != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		typed = make(chan acpOutcome, 1)
+		go func() {
+			r := broker.Await(ctx, approval.HoldID(pp.HoldID))
+			if r.Outcome.Selected != nil {
+				typed <- acpOutcome{option: string(r.Outcome.Selected.OptionId)}
+				return
+			}
+			typed <- acpOutcome{}
+		}()
+	}
+	// The wait is the driver's, or with WaitFromHold the hold's own
+	// deadline (the broker's TTL when it was raised).
+	wait := s.permTO
+	if broker != nil && s.waitHold && !held.ExpiresAt.IsZero() {
+		wait = time.Until(held.ExpiresAt)
+	}
+	// A standing grant (room autonomy) may answer it now; the broker records
+	// that answer as such, and the select below releases it as usual.
+	answeredBy := "owner"
+	if broker != nil && s.onHeld != nil {
+		if by := s.onHeld(s.id, s.room, held); by != "" {
+			answeredBy = by
+		}
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
-	case opt := <-pp.answer:
+	case opt := <-pp.answer: // cancelled (ResolvePermission "", cancelAllPermissions)
+		if broker != nil {
+			broker.Cancel(approval.HoldID(pp.HoldID))
+			// An owner answer accepted in the same instant lost the race: the
+			// agent is told cancelled, and the record says so.
+			broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request was cancelled before the answer reached the agent")
+		}
 		return opt
+	case o := <-typed:
+		if s.takePermission(pp.ID) == nil {
+			// Cancelled at the same moment: the cancel path already answered
+			// the ring, and the agent is told cancelled.
+			if o.option != "" {
+				broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request was cancelled before the answer reached the agent")
+			}
+			return ""
+		}
+		if o.option == "" {
+			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "timeout", "hold_id": pp.HoldID})
+			return ""
+		}
+		s.noteActivity()
+		s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "selected", "option_id": o.option,
+			"by": answeredBy, "hold_id": pp.HoldID})
+		return o.option
 	case <-timer.C:
+		if broker != nil {
+			broker.Expire(approval.HoldID(pp.HoldID))
+			broker.NoteUnreleased(approval.HoldID(pp.HoldID), "the request timed out before the answer reached the agent")
+		}
 		if s.takePermission(pp.ID) != nil {
 			s.ring.Append(MSEventPermissionResolved, map[string]any{"request_id": pp.ID, "outcome": "cancelled", "by": "timeout"})
 		}
 		return ""
 	}
 }
+
+// acpOutcome is a broker hold's result as the driver needs it: the selected
+// option id, or "" for cancelled.
+type acpOutcome struct{ option string }
 
 func (s *HermesACPSession) takePermission(id string) *pendingPermission {
 	s.mu.Lock()
@@ -1232,9 +1503,25 @@ func (s *HermesACPSession) takePermission(id string) *pendingPermission {
 	return pp
 }
 
-// ResolvePermission answers a parked request. optionID "" means cancelled.
+// ResolvePermission answers a parked request through the untyped route. Only
+// a cancel (optionID "") is accepted: it resolves the request as cancelled, a
+// deny, and ends its broker hold. Any option id is an allow (or a choice the
+// agent would act on) and is refused with *PermissionTypedOnlyError, which
+// names the hold the owner answers at /v1/approvals/<id>; the request stays
+// parked.
 func (s *HermesACPSession) ResolvePermission(requestID, optionID string) error {
-	pp := s.takePermission(requestID)
+	s.mu.Lock()
+	pp := s.perms[requestID]
+	s.mu.Unlock()
+	if pp == nil {
+		return ErrPermissionNotFound
+	}
+	if optionID != "" {
+		err := &PermissionTypedOnlyError{RequestID: requestID, HoldID: pp.HoldID}
+		log.Printf("managed session %s: untyped permission answer refused (option %q): %v", s.id, optionID, err)
+		return err
+	}
+	pp = s.takePermission(requestID)
 	if pp == nil {
 		return ErrPermissionNotFound
 	}
@@ -1276,6 +1563,7 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 	if opts.LeaseTTLSecs < 0 {
 		return nil, fmt.Errorf("%w: lease_ttl_secs must not be negative", ErrInvalidManagedSession)
 	}
+	opts.requested = requestedSessionShape{profile: opts.Profile, cwd: opts.Cwd, mcp: len(opts.McpServers) > 0}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -1295,6 +1583,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 	}
 	if opts.Load == "" {
 		d.mu.Unlock()
+		if parent == nil && opts.Room == "" {
+			opts.Room = roomFromOwner(opts.Owner)
+		}
 		return d.create(ctx, opts, parent, nil)
 	}
 	// resume is the durable record of a cold load (the id is not resident):
@@ -1308,6 +1599,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 		if st := existing.State(); st == StateLive || st == StateStarting {
 			d.mu.Unlock()
 			if opts.AllowClass != nil && !opts.AllowClass(existing.class) {
+				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+			}
+			if !actorMayTake(opts, existing.actor) {
 				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 			}
 			// Every resume path (live, crashed, cold, shared load) refuses a
@@ -1331,11 +1625,23 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 		}
+		if !actorMayTake(opts, existing.actor) {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+		}
+		if existing.actor != "" {
+			opts.Actor = existing.actor // the actor is the creator's, kept across a resume
+		}
 		if opts.Class != "" && opts.Class != existing.class {
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
 		}
 		opts.Class = existing.class
+		if opts.Room != "" && opts.Room != existing.room {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: a resume cannot change a session's room", ErrManagedSessionForbidden)
+		}
+		opts.Room = existing.room
 		// Same resume shape as a cold load, from the registered session.
 		rec := existing.sessionRecord()
 		if opts.Class == "" && opts.Profile == "" {
@@ -1362,11 +1668,31 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 		}
+		// Records written before the actor was kept carry none, and any
+		// caller with authority over the class may resume them, as before.
+		if !actorMayTake(opts, rec.Actor) {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+		}
+		if rec.Actor != "" {
+			opts.Actor = rec.Actor
+		}
 		if opts.Class != "" && opts.Class != rec.Class {
 			d.mu.Unlock()
 			return nil, fmt.Errorf("%w: a resume cannot change a session's class", ErrManagedSessionForbidden)
 		}
 		opts.Class = rec.Class
+		if rec.Room != "" {
+			if opts.Room != "" && opts.Room != rec.Room {
+				d.mu.Unlock()
+				return nil, fmt.Errorf("%w: a resume cannot change a session's room", ErrManagedSessionForbidden)
+			}
+			opts.Room = rec.Room
+		} else if opts.Room == "" {
+			// A record with no room accepts the request's room, so the
+			// owner label may name it the same way.
+			opts.Room = roomFromOwner(opts.Owner)
+		}
 		// The recorded creation shape fills what the request left out: a
 		// default-class session comes back under the profile it was created
 		// with (a class owns its profile, so a classed one never takes it
@@ -1385,6 +1711,9 @@ func (d *HermesACPDriver) Create(ctx context.Context, opts HermesACPOpts) (*Herm
 		case <-claim.done:
 			// Every caller needs authority over the class the load resolved to.
 			if claim.sess != nil && opts.AllowClass != nil && !opts.AllowClass(claim.sess.class) {
+				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
+			}
+			if claim.sess != nil && !actorMayTake(opts, claim.sess.actor) {
 				return nil, fmt.Errorf("%w: caller may not attach this session", ErrManagedSessionForbidden)
 			}
 			// Same rule as the resident and cold paths: a resume cannot
@@ -1445,6 +1774,9 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		if opts.AllowClass != nil && !opts.AllowClass(parent.class) {
 			return nil, fmt.Errorf("%w: caller may not fork this session", ErrManagedSessionForbidden)
 		}
+		if !actorMayTake(opts, parent.actor) {
+			return nil, fmt.Errorf("%w: caller may not fork this session", ErrManagedSessionForbidden)
+		}
 		if opts.Room != "" && opts.Room != parent.room {
 			return nil, fmt.Errorf("%w: cross-room fork is not supported", ErrManagedSessionForbidden)
 		}
@@ -1468,6 +1800,21 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		if len(opts.McpServers) > 0 {
 			return nil, fmt.Errorf("%w: mcp_servers come from the forked session's parent and may not be sent", ErrInvalidManagedSession)
 		}
+		// A restricted caller forks a default-class parent into the
+		// parent's own profile and cwd. A classed parent's fork is held to
+		// the class's policy, whoever the caller, as a create is: the class
+		// owns the profile, and a cwd other than the parent's is resolved
+		// through the class (cwdPolicy fixed refuses it).
+		if parent.class != "" {
+			cwd, err := d.classForkCwd(parent, opts.requested)
+			if err != nil {
+				return nil, err
+			}
+			opts.Cwd = cwd
+		} else if opts.Restricted && ((opts.requested.cwd != "" && opts.requested.cwd != parent.cwd) ||
+			(opts.requested.profile != "" && opts.requested.profile != parent.profile)) {
+			return nil, fmt.Errorf("%w: choosing a fork's profile or cwd needs the write scope", ErrManagedSessionForbidden)
+		}
 		receipt = parent.receipt
 		if opts.AllowClass != nil && !opts.AllowClass(opts.Class) {
 			return nil, fmt.Errorf("%w: caller may not fork this session", ErrManagedSessionForbidden)
@@ -1476,6 +1823,15 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 		var class *ResolvedRuntimeClass
 		if opts.AllowClass != nil && !opts.AllowClass(opts.Class) {
 			return nil, fmt.Errorf("%w: caller may not create runtime class %q", ErrManagedSessionForbidden, opts.Class)
+		}
+		if opts.Class == "" && opts.Restricted {
+			resolved, err := d.checkDefaultClassRequest(opts.requested, resume)
+			if err != nil {
+				return nil, err
+			}
+			if resolved != "" {
+				opts.Cwd = resolved
+			}
 		}
 		if opts.Class != "" {
 			base := d.cfg.Env
@@ -1526,7 +1882,7 @@ func (d *HermesACPDriver) create(ctx context.Context, opts HermesACPOpts, parent
 	// session/update notifications, which must land in the ring.
 	sess := &HermesACPSession{
 		profile: opts.Profile, cwd: opts.Cwd, forkOf: opts.ForkOf, room: opts.Room, class: opts.Class, receipt: receipt, actor: opts.Actor, createdAt: time.Now().UTC(),
-		proc: proc, permTO: d.cfg.PermissionTimeout, mcp: opts.McpServers, state: StateStarting,
+		proc: proc, permTO: d.cfg.PermissionTimeout, approvals: d.cfg.Approvals, onHeld: d.cfg.OnHeld, waitHold: d.cfg.WaitFromHold, mcp: opts.McpServers, state: StateStarting,
 		perms: map[string]*pendingPermission{},
 	}
 	sess.lastActivity = sess.createdAt
@@ -2026,4 +2382,76 @@ func (d *HermesACPDriver) Close() {
 		}(id)
 	}
 	wg.Wait()
+}
+
+// checkDefaultClassRequest holds a restricted caller's request for the
+// default class (no runtime class) to the default shape: no request MCP
+// servers, the default profile (or the one the resumed session already
+// records), and an existing cwd under one of the driver's CwdRoots. It
+// returns the cwd with every symlink resolved ("" when the request sent
+// none), which is what the session must be launched in: the path that was
+// checked, not the one the caller spelled.
+func (d *HermesACPDriver) checkDefaultClassRequest(req requestedSessionShape, resume *managedSessionRecord) (string, error) {
+	if req.mcp {
+		return "", fmt.Errorf("%w: sending mcp_servers needs the write scope", ErrManagedSessionForbidden)
+	}
+	if req.profile != "" && (resume == nil || req.profile != resume.Profile) {
+		return "", fmt.Errorf("%w: a profile other than the default needs the write scope", ErrManagedSessionForbidden)
+	}
+	if req.cwd == "" {
+		return "", nil
+	}
+	resolved, ok := pathUnderRoots(req.cwd, d.cfg.CwdRoots)
+	if !ok {
+		return "", fmt.Errorf("%w: a cwd outside the allowed roots needs the write scope", ErrManagedSessionForbidden)
+	}
+	return resolved, nil
+}
+
+// CheckRestrictedRequest applies, before anything is started, the checks
+// Create applies to a restricted caller's new default-class session
+// (checkDefaultClassRequest): POST /v1/runs uses it so a refusal leaves no
+// run on the board. Requests that are not restricted, or that name a
+// runtime class (whose own policy decides), pass.
+func (d *HermesACPDriver) CheckRestrictedRequest(opts HermesACPOpts) error {
+	if d == nil || !opts.Restricted || opts.Class != "" {
+		return nil
+	}
+	_, err := d.checkDefaultClassRequest(requestedSessionShape{profile: opts.Profile, cwd: opts.Cwd, mcp: len(opts.McpServers) > 0}, nil)
+	return err
+}
+
+// pathUnderRoots reports whether p is an existing absolute path
+// equal to or below one of roots, and returns p with its symlinks resolved.
+// A ".." segment anywhere in p is refused outright, before any cleaning, so
+// "root/link/.." cannot climb out through a link; p itself is resolved as
+// spelled (filepath.EvalSymlinks), and so is each root, and the comparison
+// is between the resolved forms. A path that does not exist, or a root that
+// does not, matches nothing.
+func pathUnderRoots(p string, roots []string) (string, bool) {
+	if !filepath.IsAbs(p) {
+		return "", false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", false
+	}
+	for _, root := range roots {
+		if root == "" || !filepath.IsAbs(root) {
+			continue
+		}
+		r, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		if resolved == r || r == string(filepath.Separator) || strings.HasPrefix(resolved, r+string(filepath.Separator)) {
+			return resolved, true
+		}
+	}
+	return "", false
 }

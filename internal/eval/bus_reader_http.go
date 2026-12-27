@@ -50,6 +50,15 @@ type BusReader interface {
 type HTTPBusReader struct {
 	kernelURL string
 	client    *http.Client
+	// grant, when set, is presented as X-Cogos-Grant: the kernel's bus
+	// event reads need a grant with the bus:read (or write) scope.
+	grant string
+}
+
+// WithGrant returns r presenting grant on every read.
+func (r *HTTPBusReader) WithGrant(grant string) *HTTPBusReader {
+	r.grant = grant
+	return r
 }
 
 // NewHTTPBusReader constructs a BusReader backed by the kernel HTTP API.
@@ -77,6 +86,9 @@ func (r *HTTPBusReader) ReadChannel(ctx context.Context, channelName string, sin
 	q := req.URL.Query()
 	q.Set("limit", "1000") // fetch up to 1000 events all-time
 	req.URL.RawQuery = q.Encode()
+	if r.grant != "" {
+		req.Header.Set("X-Cogos-Grant", r.grant)
+	}
 
 	resp, err := r.client.Do(req)
 	if err != nil {

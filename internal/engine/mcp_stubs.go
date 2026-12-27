@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,12 +44,17 @@ var pkgFTSRepairIndexer ConstellationIndexer
 // unranked result list — or a timeout — and could not tell that the index had
 // never answered. See myrgic/cogos#575.
 func SearchMemory(workspaceRoot, query string, limit int, sector string) (any, error) {
+	return searchMemoryResults(workspaceRoot, query, memorySearchOpts{Limit: limit, Sector: sector})
+}
+
+// searchMemoryResults is SearchMemory with the options the Stage tools need.
+func searchMemoryResults(workspaceRoot, query string, opts memorySearchOpts) (map[string]any, error) {
 	dbPath := filepath.Join(workspaceRoot, ".cog", ".state", "constellation.db")
 
 	_, statErr := os.Stat(dbPath)
 	switch {
 	case statErr == nil:
-		results, ftsErr := searchMemoryFTS(dbPath, workspaceRoot, query, limit, sector)
+		results, ftsErr := searchMemoryFTSOpts(dbPath, workspaceRoot, query, opts)
 		if ftsErr != nil {
 			// Corrupt DB, schema mismatch, a binary built without -tags
 			// fts5, or a malformed MATCH expression: all of these are
@@ -61,7 +67,7 @@ func SearchMemory(workspaceRoot, query string, limit int, sector string) (any, e
 		// returns only documents that literally contain the query.
 		slog.Warn("memory search: no constellation index, using substring grep",
 			"db", dbPath, "query", query)
-		return searchMemoryGrep(workspaceRoot, query, limit, sector)
+		return searchMemoryGrep(workspaceRoot, query, opts)
 	default:
 		return nil, fmt.Errorf("memory search: stat constellation db: %w", statErr)
 	}
@@ -223,6 +229,12 @@ func cogdocBodyHash(path string) (string, bool) {
 
 // searchMemoryFTS queries the constellation SQLite FTS5 index for matching documents.
 func searchMemoryFTS(dbPath, workspaceRoot, query string, limit int, sector string) (map[string]any, error) {
+	return searchMemoryFTSOpts(dbPath, workspaceRoot, query, memorySearchOpts{Limit: limit, Sector: sector})
+}
+
+// searchMemoryFTSOpts is searchMemoryFTS with every option. What matches and
+// in which order is rankMemory's (memory_rank.go).
+func searchMemoryFTSOpts(dbPath, workspaceRoot, query string, opts memorySearchOpts) (map[string]any, error) {
 	// Lazy drift repair: sample recent rows and repair any whose on-disk mtime
 	// differs from the stored mtime.  Capped at ~200ms and ≤10 rows so hot
 	// search paths are not materially impacted.
@@ -234,84 +246,25 @@ func searchMemoryFTS(dbPath, workspaceRoot, query string, limit int, sector stri
 	}
 	defer db.Close()
 
-	// Build the FTS5 query: user-quoted spans become phrase terms, bare
-	// terms default to AND (so multi-word queries stay selective), and a
-	// bare uppercase OR token is honored as the FTS5 OR operator.
-	ftsQuery := buildFTSQuery(query)
-	if strings.TrimSpace(ftsQuery) == "" {
-		// Nothing searchable survived sanitising (e.g. the query was just
-		// "OR" or "-"). An empty MATCH is an FTS5 syntax error; the honest
-		// answer is "no document matches", not an error and not filler.
-		return map[string]any{"query": query, "count": 0, "results": []map[string]any(nil)}, nil
-	}
-	// Build SQL with optional sector filter.
-	var (
-		sqlStr string
-		args   []any
-	)
-	if sector != "" {
-		sqlStr = `
-			SELECT d.id, d.path, d.title, d.type, d.sector, d.status,
-			       bm25(documents_fts) AS rank
-			FROM documents_fts f
-			JOIN documents d ON d.id = f.id
-			WHERE documents_fts MATCH ?
-			  AND COALESCE(d.status, '') != 'deprecated'
-			  AND d.sector = ?
-			ORDER BY rank, d.path
-			LIMIT ?
-		`
-		args = []any{ftsQuery, sector, limit}
-	} else {
-		sqlStr = `
-			SELECT d.id, d.path, d.title, d.type, d.sector, d.status,
-			       bm25(documents_fts) AS rank
-			FROM documents_fts f
-			JOIN documents d ON d.id = f.id
-			WHERE documents_fts MATCH ?
-			  AND COALESCE(d.status, '') != 'deprecated'
-			ORDER BY rank, d.path
-			LIMIT ?
-		`
-		args = []any{ftsQuery, limit}
-	}
-
-	rows, err := db.Query(sqlStr, args...)
+	docs, err := rankMemory(db, query, opts)
 	if err != nil {
-		return nil, fmt.Errorf("fts query: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-
 	var results []map[string]any
-	for rows.Next() {
-		var id, path, title, docType string
-		var docSector, status sql.NullString
-		var rank float64
-
-		if err := rows.Scan(&id, &path, &title, &docType, &docSector, &status, &rank); err != nil {
-			return nil, fmt.Errorf("scan row: %w", err)
+	for _, d := range docs {
+		r := map[string]any{
+			// A cog: URI from the filesystem path (bare form per ADR-067).
+			"uri":   pathToMemURI(workspaceRoot, d.Path),
+			"path":  d.Path,
+			"title": d.Title,
+			"score": math.Max(0.001, math.Round(d.Score*1000)/1000), // 3 decimal places
+			"match": d.Match,
 		}
-
-		// Derive a cog: URI from the filesystem path (bare form per ADR-067).
-		uri := pathToMemURI(workspaceRoot, path)
-
-		// Normalise BM25 rank to a (0,1] relevance score. SQLite FTS5 bm25()
-		// returns NEGATIVE values where MORE NEGATIVE = better match (the
-		// query already does ORDER BY rank ASC for that reason). Map so a
-		// stronger match yields a HIGHER score: 1 - 1/(1+|rank|).
-		score := 1.0 - 1.0/(1.0+math.Abs(rank))
-
-		results = append(results, map[string]any{
-			"uri":   uri,
-			"path":  path,
-			"title": title,
-			"score": math.Round(score*1000) / 1000, // 3 decimal places
-		})
+		if opts.Excerpts {
+			r["excerpt"] = d.Excerpt
+		}
+		results = append(results, r)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate rows: %w", err)
-	}
-
 	return map[string]any{
 		"query":   query,
 		"count":   len(results),
@@ -574,8 +527,9 @@ func pathToMemURI(workspaceRoot, path string) string {
 
 // searchMemoryGrep is the fallback search when the constellation DB is unavailable.
 // It walks the memory directory and greps for the query in file contents.
-func searchMemoryGrep(workspaceRoot, query string, limit int, sector string) (map[string]any, error) {
+func searchMemoryGrep(workspaceRoot, query string, opts memorySearchOpts) (map[string]any, error) {
 	memDir := filepath.Join(workspaceRoot, ".cog", "mem")
+	sector := opts.Sector
 	if sector != "" {
 		// Caller-supplied sector becomes a path component; contain it so a value
 		// like "../../etc" can't walk the grep fallback outside the memory root.
@@ -596,6 +550,14 @@ func searchMemoryGrep(workspaceRoot, query string, limit int, sector string) (ma
 		if !strings.HasSuffix(path, ".md") {
 			return nil
 		}
+		if len(opts.MemDirs) > 0 {
+			rel, relErr := filepath.Rel(filepath.Join(workspaceRoot, ".cog", "mem"), path)
+			if relErr != nil || !slices.ContainsFunc(opts.MemDirs, func(dir string) bool {
+				return strings.HasPrefix(filepath.ToSlash(rel), dir)
+			}) {
+				return nil
+			}
+		}
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
 			return nil
@@ -613,6 +575,7 @@ func searchMemoryGrep(workspaceRoot, query string, limit int, sector string) (ma
 			"path":  path,
 			"title": title,
 			"score": 0.0, // no relevance scoring in grep fallback
+			"match": memoryMatchAll,
 		})
 		return nil
 	})
@@ -620,8 +583,8 @@ func searchMemoryGrep(workspaceRoot, query string, limit int, sector string) (ma
 		return nil, err
 	}
 
-	if len(results) > limit {
-		results = results[:limit]
+	if len(results) > opts.Limit {
+		results = results[:max(opts.Limit, 0)]
 	}
 
 	return map[string]any{

@@ -60,8 +60,13 @@ echo "awaiting cog-review on $REPO#$PR @ ${HEAD_SHA:0:7} (timeout ${TIMEOUT}s)" 
 deadline=$(( $(date +%s) + TIMEOUT ))
 while :; do
   # The gate re-runs per push; only trust a check-run for the CURRENT head.
-  RUN=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=cog-review" \
-    --jq '[.check_runs[]] | sort_by(.completed_at) | last // empty' 2>/dev/null || true)
+  # filter=latest (the API default, named so it cannot drift): the most
+  # recently created cog-review run on the head (the one the required
+  # check is taken to read). A newer in_progress run is that run, so an
+  # older success under it keeps this loop waiting. Sorted by start time
+  # in case more than one comes.
+  RUN=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=cog-review&filter=latest" \
+    --jq '[.check_runs[]] | sort_by(.started_at, .id) | last // empty' 2>/dev/null || true)
 
   if [ -n "$RUN" ] && [ "$(printf '%s' "$RUN" | jq -r '.status')" = "completed" ]; then
     CONCLUSION=$(printf '%s' "$RUN" | jq -r '.conclusion')

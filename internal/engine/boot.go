@@ -246,6 +246,7 @@ func Boot(ctx context.Context, cfg *Config, opts ...BootOption) (*Kernel, error)
 	// to bind non-loopback with no auth token configured. See
 	// boot_bindaddr_warning.go for the rationale.
 	warnIfUnauthenticatedNonLoopback(cfg)
+	warnIfWorkspaceIsHome(cfg)
 
 	// Load nucleus (identity core).
 	nucleus, err := LoadNucleus(cfg)

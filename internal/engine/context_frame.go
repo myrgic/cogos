@@ -38,41 +38,44 @@ type ContextBlock struct {
 
 // BlockName constants identify the well-known context blocks.
 const (
-	BlockNucleus   = "nucleus"   // Identity card
-	BlockProject   = "project"   // CLAUDE.md content
-	BlockKnowledge = "knowledge" // Foveated CogDocs
-	BlockNode      = "node"      // Sibling service health
-	BlockHealth    = "health"    // Reconcilable provider health (substrate proprioception)
-	BlockPeers     = "peers"     // Peer-session awareness packet (ambient multi-agent presence)
-	BlockField     = "field"     // Attentional field top-N
-	BlockEvents    = "events"    // Recent ledger events
-	BlockFocus     = "focus"     // Current anchor/intent
+	BlockNucleus     = "nucleus"     // Identity card
+	BlockProject     = "project"     // CLAUDE.md content
+	BlockMaintenance = "maintenance" // Declared maintenance windows
+	BlockKnowledge   = "knowledge"   // Foveated CogDocs
+	BlockNode        = "node"        // Sibling service health
+	BlockHealth      = "health"      // Reconcilable provider health (substrate proprioception)
+	BlockPeers       = "peers"       // Peer-session awareness packet (ambient multi-agent presence)
+	BlockField       = "field"       // Attentional field top-N
+	BlockEvents      = "events"      // Recent ledger events
+	BlockFocus       = "focus"       // Current anchor/intent
 )
 
 // DefaultTiers maps block names to their default tier.
 var DefaultTiers = map[string]int{
-	BlockNucleus:   0, // Always present
-	BlockProject:   0, // Always present (CLAUDE.md)
-	BlockKnowledge: 1, // Priority — foveated docs
-	BlockNode:      2, // Flexible — node health
-	BlockHealth:    2, // Flexible — Reconcilable proprioception
-	BlockPeers:     2, // Flexible — peer-session awareness
-	BlockField:     2, // Flexible — attentional field
-	BlockEvents:    2, // Flexible — recent events
-	BlockFocus:     2, // Flexible — anchor/intent
+	BlockNucleus:     0, // Always present
+	BlockProject:     0, // Always present (CLAUDE.md)
+	BlockMaintenance: 0, // Always present when a window is declared
+	BlockKnowledge:   1, // Priority — foveated docs
+	BlockNode:        2, // Flexible — node health
+	BlockHealth:      2, // Flexible — Reconcilable proprioception
+	BlockPeers:       2, // Flexible — peer-session awareness
+	BlockField:       2, // Flexible — attentional field
+	BlockEvents:      2, // Flexible — recent events
+	BlockFocus:       2, // Flexible — anchor/intent
 }
 
 // DefaultStability maps block names to stability hints (0-100).
 var DefaultStability = map[string]int{
-	BlockNucleus:   95, // Almost never changes within a session
-	BlockProject:   90, // CLAUDE.md rarely changes
-	BlockKnowledge: 30, // Changes every turn based on query
-	BlockNode:      70, // Changes on 60s heartbeat
-	BlockHealth:    60, // Changes when Reconcilable plan/apply state shifts
-	BlockPeers:     50, // Changes as peers join/leave or attention shifts; quieter than events
-	BlockField:     40, // Changes as salience shifts
-	BlockEvents:    20, // Changes every turn
-	BlockFocus:     10, // Changes every turn
+	BlockNucleus:     95, // Almost never changes within a session
+	BlockProject:     90, // CLAUDE.md rarely changes
+	BlockMaintenance: 25, // Carries the time left, so it changes every minute
+	BlockKnowledge:   30, // Changes every turn based on query
+	BlockNode:        70, // Changes on 60s heartbeat
+	BlockHealth:      60, // Changes when Reconcilable plan/apply state shifts
+	BlockPeers:       50, // Changes as peers join/leave or attention shifts; quieter than events
+	BlockField:       40, // Changes as salience shifts
+	BlockEvents:      20, // Changes every turn
+	BlockFocus:       10, // Changes every turn
 }
 
 // NewBlock creates a ContextBlock with defaults from the tier/stability maps.

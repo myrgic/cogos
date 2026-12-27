@@ -234,6 +234,11 @@ func (s *Server) handleFoveatedContext(w http.ResponseWriter, r *http.Request) {
 	// Claude Code loads it natively — injecting it again wastes ~1.4k tokens.
 	// The kernel's foveated context is additive: only what the client doesn't have.
 
+	// Tier 0, stability 25: Maintenance windows, never evicted.
+	if blk := buildMaintenanceBlock(s.cfg.WorkspaceRoot, time.Now()); blk != nil {
+		frame.Blocks = append(frame.Blocks, *blk)
+	}
+
 	// Tier 2, stability 70: Node health (sibling services)
 	if blk := buildNodeBlock(s.process); blk != nil {
 		frame.Blocks = append(frame.Blocks, *blk)
