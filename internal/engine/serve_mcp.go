@@ -39,6 +39,7 @@ func (s *Server) registerMCPRoutes(mux *http.ServeMux) {
 	// step rather than inlined per-entrypoint.
 	mcpSrv.ApplyExtensions()
 	s.mcpServer = mcpSrv
+	mcpSrv.ledgerStreams = &s.ledgerStreams
 	h := mcpSrv.Handler()
 	s.routeH(mux, "GET /mcp", mcpGetHandler(h))
 	s.routeH(mux, "POST /mcp", h)

@@ -158,8 +158,8 @@ func TestMemWatcher_GrowingDirIsDemotedToPolling(t *testing.T) {
 	if _, ok := w.polled[grow]; !ok {
 		t.Fatal("dir past the cap was not registered for polling")
 	}
-	if len(w.polled[grow]) != memWatcherDirEntryCap+1 {
-		t.Fatalf("polled seed has %d entries, want %d", len(w.polled[grow]), memWatcherDirEntryCap+1)
+	if len(w.polled[grow].entries) != memWatcherDirEntryCap+1 {
+		t.Fatalf("polled seed has %d entries, want %d", len(w.polled[grow].entries), memWatcherDirEntryCap+1)
 	}
 	if !watchedRoot(fsw, mem) {
 		t.Fatal("root watch must survive demotion")
@@ -193,6 +193,122 @@ func TestMemWatcher_GrowingDirIsDemotedToPolling(t *testing.T) {
 			t.Fatal("file in demoted dir was never indexed")
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Edits in place and new subdirectories of a polled directory reach the indexer
+// and watchDir.
+func TestMemWatcher_PollRoutesChanges(t *testing.T) {
+	mem := t.TempDir()
+	big := filepath.Join(mem, "big")
+	if err := os.MkdirAll(big, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	for i := 0; i <= memWatcherDirEntryCap; i++ {
+		p := filepath.Join(big, fmt.Sprintf("f%d.cog.md", i))
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(big, old, old); err != nil {
+		t.Fatal(err)
+	}
+	fsw, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fsw.Close()
+	idx := &fdTestIndexer{}
+	w := NewMemWatcher(mem, idx)
+	w.watchDir(fsw, big)
+	d := w.polled[big]
+	if d == nil {
+		t.Fatal("dir past the cap was not registered for polling")
+	}
+	debounce := map[string]*time.Timer{}
+	var mu sync.Mutex
+
+	edited := filepath.Join(big, "f7.cog.md")
+	if err := os.WriteFile(edited, []byte("edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.listedAt = time.Now().Add(-d.interval) // the next poll is due a re-list
+	w.pollOversized(fsw, debounce, &mu)
+	deadline := time.Now().Add(5 * time.Second)
+	for !idx.saw(edited) {
+		if time.Now().After(deadline) {
+			t.Fatal("in-place edit in a polled dir was never indexed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	sub := filepath.Join(big, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.pollOversized(fsw, debounce, &mu)
+	if !watchedRoot(fsw, sub) {
+		t.Fatal("new subdirectory of a polled dir is not watched")
+	}
+}
+
+// Files that arrive together with a new directory, as a git checkout or a moved
+// folder brings them, reach the indexer, and later files in it do too.
+func TestMemWatcher_NewDirArrivesWithFiles(t *testing.T) {
+	mem, outside := t.TempDir(), t.TempDir()
+	write := func(p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := []string{"new/a.cog.md", "new/deep/er/b.cog.md"}
+	for i := 0; i <= memWatcherDirEntryCap; i++ { // one directory past the cap
+		files = append(files, fmt.Sprintf("new/big/f%d.cog.md", i))
+	}
+	for _, f := range files {
+		write(filepath.Join(outside, f))
+	}
+	skipped := []string{"new/other.txt", "new/.state/s.cog.md"}
+	for _, f := range skipped {
+		write(filepath.Join(outside, f))
+	}
+
+	idx := &fdTestIndexer{}
+	w := NewMemWatcher(mem, idx)
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	waitFor := func(f string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !idx.saw(filepath.Join(mem, f)) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s was never indexed", f)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if err := os.Rename(filepath.Join(outside, "new"), filepath.Join(mem, "new")); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		waitFor(f)
+	}
+	write(filepath.Join(mem, "new/deep/er/later.cog.md"))
+	waitFor("new/deep/er/later.cog.md")
+	for _, f := range skipped {
+		if idx.saw(filepath.Join(mem, f)) {
+			t.Errorf("%s was indexed", f)
+		}
 	}
 }
 

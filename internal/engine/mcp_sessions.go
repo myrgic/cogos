@@ -206,6 +206,7 @@ func (m *MCPServer) toolRegisterSession(ctx context.Context, req *mcp.CallToolRe
 	if in.Workspace == "" || in.Role == "" {
 		return textResult("workspace and role are required")
 	}
+	in.Extras = withoutPresenceOwnerKeys(in.Extras)
 	now := time.Now().UTC()
 	state := SessionState{
 		SessionID: in.SessionID, Workspace: in.Workspace, Role: in.Role,

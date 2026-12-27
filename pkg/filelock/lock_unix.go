@@ -26,3 +26,6 @@ func tryLock(fd uintptr) error {
 func unlock(fd uintptr) error {
 	return syscall.Flock(int(fd), syscall.LOCK_UN)
 }
+
+// noFollow makes Acquire refuse a lock file that is a symbolic link.
+const noFollow = syscall.O_NOFOLLOW

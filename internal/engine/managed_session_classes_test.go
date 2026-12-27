@@ -307,42 +307,30 @@ func TestRuntimeClass_HTTPScopeAuthority(t *testing.T) {
 
 func TestRuntimeClass_HTTPListFilteredByClassAuthority(t *testing.T) {
 	srv, ts := classServer(t)
-	cwd := t.TempDir()
 	chatOnly := mintScopedTestGrant(t, srv, "guest-surface", ScopeManagedSessionsClassPrefix+"chat")
 	chatCollab := mintScopedTestGrant(t, srv, "two-class", ScopeManagedSessionsClassPrefix+"chat", ScopeManagedSessionsClassPrefix+"collab")
 	owner := mintActorTestGrant(t, srv, "discord-chaz", "chaz", ScopeManagedSessions)
 	star := mintScopedTestGrant(t, srv, "class-star", ScopeManagedSessionsClassPrefix+"*")
 	node := mintScopedTestGrant(t, srv, "node-like", nodeRootScope)
 
-	// One session per class, including the default class (class "").
+	// One session per class, including the default class (class "", which
+	// a grant without write creates in the default cwd).
 	for _, c := range []string{"chat", "collab", ""} {
-		body := map[string]any{"cwd": cwd}
+		body := map[string]any{}
 		if c != "" {
 			body["class"] = c
+			body["cwd"] = t.TempDir()
 		}
 		if code := g0Do(t, ts, owner, "POST", "/v1/managed-sessions", body, nil); code != http.StatusCreated {
 			t.Fatalf("owner create class %q = %d", c, code)
 		}
 	}
-	// GET reads bypass grantAuthMiddleware today (isGrantExemptRequest), so no
-	// grant reaches the handler over HTTP. Call the handler with the verified
-	// grant in context, as the middleware does for gated routes.
 	classes := func(tok string) string {
-		grant, ok := srv.identityGrants.VerifyAny(tok)
-		if !ok {
-			t.Fatal("grant did not verify")
-		}
-		req := httptest.NewRequest("GET", "/v1/managed-sessions", nil).WithContext(contextWithGrant(context.Background(), grant))
-		rec := httptest.NewRecorder()
-		srv.handleManagedSessionList(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("list = %d", rec.Code)
-		}
 		var out struct {
 			Sessions []ManagedSessionInfo `json:"sessions"`
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
+		if code := g0Do(t, ts, tok, "GET", "/v1/managed-sessions", nil, &out); code != http.StatusOK {
+			t.Fatalf("list = %d", code)
 		}
 		var got []string
 		for _, s := range out.Sessions {
@@ -370,15 +358,22 @@ func TestRuntimeClass_HTTPDefaultPathUnchangedForUnscopedGrants(t *testing.T) {
 	srv, ts := classServer(t)
 	srv.managedSessions = fakeHermesDriver(t, nil) // today's driver, no registry
 	ts.Config.Handler = srv.Handler()
-	// Legacy stage-studio (write) and bare managed-sessions grants create with no class.
-	for name, tok := range map[string]string{
-		"stage-studio": mintScopedTestGrant(t, srv, "stage-studio", ScopeWrite),
-		"bare":         mintActorTestGrant(t, srv, "discord-chaz", "chaz", ScopeManagedSessions),
-	} {
-		var info ManagedSessionInfo
-		if code := g0Do(t, ts, tok, "POST", "/v1/managed-sessions", map[string]any{"profile": "cog", "cwd": t.TempDir()}, &info); code != http.StatusCreated || info.Class != "" || info.Profile != "cog" {
-			t.Errorf("%s default create = %d %+v", name, code, info)
-		}
+	// Legacy stage-studio (write) grants create with no class and may choose
+	// the profile and cwd.
+	studio := mintScopedTestGrant(t, srv, "stage-studio", ScopeWrite)
+	var info ManagedSessionInfo
+	if code := g0Do(t, ts, studio, "POST", "/v1/managed-sessions", map[string]any{"profile": "cog", "cwd": t.TempDir()}, &info); code != http.StatusCreated || info.Class != "" || info.Profile != "cog" {
+		t.Errorf("stage-studio default create = %d %+v", code, info)
+	}
+	// A bare managed-sessions grant creates with no class in the default
+	// shape; choosing a profile needs write.
+	bare := mintActorTestGrant(t, srv, "discord-chaz", "chaz", ScopeManagedSessions)
+	var bareInfo ManagedSessionInfo
+	if code := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{}, &bareInfo); code != http.StatusCreated || bareInfo.Class != "" || bareInfo.Profile != "" {
+		t.Errorf("bare default create = %d %+v", code, bareInfo)
+	}
+	if code := g0Do(t, ts, bare, "POST", "/v1/managed-sessions", map[string]any{"profile": "cog"}, nil); code != http.StatusForbidden {
+		t.Errorf("bare default create with a profile = %d, want 403", code)
 	}
 }
 
@@ -882,5 +877,35 @@ func TestRuntimeClass_ForkRefusesRequestMcpServers(t *testing.T) {
 		if rec := parent.Info().Receipt; rec == nil || len(rec.McpServers) != 0 {
 			t.Fatalf("%s parent receipt = %+v, want no recorded servers", class, rec)
 		}
+	}
+}
+
+// A resume keeps the room the session was created in: naming another room is
+// refused (live attach of a stopped session and cold load alike), and naming
+// none comes back in the recorded room. A standing approval grant is per
+// room, so a reaped session must not reappear in another one.
+func TestManagedSession_ResumeCannotChangeRoom(t *testing.T) {
+	rec := t.TempDir()
+	d1, _ := classDriverAt(t, rec)
+	s, err := d1.Create(context.Background(), HermesACPOpts{Class: "chat", Cwd: t.TempDir(), Room: "room-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := s.ID()
+	d1.Close()
+	d2, _ := classDriverAt(t, rec)
+	allow := func(string) bool { return true }
+	if _, err := d2.Create(context.Background(), HermesACPOpts{Load: id, Room: "room-b", AllowClass: allow}); !errors.Is(err, ErrManagedSessionForbidden) {
+		t.Fatalf("cold resume into another room: err = %v, want forbidden", err)
+	}
+	if d2.Get(id) != nil {
+		t.Fatal("refused resume must not register a session")
+	}
+	s2, err := d2.Create(context.Background(), HermesACPOpts{Load: id, AllowClass: allow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s2.Info().Room; got != "room-a" {
+		t.Fatalf("resumed room = %q, want room-a", got)
 	}
 }

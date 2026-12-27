@@ -125,9 +125,16 @@ func (r *Recorder) Window(metric string, since time.Time, resolution string) ([]
 	since = since.UTC()
 	now := time.Now().UTC()
 
-	var points []Point
-	seen := map[time.Time]bool{}
+	//
+	// Within one directory a timestamp is read once. Across directories, raw
+	// rows are tick singletons (first one wins), but a compacted 5m/1h row is
+	// an aggregate: when the hostname changed inside a bucket, each directory
+	// holds part of that bucket, so the rows are merged (counts add, the mean
+	// is count-weighted, min/max span both) rather than one being dropped.
+	byTs := map[time.Time][]row{}
+	var order []time.Time
 	for _, nodeKey := range keys {
+		seen := map[time.Time]bool{}
 		for d := since.Truncate(24 * time.Hour); !d.After(now); d = d.AddDate(0, 0, 1) {
 			path := dayFilePath(base, nodeKey, resolution, metric, d)
 			rows, err := readDayFile(path)
@@ -143,17 +150,62 @@ func (r *Recorder) Window(metric string, since time.Time, resolution string) ([]
 					continue
 				}
 				seen[ts] = true
-				points = append(points, Point{
-					Ts:    ts,
-					Value: rw.V,
-					Min:   rw.Min,
-					Max:   rw.Max,
-					Count: rw.N,
-				})
+				if _, ok := byTs[ts]; !ok {
+					order = append(order, ts)
+				}
+				byTs[ts] = append(byTs[ts], rw)
 			}
 		}
 	}
 
+	points := make([]Point, 0, len(order))
+	for _, ts := range order {
+		rws := byTs[ts]
+		rw := rws[0]
+		if resolution != tierRaw && len(rws) > 1 {
+			rw = mergeBucketRows(rws)
+		}
+		points = append(points, Point{
+			Ts:    ts,
+			Value: rw.V,
+			Min:   rw.Min,
+			Max:   rw.Max,
+			Count: rw.N,
+		})
+	}
+
 	sort.Slice(points, func(i, j int) bool { return points[i].Ts.Before(points[j].Ts) })
 	return points, nil
+}
+
+// mergeBucketRows folds aggregate rows for the same bucket from different
+// directories into one, the same way aggregateRows folds 5m rows into 1h:
+// a row without N counts as one sample, and a row without Min/Max spans its
+// own value.
+func mergeBucketRows(rows []row) row {
+	var sum float64
+	var n int
+	lo, hi := rows[0].V, rows[0].V
+	for i, rw := range rows {
+		c := rw.N
+		if c <= 0 {
+			c = 1
+		}
+		sum += rw.V * float64(c)
+		n += c
+		rlo, rhi := rw.V, rw.V
+		if rw.Min != nil {
+			rlo = *rw.Min
+		}
+		if rw.Max != nil {
+			rhi = *rw.Max
+		}
+		if i == 0 || rlo < lo {
+			lo = rlo
+		}
+		if i == 0 || rhi > hi {
+			hi = rhi
+		}
+	}
+	return row{Ts: rows[0].Ts, V: sum / float64(n), Min: &lo, Max: &hi, N: n}
 }

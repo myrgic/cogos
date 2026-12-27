@@ -15,12 +15,10 @@
 //   - sync.Map instead of a mutex-guarded map: the access pattern is "write once
 //     at register, read many at every tool call" — exactly the access pattern
 //     sync.Map is optimised for.
-//   - Entries are never deleted explicitly: transport sessions are
-//     connection-scoped; when the MCP connection closes, no more tool calls
-//     arrive on that transport session anyway. Memory overhead is bounded by the
-//     number of concurrent MCP connections, which is small (typically 1-10 per
-//     node). A production hardening pass can add expiry if the daemon sees
-//     cardinality pressure.
+//   - Entries are deleted when their MCP session closes (client DELETE, the
+//     idle SessionTimeout, or a transport error), so the map is bounded by
+//     live sessions. Before myrgic/cogos#755 sessions never timed out and
+//     entries were never deleted, so both grew with every abandoned client.
 //   - The map lives on MCPServer (not a package-level global) so tests remain
 //     isolated and the correlation store is naturally scoped to the server
 //     lifetime.
@@ -73,6 +71,16 @@ func (s *transportCorrelationStore) record(transportSessionID, harnessSessionID,
 		HarnessSessionID: harnessSessionID,
 		Subject:          subject,
 	})
+}
+
+// forget drops the correlation for transportSessionID. Called when the MCP
+// session closes (see the InitializedHandler in NewMCPServerWithAgentController).
+// No-op for an empty or unknown ID.
+func (s *transportCorrelationStore) forget(transportSessionID string) {
+	if transportSessionID == "" {
+		return
+	}
+	s.m.Delete(transportSessionID)
 }
 
 // resolve returns the correlation entry for transportSessionID.

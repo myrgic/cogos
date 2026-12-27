@@ -18,7 +18,7 @@ import (
 // HermesACPDriver tests spawn os.Args[0] with ACPFAKE_AGENT=1.
 func TestMain(m *testing.M) {
 	acpfake.MaybeRunMain()
-	os.Exit(m.Run())
+	os.Exit(runWithHermeticNodeDir(m))
 }
 
 func fakeHermesDriver(t *testing.T, mut func(*HermesACPDriverConfig)) *HermesACPDriver {
@@ -179,11 +179,19 @@ func TestHermesACPDriver_PermissionParksUntilAnswered(t *testing.T) {
 	if err := s.ResolvePermission("bogus", "allow"); err != ErrPermissionNotFound {
 		t.Fatalf("bogus resolve: %v", err)
 	}
-	if err := s.ResolvePermission(pr.RequestID, "allow"); err != nil {
+	// An allow through the untyped route is refused and the request stays
+	// parked: approval is typed (TestHermesACPDriver_TypedApproval*).
+	if err := s.ResolvePermission(pr.RequestID, "allow"); !errors.Is(err, ErrPermissionTypedOnly) {
+		t.Fatalf("untyped allow: %v", err)
+	}
+	if len(s.Info().PendingPermissions) != 1 {
+		t.Fatal("a refused allow dropped the request")
+	}
+	if err := s.ResolvePermission(pr.RequestID, ""); err != nil {
 		t.Fatal(err)
 	}
 	ev := waitEvent(t, s, req.Seq, func(ev ManagedSessionEvent) bool {
-		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "permission:selected:allow")
+		return ev.Kind == MSEventSessionUpdate && strings.Contains(string(ev.Data), "permission:cancelled:")
 	})
 	waitEvent(t, s, ev.Seq, kind(MSEventTurnEnd))
 }
@@ -223,10 +231,10 @@ func TestHermesACPDriver_CancelAndSingleTurn(t *testing.T) {
 	if !strings.Contains(string(end.Data), `"stop_reason":"cancelled"`) {
 		t.Fatalf("turn_end = %s", end.Data)
 	}
-	if err := s.SetMode(context.Background(), "accept_edits"); err != nil {
+	if err := s.SetMode(context.Background(), "plan"); err != nil {
 		t.Fatal(err)
 	}
-	if s.Info().Mode != "accept_edits" {
+	if s.Info().Mode != "plan" {
 		t.Fatalf("mode = %q", s.Info().Mode)
 	}
 }
@@ -283,7 +291,7 @@ func TestHermesACPDriver_SetModelSurvivesCrashRestart(t *testing.T) {
 	if err := s.SetModel(context.Background(), "custom:cogos:sentinel-model-777"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetMode(context.Background(), "accept_edits"); err != nil {
+	if err := s.SetMode(context.Background(), "plan"); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.Info().Model; got != "custom:cogos:sentinel-model-777" {
@@ -308,7 +316,7 @@ func TestHermesACPDriver_SetModelSurvivesCrashRestart(t *testing.T) {
 	}
 	waitEvent(t, s, ev.Seq, func(ev ManagedSessionEvent) bool {
 		return ev.Kind == MSEventSessionUpdate &&
-			strings.Contains(string(ev.Data), "settings:mode=accept_edits:model=custom:cogos:sentinel-model-777")
+			strings.Contains(string(ev.Data), "settings:mode=plan:model=custom:cogos:sentinel-model-777")
 	})
 }
 
@@ -904,4 +912,26 @@ func waitForwardsResolved(t *testing.T, s *HermesACPSession) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("a forwarded prompt never resolved")
+}
+
+// A resume of a registered (crashed) session keeps its room: naming another
+// room is refused, naming none comes back in the original room.
+func TestHermesACPDriver_ResumeOfCrashedKeepsRoom(t *testing.T) {
+	d := fakeHermesDriver(t, nil)
+	old, err := d.Create(context.Background(), HermesACPOpts{Cwd: t.TempDir(), Room: "room-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = old.Prompt(json.RawMessage(`"crash now"`))
+	waitState(t, old, StateCrashed)
+	if _, err := d.Create(context.Background(), HermesACPOpts{Load: old.ID(), Cwd: t.TempDir(), Room: "room-b"}); !errors.Is(err, ErrManagedSessionForbidden) {
+		t.Fatalf("resume into another room: err = %v, want forbidden", err)
+	}
+	fresh, err := d.Create(context.Background(), HermesACPOpts{Load: old.ID(), Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fresh.Info().Room; got != "room-a" {
+		t.Fatalf("resumed room = %q, want room-a", got)
+	}
 }

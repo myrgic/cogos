@@ -42,6 +42,36 @@
       "raw": "debugFile"
     },
     {
+      "file": "internal/approval/import.go",
+      "primitive": "os.CreateTemp",
+      "func": "WriteImportedHolds",
+      "pattern": "dirname({root}/.cog/approvals/imported-holds.json)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:approval",
+      "raw": "filepath.Dir(p)"
+    },
+    {
+      "file": "internal/approval/import.go",
+      "primitive": "os.MkdirAll",
+      "func": "WriteImportedHolds",
+      "pattern": "dirname({root}/.cog/approvals/imported-holds.json)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:approval",
+      "raw": "filepath.Dir(p)"
+    },
+    {
+      "file": "internal/approval/import.go",
+      "primitive": "os.Rename",
+      "func": "WriteImportedHolds",
+      "pattern": "{root}/.cog/approvals/imported-holds.json",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:approval",
+      "raw": "p"
+    },
+    {
       "file": "internal/coherence/coherence.go",
       "primitive": "os.CreateTemp",
       "func": "gitCogTreeHash",
@@ -342,6 +372,56 @@
       "raw": "manifestPath"
     },
     {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "io.Copy",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs/.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmp"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "os.CreateTemp",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs/.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmpDir"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/blobs/.tmp",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "tmpDir"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "dirname(\u003ccall:bs.blobPath\u003e)",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(blobPath)"
+    },
+    {
+      "file": "internal/engine/blobstore.go",
+      "primitive": "os.Rename",
+      "func": "(*BlobStore).storeStream",
+      "pattern": "\u003ccall:bs.blobPath\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "blobPath"
+    },
+    {
       "file": "internal/engine/boot_node_root_grant.go",
       "primitive": "os.MkdirAll",
       "func": "persistNodeRootGrant",
@@ -622,6 +702,16 @@
       "raw": "rcFile"
     },
     {
+      "file": "internal/engine/cli_maintenance.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "recordMaintenance",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/maintenance/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "maintenanceLedgerSession"
+    },
+    {
       "file": "internal/engine/cli_selfupdate_unix.go",
       "primitive": "os.MkdirAll",
       "func": "(*selfUpdater).lockPath",
@@ -777,6 +867,16 @@
       "func": "atomicWriteConfigFile",
       "pattern": "{path}",
       "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/connector_bindings.go",
+      "primitive": "os.OpenFile",
+      "func": "connectorBindingsCutTornTail",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/connector-bindings/events.jsonl",
+      "category": "cog",
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "path"
@@ -944,7 +1044,7 @@
     {
       "file": "internal/engine/ledger.go",
       "primitive": "os.MkdirAll",
-      "func": "AppendEvent",
+      "func": "appendEventLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:pathsafe.SanitizeComponent\u003e",
       "category": "cog",
       "resolved": false,
@@ -954,7 +1054,7 @@
     {
       "file": "internal/engine/ledger.go",
       "primitive": "os.OpenFile",
-      "func": "AppendEvent",
+      "func": "appendEventLocked",
       "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:pathsafe.SanitizeComponent\u003e/events.jsonl",
       "category": "cog",
       "resolved": false,
@@ -1002,6 +1102,16 @@
       "raw": "fullPath"
     },
     {
+      "file": "internal/engine/mcp_stage_cogdoc.go",
+      "primitive": "sql.Open(sqlite3)",
+      "func": "stageCogdocSearchable",
+      "pattern": "{workspace}/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
+    },
+    {
       "file": "internal/engine/mcp_stubs.go",
       "primitive": "engine.AppendEvent(bucket)",
       "func": "EmitLedgerEvent",
@@ -1024,9 +1134,9 @@
     {
       "file": "internal/engine/mcp_stubs.go",
       "primitive": "sql.Open(sqlite3)",
-      "func": "searchMemoryFTS",
-      "pattern": "{dbPath}?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
-      "category": "unanchored",
+      "func": "searchMemoryFTSDriftRepair",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "cog",
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
@@ -1034,9 +1144,9 @@
     {
       "file": "internal/engine/mcp_stubs.go",
       "primitive": "sql.Open(sqlite3)",
-      "func": "searchMemoryFTSDriftRepair",
-      "pattern": "\u003cWorkspaceRoot\u003e/.cog/.state/constellation.db?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
-      "category": "cog",
+      "func": "searchMemoryFTSOpts",
+      "pattern": "{dbPath}?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000",
+      "category": "unanchored",
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "dbPath + \"?mode=ro\u0026_journal_mode=WAL\u0026_busy_timeout=3000\""
@@ -1422,6 +1532,26 @@
       "raw": "\"\""
     },
     {
+      "file": "internal/engine/serve_approval_autonomy.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "(*Server).approvalRecordStanding",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/approvals/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "ApprovalLedgerBucket"
+    },
+    {
+      "file": "internal/engine/serve_approval_native.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "func literal",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/approvals/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "ApprovalLedgerBucket"
+    },
+    {
       "file": "internal/engine/serve_attention.go",
       "primitive": "os.OpenFile",
       "func": "(*attentionLog).append",
@@ -1440,26 +1570,6 @@
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "dir"
-    },
-    {
-      "file": "internal/engine/serve_blocks.go",
-      "primitive": "io.Copy",
-      "func": "(*Server).handleBlockPut",
-      "pattern": "\u003cTempDir\u003e",
-      "category": "elsewhere",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "tmpFile"
-    },
-    {
-      "file": "internal/engine/serve_blocks.go",
-      "primitive": "os.CreateTemp",
-      "func": "(*Server).handleBlockPut",
-      "pattern": "\u003cTempDir\u003e",
-      "category": "elsewhere",
-      "resolved": true,
-      "subsystem": "internal:engine",
-      "raw": "\"\""
     },
     {
       "file": "internal/engine/serve_claude_code.go",
@@ -1512,6 +1622,26 @@
       "raw": "bucket"
     },
     {
+      "file": "internal/engine/serve_ledger_stream.go",
+      "primitive": "os.OpenFile",
+      "func": "syncLedgerBucket",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/\u003ccall:ledgerStreamBucket\u003e/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "ledgerBucketFile(workspaceRoot, bucket)"
+    },
+    {
+      "file": "internal/engine/serve_oauth_store.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "(*OAuthStore).appendLocked",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/identity-oauth/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "oauthLedgerSession"
+    },
+    {
       "file": "internal/engine/serve_pairing.go",
       "primitive": "engine.AppendEvent(bucket)",
       "func": "(*pairingStore).append",
@@ -1520,6 +1650,16 @@
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "pairingLedgerSession"
+    },
+    {
+      "file": "internal/engine/serve_responses_store.go",
+      "primitive": "engine.AppendEvent(bucket)",
+      "func": "(*responseLog).appendLocked",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/ledger/responses/events.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "responsesLedgerSession"
     },
     {
       "file": "internal/engine/serve_share_links.go",
@@ -1550,6 +1690,116 @@
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "filepath.Join(dir, journalFileName(sessionID)+\".jsonl\")"
+    },
+    {
+      "file": "internal/engine/stage_mcp_events.go",
+      "primitive": "os.Rename",
+      "func": "(*stageMCPEvents).load",
+      "pattern": "\u003ccall:fmt.Sprintf\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "aside"
+    },
+    {
+      "file": "internal/engine/stage_mcp_events.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*stageMCPEvents).saveLocked",
+      "pattern": "dirname({e.cfg.Path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(e.cfg.Path)"
+    },
+    {
+      "file": "internal/engine/stage_ownership.go",
+      "primitive": "os.OpenFile",
+      "func": "syncStageOwnershipFile",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/stage_room_map.go",
+      "primitive": "os.OpenFile",
+      "func": "func literal",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/stage_room_map.go",
+      "primitive": "os.MkdirAll",
+      "func": "lockStageRoomMapBucket",
+      "pattern": "dirname(\u003cWorkspaceRoot\u003e/.cog/ledger/stage-room-map/events.jsonl)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.MkdirAll",
+      "func": "verifyStageUICandidate",
+      "pattern": "\u003cTempDir\u003e/.cog/config",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Join(dir, \".cog\", \"config\")"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.MkdirTemp",
+      "func": "verifyStageUICandidate",
+      "pattern": "\u003cTempDir\u003e",
+      "category": "elsewhere",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "\"\""
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.WriteFile",
+      "func": "verifyStageUICandidate",
+      "pattern": "\u003cTempDir\u003e/.cog/config/kernel.yaml",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Join(dir, \".cog\", \"config\", \"kernel.yaml\")"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeFileAtomic",
+      "pattern": "dirname({e.cfg.Path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.MkdirAll",
+      "func": "writeFileAtomic",
+      "pattern": "dirname({e.cfg.Path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/engine/stage_ui_render.go",
+      "primitive": "os.Rename",
+      "func": "writeFileAtomic",
+      "pattern": "{e.cfg.Path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
     },
     {
       "file": "internal/engine/stage_ui_supervisor.go",
@@ -1590,6 +1840,56 @@
       "resolved": true,
       "subsystem": "internal:engine",
       "raw": "path"
+    },
+    {
+      "file": "internal/engine/stageimport/journal.go",
+      "primitive": "os.OpenFile",
+      "func": "openJournal",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/stageimport/journal.go",
+      "primitive": "os.OpenFile",
+      "func": "openJournal",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "path"
+    },
+    {
+      "file": "internal/engine/stageimport/kernel.go",
+      "primitive": "os.MkdirAll",
+      "func": "NewRehearsalKernel",
+      "pattern": "\u003ccall:rehearsalRoot\u003e/node-key",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "certDir"
+    },
+    {
+      "file": "internal/engine/stageimport/kernel.go",
+      "primitive": "os.MkdirAll",
+      "func": "rehearsalRoot",
+      "pattern": "\u003cmax-depth\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:engine",
+      "raw": "abs"
+    },
+    {
+      "file": "internal/engine/stageimportop/service.go",
+      "primitive": "os.Rename",
+      "func": "renameImportedHolds",
+      "pattern": "{k.Root}/{ImportedHoldsFile}.retired-{attempt}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:engine",
+      "raw": "dst"
     },
     {
       "file": "internal/engine/turn_storage.go",
@@ -1644,7 +1944,7 @@
     {
       "file": "internal/eval/mcp_tools.go",
       "primitive": "os.MkdirAll",
-      "func": "writeDispatchTrigger",
+      "func": "writeDispatchTriggerWithin",
       "pattern": "{p.root}/.cog/state",
       "category": "cog",
       "resolved": true,
@@ -1674,12 +1974,162 @@
     {
       "file": "internal/eval/mcp_tools.go",
       "primitive": "os.MkdirAll",
-      "func": "writePinBaseline",
+      "func": "writePinBaselineWithin",
       "pattern": "{p.root}/.cog/state",
       "category": "cog",
       "resolved": true,
       "subsystem": "internal:eval",
       "raw": "stateDir"
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "primitive": "io.Copy",
+      "func": "copyExecutable",
+      "pattern": "{dir}/cogos",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "out"
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "primitive": "os.OpenFile",
+      "func": "copyExecutable",
+      "pattern": "{dir}/cogos",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "to"
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "primitive": "os.MkdirTemp",
+      "func": "newSource",
+      "pattern": "{root}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "root"
+    },
+    {
+      "file": "internal/kernelrestart/ledger.go",
+      "primitive": "os.OpenFile",
+      "func": "(*ReviewLedger).openToAppend",
+      "pattern": "{root}/.restarts/reviews.jsonl",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(l.dir, reviewsName)"
+    },
+    {
+      "file": "internal/kernelrestart/ledger.go",
+      "primitive": "os.MkdirAll",
+      "func": "lockDir",
+      "pattern": "{root}/.restarts",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/kernelrestart/record.go",
+      "primitive": "os.MkdirAll",
+      "func": "(*Store).lock",
+      "pattern": "{root}/.restarts/runs",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(s.dir, \"runs\")"
+    },
+    {
+      "file": "internal/kernelrestart/record.go",
+      "primitive": "os.CreateTemp",
+      "func": "(*Store).write",
+      "pattern": "{root}/.restarts/runs",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/kernelrestart/record.go",
+      "primitive": "os.Rename",
+      "func": "(*Store).write",
+      "pattern": "\u003ccall:s.path\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:kernelrestart",
+      "raw": "s.path(r.ID)"
+    },
+    {
+      "file": "internal/kernelrestart/scope.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeFile",
+      "pattern": "{root}/.restarts",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/kernelrestart/scope.go",
+      "primitive": "os.Rename",
+      "func": "writeFile",
+      "pattern": "{root}/.restarts/{name}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(dir, name)"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.MkdirTemp",
+      "func": "(*run).build",
+      "pattern": "{r.rec.Target.Root}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "r.rec.Target.Root"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.Rename",
+      "func": "(*run).build",
+      "pattern": "\u003ccall:r.dir\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dest"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.Rename",
+      "func": "(*run).build",
+      "pattern": "\u003ccall:r.dir\u003e.replaced-{r.rec.ID}",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:kernelrestart",
+      "raw": "dest + \".replaced-\" + r.rec.ID"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.Rename",
+      "func": "(*run).point",
+      "pattern": "{r.rec.Target.Root}/current",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "filepath.Join(root, \"current\")"
+    },
+    {
+      "file": "internal/kernelrestart/updater.go",
+      "primitive": "os.Symlink",
+      "func": "(*run).point",
+      "pattern": "{r.rec.Target.Root}/.current-{r.rec.ID}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:kernelrestart",
+      "raw": "tmp"
     },
     {
       "file": "internal/linkfeed/linkfeed.go",
@@ -1722,6 +2172,56 @@
       "raw": "path"
     },
     {
+      "file": "internal/maintenance/maintenance.go",
+      "primitive": "os.MkdirAll",
+      "func": "Declare",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/config/maintenance",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:maintenance",
+      "raw": "Dir(workspaceRoot)"
+    },
+    {
+      "file": "internal/maintenance/maintenance.go",
+      "primitive": "os.OpenFile",
+      "func": "Declare",
+      "pattern": "\u003cWorkspaceRoot\u003e/.cog/config/maintenance/{w.Name}.yaml",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "internal:maintenance",
+      "raw": "path(workspaceRoot, w.Name)"
+    },
+    {
+      "file": "internal/providers/assets/assets.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeProjection",
+      "pattern": "dirname({root}/.cog/state/assets/index.jsonl)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "provider:assets",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/providers/assets/assets.go",
+      "primitive": "os.MkdirAll",
+      "func": "writeProjection",
+      "pattern": "dirname({root}/.cog/state/assets/index.jsonl)",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "provider:assets",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/providers/assets/assets.go",
+      "primitive": "os.Rename",
+      "func": "writeProjection",
+      "pattern": "{root}/.cog/state/assets/index.jsonl",
+      "category": "cog",
+      "resolved": true,
+      "subsystem": "provider:assets",
+      "raw": "path"
+    },
+    {
       "file": "internal/providers/discord/discord_provider.go",
       "primitive": "os.MkdirAll",
       "func": "writeDiscordServerYAML",
@@ -1760,6 +2260,16 @@
       "resolved": true,
       "subsystem": "provider:discord",
       "raw": "tmp"
+    },
+    {
+      "file": "internal/providers/ircrelay/journal.go",
+      "primitive": "os.OpenFile",
+      "func": "(LocalJournal).create",
+      "pattern": "{path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:ircrelay",
+      "raw": "path"
     },
     {
       "file": "internal/providers/pin/pin.go",
@@ -1922,6 +2432,36 @@
       "raw": "stagedCfg"
     },
     {
+      "file": "internal/providers/slackrelay/replay.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeFileAtomic",
+      "pattern": "dirname({s.path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:slackrelay",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/providers/slackrelay/replay.go",
+      "primitive": "os.MkdirAll",
+      "func": "writeFileAtomic",
+      "pattern": "dirname({s.path})",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:slackrelay",
+      "raw": "filepath.Dir(path)"
+    },
+    {
+      "file": "internal/providers/slackrelay/replay.go",
+      "primitive": "os.Rename",
+      "func": "writeFileAtomic",
+      "pattern": "{s.path}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "provider:slackrelay",
+      "raw": "path"
+    },
+    {
       "file": "internal/providers/vitalsretention/nodemarker.go",
       "primitive": "os.MkdirAll",
       "func": "ensureNodeMarkers",
@@ -2019,6 +2559,66 @@
       "category": "unanchored",
       "resolved": true,
       "subsystem": "provider:vitalsretention",
+      "raw": "path"
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "primitive": "os.MkdirTemp",
+      "func": "(CLIReviewer).newReviewDirs",
+      "pattern": "{base}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:reviewshadow",
+      "raw": "base"
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "primitive": "os.WriteFile",
+      "func": "(CLIReviewer).runCanary",
+      "pattern": "{d.root}/mention-canary.txt",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:reviewshadow",
+      "raw": "mentionPath"
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "primitive": "os.WriteFile",
+      "func": "(CLIReviewer).runCanary",
+      "pattern": "{d.work}/canary.txt",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:reviewshadow",
+      "raw": "path"
+    },
+    {
+      "file": "internal/reviewshadow/store.go",
+      "primitive": "os.CreateTemp",
+      "func": "writeStoreFile",
+      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:reviewshadow",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/reviewshadow/store.go",
+      "primitive": "os.MkdirAll",
+      "func": "writeStoreFile",
+      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:reviewshadow",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/reviewshadow/store.go",
+      "primitive": "os.Rename",
+      "func": "writeStoreFile",
+      "pattern": "{root}/\u003ccall:filepath.FromSlash\u003e/\u003ccall:NormalizeHead\u003e.comparison.json",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:reviewshadow",
       "raw": "path"
     },
     {
@@ -2633,24 +3233,24 @@
     }
   ],
   "summary": {
-    "total": 263,
-    "cog": 108,
+    "total": 323,
+    "cog": 130,
     "home": 2,
-    "elsewhere": 13,
-    "unanchored": 98,
-    "dynamic": 42,
+    "elsewhere": 12,
+    "unanchored": 127,
+    "dynamic": 52,
     "by_primitive": {
-      "engine.AppendEvent(bucket)": 10,
-      "io.Copy": 7,
+      "engine.AppendEvent(bucket)": 15,
+      "io.Copy": 8,
       "os.Create": 6,
-      "os.CreateTemp": 9,
-      "os.MkdirAll": 82,
-      "os.MkdirTemp": 2,
-      "os.OpenFile": 31,
-      "os.Rename": 38,
-      "os.Symlink": 1,
-      "os.WriteFile": 69,
-      "sql.Open(sqlite3)": 8
+      "os.CreateTemp": 16,
+      "os.MkdirAll": 97,
+      "os.MkdirTemp": 6,
+      "os.OpenFile": 41,
+      "os.Rename": 51,
+      "os.Symlink": 2,
+      "os.WriteFile": 72,
+      "sql.Open(sqlite3)": 9
     }
   },
   "subprocess_sites": [
@@ -2735,10 +3335,50 @@
       "dir_known": false
     },
     {
+      "file": "internal/engine/cli_doctor_claudecode.go",
+      "func": "doctorClaudeCode",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(vctx, kernelHit, \"--version\")",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_hermesprofile.go",
+      "func": "runHermesSecretsHelper",
+      "subsystem": "internal:engine",
+      "raw": "exec.CommandContext(ctx, \"/bin/sh\", \"-c\", command)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/engine/cli_doctor_inference.go",
-      "func": "checkArgvContracts",
+      "func": "checkArgvContractsOnPath",
       "subsystem": "internal:engine",
       "raw": "exec.CommandContext(ctx, binPath, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "discoverKernelPATHDarwin",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"plutil\", \"-convert\", \"xml1\", \"-o\", \"-\", f)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "func literal",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"launchctl\", \"list\", label)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/engine/cli_doctor_kernelpath.go",
+      "func": "func literal",
+      "subsystem": "internal:engine",
+      "raw": "exec.Command(\"ps\", \"-o\", \"lstart=\", \"-p\", string(m[1]))",
       "dir": "",
       "dir_known": false
     },
@@ -2930,7 +3570,7 @@
       "file": "internal/engine/mcp_server.go",
       "func": "(*MCPServer).toolGrepFiles",
       "subsystem": "internal:engine",
-      "raw": "exec.CommandContext(ctx, rgPath, args...)",
+      "raw": "exec.CommandContext(rgCtx, rgPath, \"--no-config\", \"--files-with-matches\", \"--null\", \"--color=never\", \"-e\", input.Pattern, \"--\", realSearch)",
       "dir": "",
       "dir_known": false
     },
@@ -3223,6 +3863,30 @@
       "dir_known": true
     },
     {
+      "file": "internal/githubrepo/client.go",
+      "func": "runTokenCommand",
+      "subsystem": "internal:githubrepo",
+      "raw": "exec.CommandContext(ctx, bin, argv[1:]...)",
+      "dir": "{c.cfg.Root}",
+      "dir_known": true
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "func": "(*source).run",
+      "subsystem": "internal:kernelrestart",
+      "raw": "exec.CommandContext(ctx, name, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
+      "file": "internal/kernelrestart/host.go",
+      "func": "userCommand",
+      "subsystem": "internal:kernelrestart",
+      "raw": "exec.CommandContext(ctx, name, args...)",
+      "dir": "",
+      "dir_known": false
+    },
+    {
       "file": "internal/linkfeed/linkfeed.go",
       "func": "runCogCommand",
       "subsystem": "internal:linkfeed",
@@ -3316,6 +3980,22 @@
       "subsystem": "provider:site",
       "raw": "exec.CommandContext(ctx, \"bash\", \"build.sh\")",
       "dir": "{appDir}",
+      "dir_known": true
+    },
+    {
+      "file": "internal/providers/vaultitem/vaultitem.go",
+      "func": "func literal",
+      "subsystem": "provider:vaultitem",
+      "raw": "exec.CommandContext(ctx, \"python3\", script, \"get\", item)",
+      "dir": "{root}",
+      "dir_known": true
+    },
+    {
+      "file": "internal/reviewshadow/runner/reviewer.go",
+      "func": "(CLIReviewer).runOnce",
+      "subsystem": "internal:reviewshadow",
+      "raw": "exec.CommandContext(ctx, prog, args...)",
+      "dir": "{d.work}",
       "dir_known": true
     },
     {

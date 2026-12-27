@@ -269,6 +269,11 @@ func newStageUISupervisor(c StageUIConfig) (*stageUISupervisor, error) {
 	if s.LogFile == "" {
 		return nil, fmt.Errorf("stage_ui.supervise.log_file: required (child stdout/stderr have nowhere to go)")
 	}
+	if isStageUIUpstreamNone(c.Upstream) {
+		// A supervised child IS the upstream; a listener that has none has
+		// nothing to supervise, and its health URL would be "none/healthz".
+		return nil, fmt.Errorf("stage_ui.supervise: not allowed with upstream: %s (there is no upstream to keep alive)", StageUIUpstreamNone)
+	}
 	if s.EnvFile != "" {
 		// Parse once, here, so a malformed env file is a startup error and not
 		// a start failure loop.
@@ -293,7 +298,10 @@ func newStageUISupervisor(c StageUIConfig) (*stageUISupervisor, error) {
 		maxBackoff:     MaxStageUISupervisorBackoff,
 		healthyReset:   StageUISupervisorHealthyReset,
 		now:            time.Now,
-		client:         &http.Client{Timeout: DefaultStageUISupervisorHealthTimeout},
+		client: &http.Client{Timeout: DefaultStageUISupervisorHealthTimeout,
+			// A supervised Stage is a Python dependency: its health probes
+			// count toward the G3-P upstream counter.
+			Transport: c.upstreamCounter.transport(stageUpstreamSupervisorHealth, nil)},
 	}, nil
 }
 

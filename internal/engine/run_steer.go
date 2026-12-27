@@ -320,9 +320,8 @@ func (s *Server) handleRunSteer(w http.ResponseWriter, r *http.Request) {
 	if !decodeRunBody(w, r, &in) {
 		return
 	}
-	id := r.PathValue("id")
-	if _, ok := st.Get(id); !ok {
-		writeJSONError(w, http.StatusNotFound, "not_found", "no such run")
+	run := s.visibleRunOr404(w, r, st)
+	if run == nil {
 		return
 	}
 	exec, _ := s.runExecutorFor()
@@ -330,7 +329,7 @@ func (s *Server) handleRunSteer(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "run executor not initialised")
 		return
 	}
-	out, err := exec.Steer(id, in.Text, runActorFromRequest(r), in.Actor)
+	out, err := exec.Steer(run.ID, in.Text, runActorFromRequest(r), in.Actor)
 	if err != nil {
 		writeRunStoreError(w, err)
 		return

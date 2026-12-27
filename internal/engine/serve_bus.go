@@ -468,6 +468,21 @@ const (
 	busSSEWriteDeadline     = 10 * time.Second
 )
 
+// busStreamConsumerKey is the broker's dedup key for a stream's consumer_id:
+// the id itself, prefixed with the verified grant's id when the request
+// carries one, so a new stream replaces only an earlier stream of the same
+// consumer opened under the same grant. An empty consumer_id stays empty
+// (no dedup).
+func busStreamConsumerKey(r *http.Request, consumerID string) string {
+	if consumerID == "" {
+		return ""
+	}
+	if g, ok := grantFromContext(r.Context()); ok {
+		return g.GrantID + "\x00" + consumerID
+	}
+	return consumerID
+}
+
 // handleBusStream serves GET /v1/bus/{bus_id}/stream — the live SSE endpoint
 // for a per-bus event stream. Subscribers receive:
 //
@@ -481,7 +496,7 @@ const (
 //	no_replay=1   skip historical events (only live from this point forward)
 //	since=<N>     replay only events with seq > N; mutually exclusive with no_replay=1
 //	consumer_id   optional identity for dedup (replaces any prior connection
-//	              with the same ID)
+//	              with the same ID under the same grant: busStreamConsumerKey)
 //
 // since=<N> edge cases:
 //   - N == current highest seq: replay is skipped, stream proceeds live
@@ -506,7 +521,7 @@ func (s *Server) handleBusStream(w http.ResponseWriter, r *http.Request, busID s
 	q := r.URL.Query()
 	noReplay := q.Get("no_replay") == "1"
 	sinceRaw := q.Get("since")
-	consumerID := q.Get("consumer_id")
+	consumerID := busStreamConsumerKey(r, q.Get("consumer_id"))
 
 	// since and no_replay are mutually exclusive.
 	if sinceRaw != "" && noReplay {

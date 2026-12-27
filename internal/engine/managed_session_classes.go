@@ -58,6 +58,22 @@ type ManagedSessionsConfig struct {
 	// no longer holds for this long after their last write ("30d", "720h";
 	// "" = forever, the default). SweepRetention, managed_session_reaper.go.
 	SessionRetention string `yaml:"sessionRetention,omitempty"`
+	// CwdRoots are directories, besides the workspace root, that a caller
+	// without the write scope may name as a default-class session's cwd
+	// (HermesACPDriverConfig.CwdRoots). Absolute paths; others are ignored.
+	CwdRoots []string `yaml:"cwdRoots,omitempty"`
+}
+
+// cwdRoots is the workspace root followed by CwdRoots.
+func (c *ManagedSessionsConfig) cwdRoots(workspaceRoot string) []string {
+	var roots []string
+	if workspaceRoot != "" {
+		roots = append(roots, workspaceRoot)
+	}
+	if c != nil {
+		roots = append(roots, c.CwdRoots...)
+	}
+	return roots
 }
 
 // retention parses SessionRetention: a Go duration or whole days ("30d").

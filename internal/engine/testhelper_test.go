@@ -75,6 +75,11 @@ func makeConfig(t *testing.T, root string) *Config {
 		SalienceDaysWindow:          90,
 		ToolCallValidationEnabled:   true,
 		WriteRouteGrantAuthDisabled: true,
+		// httptest.NewRequest("GET", "/path", nil) sets Host to example.com;
+		// list it so tests driving srv.Handler() that way pass the main
+		// listener's Host allowlist (serve_host_allow.go). Tests of the
+		// allowlist itself build their own Config.
+		AllowedHosts: []string{"example.com"},
 	}
 }
 
