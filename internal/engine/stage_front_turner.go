@@ -80,6 +80,19 @@ var stageFrontMachineSources = map[string]bool{"work": true, "worker": true, "ka
 // stageFrontSeats is connector_seats.SEATS: actor id -> display name.
 var stageFrontSeats = map[string]string{"cog-dot": "Cog Dot", "cog-duet": "Cog Duet", "cog-codex": "Cog Codex", oauthGeminiSeat: "Cog Gemini", "stage-web": "Stage Web", "stage-android": "Stage for Android"}
 
+// stageFrontCogSeats are the seats in stageFrontSeats that are Cog itself, in
+// the order the notes name them. The rest are apps a person writes from.
+var stageFrontCogSeats = []string{"cog-dot", "cog-duet", "cog-codex", oauthGeminiSeat}
+
+// stageFrontCogSeatNames is those seats as a line's label shows them.
+var stageFrontCogSeatNames = func() string {
+	names := make([]string, len(stageFrontCogSeats))
+	for i, id := range stageFrontCogSeats {
+		names[i] = stageFrontSeats[id]
+	}
+	return strings.Join(names, ", ")
+}()
+
 // StageFrontTurnState is a room's front-turn state (Room attributes of the
 // same names). CtxLastMID "" is Python's None.
 type StageFrontTurnState struct {
@@ -94,6 +107,9 @@ type StageFrontTurnState struct {
 	// was said in the room before it opened (stageFrontSeed). The seed is built
 	// from the room at each turn until one is accepted, never stored.
 	Unseeded bool `json:"unseeded,omitempty"`
+	// SeatsTold is the Cog seats ACPSession has been told are itself
+	// (stageFrontSeatNote), "" when it has not been told. Python has no twin.
+	SeatsTold string `json:"seats_told,omitempty"`
 }
 
 // StageFrontStateStore holds each room's front-turn state.
@@ -565,7 +581,7 @@ func (t *KernelStageFrontTurner) ensure(ctx context.Context, roomID string, q *s
 	}
 	// A new session has heard nothing: every note, and the room so far.
 	st.ACPSession, st.Primed, st.Caps, st.Unseeded = s.ID(), false, 0, true
-	st.BubbleUsed, st.BubbleNoteTurns = false, 0
+	st.BubbleUsed, st.BubbleNoteTurns, st.SeatsTold = false, 0, ""
 	q.live, q.unproven = s, false
 	t.noteFront(roomID, s.ID())
 	return s, nil
@@ -616,10 +632,10 @@ var _ interface{ live() error } = (*HermesACPSession)(nil)
 func stageFrontSettle(st *StageFrontTurnState, accepted, slash, reset bool) {
 	switch {
 	case accepted && reset:
-		st.Primed, st.Caps, st.Unseeded = false, 0, false // a reset asks for a clean slate
+		st.Primed, st.Caps, st.Unseeded, st.SeatsTold = false, 0, false, "" // a reset asks for a clean slate
 	case accepted && slash:
 	case accepted:
-		st.Primed, st.Caps, st.Unseeded = true, stageFrontCaps, false
+		st.Primed, st.Caps, st.Unseeded, st.SeatsTold = true, stageFrontCaps, false, stageFrontCogSeatNames
 	}
 }
 
@@ -772,6 +788,9 @@ func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFront
 	}
 	pre += st.RotationSeed
 	st.RotationSeed = ""
+	if st.SeatsTold != stageFrontCogSeatNames {
+		pre += stageFrontSeatNote
+	}
 	if !st.Primed && in.Private {
 		pre = strings.ReplaceAll(pre, stageFrontMirrorLine, stageFrontPrivateLine)
 	}
@@ -801,6 +820,14 @@ func stageFrontPrompt(in stageFrontPromptIn, st *StageFrontTurnState) stageFront
 	out.Text = pre + text
 	return out
 }
+
+// stageFrontSeatNote tells a session which speakers are Cog itself. The
+// catch-up and the seed say it above the lines they carry, but a seat's own
+// post can be what wakes the session, with neither. It goes out until a turn
+// that carries it is accepted, and again when the list of seats changes.
+var stageFrontSeatNote = "[identity] You are Cog. " + stageFrontCogSeatNames + " are seats of the one Cog, you: a line " +
+	"labelled with one of them is YOUR OWN words from another seat, and you need nobody's say-so to know that. Every " +
+	"other label is a DIFFERENT speaker, not you" + stageFrontCallsignNote + ".\n\n"
 
 func stageFrontIsSlash(text string) bool {
 	return strings.HasPrefix(stageFrontPyLStrip(text), "/")
@@ -887,7 +914,7 @@ func stageFrontCatchup(in stageFrontPromptIn, mark string) string {
 	body += strings.Join(kept, "\n")
 	return "[Said in this room since your last turn — context, already recorded here, not necessarily " +
 		"addressed to you. Each line is prefixed with its speaker. ONLY lines labelled with a Cog seat " +
-		"(Cog, Cog Dot, Cog Duet, Cog Codex) are YOUR OWN earlier words from another seat; EVERY other " +
+		"(Cog, " + stageFrontCogSeatNames + ") are YOUR OWN earlier words from another seat; EVERY other " +
 		"label (a person, a collaborator, a guest agent like Rook) is a DIFFERENT speaker, not you" + callsigns + ":]\n" +
 		body + "\n\n"
 }
@@ -958,7 +985,7 @@ func stageFrontSeed(in stageFrontPromptIn, mark string) string {
 	return "[session restarted] The stage started you a fresh session for this room, so you have no memory of its " +
 		"earlier conversation beyond the last lines of it below. They are already recorded here and are context, not " +
 		"new requests. Each line is prefixed with its speaker. \"you\" is your own earlier reply here, and a line " +
-		"labelled with a Cog seat (Cog, Cog Dot, Cog Duet, Cog Codex) is YOUR OWN words from another seat; EVERY other " +
+		"labelled with a Cog seat (Cog, " + stageFrontCogSeatNames + ") is YOUR OWN words from another seat; EVERY other " +
 		"label is a DIFFERENT speaker, not you" + callsigns + ":\n" +
 		strings.Join(stageFrontNewestWithin(lines, stageFrontCatchupBudget), "\n") + "\n\n"
 }
