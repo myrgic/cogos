@@ -101,7 +101,8 @@ func goldenPromptIn(g stageFrontGolden, c stageFrontGoldenCase) (stageFrontPromp
 		board = append(board, StageFrontBoardItem{ID: b.ID, Section: b.Section, State: b.State, Text: b.Text, Author: b.Author})
 	}
 	st := StageFrontTurnState{Primed: in.Primed, Caps: in.Caps, BubbleUsed: in.BubbleUsed,
-		BubbleNoteTurns: in.BubbleNoteTurns, RotationSeed: in.RotationSeed}
+		BubbleNoteTurns: in.BubbleNoteTurns, RotationSeed: in.RotationSeed,
+		SeatsTold: stageFrontCogSeatNames} // the seat note is the kernel's own; Python has none
 	if in.Mark != nil {
 		st.CtxLastMID = *in.Mark
 	}
@@ -115,8 +116,10 @@ func TestStageFrontPromptGolden(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			in, st := goldenPromptIn(g, c)
 			out := stageFrontPrompt(in, &st)
-			if out.Text != c.Want.Text {
-				t.Errorf("text differs from Python\n got: %q\nwant: %q", out.Text, c.Want.Text)
+			// Python's catch-up names three seats; the kernel names all of Cog's.
+			want := strings.ReplaceAll(c.Want.Text, "(Cog, Cog Dot, Cog Duet, Cog Codex)", "(Cog, "+stageFrontCogSeatNames+")")
+			if out.Text != want {
+				t.Errorf("text differs from Python\n got: %q\nwant: %q", out.Text, want)
 			}
 			wantTrig := ""
 			if c.Want.Trigger != nil {
@@ -449,7 +452,7 @@ func TestStageFrontSettleTable(t *testing.T) {
 	}{
 		{false, false, false, base}, // not accepted: untouched
 		{false, true, true, base},   // not accepted /reset: untouched
-		{true, false, false, StageFrontTurnState{Primed: true, Caps: stageFrontCaps}},
+		{true, false, false, StageFrontTurnState{Primed: true, Caps: stageFrontCaps, SeatsTold: stageFrontCogSeatNames}},
 		{true, true, false, base}, // a slash command teaches nothing
 		{true, true, true, StageFrontTurnState{Primed: false, Caps: 0}},
 	} {

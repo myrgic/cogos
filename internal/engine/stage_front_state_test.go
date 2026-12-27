@@ -587,3 +587,65 @@ func TestStageFrontState_Files(t *testing.T) {
 		t.Errorf("a server with no workspace: %v", err)
 	}
 }
+
+// A session is told once which seats are Cog itself, also when a seat's own
+// post is all it gets, and also a session from before the kernel said so.
+func TestStageFrontSeatNote(t *testing.T) {
+	duet := func(id string) StageTurnItem {
+		return StageTurnItem{RoomID: frontRoom, MessageID: id, Text: "hello from the other seat",
+			Origin: map[string]any{"kind": "connector", "actor": "cog-duet", "principal": "chaz", "label": "Cog Duet"}}
+	}
+	refuse := func(*fakeFrontSession, string) (string, error) { return "", errors.New("rate limited") }
+
+	k := newFrontKernel(t)
+	k.sessions.onPrompt = refuse
+	mustHave(t, k.turn(duet("m-1")), stageFrontSeatNote)
+	k.sessions.onPrompt = nil
+	mustHave(t, k.turn(duet("m-2")), stageFrontSeatNote, "[from Cog Duet] hello") // the refused turn told it nothing
+	mustLack(t, k.turn(duet("m-3")), stageFrontSeatNote)
+	k.restart()
+	mustLack(t, k.turn(duet("m-4")), stageFrontSeatNote, stageFrontPreamble) // the same session, loaded
+
+	k.ask("m-5", "/reset")
+	mustHave(t, k.turn(duet("m-6")), stageFrontSeatNote)
+
+	// A session saved without the field (an older kernel), or told of fewer
+	// seats, hears it once and gets no other note again.
+	for _, told := range []string{"", "Cog Dot"} {
+		st := k.state()
+		st.SeatsTold = told
+		k.tr.Close()
+		if err := newStageFrontFileState(k.ws).SaveFrontState(frontRoom, st); err != nil {
+			t.Fatal(err)
+		}
+		k.boot()
+		got := k.turn(duet("m-7"))
+		mustHave(t, got, stageFrontSeatNote)
+		mustLack(t, got, stageFrontPreamble, stageFrontWorkNote)
+		mustLack(t, k.turn(duet("m-8")), stageFrontSeatNote)
+	}
+
+	// A session that is lost is replaced by one that has heard nothing.
+	k.restart()
+	k.sessions.known = map[string]bool{}
+	mustHave(t, k.turn(duet("m-9")), stageFrontSeatNote)
+}
+
+// Every Cog seat with a name is called Cog's own wherever the prompt says
+// whose words are whose, and no app a person writes from is.
+func TestStageFrontSeatNote_NamesEveryCogSeat(t *testing.T) {
+	in := stageFrontPromptIn{Item: StageTurnItem{MessageID: "m-3"}, People: stageFrontTestPeople, History: []StageFrontLine{
+		{ID: "m-1", Kind: "me", Text: "a", Who: "chaz"},
+		{ID: "m-2", Kind: "me", Text: "b", Origin: map[string]any{"actor": oauthGeminiSeat}},
+	}}
+	for name, text := range map[string]string{
+		"note": stageFrontSeatNote, "catch-up": stageFrontCatchup(in, "m-1"), "seed": stageFrontSeed(in, ""),
+	} {
+		own, _, _ := strings.Cut(text, "YOUR OWN")
+		for id, seat := range stageFrontSeats {
+			if got, want := strings.Contains(own, seat), strings.HasPrefix(id, "cog-"); got != want {
+				t.Errorf("%s: names %s as Cog's own = %v, want %v:\n%s", name, seat, got, want, text)
+			}
+		}
+	}
+}

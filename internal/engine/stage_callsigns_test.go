@@ -306,7 +306,7 @@ func TestStageCallsigns_InCogsPrompt(t *testing.T) {
 	in := stageFrontPromptIn{Item: StageTurnItem{MessageID: "m-3", Text: "hello", Origin: origin, Callsign: "Laptop"}, People: stageFrontOwnerPeople,
 		History: []StageFrontLine{{ID: "m-1", Kind: "me", Text: "a"}, {ID: "m-2", Kind: "me", Text: "b", Origin: origin, By: "connector"}, {ID: "m-3", Kind: "me"}}}
 	prompt := func() string {
-		return stageFrontPrompt(in, &StageFrontTurnState{Primed: true, Caps: 99, BubbleUsed: true, CtxLastMID: "m-1"}).Text
+		return stageFrontPrompt(in, &StageFrontTurnState{Primed: true, Caps: 99, BubbleUsed: true, CtxLastMID: "m-1", SeatsTold: stageFrontCogSeatNames}).Text
 	}
 	got := prompt()
 	for _, want := range []string{"[from Cog Duet, callsign Laptop] hello", "- [Cog Duet] b\n"} {
