@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -206,6 +207,7 @@ func Run(ctx context.Context, cfg Config, sha string) (Record, error) {
 	}
 
 	done := map[string]string{}
+	stuck := map[int]bool{}
 	for _, j := range wf.Jobs {
 		if len(want) > 0 && !want[j.Name] {
 			continue
@@ -224,7 +226,7 @@ func Run(ctx context.Context, cfg Config, sha string) (Record, error) {
 			res.Status = StatusUnavailable
 			res.Missing = missing
 		} else {
-			res = runJob(ctx, cfg, mirror, runDir, full, j)
+			res = runJob(ctx, cfg, mirror, runDir, full, j, stuck)
 		}
 		done[j.Name] = res.Status
 		rec.Jobs = append(rec.Jobs, res)
@@ -258,7 +260,10 @@ func syncMirror(ctx context.Context, cfg Config) (string, error) {
 }
 
 // runJob makes a fresh checkout of sha and runs the job's steps in it.
-func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDecl) (res JobResult) {
+// stuck holds the leftovers of earlier jobs that could not be stopped, so
+// they are reported once, by the job that left them, and not again by every
+// later job.
+func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDecl, stuck map[int]bool) (res JobResult) {
 	res = JobResult{Name: j.Name}
 	start := cfg.Now()
 	defer func() { res.Seconds = cfg.Now().Sub(start).Seconds() }()
@@ -305,16 +310,43 @@ func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDe
 		cmd.Env = env
 		cmd.Stdin = nil
 		cmd.Stdout, cmd.Stderr = lf, lf
-		err := runInGroup(jctx, cmd)
-		if killed := reapLeftovers(); killed > 0 {
+		sctx, stopStep := context.WithCancel(jctx)
+		w := watchLog(sctx, lf, cfg.LogLimit, stopStep)
+		err := runInGroup(sctx, cmd)
+		stopStep()
+		// The watcher may also fire just after the step ended on its own; only
+		// a step it actually stopped (one that did not exit with a code of its
+		// own) counts as stopped at the limit.
+		stoppedAtLimit := w.wait() && !exitedOnItsOwn(err)
+		killed, left := reapLeftovers(5*time.Second, stuck)
+		if killed > 0 {
 			fmt.Fprintf(lf, "[runner: killed %d process(es) the step left outside its process group]\n", killed)
 		}
-		if err == nil {
+		if left > 0 {
+			fmt.Fprintf(lf, "[runner: %d process(es) the step left behind could not be stopped]\n", left)
+		}
+		// The limit counts the whole job log, checked again once the step is
+		// over, so a step that passed it and ended between two checks is the
+		// one blamed, and no later step runs.
+		overAfter := false
+		if fi, err := lf.Stat(); err == nil && fi.Size() > cfg.LogLimit {
+			overAfter = true
+		}
+		if err == nil && left == 0 && !overAfter {
 			continue
 		}
 		res.FailedStep = s.Name
 		var exitErr *exec.ExitError
 		switch {
+		case stoppedAtLimit:
+			res.Status = StatusError
+			res.Note = fmt.Sprintf("the step's output passed the %d-byte log limit, so it was stopped", cfg.LogLimit)
+		case err == nil && left > 0:
+			res.Status = StatusError
+			res.Note = fmt.Sprintf("%d process(es) the step left behind could not be stopped", left)
+		case err == nil:
+			res.Status = StatusError
+			res.Note = fmt.Sprintf("the step's output passed the %d-byte log limit", cfg.LogLimit)
 		case errors.Is(jctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
 			res.Status = StatusTimeout
 			res.Note = fmt.Sprintf("timed out after %s", j.TimeoutDuration())
@@ -331,13 +363,63 @@ func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDe
 		}
 		break
 	}
+	// The tail is read before the log is cut, so it keeps the output's end.
+	res.Tail = tailLines(logPath, 40)
 	if fi, err := lf.Stat(); err == nil && fi.Size() > cfg.LogLimit {
 		if err := lf.Truncate(cfg.LogLimit); err == nil {
 			fmt.Fprintf(lf, "\n[log cut: %d more bytes not kept]\n", fi.Size()-cfg.LogLimit)
 		}
 	}
-	res.Tail = tailLines(logPath, 40)
 	return res
+}
+
+// logCheckEvery is how often a running step's log size is checked.
+const logCheckEvery = 200 * time.Millisecond
+
+// watchLog stops the step (through stop) once the log file grows past
+// limit, so runaway output cannot fill the disk. It ends with ctx.
+func watchLog(ctx context.Context, lf *os.File, limit int64, stop func()) *logWatch {
+	w := &logWatch{done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		t := time.NewTicker(logCheckEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if fi, err := lf.Stat(); err == nil && fi.Size() > limit {
+					w.over.Store(true)
+					stop()
+					return
+				}
+			}
+		}
+	}()
+	return w
+}
+
+type logWatch struct {
+	over atomic.Bool
+	done chan struct{}
+}
+
+// wait blocks until the watcher has ended (its context must be done) and
+// reports whether it stopped the step for the log limit.
+func (w *logWatch) wait() bool {
+	<-w.done
+	return w.over.Load()
+}
+
+// exitedOnItsOwn reports whether the step's shell ended with an exit code
+// of its own, rather than being killed or never finishing.
+func exitedOnItsOwn(err error) bool {
+	if err == nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() >= 0
 }
 
 // tailLines returns the last n lines of the file, each cut to 400 bytes.

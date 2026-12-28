@@ -75,3 +75,64 @@ func TestRunLeftovers(t *testing.T) {
 	}
 	os.RemoveAll(rec.RunDir)
 }
+
+func TestRunLogLimit(t *testing.T) {
+	f := newFixture(t)
+	sha := f.commit(decl(`
+  job "flood" {
+    timeout = "30s"
+    step "s" {
+      run = "yes cishadow-flood"
+    }
+  }
+  job "cut" {
+    timeout = "30s"
+    step "s" {
+      run = "printf '%6000s\\nFINAL-LINE\\n' x; exit 3"
+    }
+  }
+  job "blame" {
+    timeout = "30s"
+    step "loud" {
+      run = "printf '%6000s\\n' x"
+    }
+    step "quiet" {
+      run = "sleep 1"
+    }
+  }
+`), nil)
+	cfg := f.config()
+	cfg.Keep = true
+	cfg.LogLimit = 4096
+	start := time.Now()
+	rec, err := Run(context.Background(), cfg, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(rec.RunDir)
+	if took := time.Since(start); took > 15*time.Second {
+		t.Fatalf("runaway output was not stopped (took %s)", took)
+	}
+	got := byName(rec)
+	if got["flood"].Status != StatusError || !strings.Contains(got["flood"].Note, "log limit") {
+		t.Errorf("flood: %s (%s)", got["flood"].Status, got["flood"].Note)
+	}
+	// A step that passes the limit and ends between two checks is the one
+	// blamed, and the next step does not run.
+	if b := got["blame"]; b.Status != StatusError || b.FailedStep != "loud" || !strings.Contains(b.Note, "log limit") {
+		t.Errorf("blame: %s at %q (%s)", b.Status, b.FailedStep, b.Note)
+	}
+	for _, name := range []string{"flood", "cut", "blame"} {
+		fi, err := os.Stat(filepath.Join(rec.RunDir, name, "job.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() > cfg.LogLimit+200 {
+			t.Errorf("%s: log is %d bytes, limit %d", name, fi.Size(), cfg.LogLimit)
+		}
+	}
+	// The tail is the output's real end, not the truncated file's.
+	if !containsLine(got["cut"].Tail, "FINAL-LINE") {
+		t.Errorf("cut: tail lost the last line: %q", got["cut"].Tail)
+	}
+}
