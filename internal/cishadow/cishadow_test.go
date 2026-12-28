@@ -637,6 +637,10 @@ func TestCheckOutsideTemp(t *testing.T) {
 	if err := os.Mkdir(inside, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	dotted := filepath.Join(temp, "..x")
+	if err := os.Mkdir(dotted, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	sibling := temp + "-work"
 	if err := os.Mkdir(sibling, 0o700); err != nil {
 		t.Fatal(err)
@@ -647,7 +651,7 @@ func TestCheckOutsideTemp(t *testing.T) {
 			t.Errorf("%s refused: %v", w, err)
 		}
 	}
-	for _, w := range []string{temp, inside} {
+	for _, w := range []string{temp, inside, dotted} {
 		if err := checkOutsideTemp(w, temp); err == nil {
 			t.Errorf("%s accepted inside %s", w, temp)
 		}

@@ -46,14 +46,14 @@ Running as the same user is the gap phase 2 closes. Today a job can read anythin
 ## Running it
 
 ```sh
-env -i PATH="$PATH" HOME="$HOME" cog-ci-shadow run --root "$WORKSPACE"
+env -i PATH="$PATH" HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" cog-ci-shadow run --root "$WORKSPACE"
 ```
 
 Without `--sha` it tests `main`'s tip. `--jobs build,e2e` runs a subset, `--keep` keeps the checkouts and job logs, `--no-compare` skips reading GitHub, and `--dry-run` runs everything but writes no record. Exit status is 0 when every job passed, 3 when one did not, 1 when the run itself failed.
 
 Jobs need these programs on `PATH`: `git`, `go`, `gcc`, `rg`, `jq`, `golangci-lint`, `python3` (with PyYAML), `shellcheck`, `make` and `curl`. A job whose program is missing is recorded as `unavailable`, never as a pass.
 
-Run folders go under the user's runtime directory by default (`$XDG_RUNTIME_DIR/cog-ci-shadow`); with no runtime directory, `--work` is required. The folder has to sit outside the home, because some of the repository's tests refuse a temp folder inside the user's home, and outside the temp directory jobs get as `TMPDIR`, because each job's `HOME` is in its run folder and some tests refuse a temp folder that holds the user's home. The runner refuses a work folder (`--work`) that is a link, is owned by another user, is open to group or others, or lies inside that temp directory. The cache (`--cache`, default `~/.cache/cog-ci-shadow`) may stay in the home.
+Run folders go under the user's runtime directory by default (`$XDG_RUNTIME_DIR/cog-ci-shadow`); with no runtime directory, `--work` is required. The runtime directory is a small memory-backed folder that is removed when the user's last session ends, unless lingering is on for that user; a run removes its own folder unless `--keep` is given. The folder has to sit outside the home, because some of the repository's tests refuse a temp folder inside the user's home, and outside the temp directory jobs get as `TMPDIR`, because each job's `HOME` is in its run folder and some tests refuse a temp folder that holds the user's home. The runner refuses a work folder (`--work`) that is a link, is owned by another user, is open to group or others, or lies inside that temp directory. The cache (`--cache`, default `~/.cache/cog-ci-shadow`) may stay in the home.
 
 ## Differences from Actions to keep in mind
 

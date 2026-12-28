@@ -47,7 +47,8 @@ run [flags]
     --dry-run          run, print, write nothing
 
   The runner refuses to start when its environment holds a variable whose
-  name looks like a credential: start it with env -i and only PATH and HOME.
+  name looks like a credential: start it with env -i and only PATH, HOME and
+  XDG_RUNTIME_DIR (or give --work).
 
   Exit status: 0 every job passed; 3 a job did not pass; 1 the run failed.
 `
