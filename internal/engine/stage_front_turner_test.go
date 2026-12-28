@@ -102,7 +102,7 @@ func goldenPromptIn(g stageFrontGolden, c stageFrontGoldenCase) (stageFrontPromp
 	}
 	st := StageFrontTurnState{Primed: in.Primed, Caps: in.Caps, BubbleUsed: in.BubbleUsed,
 		BubbleNoteTurns: in.BubbleNoteTurns, RotationSeed: in.RotationSeed,
-		SeatsTold: stageFrontCogSeatNames} // the seat note is the kernel's own; Python has none
+		SeatsTold: stageFrontCogSeatNames, ApprovalsTold: true} // these two notes are the kernel's own; Python has none
 	if in.Mark != nil {
 		st.CtxLastMID = *in.Mark
 	}
@@ -452,7 +452,7 @@ func TestStageFrontSettleTable(t *testing.T) {
 	}{
 		{false, false, false, base}, // not accepted: untouched
 		{false, true, true, base},   // not accepted /reset: untouched
-		{true, false, false, StageFrontTurnState{Primed: true, Caps: stageFrontCaps, SeatsTold: stageFrontCogSeatNames}},
+		{true, false, false, StageFrontTurnState{Primed: true, Caps: stageFrontCaps, SeatsTold: stageFrontCogSeatNames, ApprovalsTold: true}},
 		{true, true, false, base}, // a slash command teaches nothing
 		{true, true, true, StageFrontTurnState{Primed: false, Caps: 0}},
 	} {

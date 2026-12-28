@@ -33,6 +33,16 @@ const (
 	stageFrontApprovalUnholdable = stageFrontApprovalMark + "a request from this turn could not be put to the owner, so it did not run. Nobody declined it."
 )
 
+// stageFrontApprovalNote tells a session, once, that "denied" from a tool is
+// not always the owner's no. The line above reaches Cog only in its next turn's
+// catch-up, and by then this turn's reply has told people the owner refused.
+const stageFrontApprovalNote = "[approvals] When a tool says that a request was denied, the owner may have declined it, " +
+	"or nobody may have answered in time: the tool says the same for both, and you can't tell which in the same turn. " +
+	"Either way it did not run, so in that turn don't ask for it again and don't get the same thing done another way. " +
+	"But don't call it the owner's no. Say that it was not approved, and go on with whatever doesn't need it. " +
+	"Your next turn normally shows which it was, in a [Stage] line that starts \"" + stageFrontApprovalMark + "\". " +
+	"If no line is there, you don't know which it was.\n\n"
+
 // stageFrontApprovals follows one turn's permission requests.
 type stageFrontApprovals struct {
 	open map[string]stageFrontRequest // by request id

@@ -649,3 +649,35 @@ func TestStageFrontSeatNote_NamesEveryCogSeat(t *testing.T) {
 		}
 	}
 }
+
+// A session is told once that a denied request may only be an unanswered one,
+// also a session from before the kernel said so.
+func TestStageFrontApprovalNote(t *testing.T) {
+	k := newFrontKernel(t)
+	k.sessions.onPrompt = func(*fakeFrontSession, string) (string, error) { return "", errors.New("rate limited") }
+	mustHave(t, k.ask("m-1", "hello"), stageFrontApprovalNote)
+	k.sessions.onPrompt = nil
+	mustHave(t, k.ask("m-2", "hello"), stageFrontApprovalNote) // the refused turn told it nothing
+	mustLack(t, k.ask("m-3", "hello"), stageFrontApprovalNote)
+	k.restart()
+	mustLack(t, k.ask("m-4", "hello"), stageFrontApprovalNote) // the same session, loaded
+
+	k.ask("m-5", "/reset")
+	mustHave(t, k.ask("m-6", "hello"), stageFrontApprovalNote)
+
+	st := k.state() // saved by an older kernel: the field is missing
+	st.ApprovalsTold = false
+	k.tr.Close()
+	if err := newStageFrontFileState(k.ws).SaveFrontState(frontRoom, st); err != nil {
+		t.Fatal(err)
+	}
+	k.boot()
+	got := k.ask("m-7", "hello")
+	mustHave(t, got, stageFrontApprovalNote)
+	mustLack(t, got, stageFrontPreamble, stageFrontSeatNote)
+	mustLack(t, k.ask("m-8", "hello"), stageFrontApprovalNote)
+
+	k.restart() // a session that is lost is replaced by one that has heard nothing
+	k.sessions.known = map[string]bool{}
+	mustHave(t, k.ask("m-9", "hello"), stageFrontApprovalNote)
+}
