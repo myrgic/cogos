@@ -550,6 +550,18 @@ type ProvidersConfig struct {
 	Providers   map[string]ProviderConfig `yaml:"providers" json:"providers"`
 	Routing     RoutingConfig             `yaml:"routing" json:"routing"`
 	ClaudeOAuth ClaudeOAuthAutoConfig     `yaml:"claude_oauth,omitempty" json:"claude_oauth,omitempty"`
+
+	// Set by loadProvidersConfig and applyHiddenConfig (router_hidden.go),
+	// never by YAML. dropped lists every entry load dropped, with its file
+	// and why. hiddenBroken is the error of a providers.hidden.yaml that
+	// exists and does not load: no hidden provider then. hiddenReserved
+	// lists the surfaces recovered from such a file, held at 503, and
+	// hiddenMappingLost is true when some or all of its mapping could not
+	// be read. None of these changes discovery or any probe.
+	dropped           []droppedEntry
+	hiddenBroken      string
+	hiddenReserved    []string
+	hiddenMappingLost bool
 }
 
 // ClaudeOAuthAutoConfig controls discovery-based auto-registration of the
@@ -589,6 +601,19 @@ type ProviderConfig struct {
 	Headers       map[string]string      `yaml:"headers,omitempty" json:"headers,omitempty"`
 	Options       map[string]interface{} `yaml:"options,omitempty" json:"options,omitempty"`
 	Enabled       *bool                  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Routable false keeps the provider out of every routing path: it is
+	// registered on the side (SimpleRouter.hidden), not in the routing pool,
+	// so no default, fallback chain, fallback tail, process-state route,
+	// alias ("local", "kernel-agent", "ollama"), provider name,
+	// "<provider>/<model>" id, model id, GET /v1/models menu, local_model
+	// override or harness dispatch can reach it. The only way in is a surface
+	// in pure_inference_surface_providers. It is never read from
+	// providers.yaml or providers.local.yaml (an entry there saying
+	// routable: true loads as it is; any other routable value drops the
+	// entry at load): it is set only for the entries of
+	// providers.hidden.yaml, and nil (routable) everywhere else
+	// (router_hidden.go).
+	Routable *bool `yaml:"-" json:"-"`
 	// CacheTTL is the prompt-cache lifetime of the STABLE prefix (system,
 	// tools, relocated system prefix) on Anthropic-wire providers: "5m" or
 	// "1h". Unset means the provider type's default: "1h" for claude-oauth
@@ -612,6 +637,15 @@ func (pc ProviderConfig) IsEnabled() bool {
 	return *pc.Enabled
 }
 
+// IsRoutable reports whether general routing may select the provider
+// (default: true). See ProviderConfig.Routable.
+func (pc ProviderConfig) IsRoutable() bool {
+	if pc.Routable == nil {
+		return true
+	}
+	return *pc.Routable
+}
+
 // RoutingConfig controls Router behaviour.
 type RoutingConfig struct {
 	Default string `yaml:"default" json:"default"`
@@ -625,6 +659,16 @@ type RoutingConfig struct {
 	FallbackChain       []string          `yaml:"fallback_chain" json:"fallback_chain"`
 	MaxCostPerDayUSD    float64           `yaml:"max_cost_per_day_usd,omitempty" json:"max_cost_per_day_usd,omitempty"`
 	ProcessStateRouting map[string]string `yaml:"process_state_routing,omitempty" json:"process_state_routing,omitempty"`
+	// PureInferenceSurfaceProviders maps a grant surface to the provider an
+	// inference-only request on that surface is served by
+	// (SimpleRouter.pureLocalProvider). It is read only from
+	// providers.hidden.yaml (routing.pure_inference_surface_providers there),
+	// never from providers.yaml or providers.local.yaml. The target must be
+	// a kept entry of providers.hidden.yaml, registered and on-device
+	// (pureInferenceOnDevice); otherwise the request gets 503 and no other
+	// provider is tried. Surfaces not listed, and every request that is not
+	// inference-only, are unaffected.
+	PureInferenceSurfaceProviders map[string]string `yaml:"-" json:"-"`
 }
 
 // ── Ledger integration ────────────────────────────────────────────────────────
