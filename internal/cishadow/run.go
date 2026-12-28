@@ -48,6 +48,11 @@ type Config struct {
 	Shell    string   // bash program (default "bash")
 	Now      func() time.Time
 	Environ  func() []string // the runner's own environment, checked by CheckRunnerEnv (default os.Environ)
+	// TempDir is the TMPDIR jobs get: by default the runner's own temp
+	// directory, the shared system one, as on GitHub's runners. Some of the
+	// repository's tests accept the system temp directory as a sticky,
+	// world-writable parent of their folders and refuse any other.
+	TempDir string
 }
 
 func (c *Config) defaults() error {
@@ -90,6 +95,9 @@ func (c *Config) defaults() error {
 	}
 	if c.Now == nil {
 		c.Now = time.Now
+	}
+	if c.TempDir == "" {
+		c.TempDir = os.TempDir()
 	}
 	if c.Environ == nil {
 		c.Environ = os.Environ
@@ -469,7 +477,7 @@ func jobEnv(cfg Config, jobDir string) []string {
 	return []string{
 		"PATH=" + cfg.Path,
 		"HOME=" + filepath.Join(jobDir, "home"),
-		"TMPDIR=" + filepath.Join(jobDir, "tmp"),
+		"TMPDIR=" + cfg.TempDir,
 		"XDG_CACHE_HOME=" + filepath.Join(jobDir, "xdg-cache"),
 		"XDG_CONFIG_HOME=" + filepath.Join(jobDir, "xdg-config"),
 		"GOCACHE=" + filepath.Join(cfg.CacheDir, "go-build"),

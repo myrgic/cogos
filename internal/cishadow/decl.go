@@ -13,7 +13,8 @@
 //     this prototype does not set up.
 //   - Every job runs in a fresh checkout of its own, with an environment
 //     built from nothing (no variable of the runner's is passed on), a
-//     throwaway HOME and TMPDIR, and its own process group, killed on
+//     throwaway HOME, the system temp directory as TMPDIR (as on GitHub's
+//     runners), and its own process group, killed on
 //     timeout or cancel. The runner refuses to start when its own
 //     environment holds a credential-looking variable, because a job's
 //     processes run as the same user and could read the runner's

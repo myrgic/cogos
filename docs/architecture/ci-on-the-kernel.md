@@ -30,7 +30,7 @@ What runs is whatever the commit under test contains, so the runner treats it as
 
 - **The declaration comes from `main`'s tip, never from the commit under test.** A branch cannot rewrite its own checks.
 - **Only commits on `main`.** Phase 1 refuses any commit that is not an ancestor of `main`'s tip, including one that was on `main` and was later rewritten away. Every such commit reached `main` through review.
-- **Each job gets a fresh checkout** from a local mirror of `main` only (no other refs, no tags), its own throwaway `HOME`, `TMPDIR` and XDG directories, and an environment built from nothing: no variable of the runner's is passed on. Go's build and module caches are shared between runs; `GOTOOLCHAIN=local`, so a commit cannot make the runner download a toolchain.
+- **Each job gets a fresh checkout** from a local mirror of `main` only (no other refs, no tags), its own throwaway `HOME` and XDG directories, the system temp directory as `TMPDIR`, and an environment built from nothing: no variable of the runner's is passed on. Go's build and module caches are shared between runs; `GOTOOLCHAIN=local`, so a commit cannot make the runner download a toolchain.
 - **Every step runs in its own process group**, killed when the step ends, when the job's timeout passes, or when the run is cancelled.
 - **The runner refuses to start if its own environment holds a credential-looking variable** (`*TOKEN*`, `*SECRET*`, `*API_KEY*`, `SSH_AUTH_SOCK` and similar), because a job runs as the same user and could read the runner's environment through `/proc`.
 - **Every GitHub call is a GET** to the GitHub API over https, without a token, through a transport that refuses any other method, host or redirect.
@@ -60,6 +60,7 @@ Run folders go under the temp directory by default (`<temp>/cog-ci-shadow-<uid>`
 - The declaration is read from `main`'s tip and applied to whatever commit is tested. Testing an older commit with a newer declaration can show a `mismatch` that is only the declaration's change; the record keeps the declaration's hash.
 - Jobs get a throwaway `HOME`, but tests that look the user up in the user database still see the real home. Keep `--work` outside it.
 - Runs use GitHub's runners' umask, 022, whatever the node's own is, so the checkout and the files jobs make are not group-writable; some tests refuse a group-writable parent folder.
+- Jobs get the node's system temp directory as `TMPDIR`, as on GitHub's runners, not a private folder of their own. Some tests accept the system temp directory as a sticky, world-writable parent of the folders they make and refuse any other, so a private `TMPDIR` under the run folder made them fail when the run folder sat below `/tmp` or `/var/tmp`. Files a job leaves there are not cleaned up by the runner.
 - Steps run with `bash -eo pipefail`, which is stricter than Actions' default `bash -e`.
 - An Actions run that was cancelled, skipped or neutral is not a result; the job shows `actions-missing`.
 

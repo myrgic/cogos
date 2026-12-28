@@ -261,14 +261,15 @@ func byName(rec Record) map[string]JobResult {
 func TestRunJobs(t *testing.T) {
 	f := newFixture(t)
 	t.Setenv("CISHADOW_LEAK_PROBE", "leaked")
-	sha := f.commit(decl(`
+	wantTmp := t.TempDir()
+	sha := f.commit(decl(strings.ReplaceAll(`
   job "ok" {
     timeout = "1m"
     step "file" {
       run = "test -f marker"
     }
     step "env" {
-      run = "test -z \"$CISHADOW_LEAK_PROBE\" && test \"$HOME\" != \"$TMPDIR\" && case \"$HOME\" in */ok/home) ;; *) exit 1 ;; esac"
+      run = "test -z \"$CISHADOW_LEAK_PROBE\" && test \"$TMPDIR\" = \"WANT_TMP\" && case \"$HOME\" in */ok/home) ;; *) exit 1 ;; esac"
     }
     step "dirty" {
       run = "touch made-by-ok"
@@ -316,10 +317,12 @@ func TestRunJobs(t *testing.T) {
       run = "sleep 30 & sleep 30"
     }
   }
-`), map[string]string{"marker": "x"})
+`, "WANT_TMP", wantTmp)), map[string]string{"marker": "x"})
 
+	cfg := f.config()
+	cfg.TempDir = wantTmp
 	start := time.Now()
-	rec, err := Run(context.Background(), f.config(), sha)
+	rec, err := Run(context.Background(), cfg, sha)
 	if err != nil {
 		t.Fatal(err)
 	}
