@@ -196,6 +196,9 @@ func Run(ctx context.Context, cfg Config, sha string) (Record, error) {
 	if err := os.MkdirAll(cfg.WorkDir, 0o700); err != nil {
 		return rec, err
 	}
+	if err := checkPrivateDir(cfg.WorkDir); err != nil {
+		return rec, err
+	}
 	runDir, err := os.MkdirTemp(cfg.WorkDir, "run-"+full[:12]+"-")
 	if err != nil {
 		return rec, err

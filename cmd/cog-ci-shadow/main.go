@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -37,7 +38,9 @@ run [flags]
     --branch NAME      default branch (default main)
     --root DIR         where the shadow store is written (default: current directory)
     --cache DIR        git mirror and Go caches (default ~/.cache/cog-ci-shadow)
-    --work DIR         per-run checkouts, removed afterwards (default <cache>/work)
+    --work DIR         per-run checkouts, removed afterwards (default
+                       <temp>/cog-ci-shadow-<uid>; keep it outside your home:
+                       some tests refuse temp folders inside the user's home)
     --jobs a,b         run only these jobs
     --keep             keep the checkouts and job logs
     --no-compare       do not read GitHub (offline run)
@@ -111,7 +114,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, api cishadow.Gett
 		return 2, errors.New("--cache is required (no home directory)")
 	}
 	if *work == "" {
-		*work = filepath.Join(*cache, "work")
+		*work = defaultWork()
 	}
 	cfg := cishadow.Config{
 		Repo:     *repo,
@@ -172,4 +175,16 @@ func run(ctx context.Context, args []string, stdout io.Writer, api cishadow.Gett
 		return 3, nil
 	}
 	return 0, nil
+}
+
+// defaultWork puts run folders in the shared temp directory, as GitHub's
+// runners do, not in the home: some of the repository's tests refuse a temp
+// folder that lies inside the user's home. The folder is per user, and the
+// runner checks it is a private directory this user owns before using it.
+func defaultWork() string {
+	name := "cog-ci-shadow"
+	if uid := os.Getuid(); uid >= 0 {
+		name += "-" + strconv.Itoa(uid)
+	}
+	return filepath.Join(os.TempDir(), name)
 }

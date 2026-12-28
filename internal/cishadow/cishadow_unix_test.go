@@ -136,3 +136,49 @@ func TestRunLogLimit(t *testing.T) {
 		t.Errorf("cut: tail lost the last line: %q", got["cut"].Tail)
 	}
 }
+
+func TestCheckPrivateDir(t *testing.T) {
+	base := t.TempDir()
+	ok := filepath.Join(base, "ok")
+	if err := os.Mkdir(ok, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPrivateDir(ok); err != nil {
+		t.Errorf("private dir refused: %v", err)
+	}
+	open := filepath.Join(base, "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(ok, link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{open, link, file} {
+		if err := checkPrivateDir(p); err == nil {
+			t.Errorf("%s: accepted", filepath.Base(p))
+		}
+	}
+	// Run refuses such a work dir before it makes anything in it.
+	f := newFixture(t)
+	sha := f.commit(decl(`
+  job "a" {
+    timeout = "30s"
+    step "s" {
+      run = "true"
+    }
+  }
+`), nil)
+	cfg := f.config()
+	cfg.WorkDir = open
+	if _, err := Run(context.Background(), cfg, sha); err == nil || !strings.Contains(err.Error(), "open to other users") {
+		t.Errorf("Run with an open work dir: %v", err)
+	}
+}
