@@ -29,3 +29,16 @@ func checkPrivateDir(path string) error {
 	}
 	return nil
 }
+
+// jobUmask is the file-creation mask a run uses, GitHub's runners' own:
+// files and folders a job makes (the checkout included) are not writable by
+// group or others, whatever the node's own umask is. Some of the
+// repository's tests refuse a group-writable folder among their parents.
+const jobUmask = 0o022
+
+// useJobUmask sets the runner's umask to jobUmask, which the jobs inherit,
+// and returns a func that restores the old one.
+func useJobUmask() (restore func()) {
+	old := syscall.Umask(jobUmask)
+	return func() { syscall.Umask(old) }
+}

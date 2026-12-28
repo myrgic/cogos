@@ -193,6 +193,7 @@ func Run(ctx context.Context, cfg Config, sha string) (Record, error) {
 		}
 	}
 
+	defer useJobUmask()()
 	if err := os.MkdirAll(cfg.WorkDir, 0o700); err != nil {
 		return rec, err
 	}

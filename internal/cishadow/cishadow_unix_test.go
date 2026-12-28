@@ -182,3 +182,28 @@ func TestCheckPrivateDir(t *testing.T) {
 		t.Errorf("Run with an open work dir: %v", err)
 	}
 }
+
+func TestRunUsesJobUmask(t *testing.T) {
+	old := syscall.Umask(0o002)
+	defer syscall.Umask(old)
+	f := newFixture(t)
+	sha := f.commit(decl(`
+  job "a" {
+    timeout = "30s"
+    step "s" {
+      run = "test \"$(umask)\" = 0022 && mkdir d && test -z \"$(find . d -maxdepth 0 -perm -020)\""
+    }
+  }
+`), nil)
+	cfg := f.config()
+	rec, err := Run(context.Background(), cfg, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := byName(rec)["a"]; got.Status != StatusSuccess {
+		t.Errorf("job under a 0002 umask: %s (%s) %q", got.Status, got.Note, got.Tail)
+	}
+	if now := syscall.Umask(0o002); now != 0o002 {
+		t.Errorf("Run left the umask at %o", now)
+	}
+}
