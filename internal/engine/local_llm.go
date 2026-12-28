@@ -175,7 +175,7 @@ func resolveLocalProviderTimeout(cfg *Config) int {
 	}
 	// Prefer the provider the node declared as its local default.
 	if name := pcfg.Routing.DefaultLocal; name != "" {
-		if pc, ok := pcfg.Providers[name]; ok && pc.IsEnabled() && pc.Timeout > 0 {
+		if pc, ok := pcfg.Providers[name]; ok && pc.IsEnabled() && pc.IsRoutable() && pc.Timeout > 0 {
 			return pc.Timeout
 		}
 	}
@@ -188,7 +188,7 @@ func resolveLocalProviderTimeout(cfg *Config) int {
 	sort.Strings(names)
 	for _, name := range names {
 		pc := pcfg.Providers[name]
-		if !pc.IsEnabled() || pc.Timeout <= 0 {
+		if !pc.IsEnabled() || !pc.IsRoutable() || pc.Timeout <= 0 {
 			continue
 		}
 		if isLocalEndpoint(pc.Endpoint) {
