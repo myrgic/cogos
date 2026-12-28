@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -306,7 +305,6 @@ func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDe
 		cmd.Env = env
 		cmd.Stdin = nil
 		cmd.Stdout, cmd.Stderr = out, out
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		err := runInGroup(jctx, cmd)
 		if err == nil {
 			continue
@@ -329,27 +327,6 @@ func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDe
 	}
 	res.Tail = tail.lines()
 	return res
-}
-
-// runInGroup starts cmd in its own process group and kills the whole group
-// when ctx ends, so a step's children do not outlive it.
-func runInGroup(ctx context.Context, cmd *exec.Cmd) error {
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	waited := make(chan error, 1)
-	go func() { waited <- cmd.Wait() }()
-	select {
-	case err := <-waited:
-		// The step's shell has exited; its background children, if any,
-		// go with the group.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		return err
-	case <-ctx.Done():
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-waited
-		return ctx.Err()
-	}
 }
 
 // jobEnv is a job's whole environment, built from nothing.
