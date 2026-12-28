@@ -72,6 +72,96 @@
       "raw": "p"
     },
     {
+      "file": "internal/cishadow/record.go",
+      "primitive": "os.CreateTemp",
+      "func": "WriteRecord",
+      "pattern": "\u003ccall:filepath.Abs\u003e/\u003ccall:filepath.FromSlash\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:cishadow",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/cishadow/record.go",
+      "primitive": "os.MkdirAll",
+      "func": "WriteRecord",
+      "pattern": "\u003ccall:filepath.Abs\u003e/\u003ccall:filepath.FromSlash\u003e",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:cishadow",
+      "raw": "dir"
+    },
+    {
+      "file": "internal/cishadow/record.go",
+      "primitive": "os.Rename",
+      "func": "WriteRecord",
+      "pattern": "\u003ccall:filepath.Abs\u003e/\u003ccall:filepath.FromSlash\u003e/{rec.SHA}.json",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:cishadow",
+      "raw": "path"
+    },
+    {
+      "file": "internal/cishadow/run.go",
+      "primitive": "os.MkdirAll",
+      "func": "Run",
+      "pattern": "{cfg.WorkDir}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:cishadow",
+      "raw": "cfg.WorkDir"
+    },
+    {
+      "file": "internal/cishadow/run.go",
+      "primitive": "os.MkdirTemp",
+      "func": "Run",
+      "pattern": "{cfg.WorkDir}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:cishadow",
+      "raw": "cfg.WorkDir"
+    },
+    {
+      "file": "internal/cishadow/run.go",
+      "primitive": "os.MkdirAll",
+      "func": "gitOut",
+      "pattern": "{cfg.CacheDir}/git-home",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:cishadow",
+      "raw": "filepath.Join(cfg.CacheDir, \"git-home\")"
+    },
+    {
+      "file": "internal/cishadow/run.go",
+      "primitive": "os.MkdirAll",
+      "func": "runJob",
+      "pattern": "{cfg.WorkDir}/{j.Name}/{d}",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:cishadow",
+      "raw": "filepath.Join(jobDir, d)"
+    },
+    {
+      "file": "internal/cishadow/run.go",
+      "primitive": "os.OpenFile",
+      "func": "runJob",
+      "pattern": "{cfg.WorkDir}/{j.Name}/job.log",
+      "category": "unanchored",
+      "resolved": true,
+      "subsystem": "internal:cishadow",
+      "raw": "logPath"
+    },
+    {
+      "file": "internal/cishadow/run.go",
+      "primitive": "os.MkdirAll",
+      "func": "syncMirror",
+      "pattern": "{cfg.CacheDir}/git/\u003ccall:strings.ReplaceAll\u003e.git",
+      "category": "dynamic",
+      "resolved": false,
+      "subsystem": "internal:cishadow",
+      "raw": "dir"
+    },
+    {
       "file": "internal/coherence/coherence.go",
       "primitive": "os.CreateTemp",
       "func": "gitCogTreeHash",
@@ -3243,21 +3333,21 @@
     }
   ],
   "summary": {
-    "total": 324,
+    "total": 333,
     "cog": 130,
     "home": 2,
     "elsewhere": 13,
-    "unanchored": 127,
-    "dynamic": 52,
+    "unanchored": 132,
+    "dynamic": 56,
     "by_primitive": {
       "engine.AppendEvent(bucket)": 15,
       "io.Copy": 8,
       "os.Create": 6,
-      "os.CreateTemp": 16,
-      "os.MkdirAll": 97,
-      "os.MkdirTemp": 6,
-      "os.OpenFile": 41,
-      "os.Rename": 51,
+      "os.CreateTemp": 17,
+      "os.MkdirAll": 102,
+      "os.MkdirTemp": 7,
+      "os.OpenFile": 42,
+      "os.Rename": 52,
       "os.Symlink": 2,
       "os.WriteFile": 73,
       "sql.Open(sqlite3)": 9
@@ -3334,6 +3424,22 @@
       "subsystem": "internal:acp",
       "raw": "exec.CommandContext(ctx, bin, args...)",
       "dir": "{opts.Cwd}",
+      "dir_known": true
+    },
+    {
+      "file": "internal/cishadow/run.go",
+      "func": "gitOut",
+      "subsystem": "internal:cishadow",
+      "raw": "exec.CommandContext(ctx, cfg.Git, args...)",
+      "dir": "{dir}",
+      "dir_known": true
+    },
+    {
+      "file": "internal/cishadow/run.go",
+      "func": "runJob",
+      "subsystem": "internal:cishadow",
+      "raw": "exec.Command(cfg.Shell, \"--noprofile\", \"--norc\", \"-eo\", \"pipefail\", \"-c\", s.Run)",
+      "dir": "{cfg.WorkDir}/{j.Name}/src",
       "dir_known": true
     },
     {
