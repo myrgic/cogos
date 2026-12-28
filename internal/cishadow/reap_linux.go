@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 const prSetChildSubreaper = 36
@@ -26,24 +27,33 @@ func becomeSubreaper() {
 // reapLeftovers kills and reaps every child of the runner still alive once
 // a step has ended. Steps run one at a time and the runner starts nothing
 // else meanwhile, so any such child is something a step left behind. It
-// repeats while killing one hands the runner that one's own children.
-func reapLeftovers() int {
+// repeats while killing one hands the runner that one's own children, and
+// gives up after wait, returning how many it killed and how many are left.
+// It never blocks waiting on a child.
+func reapLeftovers(wait time.Duration) (killed, left int) {
 	self := os.Getpid()
-	killed := 0
-	for round := 0; round < 50; round++ {
+	deadline := time.Now().Add(wait)
+	signalled := map[int]bool{}
+	for {
 		kids := childrenOf(self)
-		if len(kids) == 0 {
-			break
-		}
 		for _, pid := range kids {
-			if syscall.Kill(pid, syscall.SIGKILL) == nil {
-				killed++
+			if !signalled[pid] {
+				signalled[pid] = true
+				if syscall.Kill(pid, syscall.SIGKILL) == nil {
+					killed++
+				}
 			}
 			var ws syscall.WaitStatus
-			_, _ = syscall.Wait4(pid, &ws, 0, nil)
+			_, _ = syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
 		}
+		if len(kids) == 0 {
+			return killed, 0
+		}
+		if time.Now().After(deadline) {
+			return killed, len(kids)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	return killed
 }
 
 // childrenOf lists the pids whose parent is ppid, from /proc.

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -305,16 +306,29 @@ func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDe
 		cmd.Env = env
 		cmd.Stdin = nil
 		cmd.Stdout, cmd.Stderr = lf, lf
-		err := runInGroup(jctx, cmd)
-		if killed := reapLeftovers(); killed > 0 {
+		sctx, stopStep := context.WithCancel(jctx)
+		overLimit := watchLog(sctx, lf, cfg.LogLimit, stopStep)
+		err := runInGroup(sctx, cmd)
+		stopStep()
+		killed, left := reapLeftovers(5 * time.Second)
+		if killed > 0 {
 			fmt.Fprintf(lf, "[runner: killed %d process(es) the step left outside its process group]\n", killed)
 		}
-		if err == nil {
+		if left > 0 {
+			fmt.Fprintf(lf, "[runner: %d process(es) the step left behind could not be stopped]\n", left)
+		}
+		if err == nil && left == 0 {
 			continue
 		}
 		res.FailedStep = s.Name
 		var exitErr *exec.ExitError
 		switch {
+		case overLimit.Load():
+			res.Status = StatusError
+			res.Note = fmt.Sprintf("the step's output passed the %d-byte log limit, so it was stopped", cfg.LogLimit)
+		case err == nil:
+			res.Status = StatusError
+			res.Note = fmt.Sprintf("%d process(es) the step left behind could not be stopped", left)
 		case errors.Is(jctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
 			res.Status = StatusTimeout
 			res.Note = fmt.Sprintf("timed out after %s", j.TimeoutDuration())
@@ -331,13 +345,40 @@ func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDe
 		}
 		break
 	}
+	// The tail is read before the log is cut, so it keeps the output's end.
+	res.Tail = tailLines(logPath, 40)
 	if fi, err := lf.Stat(); err == nil && fi.Size() > cfg.LogLimit {
 		if err := lf.Truncate(cfg.LogLimit); err == nil {
 			fmt.Fprintf(lf, "\n[log cut: %d more bytes not kept]\n", fi.Size()-cfg.LogLimit)
 		}
 	}
-	res.Tail = tailLines(logPath, 40)
 	return res
+}
+
+// logCheckEvery is how often a running step's log size is checked.
+const logCheckEvery = 200 * time.Millisecond
+
+// watchLog stops the step (through stop) once the log file grows past
+// limit, so runaway output cannot fill the disk. It ends with ctx.
+func watchLog(ctx context.Context, lf *os.File, limit int64, stop func()) *atomic.Bool {
+	over := &atomic.Bool{}
+	go func() {
+		t := time.NewTicker(logCheckEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if fi, err := lf.Stat(); err == nil && fi.Size() > limit {
+					over.Store(true)
+					stop()
+					return
+				}
+			}
+		}
+	}()
+	return over
 }
 
 // tailLines returns the last n lines of the file, each cut to 400 bytes.
