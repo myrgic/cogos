@@ -19,3 +19,6 @@ func checkPrivateDir(path string) error {
 	}
 	return nil
 }
+
+// useJobUmask does nothing outside unix, which has no umask.
+func useJobUmask() (restore func()) { return func() {} }

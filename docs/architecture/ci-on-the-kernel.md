@@ -59,6 +59,7 @@ Run folders go under the temp directory by default (`<temp>/cog-ci-shadow-<uid>`
 
 - The declaration is read from `main`'s tip and applied to whatever commit is tested. Testing an older commit with a newer declaration can show a `mismatch` that is only the declaration's change; the record keeps the declaration's hash.
 - Jobs get a throwaway `HOME`, but tests that look the user up in the user database still see the real home. Keep `--work` outside it.
+- Runs use GitHub's runners' umask, 022, whatever the node's own is, so the checkout and the files jobs make are not group-writable; some tests refuse a group-writable parent folder.
 - Steps run with `bash -eo pipefail`, which is stricter than Actions' default `bash -e`.
 - An Actions run that was cancelled, skipped or neutral is not a result; the job shows `actions-missing`.
 
