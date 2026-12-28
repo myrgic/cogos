@@ -189,7 +189,7 @@ func TestStageMemorySearchExcerptsFollowReadAccess(t *testing.T) {
 	search := func(owner bool, limit int) map[string]result {
 		t.Helper()
 		var out struct{ Results []result }
-		text := stageMemorySearchText(root, stageMemorySearchIn{Query: "harbourlight plan", Limit: limit}, owner)
+		text := stageMemorySearchText(context.Background(), root, stageMemorySearchIn{Query: "harbourlight plan", Limit: limit}, owner)
 		if err := json.Unmarshal([]byte(text), &out); err != nil {
 			t.Fatalf("%v: %s", err, text)
 		}

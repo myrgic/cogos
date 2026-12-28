@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,25 @@ func TestAcquireRelease(t *testing.T) {
 	// File should exist after Acquire.
 	if _, err := os.Stat(lockPath); err != nil {
 		t.Fatalf("lock file not created: %v", err)
+	}
+}
+
+// TestAcquireRefusesALink: a lock file that is a symbolic link is not followed.
+func TestAcquireRefusesALink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no O_NOFOLLOW")
+	}
+	dir := t.TempDir()
+	lockPath, elsewhere := filepath.Join(dir, "test.lock"), filepath.Join(dir, "elsewhere")
+	if err := os.Symlink(elsewhere, lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := filelock.Acquire(lockPath, time.Second); err == nil {
+		_ = l.Release()
+		t.Fatal("a link was locked")
+	}
+	if _, err := os.Lstat(elsewhere); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the link's target was made: %v", err)
 	}
 }
 

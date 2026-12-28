@@ -5,6 +5,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,22 +23,26 @@ import (
 type fakeSearcher struct {
 	hits  []TranscriptHit
 	err   error
+	part  TranscriptSearch // Partial, Since and Unread to report
 	calls int
 	query string
 }
 
-func (f *fakeSearcher) SearchTranscripts(query string, limit int) ([]TranscriptHit, error) {
+func (f *fakeSearcher) SearchTranscripts(ctx context.Context, query string, limit int) (TranscriptSearch, error) {
 	f.calls++
 	f.query = query
 	if f.err != nil {
-		return nil, f.err
+		return TranscriptSearch{}, f.err
+	}
+	if _, bounded := ctx.Deadline(); !bounded {
+		return TranscriptSearch{}, errors.New("searched with no time limit")
 	}
 	out := make([]TranscriptHit, len(f.hits))
 	copy(out, f.hits)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return TranscriptSearch{Hits: out, Partial: f.part.Partial, Since: f.part.Since, Unread: f.part.Unread}, nil
 }
 
 // withSearcher installs s for one test and restores the previous value after.
@@ -248,7 +253,7 @@ func TestFuseMemorySearch_TranscriptsNewestFirst(t *testing.T) {
 	}}
 	withSearcher(t, fs)
 
-	out := fuseMemorySearch("q", map[string]any{"results": []map[string]any(nil)}, 20, true)
+	out := fuseMemorySearch(context.Background(), "q", map[string]any{"results": []map[string]any(nil)}, 20, true)
 	rs := resultsOf(t, map[string]any{"results": anySlice(out["results"])})
 	var got []string
 	for _, r := range rs {
@@ -274,7 +279,7 @@ func TestFuseMemorySearch_TranscriptReserveSurvivesCogdocFlood(t *testing.T) {
 	}
 	withSearcher(t, &fakeSearcher{hits: hits})
 
-	out := fuseMemorySearch("q", map[string]any{"results": cog}, 20, true)
+	out := fuseMemorySearch(context.Background(), "q", map[string]any{"results": cog}, 20, true)
 	rs := resultsOf(t, map[string]any{"results": anySlice(out["results"])})
 	var nT int
 	for _, r := range rs {
@@ -298,7 +303,7 @@ func TestFuseMemorySearch_NoTranscriptMatchesDoesNotNarrowCogdocs(t *testing.T) 
 	}
 	withSearcher(t, &fakeSearcher{})
 
-	out := fuseMemorySearch("q", map[string]any{"results": cog}, 20, true)
+	out := fuseMemorySearch(context.Background(), "q", map[string]any{"results": cog}, 20, true)
 	if n := len(anySlice(out["results"])); n != 20 {
 		t.Errorf("cogdoc results = %d, want all 20 kept when no transcripts match", n)
 	}
@@ -325,4 +330,39 @@ func anySlice(v any) []any {
 		out = append(out, r)
 	}
 	return out
+}
+
+// An answer that did not look at every conversation says so, and one that did
+// says nothing.
+func TestStageMemorySearch_SaysWhatWasNotSearched(t *testing.T) {
+	root := t.TempDir()
+	writeMemSearchCogdoc(t, root, "a.md", "the quokka note")
+	since := time.Date(2026, 12, 1, 9, 30, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		s    *fakeSearcher
+		want string // in the note; "" = no note
+	}{
+		"all searched":       {&fakeSearcher{}, ""},
+		"cut, date known":    {&fakeSearcher{part: TranscriptSearch{Partial: true, Since: since}}, "2026-12-01T09:30:00Z"},
+		"cut, date unknown":  {&fakeSearcher{part: TranscriptSearch{Partial: true}}, "not every conversation"},
+		"some unreadable":    {&fakeSearcher{part: TranscriptSearch{Unread: 3}}, "could not be read: 3."},
+		"cut and unreadable": {&fakeSearcher{part: TranscriptSearch{Partial: true, Unread: 3}}, "not every conversation was searched. Conversations whose recorded turns could not be read: 3."},
+		"index not yet read": {&fakeSearcher{err: errors.New("not initialised")}, "could not be searched"},
+	} {
+		withSearcher(t, tc.s)
+		var out struct {
+			Count int
+			Note  *string
+		}
+		text := stageMemorySearchText(context.Background(), root, stageMemorySearchIn{Query: "quokka", Limit: 5}, true)
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			t.Fatalf("%s: %v: %s", name, err, text)
+		}
+		if out.Count != 1 {
+			t.Errorf("%s: count = %d, want the cogdoc whatever became of the transcripts", name, out.Count)
+		}
+		if (out.Note == nil) != (tc.want == "") || out.Note != nil && !strings.Contains(*out.Note, tc.want) {
+			t.Errorf("%s: %s, want a note with %q", name, text, tc.want)
+		}
+	}
 }

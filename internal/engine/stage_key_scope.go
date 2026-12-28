@@ -188,10 +188,25 @@ var stageToolPolicies = map[string]stageToolPolicy{
 	"irc_away":         {stageToolOwnerOnly, stageKeyClosed, "sets a configured IRC seat's presence"},
 	"irc_sync":         {stageToolOwnerOnly, stageKeyClosed, "reads the IRC bridge for a configured OAuth seat or IRC seat key"},
 	"irc_send":         {stageToolOwnerOnly, stageKeyClosed, "sends on the IRC bridge for a configured OAuth seat or IRC seat key"},
+	"discord_channels": {stageToolOwnerOnly, stageKeyClosed, "lists the owner's Discord server, for a listed seat"},
+	"discord_read":     {stageToolOwnerOnly, stageKeyClosed, "reads the owner's Discord server, for a listed seat"},
+	"discord_send":     {stageToolOwnerOnly, stageKeyClosed, "posts on the owner's Discord server, for a listed seat"},
+	"repo_list":        {stageToolOwnerOnly, stageKeyClosed, "lists the owner's repositories, for a listed seat"},
+	"repo_read":        {stageToolOwnerOnly, stageKeyClosed, "reads the owner's repositories, for a listed seat"},
+	"repo_pull":        {stageToolOwnerOnly, stageKeyClosed, "reads the owner's pull requests, for a listed seat"},
+	"repo_open_pull":   {stageToolOwnerOnly, stageKeyClosed, "opens a pull request as Cog, for a listed seat"},
+	"repo_review":      {stageToolOwnerOnly, stageKeyClosed, "reviews a pull request as Cog, for a listed seat"},
 	"append_log":       {stageToolOwnerOnly, stageKeyClosed, "writes a log on the node's ledger, not in a room"},
 	"read_log":         {stageToolOwnerOnly, stageKeyClosed, "reads a log on the node's ledger, not a room"},
 	"revoke_keys":      {stageToolOwnerOnly, stageKeyClosed, "revokes share keys"},
-	stageAppTool:       {stageToolRead, stageKeyOpen, "shows the configured page (stage-app set only, never the key door's)"},
+	"restart_kernel":   {stageToolOwnerOnly, stageKeyClosed, "puts a reviewed kernel build live, for a listed seat"},
+
+	"kernel_restart_status": {stageToolOwnerOnly, stageKeyClosed, "reads what came of a kernel restart, for a listed seat"},
+	"record_review":         {stageToolOwnerOnly, stageKeyClosed, "writes the kernel's review ledger, for a grant with the review:record scope"},
+	"withdraw_review":       {stageToolOwnerOnly, stageKeyClosed, "withdraws a review record, for a grant with the review:record scope"},
+	"list_review_records":   {stageToolOwnerOnly, stageKeyClosed, "reads the kernel's review ledger, for the seats that write it or restart"},
+
+	stageAppTool: {stageToolRead, stageKeyOpen, "shows the configured page (stage-app set only, never the key door's)"},
 }
 
 // stageKeyToolRefusal is the refusal a share-key caller gets for tool, or ""

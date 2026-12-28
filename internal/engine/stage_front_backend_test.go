@@ -41,13 +41,31 @@ func newLiveFrontFixture(t *testing.T) *liveFrontFixture {
 	if b2 := s.newStageEmptyBackend(); b2.Turner != StageFrontTurner(tr) {
 		t.Fatal("a second native backend got a different turner")
 	}
-	// Re-wire the fixture's MCP server with the production turner: everything
-	// else (bindings, attribution, the fence) stays the fixture's.
-	w := f.m.stageWiring().Load()
-	nb := *w.b
+	lf := &liveFrontFixture{s: s, d: d, f: f}
+	lf.wire(tr)
+	return lf
+}
+
+// wire puts the production turner behind the fixture's MCP server: everything
+// else (bindings, attribution, the fence) stays the fixture's.
+func (lf *liveFrontFixture) wire(tr *KernelStageFrontTurner) {
+	nb := *lf.f.m.stageWiring().Load().b
 	nb.Turner = tr
-	f.m.SetStageBackend(&nb)
-	return &liveFrontFixture{s: s, d: d, f: f, turner: tr}
+	lf.f.m.SetStageBackend(&nb)
+	lf.turner = tr
+}
+
+// restartKernel stops the front turner and the session driver in shutdown's
+// order and brings new ones up on the same workspace and session records. The
+// rooms stay, as they do on disk.
+func (lf *liveFrontFixture) restartKernel(t *testing.T, recordDir string) {
+	t.Helper()
+	lf.s.closeStageFrontTurner()
+	lf.d.Close()
+	lf.d = fakeHermesDriver(t, func(c *HermesACPDriverConfig) { c.RecordDir = recordDir })
+	t.Cleanup(lf.s.closeStageFrontTurner)
+	lf.s.managedSessions = lf.d
+	lf.wire(lf.s.stageFrontTurnerFor())
 }
 
 // waitLine polls the room until a line matching pred appears.
@@ -222,6 +240,46 @@ func TestStageFrontLive_ReapedSessionIsReopened(t *testing.T) {
 	}
 	if n := countKind(lf.f.lines(), "cog"); n != 2 {
 		t.Fatalf("cog lines = %d, want 2", n)
+	}
+}
+
+// A kernel restart does not cost a room its conversation: the next turn loads
+// the same session on the new driver, tells it what was said quietly since its
+// last turn, and does not introduce the room again.
+func TestStageFrontLive_RestartKeepsTheSession(t *testing.T) {
+	lf := newLiveFrontFixture(t)
+	records := t.TempDir()
+	lf.restartKernel(t, records) // from here on the driver keeps its records
+	lf.f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "before the restart"})
+	lf.waitLine(t, kindIs("cog"))
+	waitFrontIdle(t, lf.turner, lf.f.roomID)
+	before := lf.d.List()
+	if len(before) != 1 {
+		t.Fatalf("sessions = %+v", before)
+	}
+
+	lf.restartKernel(t, records)
+	if n := len(lf.d.List()); n != 0 {
+		t.Fatalf("sessions right after the restart = %d", n)
+	}
+	lf.f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "a quiet aside", "turn": "none"})
+	lf.f.call(t, "post_message", map[string]any{"binding_id": "CW-0001", "text": "after the restart"})
+	reply := lf.waitLine(t, func(b map[string]any) bool {
+		text, _ := b["text"].(string)
+		return b["kind"] == "cog" && strings.Contains(text, "after the restart")
+	})
+	text, _ := reply["text"].(string) // acpfake echoes the prompt
+	if strings.Contains(text, "[stage] You are talking") || strings.Contains(text, "[session restarted]") {
+		t.Errorf("the restart opened the room afresh: %q", text)
+	}
+	if !strings.Contains(text, "a quiet aside") {
+		t.Errorf("the quiet line was lost: %q", text)
+	}
+	if after := lf.d.List(); len(after) != 1 || after[0].SessionID != before[0].SessionID {
+		t.Errorf("sessions after = %+v, want %q again", after, before[0].SessionID)
+	}
+	if n := countKind(lf.f.lines(), "sys"); n != 0 {
+		t.Errorf("sys lines: %v", lf.f.lines())
 	}
 }
 

@@ -73,6 +73,13 @@ const oauthTokenBytes = 32
 // OAuthScopeMCPConnector is the one scope the connector grant carries.
 const OAuthScopeMCPConnector = "mcp:connector"
 
+// OAuthScopeReviewRecord lets an owner's connector seat write the kernel's
+// review ledger with record_review (mcp_stage_review.go). The authorization
+// server never issues it, and it is not kept on the grant: the owner gives it
+// to one grant for a limited time with `cogos review-scope`, beside the
+// builds (kernelrestart.ReviewScopes, whose ReviewScope it equals).
+const OAuthScopeReviewRecord = "review:record"
+
 // Defaults. The store holds them per instance so tests and config can override.
 const (
 	DefaultOAuthAccessTTL  = time.Hour

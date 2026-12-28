@@ -40,3 +40,6 @@ func unlock(fd uintptr) error {
 		0, lockWholeFile, lockWholeFile, overlapped,
 	)
 }
+
+// noFollow is not there on Windows.
+const noFollow = 0

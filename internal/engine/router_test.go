@@ -698,6 +698,58 @@ routing:
 	}
 }
 
+// TestLoadProvidersConfigMergesLocalCacheTTL verifies that cache_ttl set in
+// providers.local.yaml survives the deep merge, both on a provider that
+// providers.yaml already declares and under claude_oauth, and that an overlay
+// that leaves cache_ttl out keeps the base value.
+func TestLoadProvidersConfigMergesLocalCacheTTL(t *testing.T) {
+	t.Parallel()
+
+	root := makeWorkspace(t)
+	writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.yaml"), `providers:
+  anthropic:
+    type: anthropic
+    model: example-model
+  kept:
+    type: anthropic
+    model: example-model
+    cache_ttl: 1h
+claude_oauth:
+  cache_ttl: 1h
+routing:
+  default: anthropic
+`)
+	writeTestFile(t, filepath.Join(root, ".cog", "config", "providers.local.yaml"), `providers:
+  anthropic:
+    cache_ttl: 1h
+  kept:
+    timeout: 30
+claude_oauth:
+  cache_ttl: 5m
+`)
+
+	cfg, err := LoadConfig(root, 0)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	pcfg, err := loadProvidersConfig(cfg)
+	if err != nil {
+		t.Fatalf("loadProvidersConfig: %v", err)
+	}
+	if got := pcfg.Providers["anthropic"].CacheTTL; got != "1h" {
+		t.Errorf("anthropic cache_ttl = %q; want 1h from providers.local.yaml", got)
+	}
+	if got := pcfg.Providers["kept"].CacheTTL; got != "1h" {
+		t.Errorf("kept cache_ttl = %q; want base 1h kept when the overlay omits it", got)
+	}
+	if got := pcfg.Providers["kept"].Timeout; got != 30 {
+		t.Errorf("kept timeout = %d; want 30 from providers.local.yaml", got)
+	}
+	if got := pcfg.ClaudeOAuth.CacheTTL; got != "5m" {
+		t.Errorf("claude_oauth cache_ttl = %q; want 5m from providers.local.yaml", got)
+	}
+}
+
 // TestLoadProvidersConfigSkipsMissingLocalYAML verifies that a missing
 // providers.local.yaml is not an error — the base config is returned as-is.
 func TestLoadProvidersConfigSkipsMissingLocalYAML(t *testing.T) {
