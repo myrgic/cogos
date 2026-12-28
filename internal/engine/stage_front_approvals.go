@@ -40,7 +40,8 @@ const stageFrontApprovalNote = "[approvals] When a tool says that a request was 
 	"or nobody may have answered in time: the tool says the same for both, and you can't tell which in the same turn. " +
 	"Either way it did not run, so in that turn don't ask for it again and don't get the same thing done another way. " +
 	"But don't call it the owner's no. Say that it was not approved, and go on with whatever doesn't need it. " +
-	"Your next turn shows which it was, in a [Stage] line that starts \"" + stageFrontApprovalMark + "\".\n\n"
+	"Your next turn normally shows which it was, in a [Stage] line that starts \"" + stageFrontApprovalMark + "\". " +
+	"If no line is there, you don't know which it was.\n\n"
 
 // stageFrontApprovals follows one turn's permission requests.
 type stageFrontApprovals struct {
