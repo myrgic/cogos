@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -39,8 +38,9 @@ run [flags]
     --root DIR         where the shadow store is written (default: current directory)
     --cache DIR        git mirror and Go caches (default ~/.cache/cog-ci-shadow)
     --work DIR         per-run checkouts, removed afterwards (default
-                       <temp>/cog-ci-shadow-<uid>; keep it outside your home:
-                       some tests refuse temp folders inside the user's home)
+                       $XDG_RUNTIME_DIR/cog-ci-shadow; keep it outside your
+                       home and outside the temp directory: some tests refuse
+                       a temp folder inside the user's home, or one holding it)
     --jobs a,b         run only these jobs
     --keep             keep the checkouts and job logs
     --no-compare       do not read GitHub (offline run)
@@ -116,6 +116,9 @@ func run(ctx context.Context, args []string, stdout io.Writer, api cishadow.Gett
 	if *work == "" {
 		*work = defaultWork()
 	}
+	if *work == "" {
+		return 2, errors.New("--work is required (no XDG_RUNTIME_DIR): name a private folder outside your home and outside the temp directory")
+	}
 	cfg := cishadow.Config{
 		Repo:     *repo,
 		Source:   *source,
@@ -177,14 +180,16 @@ func run(ctx context.Context, args []string, stdout io.Writer, api cishadow.Gett
 	return 0, nil
 }
 
-// defaultWork puts run folders in the shared temp directory, as GitHub's
-// runners do, not in the home: some of the repository's tests refuse a temp
-// folder that lies inside the user's home. The folder is per user, and the
-// runner checks it is a private directory this user owns before using it.
+// defaultWork puts run folders in the user's runtime directory, which is
+// private to the user and lies outside both the home and the temp
+// directory jobs get as TMPDIR: some of the repository's tests refuse a
+// temp folder inside the user's home, and others refuse one that holds it
+// (each job's HOME is in its run folder). With no runtime directory the
+// caller must name one with --work. The runner checks the folder is a
+// private directory this user owns, outside the temp directory.
 func defaultWork() string {
-	name := "cog-ci-shadow"
-	if uid := os.Getuid(); uid >= 0 {
-		name += "-" + strconv.Itoa(uid)
+	if d := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(d) {
+		return filepath.Join(d, "cog-ci-shadow")
 	}
-	return filepath.Join(os.TempDir(), name)
+	return ""
 }

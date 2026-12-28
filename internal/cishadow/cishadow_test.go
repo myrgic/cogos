@@ -245,6 +245,7 @@ func (f *fixture) config() Config {
 		Source:   f.dir,
 		WorkDir:  filepath.Join(cache, "work"),
 		CacheDir: cache,
+		TempDir:  f.t.TempDir(),
 		Path:     os.Getenv("PATH"),
 		Environ:  func() []string { return []string{"PATH=/usr/bin:/bin"} },
 	}
@@ -626,5 +627,48 @@ func TestRunShellMissing(t *testing.T) {
 	}
 	if got := byName(rec)["a"].Status; got != StatusError {
 		t.Fatalf("a step whose shell never started: %s, want %s", got, StatusError)
+	}
+}
+
+func TestCheckOutsideTemp(t *testing.T) {
+	temp := t.TempDir()
+	other := t.TempDir()
+	inside := filepath.Join(temp, "work")
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sibling := temp + "-work"
+	if err := os.Mkdir(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(sibling) })
+	for _, w := range []string{other, sibling} {
+		if err := checkOutsideTemp(w, temp); err != nil {
+			t.Errorf("%s refused: %v", w, err)
+		}
+	}
+	for _, w := range []string{temp, inside} {
+		if err := checkOutsideTemp(w, temp); err == nil {
+			t.Errorf("%s accepted inside %s", w, temp)
+		}
+	}
+	// Run refuses such a work dir before it makes a run folder in it.
+	f := newFixture(t)
+	sha := f.commit(decl(`
+  job "j" {
+    timeout = "1m"
+    step "s" {
+      run = "true"
+    }
+  }
+`), nil)
+	cfg := f.config()
+	cfg.WorkDir = inside
+	cfg.TempDir = temp
+	if _, err := Run(context.Background(), cfg, sha); err == nil || !strings.Contains(err.Error(), "inside the temp directory") {
+		t.Fatalf("Run with the work dir inside the temp dir: %v", err)
+	}
+	if ents, _ := os.ReadDir(inside); len(ents) != 0 {
+		t.Fatalf("Run made %d entries in a refused work dir", len(ents))
 	}
 }
