@@ -85,9 +85,20 @@ func TestDeltaIngest_AppendReadsOnlyTheDelta(t *testing.T) {
 	if _, err := os.Stat(watermarkPath(root)); err != nil {
 		t.Fatalf("no watermark after first cycle: %v", err)
 	}
+	// Set every turns file's mtime an hour back before taking the snapshot:
+	// a rewrite within the same filesystem clock tick as the first cycle
+	// would otherwise keep its mtime, and the rewrite would go unseen.
+	past := time.Now().Add(-time.Hour)
 	before := map[string]int64{}
 	for sid := range indexSnapshot(p) {
-		fi, _ := os.Stat(p.index.turnsPath(sid))
+		tp := p.index.turnsPath(sid)
+		if err := os.Chtimes(tp, past, past); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(tp)
+		if err != nil {
+			t.Fatal(err)
+		}
 		before[sid] = fi.ModTime().UnixNano()
 	}
 
