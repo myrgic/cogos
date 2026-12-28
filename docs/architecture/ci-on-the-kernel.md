@@ -1,0 +1,58 @@
+# CI on the kernel (prototype)
+
+Status: **prototype, shadow only.** Nothing here gates a merge or posts to GitHub yet.
+
+Workflows are a kind of thing CogOS declares, not a GitHub Actions file. A workflow is declared once in `.cog/workflows/` and any runner that can run workflows may execute it. The kernel's own node is the first such runner; GitHub Actions is the second. This doc covers the first workflow moved this way: CI (`build`, `test`, `lint`, `e2e`), declared in `.cog/workflows/ci.hcl` and run by `cog-ci-shadow` (`internal/cishadow`).
+
+## Phases
+
+1. **Shadow, local only (this change).** The node runs the declared jobs on commits of `main` and writes one record per commit under `.cog/ci-shadow/<sha>.json`, with each job set beside the Actions check run of the same name on the same commit (`match`, `mismatch`, `actions-missing`, `shadow-no-result`). Actions stays the source of every required check.
+2. **Shadow, posted.** The node posts its results to GitHub as commit statuses under names that cannot satisfy a required check: `kernel/build`, `kernel/test`, `kernel/lint`, `kernel/e2e`. Pull request heads are run too, which needs the isolation step below first.
+3. **Graduation.** Once the shadow names match Actions on the same commits for long enough, the node posts the real names, the required checks are pinned to the posting account, and the Actions CI workflow is removed. The restart button's proof of review moves in the same step, since it reads a check that Actions posts today.
+
+Phases 2 and 3 each need a decision from the repository owner before they start (see "What needs the owner").
+
+## Which account posts results
+
+Phase 1 posts nothing and reads GitHub without a token.
+
+From phase 2 on, results are posted by **one dedicated GitHub App installed on the repository with a single permission: Commit statuses, read and write.** Not a person's token, not the Actions `GITHUB_TOKEN`, and not the review gate's token. Reasons:
+
+- The required checks on `main` accept a status from any source today. Any account that can write statuses could post a passing `build`. Posting from a dedicated App lets graduation pin each required check to that App's id, so only the runner's own results count.
+- An App's installation token is short-lived and scoped to the one repository and the one permission. If the node is compromised, the token can mark a commit's status and nothing else: no pushes, no merges, no settings, no secrets.
+- The App's private key lives only on the node that runs CI, readable only by the runner's own account (not the kernel's).
+
+The comparison in phase 1 already counts only Actions' own check runs (`app.slug = github-actions`), so a status posted by anyone else under the same name does not change the shadow's verdict.
+
+## Isolation
+
+What runs is whatever the commit under test contains, so the runner treats it as untrusted even on `main`.
+
+- **The declaration comes from `main`'s tip, never from the commit under test.** A branch cannot rewrite its own checks.
+- **Only commits on `main`.** Phase 1 refuses any commit that is not an ancestor of `main`'s tip, including one that was on `main` and was later rewritten away. Every such commit reached `main` through review.
+- **Each job gets a fresh checkout** from a local mirror of `main` only (no other refs, no tags), its own throwaway `HOME`, `TMPDIR` and XDG directories, and an environment built from nothing: no variable of the runner's is passed on. Go's build and module caches are shared between runs; `GOTOOLCHAIN=local`, so a commit cannot make the runner download a toolchain.
+- **Every step runs in its own process group**, killed when the step ends, when the job's timeout passes, or when the run is cancelled.
+- **The runner refuses to start if its own environment holds a credential-looking variable** (`*TOKEN*`, `*SECRET*`, `*API_KEY*`, `SSH_AUTH_SOCK` and similar), because a job runs as the same user and could read the runner's environment through `/proc`.
+- **Every GitHub call is a GET** to the GitHub API over https, through the same read-only transport the blind-review shadow uses.
+
+Running as the same user is the gap phase 2 closes: before pull request heads run, jobs run as a dedicated unprivileged account that cannot read the kernel's state, keys or configuration. Phase 1 records `isolation: "same-user, default-branch commits only"` in every record so the gap stays visible.
+
+## What needs the owner
+
+- Phase 2: the dedicated unprivileged account on the node, and the GitHub App (its creation, installation and key).
+- Phase 3: pinning the required checks to the App, retiring the Actions CI workflow, and moving the restart button's proof.
+
+## Running it
+
+```sh
+env -i PATH="$PATH" HOME="$HOME" cog-ci-shadow run --root "$WORKSPACE"
+```
+
+Without `--sha` it tests `main`'s tip. `--jobs build,e2e` runs a subset, `--keep` keeps the checkouts and job logs, `--no-compare` skips reading GitHub. Exit status is 0 when every job passed, 3 when one did not, 1 when the run itself failed.
+
+Jobs need these programs on `PATH`: `git`, `go`, `gcc`, `rg`, `jq`, `golangci-lint`, `python3` (with PyYAML), `shellcheck`, `make` and `curl`. A job whose program is missing is recorded as `unavailable`, never as a pass.
+
+## Differences from Actions to keep in mind
+
+- Actions installs Go 1.25's latest patch and golangci-lint v2.11 for each run; the node uses what it has installed. A version difference shows up as a `mismatch` and is fixed on the node.
+- `windows-build`, `fixture-hygiene`, `changelog` and the advisory doctor job are not mirrored yet; none of them is a required check.

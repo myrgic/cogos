@@ -1,0 +1,476 @@
+package cishadow
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/myrgic/cogos/internal/reviewshadow"
+	"github.com/myrgic/cogos/internal/reviewshadow/runner"
+)
+
+func TestRepoWorkflowParses(t *testing.T) {
+	w, err := LoadWorkflow(filepath.Join("..", "..", DeclPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, j := range w.Jobs {
+		names = append(names, j.Name)
+	}
+	// The jobs keep the names of the required checks they mirror.
+	if got := strings.Join(names, ","); got != "build,test,lint,e2e" {
+		t.Fatalf("jobs %s", got)
+	}
+}
+
+const okDecl = `
+workflow "ci" {
+  version = 1
+  status  = "prototype"
+  on      = ["push.main"]
+  runs_on {
+    prefer = ["kernel"]
+  }
+  job "a" {
+    timeout = "1m"
+    step "s" {
+      run = "true"
+    }
+  }
+  deliver "local" {
+    path = ".cog/ci-shadow"
+  }
+}
+`
+
+func TestParseRefuses(t *testing.T) {
+	cases := map[string]string{
+		"not a prototype":     strings.Replace(okDecl, `"prototype"`, `"active"`, 1),
+		"delivers elsewhere":  strings.Replace(okDecl, `deliver "local"`, `deliver "github"`, 1),
+		"other path":          strings.Replace(okDecl, `".cog/ci-shadow"`, `"/tmp/x"`, 1),
+		"extra block":         okDecl + "\nprovider \"x\" {}\n",
+		"second workflow":     okDecl + strings.Replace(okDecl, `"ci"`, `"ci2"`, 1),
+		"wrong label":         strings.Replace(okDecl, `workflow "ci"`, `workflow "other"`, 1),
+		"unknown trigger":     strings.Replace(okDecl, `"push.main"`, `"pull_request"`, 1),
+		"unknown runner":      strings.Replace(okDecl, `["kernel"]`, `["somewhere"]`, 1),
+		"bad timeout":         strings.Replace(okDecl, `"1m"`, `"forever"`, 1),
+		"timeout too long":    strings.Replace(okDecl, `"1m"`, `"3h"`, 1),
+		"interpolation":       strings.Replace(okDecl, `"true"`, `"echo ${env.HOME}"`, 1),
+		"needs a later job":   strings.Replace(okDecl, `timeout = "1m"`, "timeout = \"1m\"\n    needs = [\"b\"]", 1),
+		"tool is a path":      strings.Replace(okDecl, `timeout = "1m"`, "timeout = \"1m\"\n    requires = [\"/bin/sh\"]", 1),
+		"unknown attribute":   strings.Replace(okDecl, `timeout = "1m"`, "timeout = \"1m\"\n    env = \"x\"", 1),
+		"number for a string": strings.Replace(okDecl, `"1m"`, `60`, 1),
+	}
+	if _, err := ParseWorkflow([]byte(okDecl), "ok.hcl"); err != nil {
+		t.Fatalf("the control declaration is refused: %v", err)
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseWorkflow([]byte(src), "x.hcl"); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
+
+func TestCheckRunnerEnv(t *testing.T) {
+	if err := CheckRunnerEnv([]string{"PATH=/bin", "HOME=/h", "LANG=C"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []string{"GH_TOKEN=x", "GITHUB_TOKEN=x", "CLAUDE_CODE_OAUTH_TOKEN=x", "AWS_SECRET_ACCESS_KEY=x", "OPENROUTER_API_KEY=x", "SSH_AUTH_SOCK=/s", "MY_PAT=x"} {
+		if err := CheckRunnerEnv([]string{"PATH=/bin", kv}); err == nil {
+			t.Errorf("%s accepted", kv)
+		} else if strings.Contains(err.Error(), "=x") {
+			t.Errorf("message shows a value: %v", err)
+		}
+	}
+}
+
+func run(id int64, name, app, conclusion string) runner.CheckRun {
+	r := runner.CheckRun{ID: id}
+	r.CheckRun = reviewshadow.CheckRun{Name: name, Status: "completed", Conclusion: conclusion}
+	r.App.Slug = app
+	return r
+}
+
+func TestCompare(t *testing.T) {
+	now := time.Unix(0, 0)
+	jobs := []JobResult{{Name: "build", Status: StatusSuccess}, {Name: "test", Status: StatusFailure}}
+	t.Run("match", func(t *testing.T) {
+		c := compare(jobs, []runner.CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, true, now)
+		if c.Verdict != VerdictMatch {
+			t.Fatalf("%+v", c)
+		}
+	})
+	t.Run("mismatch", func(t *testing.T) {
+		c := compare(jobs, []runner.CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "success")}, true, now)
+		if c.Verdict != VerdictMismatch || c.Jobs[1].Verdict != VerdictMismatch {
+			t.Fatalf("%+v", c)
+		}
+	})
+	t.Run("rerun wins", func(t *testing.T) {
+		c := compare(jobs, []runner.CheckRun{run(1, "build", ActionsApp, "failure"), run(5, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, true, now)
+		if c.Verdict != VerdictMatch || c.Jobs[0].ActionsRunID != 5 {
+			t.Fatalf("%+v", c)
+		}
+	})
+	t.Run("other app ignored", func(t *testing.T) {
+		// A status posted by any other account under the same name is not
+		// Actions' result.
+		c := compare(jobs, []runner.CheckRun{run(9, "build", "someone-else", "success"), run(2, "test", ActionsApp, "failure")}, true, now)
+		if c.Jobs[0].Verdict != VerdictActionsMissing || c.Verdict != VerdictIncomplete {
+			t.Fatalf("%+v", c)
+		}
+	})
+	t.Run("still running is missing", func(t *testing.T) {
+		r := run(1, "build", ActionsApp, "")
+		r.Status = "in_progress"
+		c := compare(jobs[:1], []runner.CheckRun{r}, true, now)
+		if c.Jobs[0].Verdict != VerdictActionsMissing {
+			t.Fatalf("%+v", c)
+		}
+	})
+	t.Run("no result", func(t *testing.T) {
+		c := compare([]JobResult{{Name: "lint", Status: StatusUnavailable}}, []runner.CheckRun{run(1, "lint", ActionsApp, "success")}, true, now)
+		if c.Jobs[0].Verdict != VerdictNoResult || c.Verdict != VerdictIncomplete {
+			t.Fatalf("%+v", c)
+		}
+	})
+	t.Run("pages unread", func(t *testing.T) {
+		c := compare(jobs, []runner.CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, false, now)
+		if c.Verdict != VerdictIncomplete {
+			t.Fatalf("%+v", c)
+		}
+	})
+}
+
+// fixture is a git repository with a main branch, made for one test.
+type fixture struct {
+	t   *testing.T
+	dir string
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	f := &fixture{t: t, dir: t.TempDir()}
+	f.git("init", "-q", "-b", "main")
+	return f
+}
+
+func (f *fixture) git(args ...string) string {
+	f.t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+	cmd.Dir = f.dir
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + f.dir, "GIT_CONFIG_NOSYSTEM=1"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		f.t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (f *fixture) commit(decl string, files map[string]string) string {
+	f.t.Helper()
+	if decl != "" {
+		files = mergeFiles(files, map[string]string{DeclPath: decl})
+	}
+	for name, body := range files {
+		p := filepath.Join(f.dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			f.t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	f.git("add", "-A")
+	f.git("commit", "-q", "--allow-empty", "-m", "c")
+	return f.git("rev-parse", "HEAD")
+}
+
+func mergeFiles(a, b map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
+
+func decl(jobs string) string {
+	return `workflow "ci" {
+  version = 1
+  status  = "prototype"
+  on      = ["push.main"]
+  runs_on {
+    prefer = ["kernel"]
+  }
+` + jobs + `
+  deliver "local" {
+    path = ".cog/ci-shadow"
+  }
+}
+`
+}
+
+func (f *fixture) config() Config {
+	cache := f.t.TempDir()
+	return Config{
+		Repo:     "example/repo",
+		Source:   f.dir,
+		WorkDir:  filepath.Join(cache, "work"),
+		CacheDir: cache,
+		Path:     os.Getenv("PATH"),
+		Environ:  func() []string { return []string{"PATH=/usr/bin:/bin"} },
+	}
+}
+
+func byName(rec Record) map[string]JobResult {
+	m := map[string]JobResult{}
+	for _, j := range rec.Jobs {
+		m[j.Name] = j
+	}
+	return m
+}
+
+func TestRunJobs(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv("CISHADOW_LEAK_PROBE", "leaked")
+	sha := f.commit(decl(`
+  job "ok" {
+    timeout = "1m"
+    step "file" {
+      run = "test -f marker"
+    }
+    step "env" {
+      run = "test -z \"$CISHADOW_LEAK_PROBE\" && test \"$HOME\" != \"$TMPDIR\" && case \"$HOME\" in */ok/home) ;; *) exit 1 ;; esac"
+    }
+    step "dirty" {
+      run = "touch made-by-ok"
+    }
+  }
+  job "fresh" {
+    timeout = "1m"
+    step "clean" {
+      run = "test ! -e made-by-ok"
+    }
+  }
+  job "bad" {
+    timeout = "1m"
+    step "first" {
+      run = "echo before; exit 4"
+    }
+    step "never" {
+      run = "touch never-ran"
+    }
+  }
+  job "after_bad" {
+    timeout = "1m"
+    needs   = ["bad"]
+    step "s" {
+      run = "true"
+    }
+  }
+  job "after_ok" {
+    timeout = "1m"
+    needs   = ["ok"]
+    step "s" {
+      run = "true"
+    }
+  }
+  job "no_tool" {
+    timeout  = "1m"
+    requires = ["definitely-not-a-program-cishadow"]
+    step "s" {
+      run = "true"
+    }
+  }
+  job "slow" {
+    timeout = "1s"
+    step "hang" {
+      run = "sleep 30 & sleep 30"
+    }
+  }
+`), map[string]string{"marker": "x"})
+
+	start := time.Now()
+	rec, err := Run(context.Background(), f.config(), sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 20*time.Second {
+		t.Fatalf("the timeout did not stop the slow job (took %s)", time.Since(start))
+	}
+	if rec.SHA != sha || rec.BranchTip != sha {
+		t.Fatalf("sha %s tip %s, want %s", rec.SHA, rec.BranchTip, sha)
+	}
+	got := byName(rec)
+	want := map[string]string{
+		"ok": StatusSuccess, "fresh": StatusSuccess, "bad": StatusFailure,
+		"after_bad": StatusSkipped, "after_ok": StatusSuccess,
+		"no_tool": StatusUnavailable, "slow": StatusTimeout,
+	}
+	for name, status := range want {
+		if got[name].Status != status {
+			t.Errorf("job %s: %s (%s), want %s; tail %q", name, got[name].Status, got[name].Note, status, got[name].Tail)
+		}
+	}
+	if got["bad"].FailedStep != "first" {
+		t.Errorf("bad failed at %q", got["bad"].FailedStep)
+	}
+	if !containsLine(got["bad"].Tail, "before") {
+		t.Errorf("tail %q", got["bad"].Tail)
+	}
+	if rec.Passed() {
+		t.Error("Passed with failing jobs")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(f.config().WorkDir)); len(entries) != 0 {
+		t.Errorf("work dir not cleaned: %v", entries)
+	}
+}
+
+func containsLine(lines []string, s string) bool {
+	for _, l := range lines {
+		if l == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRunReadsDeclarationFromTip(t *testing.T) {
+	f := newFixture(t)
+	old := f.commit(decl(`
+  job "a" {
+    timeout = "1m"
+    step "s" {
+      run = "exit 1"
+    }
+  }
+`), nil)
+	f.commit(decl(`
+  job "a" {
+    timeout = "1m"
+    step "s" {
+      run = "true"
+    }
+  }
+`), nil)
+	rec, err := Run(context.Background(), f.config(), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.SHA != old || byName(rec)["a"].Status != StatusSuccess {
+		t.Fatalf("ran %s with %+v: the commit's own declaration was used", rec.SHA, rec.Jobs)
+	}
+}
+
+func TestRunRefuses(t *testing.T) {
+	f := newFixture(t)
+	f.commit(decl(`
+  job "a" {
+    timeout = "1m"
+    step "s" {
+      run = "true"
+    }
+  }
+`), nil)
+	f.git("checkout", "-q", "-b", "feature")
+	side := f.commit("", map[string]string{"x": "y"})
+	f.git("checkout", "-q", "main")
+
+	t.Run("commit not on the branch", func(t *testing.T) {
+		if _, err := Run(context.Background(), f.config(), side); err == nil {
+			t.Fatal("ran a commit that is not on main")
+		}
+	})
+	t.Run("commit dropped from the branch", func(t *testing.T) {
+		// A commit the mirror fetched while it was on main, then main was
+		// rewritten: its objects stay in the mirror but it is not on main.
+		g := newFixture(t)
+		jobs := `
+  job "a" {
+    timeout = "1m"
+    step "s" {
+      run = "true"
+    }
+  }
+`
+		base := g.commit(decl(jobs), nil)
+		dropped := g.commit("", map[string]string{"x": "1"})
+		cfg := g.config()
+		if _, err := Run(context.Background(), cfg, dropped); err != nil {
+			t.Fatal(err)
+		}
+		g.git("reset", "-q", "--hard", base)
+		g.commit("", map[string]string{"x": "2"})
+		if _, err := Run(context.Background(), cfg, dropped); err == nil || !strings.Contains(err.Error(), "not on main") {
+			t.Fatalf("err %v", err)
+		}
+	})
+	t.Run("credential in the environment", func(t *testing.T) {
+		cfg := f.config()
+		cfg.Environ = func() []string { return []string{"PATH=/bin", "GH_TOKEN=fake"} }
+		if _, err := Run(context.Background(), cfg, ""); err == nil || !strings.Contains(err.Error(), "GH_TOKEN") {
+			t.Fatalf("err %v", err)
+		}
+	})
+	t.Run("option-like commit", func(t *testing.T) {
+		if _, err := Run(context.Background(), f.config(), "--upload-pack=x"); err == nil {
+			t.Fatal("accepted")
+		}
+	})
+	t.Run("unknown job", func(t *testing.T) {
+		cfg := f.config()
+		cfg.Jobs = []string{"nope"}
+		if _, err := Run(context.Background(), cfg, ""); err == nil {
+			t.Fatal("accepted")
+		}
+	})
+}
+
+func TestWriteRecord(t *testing.T) {
+	root := t.TempDir()
+	rec := Record{Schema: RecordSchema, SHA: strings.Repeat("a", 40), Jobs: []JobResult{{Name: "a", Status: StatusSuccess}}}
+	path, err := WriteRecord(root, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Record
+	if err := json.Unmarshal(raw, &back); err != nil || back.SHA != rec.SHA {
+		t.Fatalf("%v %+v", err, back)
+	}
+
+	evil := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(evil, ".cog"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(evil, ".cog", "ci-shadow")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteRecord(evil, rec); err == nil {
+		t.Fatal("wrote through a symlink")
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("wrote outside: %v", entries)
+	}
+	if _, err := WriteRecord(root, Record{SHA: "abc"}); err == nil {
+		t.Fatal("wrote a record with a short id")
+	}
+}
