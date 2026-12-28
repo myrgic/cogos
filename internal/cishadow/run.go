@@ -40,7 +40,7 @@ type Config struct {
 	CacheDir string   // persistent: the git mirror and the Go caches
 	Path     string   // PATH given to every job
 	GoProxy  string   // GOPROXY given to every job
-	Jobs     []string // run only these jobs (and report the rest as not run); empty means all
+	Jobs     []string // run only these jobs (the rest are left out of the record); empty means all
 	Keep     bool     // keep the run folder (checkouts and logs) after the run
 	LogLimit int64    // bytes kept per job log (default 16 MiB)
 	Git      string   // git program (default "git")
@@ -281,15 +281,15 @@ func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDe
 	}
 
 	logPath := filepath.Join(jobDir, "job.log")
-	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// Steps write straight to the log file, not through a pipe: a child a
+	// step leaves behind can then never hold the runner waiting for output
+	// to close.
+	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0o600)
 	if err != nil {
 		res.Status, res.Note = StatusError, err.Error()
 		return res
 	}
 	defer lf.Close()
-	log := &cappedWriter{w: lf, left: cfg.LogLimit}
-	tail := &tailBuffer{max: 40}
-	out := io.MultiWriter(log, tail)
 	if cfg.Keep {
 		res.Log = logPath
 	}
@@ -299,34 +299,83 @@ func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDe
 	env := jobEnv(cfg, jobDir)
 	res.Status = StatusSuccess
 	for _, s := range j.Steps {
-		fmt.Fprintf(out, "==> step %s\n", s.Name)
+		fmt.Fprintf(lf, "==> step %s\n", s.Name)
 		cmd := exec.Command(cfg.Shell, "--noprofile", "--norc", "-eo", "pipefail", "-c", s.Run)
 		cmd.Dir = src
 		cmd.Env = env
 		cmd.Stdin = nil
-		cmd.Stdout, cmd.Stderr = out, out
+		cmd.Stdout, cmd.Stderr = lf, lf
 		err := runInGroup(jctx, cmd)
+		if killed := reapLeftovers(); killed > 0 {
+			fmt.Fprintf(lf, "[runner: killed %d process(es) the step left outside its process group]\n", killed)
+		}
 		if err == nil {
 			continue
 		}
 		res.FailedStep = s.Name
+		var exitErr *exec.ExitError
 		switch {
 		case errors.Is(jctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
 			res.Status = StatusTimeout
 			res.Note = fmt.Sprintf("timed out after %s", j.TimeoutDuration())
 		case ctx.Err() != nil:
 			res.Status, res.Note = StatusError, "cancelled"
-		default:
+		case errors.As(err, &exitErr):
 			res.Status = StatusFailure
+			res.Note = err.Error()
+		default:
+			// The step never ran (the shell would not start, or this OS
+			// cannot run jobs): no result of the job's own.
+			res.Status = StatusError
 			res.Note = err.Error()
 		}
 		break
 	}
-	if log.dropped > 0 {
-		fmt.Fprintf(lf, "\n[log cut: %d more bytes not kept]\n", log.dropped)
+	if fi, err := lf.Stat(); err == nil && fi.Size() > cfg.LogLimit {
+		if err := lf.Truncate(cfg.LogLimit); err == nil {
+			fmt.Fprintf(lf, "\n[log cut: %d more bytes not kept]\n", fi.Size()-cfg.LogLimit)
+		}
 	}
-	res.Tail = tail.lines()
+	res.Tail = tailLines(logPath, 40)
 	return res
+}
+
+// tailLines returns the last n lines of the file, each cut to 400 bytes.
+func tailLines(path string, n int) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	const window = 64 << 10
+	fi, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	off := fi.Size() - window
+	if off < 0 {
+		off = 0
+	}
+	buf := make([]byte, fi.Size()-off)
+	if _, err := f.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
+		return nil
+	}
+	lines := strings.Split(strings.TrimRight(string(buf), "\n"), "\n")
+	if off > 0 && len(lines) > 1 {
+		lines = lines[1:] // the first is probably partial
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	for i, l := range lines {
+		if len(l) > 400 {
+			lines[i] = l[:400] + "…"
+		}
+	}
+	if len(lines) == 1 && lines[0] == "" {
+		return nil
+	}
+	return lines
 }
 
 // jobEnv is a job's whole environment, built from nothing.
@@ -409,78 +458,4 @@ func gitOut(ctx context.Context, cfg Config, dir string, args ...string) (string
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return strings.TrimSpace(stdout.String()), nil
-}
-
-// cappedWriter keeps at most left bytes and counts the rest.
-type cappedWriter struct {
-	w       io.Writer
-	left    int64
-	dropped int64
-}
-
-func (c *cappedWriter) Write(p []byte) (int, error) {
-	n := int64(len(p))
-	if c.left <= 0 {
-		c.dropped += n
-		return len(p), nil
-	}
-	keep := p
-	if n > c.left {
-		keep = p[:c.left]
-		c.dropped += n - c.left
-	}
-	if _, err := c.w.Write(keep); err != nil {
-		return 0, err
-	}
-	c.left -= int64(len(keep))
-	return len(p), nil
-}
-
-// tailBuffer keeps the last max lines written to it, each cut to 400 bytes.
-type tailBuffer struct {
-	max     int
-	partial []byte
-	buf     []string
-}
-
-func (t *tailBuffer) Write(p []byte) (int, error) {
-	data := append(t.partial, p...)
-	for {
-		i := bytes.IndexByte(data, '\n')
-		if i < 0 {
-			break
-		}
-		t.push(string(data[:i]))
-		data = data[i+1:]
-	}
-	if len(data) > 4096 {
-		data = data[len(data)-4096:]
-	}
-	t.partial = append([]byte(nil), data...)
-	return len(p), nil
-}
-
-func (t *tailBuffer) push(line string) {
-	if len(line) > 400 {
-		line = line[:400] + "…"
-	}
-	t.buf = append(t.buf, line)
-	if len(t.buf) > t.max {
-		t.buf = t.buf[len(t.buf)-t.max:]
-	}
-}
-
-func (t *tailBuffer) lines() []string {
-	out := append([]string(nil), t.buf...)
-	if len(t.partial) > 0 {
-		line := string(t.partial)
-		if len(line) > 400 {
-			line = line[:400] + "…"
-		}
-		out = append(out, line)
-		if len(out) > t.max {
-			out = out[len(out)-t.max:]
-		}
-	}
-	return out
 }

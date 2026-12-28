@@ -33,9 +33,10 @@ What runs is whatever the commit under test contains, so the runner treats it as
 - **Each job gets a fresh checkout** from a local mirror of `main` only (no other refs, no tags), its own throwaway `HOME`, `TMPDIR` and XDG directories, and an environment built from nothing: no variable of the runner's is passed on. Go's build and module caches are shared between runs; `GOTOOLCHAIN=local`, so a commit cannot make the runner download a toolchain.
 - **Every step runs in its own process group**, killed when the step ends, when the job's timeout passes, or when the run is cancelled.
 - **The runner refuses to start if its own environment holds a credential-looking variable** (`*TOKEN*`, `*SECRET*`, `*API_KEY*`, `SSH_AUTH_SOCK` and similar), because a job runs as the same user and could read the runner's environment through `/proc`.
-- **Every GitHub call is a GET** to the GitHub API over https, through the same read-only transport the blind-review shadow uses.
+- **Every GitHub call is a GET** to the GitHub API over https, without a token, through a transport that refuses any other method, host or redirect.
+- **Each step writes straight to its log file**, so a process a step leaves behind cannot keep the runner waiting. On Linux the runner adopts anything a step orphans, including a process that left its group with `setsid`, and kills it when the step ends.
 
-Running as the same user is the gap phase 2 closes: before pull request heads run, jobs run as a dedicated unprivileged account that cannot read the kernel's state, keys or configuration. Phase 1 records `isolation: "same-user, default-branch commits only"` in every record so the gap stays visible.
+Running as the same user is the gap phase 2 closes. Today a job can read anything the runner's account can: files on disk (including any credentials stored there), the environment of that account's other processes, and the shared git mirror and Go caches, which it could also tamper with for later runs. That is why phase 1 runs only commits that reached `main` through review, and why the runner should run under an account that holds no credentials. Before pull request heads run, jobs run as a dedicated unprivileged account that cannot read the kernel's state, keys or configuration, with caches of its own. Phase 1 records `isolation: "same-user, default-branch commits only"` in every record so the gap stays visible.
 
 ## What needs the owner
 
@@ -48,11 +49,15 @@ Running as the same user is the gap phase 2 closes: before pull request heads ru
 env -i PATH="$PATH" HOME="$HOME" cog-ci-shadow run --root "$WORKSPACE"
 ```
 
-Without `--sha` it tests `main`'s tip. `--jobs build,e2e` runs a subset, `--keep` keeps the checkouts and job logs, `--no-compare` skips reading GitHub. Exit status is 0 when every job passed, 3 when one did not, 1 when the run itself failed.
+Without `--sha` it tests `main`'s tip. `--jobs build,e2e` runs a subset, `--keep` keeps the checkouts and job logs, `--no-compare` skips reading GitHub, and `--dry-run` runs everything but writes no record. Exit status is 0 when every job passed, 3 when one did not, 1 when the run itself failed.
 
 Jobs need these programs on `PATH`: `git`, `go`, `gcc`, `rg`, `jq`, `golangci-lint`, `python3` (with PyYAML), `shellcheck`, `make` and `curl`. A job whose program is missing is recorded as `unavailable`, never as a pass.
 
 ## Differences from Actions to keep in mind
+
+- The declaration is read from `main`'s tip and applied to whatever commit is tested. Testing an older commit with a newer declaration can show a `mismatch` that is only the declaration's change; the record keeps the declaration's hash.
+- Steps run with `bash -eo pipefail`, which is stricter than Actions' default `bash -e`.
+- An Actions run that was cancelled, skipped or neutral is not a result; the job shows `actions-missing`.
 
 - Actions installs Go 1.25's latest patch and golangci-lint v2.11 for each run; the node uses what it has installed. A version difference shows up as a `mismatch` and is fixed on the node.
 - `windows-build`, `fixture-hygiene`, `changelog` and the advisory doctor job are not mirrored yet; none of them is a required check.

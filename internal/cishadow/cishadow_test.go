@@ -144,6 +144,18 @@ func TestCompare(t *testing.T) {
 			t.Fatalf("%+v", c)
 		}
 	})
+	t.Run("actions non-result", func(t *testing.T) {
+		for _, concl := range []string{"cancelled", "skipped", "neutral", "action_required", "stale"} {
+			c := compare(jobs[:1], []CheckRun{run(1, "build", ActionsApp, concl)}, true, now)
+			if c.Jobs[0].Verdict != VerdictActionsMissing {
+				t.Errorf("%s: %+v", concl, c.Jobs[0])
+			}
+		}
+		c := compare(jobs[1:], []CheckRun{run(1, "test", ActionsApp, "timed_out")}, true, now)
+		if c.Jobs[0].Verdict != VerdictMatch {
+			t.Errorf("timed_out: %+v", c.Jobs[0])
+		}
+	})
 	t.Run("pages unread", func(t *testing.T) {
 		c := compare(jobs, []CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, false, now)
 		if c.Verdict != VerdictIncomplete {
@@ -590,5 +602,26 @@ func TestOnlyTheToolImportsCishadow(t *testing.T) {
 	}
 	if !sawTool {
 		t.Fatal("the walk never saw cmd/cog-ci-shadow; the guard is not looking where it should")
+	}
+}
+
+func TestRunShellMissing(t *testing.T) {
+	f := newFixture(t)
+	sha := f.commit(decl(`
+  job "a" {
+    timeout = "1m"
+    step "s" {
+      run = "true"
+    }
+  }
+`), nil)
+	cfg := f.config()
+	cfg.Shell = filepath.Join(t.TempDir(), "no-such-shell")
+	rec, err := Run(context.Background(), cfg, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := byName(rec)["a"].Status; got != StatusError {
+		t.Fatalf("a step whose shell never started: %s, want %s", got, StatusError)
 	}
 }

@@ -24,7 +24,7 @@ const ActionsApp = "github-actions"
 const (
 	VerdictMatch          = "match"
 	VerdictMismatch       = "mismatch"
-	VerdictActionsMissing = "actions-missing" // no completed Actions run of that name
+	VerdictActionsMissing = "actions-missing" // no completed Actions run of that name that passed or failed
 	VerdictNoResult       = "shadow-no-result"
 	VerdictIncomplete     = "incomplete" // some jobs have no verdict of match
 )
@@ -104,12 +104,13 @@ func compare(jobs []JobResult, runs []CheckRun, complete bool, now time.Time) *C
 		if ok {
 			v.ActionsConclusion, v.ActionsRunID = r.Conclusion, r.ID
 		}
+		actionsPassed, actionsDecided := actionsResult(r.Conclusion)
 		switch {
 		case j.Status != StatusSuccess && j.Status != StatusFailure && j.Status != StatusTimeout:
 			v.Verdict = VerdictNoResult
-		case !ok:
+		case !ok || !actionsDecided:
 			v.Verdict = VerdictActionsMissing
-		case passed(j.Status) == (r.Conclusion == "success"):
+		case passed(j.Status) == actionsPassed:
 			v.Verdict = VerdictMatch
 		default:
 			v.Verdict = VerdictMismatch
@@ -129,6 +130,19 @@ func compare(jobs []JobResult, runs []CheckRun, complete bool, now time.Time) *C
 }
 
 func passed(status string) bool { return status == StatusSuccess }
+
+// actionsResult says whether an Actions conclusion passed, and whether it
+// is a result at all: a run that was cancelled, skipped or neutral says
+// nothing about the code.
+func actionsResult(conclusion string) (passed, decided bool) {
+	switch conclusion {
+	case "success":
+		return true, true
+	case "failure", "timed_out":
+		return false, true
+	}
+	return false, false
+}
 
 // Passed reports whether every job in the record succeeded.
 func (r Record) Passed() bool {

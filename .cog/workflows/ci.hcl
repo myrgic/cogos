@@ -48,6 +48,7 @@ workflow "ci" {
     }
     step "submodules" {
       run = <<-EOT
+        set -u
         mods=$(go work edit -json | jq -r '.Use[].DiskPath | select(. != ".")')
         failed=0
         for mod in $mods; do
