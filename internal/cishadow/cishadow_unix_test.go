@@ -88,7 +88,16 @@ func TestRunLogLimit(t *testing.T) {
   job "cut" {
     timeout = "30s"
     step "s" {
-      run = "head -c 6000 /dev/zero | tr '\\0' x; echo; echo FINAL-LINE; exit 3"
+      run = "printf '%6000s\\nFINAL-LINE\\n' x; exit 3"
+    }
+  }
+  job "blame" {
+    timeout = "30s"
+    step "loud" {
+      run = "printf '%6000s\\n' x"
+    }
+    step "quiet" {
+      run = "sleep 1"
     }
   }
 `), nil)
@@ -108,7 +117,12 @@ func TestRunLogLimit(t *testing.T) {
 	if got["flood"].Status != StatusError || !strings.Contains(got["flood"].Note, "log limit") {
 		t.Errorf("flood: %s (%s)", got["flood"].Status, got["flood"].Note)
 	}
-	for _, name := range []string{"flood", "cut"} {
+	// A step that passes the limit and ends between two checks is the one
+	// blamed, and the next step does not run.
+	if b := got["blame"]; b.Status != StatusError || b.FailedStep != "loud" || !strings.Contains(b.Note, "log limit") {
+		t.Errorf("blame: %s at %q (%s)", b.Status, b.FailedStep, b.Note)
+	}
+	for _, name := range []string{"flood", "cut", "blame"} {
 		fi, err := os.Stat(filepath.Join(rec.RunDir, name, "job.log"))
 		if err != nil {
 			t.Fatal(err)

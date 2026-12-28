@@ -29,13 +29,18 @@ func becomeSubreaper() {
 // else meanwhile, so any such child is something a step left behind. It
 // repeats while killing one hands the runner that one's own children, and
 // gives up after wait, returning how many it killed and how many are left.
-// It never blocks waiting on a child.
-func reapLeftovers(wait time.Duration) (killed, left int) {
+// It never blocks waiting on a child. Pids in stuck are left out: an
+// earlier step left them and they could not be stopped then. Those left at
+// the end are added to stuck.
+func reapLeftovers(wait time.Duration, stuck map[int]bool) (killed, left int) {
 	self := os.Getpid()
 	deadline := time.Now().Add(wait)
 	signalled := map[int]bool{}
 	for {
-		kids := childrenOf(self)
+		kids := leftovers(self, stuck)
+		if len(kids) == 0 {
+			return killed, 0
+		}
 		for _, pid := range kids {
 			if !signalled[pid] {
 				signalled[pid] = true
@@ -46,14 +51,28 @@ func reapLeftovers(wait time.Duration) (killed, left int) {
 			var ws syscall.WaitStatus
 			_, _ = syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
 		}
-		if len(kids) == 0 {
-			return killed, 0
-		}
 		if time.Now().After(deadline) {
-			return killed, len(kids)
+			// Count again after this round's reaping, so a child reaped
+			// just now is not reported as left behind.
+			rest := leftovers(self, stuck)
+			for _, pid := range rest {
+				stuck[pid] = true
+			}
+			return killed, len(rest)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// leftovers lists the runner's children that are not in stuck.
+func leftovers(self int, stuck map[int]bool) []int {
+	var out []int
+	for _, pid := range childrenOf(self) {
+		if !stuck[pid] {
+			out = append(out, pid)
+		}
+	}
+	return out
 }
 
 // childrenOf lists the pids whose parent is ppid, from /proc.
