@@ -207,3 +207,15 @@ func TestRunUsesJobUmask(t *testing.T) {
 		t.Errorf("Run left the umask at %o", now)
 	}
 }
+
+func TestTempDirDefault(t *testing.T) {
+	want := t.TempDir()
+	t.Setenv("TMPDIR", want)
+	cfg := Config{Repo: "example/repo", Source: "x", WorkDir: "w", CacheDir: "c"}
+	if err := cfg.defaults(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TempDir != want {
+		t.Fatalf("TempDir %q, want %q", cfg.TempDir, want)
+	}
+}

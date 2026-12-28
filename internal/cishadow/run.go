@@ -48,6 +48,14 @@ type Config struct {
 	Shell    string   // bash program (default "bash")
 	Now      func() time.Time
 	Environ  func() []string // the runner's own environment, checked by CheckRunnerEnv (default os.Environ)
+	// TempDir is the TMPDIR jobs get: by default the runner's own temp
+	// directory (os.TempDir), which is the shared system one unless the
+	// runner's TMPDIR says otherwise, as on GitHub's runners. Some of the
+	// repository's tests accept the system temp directory as a sticky,
+	// world-writable parent of their folders and refuse any other. WorkDir
+	// must not lie inside it: a job's HOME is in its run folder, and some
+	// tests refuse a temp folder that holds the user's home.
+	TempDir string
 }
 
 func (c *Config) defaults() error {
@@ -66,7 +74,10 @@ func (c *Config) defaults() error {
 	if c.WorkDir == "" || c.CacheDir == "" {
 		return errors.New("work dir and cache dir are required")
 	}
-	for _, d := range []*string{&c.WorkDir, &c.CacheDir} {
+	if c.TempDir == "" {
+		c.TempDir = os.TempDir()
+	}
+	for _, d := range []*string{&c.WorkDir, &c.CacheDir, &c.TempDir} {
 		abs, err := filepath.Abs(*d)
 		if err != nil {
 			return err
@@ -200,6 +211,9 @@ func Run(ctx context.Context, cfg Config, sha string) (Record, error) {
 	if err := checkPrivateDir(cfg.WorkDir); err != nil {
 		return rec, err
 	}
+	if err := checkOutsideTemp(cfg.WorkDir, cfg.TempDir); err != nil {
+		return rec, err
+	}
 	runDir, err := os.MkdirTemp(cfg.WorkDir, "run-"+full[:12]+"-")
 	if err != nil {
 		return rec, err
@@ -261,6 +275,25 @@ func syncMirror(ctx context.Context, cfg Config) (string, error) {
 		return "", fmt.Errorf("fetch %s from %s: %w", cfg.Branch, cfg.Source, err)
 	}
 	return dir, nil
+}
+
+// checkOutsideTemp refuses a work dir that is, or lies inside, the temp
+// directory jobs get as TMPDIR. Each job's HOME is in its run folder, and
+// some of the repository's tests use the temp directory itself as a folder
+// that must not hold the user's home.
+func checkOutsideTemp(work, temp string) error {
+	w, err := filepath.EvalSymlinks(work)
+	if err != nil {
+		return err
+	}
+	t, err := filepath.EvalSymlinks(temp)
+	if err != nil {
+		return fmt.Errorf("temp dir %s: %w", temp, err)
+	}
+	if rel, err := filepath.Rel(t, w); err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+		return fmt.Errorf("work dir %s lies inside the temp directory %s that jobs get as TMPDIR; use a private folder outside it and outside your home", work, temp)
+	}
+	return nil
 }
 
 // runJob makes a fresh checkout of sha and runs the job's steps in it.
@@ -469,7 +502,7 @@ func jobEnv(cfg Config, jobDir string) []string {
 	return []string{
 		"PATH=" + cfg.Path,
 		"HOME=" + filepath.Join(jobDir, "home"),
-		"TMPDIR=" + filepath.Join(jobDir, "tmp"),
+		"TMPDIR=" + cfg.TempDir,
 		"XDG_CACHE_HOME=" + filepath.Join(jobDir, "xdg-cache"),
 		"XDG_CONFIG_HOME=" + filepath.Join(jobDir, "xdg-config"),
 		"GOCACHE=" + filepath.Join(cfg.CacheDir, "go-build"),

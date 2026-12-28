@@ -245,6 +245,7 @@ func (f *fixture) config() Config {
 		Source:   f.dir,
 		WorkDir:  filepath.Join(cache, "work"),
 		CacheDir: cache,
+		TempDir:  f.t.TempDir(),
 		Path:     os.Getenv("PATH"),
 		Environ:  func() []string { return []string{"PATH=/usr/bin:/bin"} },
 	}
@@ -261,14 +262,15 @@ func byName(rec Record) map[string]JobResult {
 func TestRunJobs(t *testing.T) {
 	f := newFixture(t)
 	t.Setenv("CISHADOW_LEAK_PROBE", "leaked")
-	sha := f.commit(decl(`
+	wantTmp := t.TempDir()
+	sha := f.commit(decl(strings.ReplaceAll(`
   job "ok" {
     timeout = "1m"
     step "file" {
       run = "test -f marker"
     }
     step "env" {
-      run = "test -z \"$CISHADOW_LEAK_PROBE\" && test \"$HOME\" != \"$TMPDIR\" && case \"$HOME\" in */ok/home) ;; *) exit 1 ;; esac"
+      run = "test -z \"$CISHADOW_LEAK_PROBE\" && test \"$TMPDIR\" = \"WANT_TMP\" && case \"$HOME\" in */ok/home) ;; *) exit 1 ;; esac"
     }
     step "dirty" {
       run = "touch made-by-ok"
@@ -316,10 +318,12 @@ func TestRunJobs(t *testing.T) {
       run = "sleep 30 & sleep 30"
     }
   }
-`), map[string]string{"marker": "x"})
+`, "WANT_TMP", wantTmp)), map[string]string{"marker": "x"})
 
+	cfg := f.config()
+	cfg.TempDir = wantTmp
 	start := time.Now()
-	rec, err := Run(context.Background(), f.config(), sha)
+	rec, err := Run(context.Background(), cfg, sha)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,5 +627,52 @@ func TestRunShellMissing(t *testing.T) {
 	}
 	if got := byName(rec)["a"].Status; got != StatusError {
 		t.Fatalf("a step whose shell never started: %s, want %s", got, StatusError)
+	}
+}
+
+func TestCheckOutsideTemp(t *testing.T) {
+	temp := t.TempDir()
+	other := t.TempDir()
+	inside := filepath.Join(temp, "work")
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dotted := filepath.Join(temp, "..x")
+	if err := os.Mkdir(dotted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sibling := temp + "-work"
+	if err := os.Mkdir(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(sibling) })
+	for _, w := range []string{other, sibling} {
+		if err := checkOutsideTemp(w, temp); err != nil {
+			t.Errorf("%s refused: %v", w, err)
+		}
+	}
+	for _, w := range []string{temp, inside, dotted} {
+		if err := checkOutsideTemp(w, temp); err == nil {
+			t.Errorf("%s accepted inside %s", w, temp)
+		}
+	}
+	// Run refuses such a work dir before it makes a run folder in it.
+	f := newFixture(t)
+	sha := f.commit(decl(`
+  job "j" {
+    timeout = "1m"
+    step "s" {
+      run = "true"
+    }
+  }
+`), nil)
+	cfg := f.config()
+	cfg.WorkDir = inside
+	cfg.TempDir = temp
+	if _, err := Run(context.Background(), cfg, sha); err == nil || !strings.Contains(err.Error(), "inside the temp directory") {
+		t.Fatalf("Run with the work dir inside the temp dir: %v", err)
+	}
+	if ents, _ := os.ReadDir(inside); len(ents) != 0 {
+		t.Fatalf("Run made %d entries in a refused work dir", len(ents))
 	}
 }
