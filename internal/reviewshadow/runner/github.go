@@ -403,19 +403,6 @@ func paginate(ctx context.Context, api API, path string, maxPages int, page func
 	return false, nil
 }
 
-// FetchCheckRuns reads every check run on sha (reruns included), counted
-// once each by id. complete is true only when every page was read and the
-// count matches GitHub's total_count. sha must be a full commit id.
-func FetchCheckRuns(ctx context.Context, api API, repo, sha string, maxPages int) ([]CheckRun, bool, error) {
-	if !validRepo(repo) {
-		return nil, false, fmt.Errorf("runner: repo %q: want owner/name", repo)
-	}
-	if !shaRe.MatchString(sha) {
-		return nil, false, fmt.Errorf("runner: commit %q: want a full commit id", sha)
-	}
-	return fetchCheckRuns(ctx, api, repo, sha, maxPages)
-}
-
 func fetchCheckRuns(ctx context.Context, api API, repo, sha string, maxPages int) ([]CheckRun, bool, error) {
 	// filter=all: GitHub's default (latest) hides reruns, and the readers
 	// need every run to settle ties and pick the latest themselves.

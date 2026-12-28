@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/myrgic/cogos/internal/reviewshadow/runner"
 )
 
 // RecordSchema names the record's shape.
@@ -78,8 +76,8 @@ type JobVerdict struct {
 }
 
 // Compare reads Actions' check runs on rec.SHA and fills rec.Comparison.
-func Compare(ctx context.Context, api runner.API, rec *Record, now time.Time) error {
-	runs, complete, err := runner.FetchCheckRuns(ctx, api, rec.Repo, rec.SHA, 10)
+func Compare(ctx context.Context, api Getter, rec *Record, now time.Time) error {
+	runs, complete, err := FetchCheckRuns(ctx, api, rec.Repo, rec.SHA, 10)
 	if err != nil {
 		return fmt.Errorf("read Actions check runs on %s: %w", rec.SHA, err)
 	}
@@ -88,9 +86,9 @@ func Compare(ctx context.Context, api runner.API, rec *Record, now time.Time) er
 }
 
 // compare is Compare without the network.
-func compare(jobs []JobResult, runs []runner.CheckRun, complete bool, now time.Time) *Comparison {
+func compare(jobs []JobResult, runs []CheckRun, complete bool, now time.Time) *Comparison {
 	// The latest completed Actions run of each name; a rerun has a larger id.
-	latest := map[string]runner.CheckRun{}
+	latest := map[string]CheckRun{}
 	for _, r := range runs {
 		if r.App.Slug != ActionsApp || r.Status != "completed" {
 			continue

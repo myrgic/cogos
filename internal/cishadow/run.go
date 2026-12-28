@@ -259,8 +259,8 @@ func syncMirror(ctx context.Context, cfg Config) (string, error) {
 }
 
 // runJob makes a fresh checkout of sha and runs the job's steps in it.
-func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDecl) JobResult {
-	res := JobResult{Name: j.Name}
+func runJob(ctx context.Context, cfg Config, mirror, runDir, sha string, j JobDecl) (res JobResult) {
+	res = JobResult{Name: j.Name}
 	start := cfg.Now()
 	defer func() { res.Seconds = cfg.Now().Sub(start).Seconds() }()
 

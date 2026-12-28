@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/myrgic/cogos/internal/cishadow"
-	"github.com/myrgic/cogos/internal/reviewshadow/runner"
 )
 
 const usage = `cog-ci-shadow — PROTOTYPE CI shadow runner (posts nothing)
@@ -59,7 +58,7 @@ func main() {
 	case "run":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		code, err := run(ctx, os.Args[2:], os.Stdout, runner.GitHubAPI{})
+		code, err := run(ctx, os.Args[2:], os.Stdout, cishadow.GitHubReader{})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cog-ci-shadow run: %v\n", err)
 		}
@@ -89,7 +88,7 @@ type summary struct {
 	Record  string           `json:"record,omitempty"`
 }
 
-func run(ctx context.Context, args []string, stdout io.Writer, api runner.API) (int, error) {
+func run(ctx context.Context, args []string, stdout io.Writer, api cishadow.Getter) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	sha := fs.String("sha", "", "commit to test")
 	repo := fs.String("repo", "myrgic/cogos", "owner/name")

@@ -18,8 +18,9 @@
 //     environment holds a credential-looking variable, because a job's
 //     processes run as the same user and could read the runner's
 //     environment from /proc.
-//   - Every GitHub call is a GET (internal/reviewshadow/runner's read-only
-//     transport). Results are written only under <root>/.cog/ci-shadow.
+//   - Every GitHub call is a GET without a token, through a transport that
+//     refuses any other method, host or redirect. Results are written only
+//     under <root>/.cog/ci-shadow.
 package cishadow
 
 import (

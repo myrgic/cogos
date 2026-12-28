@@ -3,15 +3,18 @@ package cishadow
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/myrgic/cogos/internal/reviewshadow"
-	"github.com/myrgic/cogos/internal/reviewshadow/runner"
 )
 
 func TestRepoWorkflowParses(t *testing.T) {
@@ -92,9 +95,8 @@ func TestCheckRunnerEnv(t *testing.T) {
 	}
 }
 
-func run(id int64, name, app, conclusion string) runner.CheckRun {
-	r := runner.CheckRun{ID: id}
-	r.CheckRun = reviewshadow.CheckRun{Name: name, Status: "completed", Conclusion: conclusion}
+func run(id int64, name, app, conclusion string) CheckRun {
+	r := CheckRun{ID: id, Name: name, Status: "completed", Conclusion: conclusion}
 	r.App.Slug = app
 	return r
 }
@@ -103,19 +105,19 @@ func TestCompare(t *testing.T) {
 	now := time.Unix(0, 0)
 	jobs := []JobResult{{Name: "build", Status: StatusSuccess}, {Name: "test", Status: StatusFailure}}
 	t.Run("match", func(t *testing.T) {
-		c := compare(jobs, []runner.CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, true, now)
+		c := compare(jobs, []CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, true, now)
 		if c.Verdict != VerdictMatch {
 			t.Fatalf("%+v", c)
 		}
 	})
 	t.Run("mismatch", func(t *testing.T) {
-		c := compare(jobs, []runner.CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "success")}, true, now)
+		c := compare(jobs, []CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "success")}, true, now)
 		if c.Verdict != VerdictMismatch || c.Jobs[1].Verdict != VerdictMismatch {
 			t.Fatalf("%+v", c)
 		}
 	})
 	t.Run("rerun wins", func(t *testing.T) {
-		c := compare(jobs, []runner.CheckRun{run(1, "build", ActionsApp, "failure"), run(5, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, true, now)
+		c := compare(jobs, []CheckRun{run(1, "build", ActionsApp, "failure"), run(5, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, true, now)
 		if c.Verdict != VerdictMatch || c.Jobs[0].ActionsRunID != 5 {
 			t.Fatalf("%+v", c)
 		}
@@ -123,7 +125,7 @@ func TestCompare(t *testing.T) {
 	t.Run("other app ignored", func(t *testing.T) {
 		// A status posted by any other account under the same name is not
 		// Actions' result.
-		c := compare(jobs, []runner.CheckRun{run(9, "build", "someone-else", "success"), run(2, "test", ActionsApp, "failure")}, true, now)
+		c := compare(jobs, []CheckRun{run(9, "build", "someone-else", "success"), run(2, "test", ActionsApp, "failure")}, true, now)
 		if c.Jobs[0].Verdict != VerdictActionsMissing || c.Verdict != VerdictIncomplete {
 			t.Fatalf("%+v", c)
 		}
@@ -131,19 +133,19 @@ func TestCompare(t *testing.T) {
 	t.Run("still running is missing", func(t *testing.T) {
 		r := run(1, "build", ActionsApp, "")
 		r.Status = "in_progress"
-		c := compare(jobs[:1], []runner.CheckRun{r}, true, now)
+		c := compare(jobs[:1], []CheckRun{r}, true, now)
 		if c.Jobs[0].Verdict != VerdictActionsMissing {
 			t.Fatalf("%+v", c)
 		}
 	})
 	t.Run("no result", func(t *testing.T) {
-		c := compare([]JobResult{{Name: "lint", Status: StatusUnavailable}}, []runner.CheckRun{run(1, "lint", ActionsApp, "success")}, true, now)
+		c := compare([]JobResult{{Name: "lint", Status: StatusUnavailable}}, []CheckRun{run(1, "lint", ActionsApp, "success")}, true, now)
 		if c.Jobs[0].Verdict != VerdictNoResult || c.Verdict != VerdictIncomplete {
 			t.Fatalf("%+v", c)
 		}
 	})
 	t.Run("pages unread", func(t *testing.T) {
-		c := compare(jobs, []runner.CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, false, now)
+		c := compare(jobs, []CheckRun{run(1, "build", ActionsApp, "success"), run(2, "test", ActionsApp, "failure")}, false, now)
 		if c.Verdict != VerdictIncomplete {
 			t.Fatalf("%+v", c)
 		}
@@ -326,6 +328,9 @@ func TestRunJobs(t *testing.T) {
 			t.Errorf("job %s: %s (%s), want %s; tail %q", name, got[name].Status, got[name].Note, status, got[name].Tail)
 		}
 	}
+	if got["slow"].Seconds < 1 {
+		t.Errorf("slow job took %.2fs by the record", got["slow"].Seconds)
+	}
 	if got["bad"].FailedStep != "first" {
 		t.Errorf("bad failed at %q", got["bad"].FailedStep)
 	}
@@ -472,5 +477,118 @@ func TestWriteRecord(t *testing.T) {
 	}
 	if _, err := WriteRecord(root, Record{SHA: "abc"}); err == nil {
 		t.Fatal("wrote a record with a short id")
+	}
+}
+
+type fakeGetter struct {
+	pages [][]byte
+	paths []string
+}
+
+func (f *fakeGetter) Get(_ context.Context, path string) ([]byte, bool, error) {
+	f.paths = append(f.paths, path)
+	n := len(f.paths)
+	if n > len(f.pages) {
+		return []byte(`{"total_count":0,"check_runs":[]}`), false, nil
+	}
+	return f.pages[n-1], n < len(f.pages), nil
+}
+
+func TestFetchCheckRuns(t *testing.T) {
+	sha := strings.Repeat("b", 40)
+	f := &fakeGetter{pages: [][]byte{
+		[]byte(`{"total_count":2,"check_runs":[{"id":1,"name":"build","status":"completed","conclusion":"success","app":{"slug":"github-actions"}}]}`),
+		// A list that shifts between pages repeats a run; it counts once.
+		[]byte(`{"total_count":2,"check_runs":[{"id":1,"name":"build"},{"id":2,"name":"test"}]}`),
+	}}
+	runs, complete, err := FetchCheckRuns(context.Background(), f, "o/r", sha, 5)
+	if err != nil || len(runs) != 2 || !complete {
+		t.Fatalf("%v %d %v", err, len(runs), complete)
+	}
+	if !strings.HasPrefix(f.paths[0], "/repos/o/r/commits/"+sha+"/check-runs?filter=all") {
+		t.Fatalf("path %s", f.paths[0])
+	}
+	for _, bad := range []string{"o/..", "o", "o/r/x"} {
+		if _, _, err := FetchCheckRuns(context.Background(), f, bad, sha, 5); err == nil {
+			t.Errorf("repo %q accepted", bad)
+		}
+	}
+	if _, _, err := FetchCheckRuns(context.Background(), f, "o/r", "main", 5); err == nil {
+		t.Error("a branch name accepted as a commit")
+	}
+}
+
+type recordingTransport struct{ called bool }
+
+func (r *recordingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	r.called = true
+	return nil, errors.New("not reached in this test")
+}
+
+func TestReaderOnlyReads(t *testing.T) {
+	rt := &recordingTransport{}
+	c := GitHubReader{Client: &http.Client{Transport: rt}}.client()
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, "https://api.github.com/repos/o/r/statuses/x", nil),
+		httptest.NewRequest(http.MethodGet, "https://example.invalid/x", nil),
+		httptest.NewRequest(http.MethodGet, "http://api.github.com/x", nil),
+	} {
+		req.RequestURI = ""
+		if _, err := c.Do(req); err == nil {
+			t.Errorf("%s %s allowed", req.Method, req.URL)
+		}
+	}
+	if rt.called {
+		t.Fatal("a refused request reached the network transport")
+	}
+}
+
+// TestOnlyTheToolImportsCishadow keeps the prototype out of the kernel: only
+// its command may import it.
+func TestOnlyTheToolImportsCishadow(t *testing.T) {
+	const self = "github.com/myrgic/cogos/internal/cishadow"
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	sawTool := false
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "_legacy", "vendor", ".gocache":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Errorf("%s: cannot parse: %v", p, err)
+			return nil
+		}
+		for _, im := range f.Imports {
+			if strings.Trim(im.Path.Value, `"`) != self {
+				continue
+			}
+			rel, _ := filepath.Rel(root, filepath.Dir(p))
+			if filepath.ToSlash(rel) != "cmd/cog-ci-shadow" {
+				t.Errorf("%s imports the CI shadow prototype; only cmd/cog-ci-shadow may", p)
+			} else {
+				sawTool = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawTool {
+		t.Fatal("the walk never saw cmd/cog-ci-shadow; the guard is not looking where it should")
 	}
 }
