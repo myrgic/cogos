@@ -55,10 +55,7 @@ func TestNodeProbe_SkipsSelfPort(t *testing.T) {
 func TestNodeProbe_UnreachableServiceMarkedDown(t *testing.T) {
 	t.Parallel()
 
-	// Start and immediately close a server to get a port that's not listening.
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	closedPort := portFromURL(t, ts.URL)
-	ts.Close()
+	downPort := newDownProbePort(t)
 
 	// Start a healthy server.
 	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +67,7 @@ func TestNodeProbe_UnreachableServiceMarkedDown(t *testing.T) {
 	manifest := &NodeManifest{
 		Services: map[string]ServiceDef{
 			"alive": {Port: healthyPort, Health: "/health"},
-			"dead":  {Port: closedPort, Health: "/health"},
+			"dead":  {Port: downPort, Health: "/health"},
 		},
 	}
 
@@ -95,10 +92,7 @@ func TestNodeProbe_UnreachableServiceMarkedDown(t *testing.T) {
 func TestNodeProbe_CountsReturnsCorrectHealthyTotal(t *testing.T) {
 	t.Parallel()
 
-	// Closed port for "down" service.
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	closedPort := portFromURL(t, ts.URL)
-	ts.Close()
+	downPort := newDownProbePort(t)
 
 	// Two healthy servers.
 	h1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +109,7 @@ func TestNodeProbe_CountsReturnsCorrectHealthyTotal(t *testing.T) {
 		Services: map[string]ServiceDef{
 			"svc-a": {Port: portFromURL(t, h1.URL), Health: "/health"},
 			"svc-b": {Port: portFromURL(t, h2.URL), Health: "/health"},
-			"svc-c": {Port: closedPort, Health: "/health"},
+			"svc-c": {Port: downPort, Health: "/health"},
 		},
 	}
 
@@ -129,6 +123,22 @@ func TestNodeProbe_CountsReturnsCorrectHealthyTotal(t *testing.T) {
 	if total != 3 {
 		t.Errorf("total = %d; want 3", total)
 	}
+}
+
+// newDownProbePort keeps the port owned until cleanup, but closes every
+// request without an HTTP response so the probe sees a transport error.
+func newDownProbePort(t *testing.T) int {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack test connection: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	t.Cleanup(ts.Close)
+	return portFromURL(t, ts.URL)
 }
 
 // portFromURL extracts the port number from an httptest server URL.
