@@ -741,6 +741,21 @@ func (c *Constellation) indexCogdoc(tx *sql.Tx, path string) error {
 	return nil
 }
 
+// splitCogdoc cuts a cogdoc into its frontmatter YAML and body. The header
+// closes at the first "---" that starts a line, so one inside a value, such as
+// a title, stays in the header. A header with no such line closes at the next
+// "---" anywhere, which keeps files that indexed that way indexing.
+func splitCogdoc(text string) (frontmatter, body string, ok bool) {
+	_, rest, ok := strings.Cut(text, "---")
+	if !ok {
+		return "", "", false
+	}
+	if i := strings.Index(rest, "\n---"); i >= 0 {
+		return rest[:i+1], rest[i+len("\n---"):], true
+	}
+	return strings.Cut(rest, "---")
+}
+
 // parseCogdoc parses frontmatter and content from a cogdoc file. workspaceRoot
 // is used only for the auto-generated-ID fallback below (a path outside
 // .cog/, e.g. a widened cogdocs.yaml requiredPaths root, has no ".cog/"
@@ -749,13 +764,11 @@ func (c *Constellation) indexCogdoc(tx *sql.Tx, path string) error {
 // filename-derived fallback for that case.
 func parseCogdoc(data []byte, path string, workspaceRoot string) (*Cogdoc, error) {
 	// Split frontmatter and content
-	parts := strings.SplitN(string(data), "---", 3)
-	if len(parts) < 3 {
+	frontmatterYAML, body, ok := splitCogdoc(string(data))
+	if !ok {
 		return nil, fmt.Errorf("invalid cogdoc: missing frontmatter")
 	}
-
-	frontmatterYAML := parts[1]
-	content := strings.TrimSpace(parts[2])
+	content := strings.TrimSpace(body)
 
 	// Parse frontmatter
 	var fm struct {

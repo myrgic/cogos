@@ -479,3 +479,64 @@ func TestFTSIndexFileChangedContent(t *testing.T) {
 		t.Error("expected new token 'wumblefritz' to appear after update, got 0")
 	}
 }
+
+// TestParseCogdocDashesInFrontmatter covers a "---" inside the header. Only a
+// "---" that starts a line closes it; cutting at the first one anywhere broke
+// a quoted title (the YAML ended inside the string) and silently shortened an
+// unquoted one, dropping every field after it.
+func TestParseCogdocDashesInFrontmatter(t *testing.T) {
+	const want = "CPUTalks on CPU --- A Guide"
+	for name, title := range map[string]string{
+		"quoted":   `"CPUTalks on CPU --- A Guide"`,
+		"unquoted": `CPUTalks on CPU --- A Guide`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := parseCogdoc([]byte(
+				"---\ntitle: "+title+"\ntype: note\ntags: [arxiv]\n---\n\nabove\n\n---\n\nbelow\n",
+			), "note.cog.md", "")
+			if err != nil {
+				t.Fatalf("parseCogdoc failed: %v", err)
+			}
+			if doc.Title != want {
+				t.Errorf("Title = %q; want %q", doc.Title, want)
+			}
+			if doc.Type != "note" || len(doc.Tags) != 1 {
+				t.Errorf("fields after the title lost: type=%q tags=%v", doc.Type, doc.Tags)
+			}
+			if doc.Content != "above\n\n---\n\nbelow" {
+				t.Errorf("Content = %q", doc.Content)
+			}
+		})
+	}
+}
+
+// TestParseCogdocDelimiterForms pins the header shapes that already indexed,
+// so a stricter delimiter rule does not drop them.
+func TestParseCogdocDelimiterForms(t *testing.T) {
+	for name, src := range map[string]string{
+		"lf":                     "---\ntitle: T\n---\nbody",
+		"crlf":                   "---\r\ntitle: T\r\n---\r\nbody",
+		"bom":                    "\ufeff---\ntitle: T\n---\nbody",
+		"trailing space":         "--- \ntitle: T\n--- \nbody",
+		"banner above header":    "<!-- mirror -->\n\n---\ntitle: T\n---\nbody",
+		"body on closing line":   "---\ntitle: T\n---body",
+		"closing not on a line":  "---\ntitle: T ---\nbody",
+		"no newline after close": "---\ntitle: T\nstatus: body\n---",
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := parseCogdoc([]byte(src), "note.cog.md", "")
+			if err != nil {
+				t.Fatalf("parseCogdoc failed: %v", err)
+			}
+			if doc.Title != "T" {
+				t.Errorf("Title = %q; want T", doc.Title)
+			}
+			if doc.Content != "body" && doc.Status != "body" {
+				t.Errorf("Content = %q; want body", doc.Content)
+			}
+		})
+	}
+	if _, err := parseCogdoc([]byte("no header here"), "note.cog.md", ""); err == nil {
+		t.Error("a file with no frontmatter must be refused")
+	}
+}
