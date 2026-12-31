@@ -390,7 +390,7 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 				if s, ok := find("internal/engine/mcp_stubs.go", 130); !ok || s.Category != "cog" {
 					t.Errorf("mcp_stubs.go:130 (workspaceRoot-anchored sql.Open) = %+v, want category cog", s)
 				}
-				// store_guard.go:201 and mcp_stubs.go:243 pass an
+				// store_guard.go:201 and searchMemoryFTSOpts pass an
 				// already-computed dbPath THROUGH one or more further
 				// hops this tool cannot positively confirm agree with
 				// each other (one chain runs through a cross-package
@@ -556,10 +556,10 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 						t.Errorf("%s:%d pattern %q does not contain %q", file, line, s.Pattern, want)
 					}
 				}
-				// The identity-grants rows are located by identity (file +
-				// enclosing func), not by line number, so an unrelated edit
-				// above them in serve_identity_grants.go does not break
-				// the check. Each func must hold exactly one bucket row.
+				// The identity-grants and mcp-client rows are located by
+				// identity (file + enclosing func), not by line number, so
+				// an unrelated edit above them does not break the check.
+				// Each func must hold exactly one bucket row.
 				wantBucketIn := func(file, fn, bucket string) {
 					t.Helper()
 					var hits []Site
@@ -578,7 +578,7 @@ func TestRound3GateFindings_Fixed(t *testing.T) {
 				wantBucketIn("internal/engine/serve_identity_grants.go", "(*IdentityGrantRegistry).appendGrantEventLocked", "identity-grants")
 				wantBucketIn("internal/engine/serve_identity_grants.go", "(*IdentityGrantRegistry).appendSupersessionEventLocked", "identity-grants")
 				wantBucket("internal/engine/worktree_spawn.go", 273, "worktree-reconciler")
-				wantBucket("internal/engine/mcp_stubs.go", 665, "mcp-client")
+				wantBucketIn("internal/engine/mcp_stubs.go", "EmitLedgerEvent", "mcp-client")
 
 				// The shared AppendEvent primitive site itself (ledger.go's
 				// one real os.OpenFile call) is unaffected by this — it
