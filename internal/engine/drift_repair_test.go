@@ -7,6 +7,8 @@
 //   - equal-second content-hash tiebreak: a row whose mtime string matches but
 //     whose content changed within the same wall-clock second is repaired.
 //   - equal-second, unchanged content: no repair (no false positive).
+//   - rows written by the real indexer: unchanged files are not drift, and a
+//     same-second frontmatter edit is.
 //   - widespread drift (> threshold): logs and skips inline repair.
 //   - no indexer wired: silent no-op.
 package engine
@@ -17,12 +19,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+
+	"github.com/myrgic/cogos/sdk/constellation"
 )
 
 // recordingIndexer implements ConstellationIndexer and records the paths passed
@@ -99,25 +102,28 @@ CREATE TABLE documents (
 }
 
 // writeMemCogdoc writes a cogdoc under root/.cog/mem/<rel> with the given body
-// and returns the absolute path. Frontmatter is minimal but real so the
-// content-hash tiebreak (which strips frontmatter) computes correctly.
+// and returns the absolute path.
 func writeMemCogdoc(t *testing.T, root, rel, body string) string {
 	t.Helper()
 	abs := filepath.Join(root, ".cog", "mem", rel)
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	content := "---\nid: x\ntype: note\ntitle: X\ncreated: 2026-01-01\n---\n\n" + body
-	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(abs, []byte(memCogdocText(body)), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	return abs
 }
 
-// bodyHash mirrors the indexer's content-hash rule for a raw file's body.
-func bodyHash(body string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(body)))
-	return fmt.Sprintf("%x", sum)
+// memCogdocText is the full file text writeMemCogdoc writes for body.
+func memCogdocText(body string) string {
+	return "---\nid: x\ntype: note\ntitle: X\ncreated: 2026-01-01\n---\n\n" + body
+}
+
+// docHash is the content_hash the indexer stores for a writeMemCogdoc file: the
+// SHA-256 of the whole file.
+func docHash(body string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(memCogdocText(body))))
 }
 
 func insertDoc(t *testing.T, db *sql.DB, id, path, contentHash, fileMtime string) {
@@ -139,7 +145,7 @@ func TestDriftRepair_MtimeDrift(t *testing.T) {
 	root := driftFixture(t, func(db *sql.DB, root string) {
 		absPath = writeMemCogdoc(t, root, "semantic/drifted.cog.md", "body content")
 		// Stored mtime deliberately in the past → differs from the fresh file.
-		insertDoc(t, db, "drifted", absPath, bodyHash("body content"), "2020-01-01T00:00:00Z")
+		insertDoc(t, db, "drifted", absPath, docHash("body content"), "2020-01-01T00:00:00Z")
 	})
 
 	idx := &recordingIndexer{}
@@ -192,7 +198,7 @@ func TestDriftRepair_EqualSecondContentChanged(t *testing.T) {
 		// Store the file's actual current mtime (so mtime strings match), but an
 		// OLD content hash (content changed within the same second).
 		storedMtime := info.ModTime().Format(time.RFC3339)
-		insertDoc(t, db, "samesecond", absPath, bodyHash("OLD content before"), storedMtime)
+		insertDoc(t, db, "samesecond", absPath, docHash("OLD content before"), storedMtime)
 	})
 
 	idx := &recordingIndexer{}
@@ -216,7 +222,7 @@ func TestDriftRepair_EqualSecondContentUnchanged(t *testing.T) {
 			t.Fatalf("stat: %v", err)
 		}
 		storedMtime := info.ModTime().Format(time.RFC3339)
-		insertDoc(t, db, "clean", abs, bodyHash("stable body"), storedMtime)
+		insertDoc(t, db, "clean", abs, docHash("stable body"), storedMtime)
 	})
 
 	idx := &recordingIndexer{}
@@ -236,7 +242,7 @@ func TestDriftRepair_WidespreadSkipsInline(t *testing.T) {
 		for i := 0; i < 15; i++ { // > wideThresh (10)
 			rel := fmt.Sprintf("semantic/wide-%02d.cog.md", i)
 			abs := writeMemCogdoc(t, root, rel, fmt.Sprintf("body %d", i))
-			insertDoc(t, db, fmt.Sprintf("wide-%02d", i), abs, bodyHash("stale"), "2020-01-01T00:00:00Z")
+			insertDoc(t, db, fmt.Sprintf("wide-%02d", i), abs, docHash("stale"), "2020-01-01T00:00:00Z")
 		}
 	})
 
@@ -286,7 +292,7 @@ func TestDriftRepair_WidenedRootRepaired(t *testing.T) {
 			t.Fatalf("write: %v", err)
 		}
 		// Stored mtime deliberately in the past → differs from the fresh file.
-		insertDoc(t, db, "foo", absPath, bodyHash("body content"), "2020-01-01T00:00:00Z")
+		insertDoc(t, db, "foo", absPath, docHash("body content"), "2020-01-01T00:00:00Z")
 	})
 
 	idx := &recordingIndexer{}
@@ -328,5 +334,57 @@ func TestDriftRepair_ScopedToMemCorpus_WithNilExtraRootsFunc(t *testing.T) {
 
 	if calls := idx.got(); len(calls) != 0 {
 		t.Fatalf("expected no repair for out-of-scope row with nil ExtraCogdocRootsFunc, got %v", calls)
+	}
+}
+
+// TestDriftRepair_AgreesWithIndexer runs drift repair over rows the real indexer
+// wrote. The other tests store a hash of their own making, so they cannot notice
+// the indexer's hash rule changing. Unchanged files must not count as drift, even
+// with more of them than the widespread threshold, and a same-second edit to the
+// frontmatter alone must be repaired.
+func TestDriftRepair_AgreesWithIndexer(t *testing.T) {
+	root := t.TempDir()
+	c, err := constellation.Open(root)
+	if err != nil {
+		t.Fatalf("open constellation: %v", err)
+	}
+	defer c.Close()
+
+	write := func(i int, title string, mtime time.Time) string {
+		t.Helper()
+		abs := filepath.Join(root, ".cog", "mem", "semantic", fmt.Sprintf("doc-%02d.cog.md", i))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		text := fmt.Sprintf("---\nid: doc-%02d\ntype: note\ntitle: %s\ncreated: 2026-01-01\n---\n\nbody %d\n", i, title, i)
+		if err := os.WriteFile(abs, []byte(text), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := os.Chtimes(abs, mtime, mtime); err != nil {
+			t.Fatalf("chtimes: %v", err)
+		}
+		return abs
+	}
+
+	mtime := time.Date(2026, 1, 1, 12, 0, 0, 0, time.Local)
+	const docs = 15 // > wideThresh (10)
+	for i := 0; i < docs; i++ {
+		if err := c.IndexFile(write(i, "Before", mtime)); err != nil {
+			t.Fatalf("index doc %d: %v", i, err)
+		}
+	}
+
+	idx := &recordingIndexer{}
+	withRepairIndexer(t, idx)
+
+	searchMemoryFTSDriftRepair(root)
+	if calls := idx.got(); len(calls) != 0 {
+		t.Fatalf("unchanged indexed docs read as drifted: %v", calls)
+	}
+
+	edited := write(3, "After", mtime)
+	searchMemoryFTSDriftRepair(root)
+	if calls := idx.got(); len(calls) != 1 || calls[0] != edited {
+		t.Fatalf("expected one repair of %s, got %v", edited, calls)
 	}
 }

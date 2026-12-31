@@ -174,11 +174,11 @@ func searchMemoryFTSDriftRepair(workspaceRoot string) {
 		// Equal RFC3339 second: file_mtime is second-granular, so a file
 		// rewritten within the same wall-clock second as the last index reads
 		// as "unchanged" here — a false negative. Break the tie with a content
-		// hash: read the raw file, extract the cogdoc body the same way the
-		// indexer does, and compare its SHA-256 to the stored content_hash.
-		// Only runs on the (rare) equal-second case, so the extra read is not
-		// on the common path.
-		if h, ok := cogdocBodyHash(path); ok && h != storedHash {
+		// hash: hash the raw file the same way the indexer does and compare it
+		// to the stored content_hash. Every row whose mtime is current reaches
+		// this, so a hash rule that differs from the indexer's reads the whole
+		// sample as drifted.
+		if h, ok := cogdocFileHash(path); ok && h != storedHash {
 			drifted = append(drifted, entry{path: path, mtime: diskMtime})
 		}
 	}
@@ -205,26 +205,18 @@ func searchMemoryFTSDriftRepair(workspaceRoot string) {
 	}
 }
 
-// cogdocBodyHash reads the cogdoc at path and returns the SHA-256 hex of its
-// body content, computed identically to the constellation indexer
-// (content = TrimSpace of everything after the second "---" delimiter, hashed
-// as sha256(content)). Returns ("", false) if the file cannot be read or does
-// not have the expected frontmatter delimiters. It is used only for the
-// equal-second mtime tiebreak in drift repair, so it deliberately mirrors the
-// indexer's parse-content rule without importing sdk/constellation
-// (package-boundary guard).
-func cogdocBodyHash(path string) (string, bool) {
+// cogdocFileHash returns the SHA-256 hex of the whole file at path, frontmatter
+// included, which is what the constellation indexer stores as content_hash.
+// Returns ("", false) if the file cannot be read. It is used only for the
+// equal-second mtime tiebreak in drift repair, and restates the indexer's rule
+// without importing sdk/constellation (package-boundary guard);
+// TestDriftRepair_AgreesWithIndexer holds the two together.
+func cogdocFileHash(path string) (string, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", false
 	}
-	parts := strings.SplitN(string(data), "---", 3)
-	if len(parts) < 3 {
-		return "", false
-	}
-	content := strings.TrimSpace(parts[2])
-	sum := sha256.Sum256([]byte(content))
-	return fmt.Sprintf("%x", sum), true
+	return fmt.Sprintf("%x", sha256.Sum256(data)), true
 }
 
 // searchMemoryFTS queries the constellation SQLite FTS5 index for matching documents.
