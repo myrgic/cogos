@@ -139,9 +139,10 @@ func readLedgerEvents(workspaceRoot string) ([]consolidationEvent, map[consolida
 	var events []consolidationEvent
 	summaries := make(map[consolidationGroupKey]time.Time)
 	for _, entry := range entries {
-		// A log stream is its writer's own log, not a session to summarise
-		// into shared memory.
-		if !entry.IsDir() || isLedgerStreamBucket(entry.Name()) {
+		// A reserved bucket is one store's own record (a log stream is its
+		// writer's own log), not a session to summarise into shared memory,
+		// and AppendEvent refuses a summary there, which would fail the pass.
+		if !entry.IsDir() || isReservedLedgerBucket(entry.Name()) {
 			continue
 		}
 
@@ -168,6 +169,11 @@ func readLedgerEvents(workspaceRoot string) ([]consolidationEvent, map[consolida
 			}
 			if env.HashedPayload.SessionID == "" {
 				env.HashedPayload.SessionID = entry.Name()
+			}
+			// The summary is written to the session the event names, not to
+			// the bucket it was read from.
+			if isReservedLedgerBucket(env.HashedPayload.SessionID) {
+				continue
 			}
 
 			ts, err := time.Parse(time.RFC3339, env.HashedPayload.Timestamp)

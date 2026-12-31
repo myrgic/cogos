@@ -281,3 +281,78 @@ func testSessionID(t *testing.T, suffix string) string {
 	name := strings.ReplaceAll(t.Name(), "/", "-")
 	return strings.ToLower(name + "-" + suffix)
 }
+
+// TestConsolidationSkipsReservedBuckets covers a pass whose newest events
+// include more than the threshold from a bucket one store owns. AppendEvent
+// refuses that bucket, so summarising it used to fail the whole pass.
+func TestConsolidationSkipsReservedBuckets(t *testing.T) {
+	t.Parallel()
+
+	for bucket := range reservedLedgerBuckets {
+		t.Run(bucket, func(t *testing.T) {
+			t.Parallel()
+
+			root := makeWorkspace(t)
+			sessionID := testSessionID(t, "ordinary")
+			base := mustTime(t, "2026-01-01T00:00:00Z")
+			for i := 0; i < 11; i++ {
+				appendFixtureEvent(t, root, sessionID, "thread-a", base.Add(time.Duration(i)*time.Minute), "http", fmt.Sprintf("memory topic %d", i))
+			}
+			// Newer than the session's events, and enough on their own to
+			// fill the event limit below.
+			for i := 0; i < 30; i++ {
+				env := &EventEnvelope{HashedPayload: EventPayload{
+					Type:      "reserved.fixture",
+					Timestamp: base.Add(time.Duration(i+60) * time.Minute).UTC().Format(time.RFC3339),
+					SessionID: bucket,
+				}}
+				if err := appendReservedLedgerEvent(root, bucket, env); err != nil {
+					t.Fatalf("appendReservedLedgerEvent: %v", err)
+				}
+			}
+
+			count, err := ConsolidationAction{WorkspaceRoot: root, MaxEvents: 30}.Run()
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if count != 1 {
+				t.Fatalf("consolidated session count = %d; want 1", count)
+			}
+			if got := len(findConsolidationEvents(t, root, sessionID)); got != 1 {
+				t.Fatalf("session summaries = %d; want 1", got)
+			}
+			if got := len(findConsolidationEvents(t, root, bucket)); got != 0 {
+				t.Fatalf("reserved bucket summaries = %d; want 0", got)
+			}
+		})
+	}
+}
+
+// TestConsolidationSkipsEventsNamingReservedBucket covers events that sit in
+// an ordinary bucket but name a reserved one as their session: groups are
+// keyed on the payload's session id, which is where the summary is written.
+func TestConsolidationSkipsEventsNamingReservedBucket(t *testing.T) {
+	t.Parallel()
+
+	root := makeWorkspace(t)
+	bucket := testSessionID(t, "ordinary")
+	base := mustTime(t, "2026-01-01T00:00:00Z")
+	for i := 0; i < 11; i++ {
+		env := &EventEnvelope{HashedPayload: EventPayload{
+			Type:      "user.message",
+			Timestamp: base.Add(time.Duration(i) * time.Minute).UTC().Format(time.RFC3339),
+			SessionID: connectorBindingsLedgerSession,
+		}}
+		if err := AppendEvent(root, bucket, env); err != nil {
+			t.Fatalf("AppendEvent: %v", err)
+		}
+	}
+
+	count, err := ConsolidationAction{WorkspaceRoot: root}.Run()
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("consolidated session count = %d; want 0", count)
+	}
+}
