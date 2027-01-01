@@ -12,10 +12,33 @@ name: PR Review Gate
 #                branch protection requiring the cog-review check + >=1
 #                approving review + dismiss-stale-approvals.
 #
-# Scope: same-repo PRs only. Fork PRs are skipped entirely for now — running
-# an AI reviewer on attacker-controlled fork content needs the
-# pull_request_target no-checkout hardening, which is deliberately out of
+# Scope: same-repo PRs only. Fork PRs are skipped entirely for now (the
+# review-agent job's `if:`, pinned by the trust check): the job runs on
+# pull_request_target, which hands secrets to fork PRs too, and running an
+# AI reviewer on attacker-controlled fork content is deliberately out of
 # scope for this pilot (see .github/pr-review-rubric.md).
+#
+# Where the Claude token lives. CLAUDE_CODE_OAUTH_TOKEN is a secret of the
+# repository ENVIRONMENT cog-review, whose deployment branch policy allows
+# only the default branch, and nowhere else (not a repo or org secret). The
+# review-agent job declares `environment: cog-review` and runs only on
+# pull_request_target. For that event GitHub always runs the DEFAULT
+# branch's copy of this file, with GITHUB_REF set to the default branch,
+# whatever the PR's base is (GitHub changed this on 2025-12-08; before, it
+# ran the base branch's copy), and the environment's branch policy is
+# checked against that ref. So the environment hands the token to the
+# default branch's own copy, and to nothing else: a pushed branch that
+# edits this file, a push workflow, and the PR's own copy on
+# `pull_request` all run on a ref the policy refuses, so such a job fails
+# before its first step. A stacked PR (base: another branch) is NOT one
+# of these: its pull_request_target run is the default branch's copy and
+# gets the token. What keeps that run from reviewing is the "Refuse PRs
+# not into the default branch" step (see the trust boundary below): the
+# correctness barrier. What keeps the token itself safe is the
+# environment's branch policy plus this job handling PR content as data
+# only, never running it.
+# The mechanical job stays on `pull_request` (it needs no secret), and the
+# two events never share a concurrency group.
 #
 # Fail-closed contract: the cog-review check-run reaches `success` ONLY on an
 # explicit `approve` verdict. Everything else — request_changes, comment,
@@ -42,15 +65,24 @@ name: PR Review Gate
 # review-agent holds CLAUDE_CODE_OAUTH_TOKEN and a GITHUB_TOKEN that can write
 # checks and reviews, so no step in it may execute, source or load a file the
 # PR controls. The PR is checked out at pr/ as DATA only (read by git and by
-# the reviewer's Read/Grep tools). Every script the job runs, and the rubric
+# the reviewer's Read/Grep tools), checked out from GitHub's merge ref
+# refs/pull/<n>/merge (on pull_request_target the default checkout is the
+# default branch). Every script the job runs, and the rubric
 # it feeds the reviewer, comes from the repository's DEFAULT BRANCH checked
 # out at trusted/ (its resolved SHA is logged). Not the PR's base: the PR
 # author picks the base, so a pushed, unprotected branch with an edited
 # standing-verdict.sh could be made the base and have that script run with
 # the tokens. trusted/ is only as trusted as the default branch's protection.
 # The job reviews only PRs INTO the default branch. Any other base (stacked
-# PRs) gets a comment and no review and no cog-review check: never approve,
-# never success, and nothing that would read as a pass after a retarget.
+# PRs) gets no review and no cog-review check: never approve, never success,
+# and nothing that would read as a pass after a retarget. On
+# pull_request_target such a PR's run is the default branch's copy of this
+# file on the default branch's ref, so the environment DOES release the
+# token to it. The default-branch guard step is the correctness barrier
+# (the token is held by the environment's branch policy plus the job
+# handling PR content as data only): every step after it requires
+# into_default == 'true' (the trust check pins this, R18), and the guard
+# posts its one-time comment on such a PR.
 #
 # The reviewer CLI (pinned to 2.1.355; the isolation depends on what these
 # flags mean in that version) runs from a directory outside the PR tree with
@@ -67,14 +99,17 @@ name: PR Review Gate
 # the review run, so no link the PR ships can lead the file tools out of it
 # (the diff still shows symlink changes: it comes from git objects).
 #
-# What this cannot close: on `pull_request` GitHub runs the PR's OWN copy of
-# this file, so a PR that edits it can change all of the above. The verdict
-# step therefore never approves a PR that touches the gate itself (see
-# GATE_PATHS below). Beyond that, anyone with push access can add or edit a
-# workflow on their own branch, so closing a hostile edit needs repo
-# settings (a ruleset requiring this workflow from a protected ref,
-# CODEOWNERS with required code-owner review on .github/ and scripts/ci/,
-# and narrow push access), not anything inside this file.
+# What this cannot close: on `pull_request` GitHub still runs the PR's OWN
+# copy of this file (the mechanical job). That copy cannot reach the Claude
+# token (the environment refuses its ref), but it can ask for a GITHUB_TOKEN
+# that writes checks and post a check named cog-review itself, and anyone
+# with push access can do the same from any workflow on their own branch.
+# The verdict step also never approves a PR that touches the gate itself
+# (see GATE_PATHS below): once merged, a gate change runs with the token.
+# Closing a forged check needs repo settings (a ruleset requiring the
+# cog-review check from this workflow on a protected ref, CODEOWNERS with
+# required code-owner review on .github/ and scripts/ci/, and narrow push
+# access), not anything inside this file.
 
 on:
   pull_request:
@@ -90,6 +125,21 @@ on:
     # still-shipping diff — see #534). review-agent's first step decides,
     # per-run, whether this particular edit warrants a re-review; see that
     # step and the concurrency-lanes comment below for the exact rule.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # review-agent runs ONLY on this event: GitHub runs the default branch's
+  # copy of this file for it, whatever the PR's base, so the job that holds
+  # the Claude token is the default branch's own (see "Where the Claude
+  # token lives" above). Same activity types and the same payload as
+  # pull_request, so the edited-event gate, the concurrency lanes and the
+  # approve guard read it unchanged.
+  #
+  # Since 2026-12-02 GitHub blocks pull_request_target by default in
+  # public repositories unless an Actions event policy allows it. This
+  # repository needs a repo-level policy that targets only
+  # .github/workflows/pr-review.yml and allows pull_request and
+  # pull_request_target. Without it the review-agent job never runs, no
+  # cog-review verdict is posted, and the gate fails closed.
+  pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions:
@@ -131,16 +181,23 @@ permissions:
 #     too, which incidentally closes a real fail-open hole: approve, edit the
 #     body to say something else, merge before anyone notices.
 concurrency:
+  # One set of lanes per event: the pull_request run (mechanical) and the
+  # pull_request_target run (review-agent) start together on every PR
+  # event, and must never cancel each other.
+  #
   # A base change (retarget) is an `edited` event that DOES change the diff,
   # so it goes in the diff lane: a quick title edit in the meta lane must not
   # cancel a retarget review.
-  group: pr-review-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && !github.event.changes.base && 'meta' || 'diff' }}
+  group: pr-review-${{ github.event_name }}-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && !github.event.changes.base && 'meta' || 'diff' }}
   cancel-in-progress: true
 
 jobs:
   mechanical:
-    if: github.event.pull_request.draft == false
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    # pull_request only (the `if:` above is pinned by the trust check, R18):
+    # on pull_request_target the default checkout is the default branch, not
+    # the PR, and every PR event would run this job twice.
     # No secrets and a read-only token; the only things run here are git and
     # grep over the PR's title and file names, never a file from the PR.
     steps:
@@ -214,12 +271,21 @@ jobs:
   # edits", the first step below, and the concurrency-lanes comment above for
   # why the naive unconditional-run fix would reintroduce #527/#528.
   review-agent:
-    # Same-repo PRs only: fork PRs get neither secrets nor a writable token,
-    # and an AI reviewer must not ingest fork content without the
-    # pull_request_target hardening. Skipping is explicit, not incidental.
+    # Same-repo PRs only. On pull_request_target a fork PR WOULD get the
+    # secrets and a writable token, and an AI reviewer must not ingest fork
+    # content without further hardening, so this condition is load-bearing
+    # (the trust check pins it). Skipping is explicit, not incidental.
+    #
+    # pull_request_target only, which always runs the default branch's copy
+    # of this file; the environment's deployment branch policy (the default
+    # branch only) keeps the Claude token away from every other copy. It
+    # does not keep it from a stacked PR's run (also the default branch's
+    # copy): the default-branch guard step does that.
     if: >-
+      github.event_name == 'pull_request_target' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository
+    environment: cog-review
     runs-on: ubuntu-latest
     # Job ceiling sits above the review step's own timeout so the publish step
     # still runs and posts an explicit verdict when the reviewer times out.
@@ -333,6 +399,13 @@ jobs:
       # (the "Skip stale edits" step lets a base change through).
       # The comment is posted on open/reopen/ready/retarget, not on every
       # push, so a stacked PR gets it once per state change, not per commit.
+      # This step is the correctness barrier between a stacked PR and a
+      # review: on pull_request_target a stacked PR's run is the default
+      # branch's copy, and the cog-review environment releases the token
+      # to it (what holds the token is the environment's branch policy
+      # plus the job handling PR content as data only). Every later step
+      # requires into_default == 'true' in its `if:` (the trust check pins
+      # it, R18), so none of them runs.
       # Nothing is checked out yet, so nothing from the PR or its base can
       # run here. If this step itself fails, into_default is never "true"
       # and every later step skips: fail closed by omission.
@@ -416,11 +489,16 @@ jobs:
           echo "TRUSTED_SHA=$TRUSTED_SHA" >> "$GITHUB_ENV"
 
       # The PR under review, as data. persist-credentials: false keeps the
-      # job's write-capable GITHUB_TOKEN out of pr/.git/config.
+      # job's write-capable GITHUB_TOKEN out of pr/.git/config. GitHub's
+      # merge ref, named explicitly: on pull_request_target the default ref
+      # is the default branch. The prepare step checks that its parents are
+      # this run's head and base, so a merge ref GitHub has not yet
+      # recomputed fails closed.
       - name: Check out PR (data only)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.gate.outputs.should_run == 'true' && steps.base.outputs.into_default == 'true'
         with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
           path: pr
           fetch-depth: 0
           persist-credentials: false
@@ -475,7 +553,7 @@ jobs:
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
                 -f "output[title]=$TITLE" \
-                -f 'output[summary]=CLAUDE_CODE_OAUTH_TOKEN secret is not set. Mint one with `claude setup-token` and add it as a repo/org secret to enable the AI review gate.'
+                -f 'output[summary]=CLAUDE_CODE_OAUTH_TOKEN secret is not set. Mint one with `claude setup-token` and add it as a secret of the cog-review environment (deployment branches: the default branch only) to enable the AI review gate.' > /dev/null
             fi
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -784,7 +862,7 @@ jobs:
                 -f name='cog-review' -f head_sha="$HEAD_SHA" \
                 -f status='completed' -f conclusion='failure' \
                 -f "output[title]=$TITLE" \
-                -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories, directly and through file and directory symlinks (probe: a sentinel file outside them). Review skipped; no verdict issued. Fail closed.'
+                -f 'output[summary]=The sandbox canary could not show that Read and Grep are refused outside the working directories, directly and through file and directory symlinks (probe: a sentinel file outside them). Review skipped; no verdict issued. Fail closed.' > /dev/null
             fi
           fi
 
@@ -894,11 +972,17 @@ jobs:
         # that the successor run may never overwrite. A superseded run must stay
         # silent and let its replacement speak.
         #
-        # This does NOT fail open. A cancelled run publishes nothing, so
-        # `cog-review` is ABSENT on that SHA, and a missing required check blocks
-        # the merge exactly like a failing one — with the difference that the
-        # successor's real verdict can still land. Only an explicit approve ever
-        # passes; silence is still not approval.
+        # This does not fail open on a new head. A cancelled run publishes
+        # nothing, so `cog-review` is ABSENT on that SHA, and a missing required
+        # check blocks the merge exactly like a failing one — with the
+        # difference that the successor's real verdict can still land. Only an
+        # explicit approve ever passes; silence is still not approval. One gap:
+        # a re-review of a description edit cancelled before its in-progress
+        # check posts leaves the head's older approve standing, for a
+        # description it never judged (the code head is unchanged). Concurrency
+        # groups are repository-wide, so any workflow on a pushed branch, or a
+        # PR's own copy on `pull_request` (a fork's included), can pick this
+        # group and cancel that run.
         #
         # steps.gate.outputs.should_run == 'true' is required explicitly here,
         # not inferred from steps.cred/.canary: when the "Skip stale edits"
@@ -984,13 +1068,16 @@ jobs:
           # block can turn an approve into a post the guard does not see. An
           # approve is downgraded to comment (blocking check, COMMENT review,
           # findings kept) when:
-          #  - the PR changes the gate itself. On `pull_request` this run is
-          #    the PR's own copy of the workflow, so such a PR is being judged
-          #    by the gate it changes and needs review outside it (code-owner
-          #    review; see the header). This binds a PR that leaves the guard
-          #    intact; a hostile edit can delete it, which only a repo setting
-          #    closes. The file list is read NUL-terminated with quoting off,
-          #    so a non-ASCII or special-character name is matched as itself.
+          #  - the PR changes the gate itself. This run is the default
+          #    branch's copy (pull_request_target), so a gate change is judged
+          #    by the gate it would replace, and once merged it runs with the
+          #    token: such a PR needs review outside the gate (code-owner
+          #    review; see the header). The PR's own copy can still delete
+          #    this guard on `pull_request`, but that copy never gets the
+          #    token; a forged check from it is closed only by a repo
+          #    setting. The file list is read NUL-terminated with quoting
+          #    off, so a non-ASCII or special-character name is matched as
+          #    itself.
           #  - the file list is missing, not NUL-terminated, or holds a name
           #    that is empty, still quoted or has a control character in it:
           #    an unparseable list counts as touching the gate (fail closed).
